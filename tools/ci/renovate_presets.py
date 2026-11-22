@@ -71,8 +71,9 @@ MAX_MANAGER_RENAMES = 64
 MAX_STDERR_READS = 1 << 16
 
 IMAGE_RE = re.compile(r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
+# Must equal PINNED_PREFIX_RE in tools/ci/renovate_image_pull.sh + @sha256:[0-9a-f]{64}.
 IMAGE_OVERRIDE_RE = re.compile(
-    r"^[a-z0-9][a-z0-9./-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
+    r"^[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$"
 )
 
 EXPECTED_DEP_TYPE_EMITTERS: dict[str, frozenset[str]] = {

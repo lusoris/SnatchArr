@@ -685,6 +685,165 @@ check_case "image-override-unpinned" 3 "$img_unpinned_rc" "sha256:${DIGEST}" "$i
 check_case "image-override-unpinned" 3 "$img_unpinned_rc" "<missing digest>" "$img_unpinned_out"
 echo "ok   image-override-unpinned"
 
+# extract_pinned_prefix_re PULL_SCRIPT: print the single readonly PINNED_PREFIX_RE literal or fail.
+extract_pinned_prefix_re() {
+  python3 -I - "$1" <<'PY'
+import pathlib, re, sys
+
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    raw = fh.read(65537)
+if len(raw) > 65536:
+    raise SystemExit(f"{sys.argv[1]}: exceeds 65536 bytes")
+lines = raw.decode("utf-8").split("\n")
+if len(lines) > 512:
+    raise SystemExit(f"{sys.argv[1]}: exceeds 512 lines")
+pattern = re.compile(r"^readonly PINNED_PREFIX_RE='([^']+)'$")
+found: list[str] = []
+assignments = 0
+for idx in range(len(lines)):
+    line = lines[idx]
+    m = pattern.fullmatch(line)
+    if m is not None:
+        found.append(m.group(1))
+    if "PINNED_PREFIX_RE=" in line and not line.lstrip().startswith("#"):
+        assignments += 1
+if len(found) != 1 or assignments != 1:
+    raise SystemExit(
+        f"{sys.argv[1]}: expected 1 readonly PINNED_PREFIX_RE= literal, got {len(found)} valid ({assignments} total)"
+    )
+print(found[0])
+PY
+}
+
+# assert_image_grammar_parity PULL_SCRIPT CHECK_PY TOOL_VERSIONS: check bash and Python image regex parity.
+assert_image_grammar_parity() {
+  local pull_file="$1" py_file="$2" tv_file="$3" prefix_re pinned_img
+  prefix_re="$(extract_pinned_prefix_re "$pull_file")"
+  pinned_img="$(python3 -I -c '
+import pathlib, sys
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    raw = fh.read(65537)
+assert len(raw) <= 65536
+print(next(ln.split("=", 1)[1].strip() for ln in raw.decode("utf-8").splitlines()[:256] if ln.startswith("RENOVATE_IMAGE=")))
+' "$tv_file")"
+  local -a rows=(
+    "port-repo|1|registry.example.com:5000/owner/repo@sha256:${DIGEST}"
+    "localhost-port-tag|1|localhost:5000/a/b:1.2@sha256:${DIGEST}"
+    "ghcr-repo|1|ghcr.io/renovatebot/renovate@sha256:${DIGEST}"
+    "tool-versions-pin|1|${pinned_img}"
+    "bare-image|0|alpine@sha256:${DIGEST}"
+    "uppercase-host|0|Registry.example.com/owner/repo@sha256:${DIGEST}"
+    "leading-dash|0|-ghcr.io/owner/repo@sha256:${DIGEST}"
+    "double-slash|0|ghcr.io/a//b@sha256:${DIGEST}"
+    "trailing-slash|0|ghcr.io/owner/repo/@sha256:${DIGEST}"
+    "empty-port|0|registry.example.com:/a@sha256:${DIGEST}"
+    "six-digit-port|0|registry.example.com:100000/owner/repo@sha256:${DIGEST}"
+    "short-63-digest|0|ghcr.io/renovatebot/renovate@sha256:${DIGEST%?}"
+    "uppercase-digest|0|ghcr.io/renovatebot/renovate@sha256:${DIGEST%?}A"
+    "no-digest|0|ghcr.io/renovatebot/renovate:44.234.0"
+    "embedded-space|0|ghcr.io/renovatebot/renovate @sha256:${DIGEST}"
+  )
+  local -a evaluated=()
+  local idx row label rest want ref bash_ok
+  for ((idx = 0; idx < ${#rows[@]}; idx++)); do
+    row="${rows[$idx]}"; label="${row%%|*}"; rest="${row#*|}"; want="${rest%%|*}"; ref="${rest#*|}"
+    bash_ok=0
+    [[ "$ref" =~ ^(${prefix_re})@sha256:[0-9a-f]{64}$ ]] && bash_ok=1
+    evaluated+=("${label}|${want}|${bash_ok}|${ref}")
+  done
+  run_bounded 10 python3 -I - "$py_file" "${evaluated[@]}" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("renovate_presets", sys.argv[1])
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+for entry in sys.argv[2:32]:
+    label, want_s, bash_s, ref = entry.split("|", 3)
+    want, bash_ok = int(want_s), int(bash_s)
+    py_ok = 1 if mod.IMAGE_OVERRIDE_RE.fullmatch(ref) is not None else 0
+    if bash_ok != py_ok:
+        raise SystemExit(f"grammar disagreement on {label} ({ref!r}): bash={bash_ok} python={py_ok}")
+    if bash_ok != want:
+        raise SystemExit(f"unexpected verdict on {label} ({ref!r}): got {bash_ok}, want {want}")
+PY
+}
+
+# test_image_grammar_parity: verify PINNED_PREFIX_RE / IMAGE_OVERRIDE_RE parity and planted drift refusals.
+test_image_grammar_parity() {
+  local pull_sh="$HERE/renovate_image_pull.sh" tv="$HERE/tool-versions.env" rc out
+  rc=0
+  out="$(assert_image_grammar_parity "$pull_sh" "$check" "$tv" 2>&1)" || rc=$?
+  check_case "image-grammar-parity" 0 "$rc" "" "$out"
+
+  sed '/^readonly PINNED_PREFIX_RE=/d' "$pull_sh" > "$work/pull-no-prefix-re.sh"
+  rc=0
+  out="$(assert_image_grammar_parity "$work/pull-no-prefix-re.sh" "$check" "$tv" 2>&1)" || rc=$?
+  check_case "image-grammar-missing-const" 1 "$rc" "expected 1 readonly PINNED_PREFIX_RE= literal" "$out"
+
+  printf "%s\nreadonly PINNED_PREFIX_RE='[a-z]+'\n" "$(cat "$pull_sh")" > "$work/pull-dup-prefix-re.sh"
+  rc=0
+  out="$(assert_image_grammar_parity "$work/pull-dup-prefix-re.sh" "$check" "$tv" 2>&1)" || rc=$?
+  check_case "image-grammar-dup-const" 1 "$rc" "expected 1 readonly PINNED_PREFIX_RE= literal" "$out"
+
+  python3 -I -c '
+import pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+txt = src.read_text(encoding="utf-8")
+assert "(:[0-9]{1,5})?" in txt
+dst.write_text(txt.replace("(:[0-9]{1,5})?", "", 1), encoding="utf-8")
+' "$pull_sh" "$work/pull-drifted-prefix-re.sh"
+  rc=0
+  out="$(assert_image_grammar_parity "$work/pull-drifted-prefix-re.sh" "$check" "$tv" 2>&1)" || rc=$?
+  check_case "image-grammar-drift" 1 "$rc" "grammar disagreement on port-repo" "$out"
+  echo "ok   image-grammar-parity"
+}
+
+# test_image_override_port: verify resolve_renovate_image and --image accept a registry port and refuse a 6-digit port.
+test_image_override_port() {
+  local port_ref="registry.example.com:5000/owner/repo@sha256:${DIGEST}" rc=0 out
+  out="$(run_bounded 10 python3 -I - "$check" "$PINNED_TV" "$port_ref" 2>&1 <<'PY'
+import importlib.util, pathlib, sys
+spec = importlib.util.spec_from_file_location("renovate_presets", sys.argv[1])
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+got = mod.resolve_renovate_image(pathlib.Path(sys.argv[2]), sys.argv[3])
+if got != sys.argv[3]:
+    raise SystemExit(f"unexpected resolved image: {got!r}")
+print("resolved-ok")
+PY
+)" || rc=$?
+  check_case "image-override-port" 0 "$rc" "resolved-ok" "$out"
+
+  rc=0
+  out="$(run_bounded 10 python3 -I "$check" \
+    --dump "$IMG_DIR/dump.json" \
+    --horistes "$IMG_DIR/horistes.json" \
+    --repo-root "$BASE_REPO" \
+    --tool-versions "$PINNED_TV" \
+    --image "$port_ref" 2>&1)" || rc=$?
+  check_case "image-override-port" 0 "$rc" "renovate_presets: ok (renovate=44.234.0, horistes=offline" "$out"
+
+  rc=0
+  out="$(run_bounded 10 python3 -I "$check" \
+    --dump "$IMG_DIR/dump.json" \
+    --horistes "$IMG_DIR/horistes.json" \
+    --repo-root "$BASE_REPO" \
+    --tool-versions "$PINNED_TV" \
+    --image "registry.example.com:100000/owner/repo@sha256:${DIGEST}" 2>&1)" || rc=$?
+  check_case "image-override-bad-port" 3 "$rc" "is not a valid @sha256-pinned reference" "$out"
+  echo "ok   image-override-port"
+}
+
+q_status=0
+( test_image_grammar_parity ) || q_status=1
+( test_image_override_port ) || q_status=1
+if [ "$q_status" -ne 0 ]; then
+  exit 1
+fi
+
 # 12. Local reads stay bounded, and a large stderr stream cannot block the Docker dump child.
 FAKE_BIN="$work/fake-bin"
 mkdir -p "$FAKE_BIN"
@@ -736,19 +895,30 @@ PY
 echo "ok   bounded-file-and-docker-stderr"
 
 # 13. Both CI entry points invoke this check; planted copies prove every assertion fails closed.
-# assert_wiring FILE KIND NEEDLE [MODE]: require NEEDLE in uncommented code (present) or nowhere (absent) in the F1 step or workflows-lint.
+# assert_wiring FILE KIND NEEDLE [MODE]: require NEEDLE in uncommented code (present) or nowhere (absent) in the Renovate CI steps or workflows-lint.
 assert_wiring() {
   python3 -I - "$1" "$2" "$3" "${4:-present}" <<'PY'
 import pathlib
 import re
 import sys
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-if sys.argv[2] == "workflow":
-    marker = "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases\n"
-    if marker not in text:
-        raise SystemExit("presets workflow step is missing")
-    section = text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    raw = fh.read(524289)
+if len(raw) > 524288:
+    raise SystemExit(f"{sys.argv[1]}: exceeds 524288 bytes")
+text = raw.decode("utf-8")
+if sys.argv[2] in ("workflow", "workflow-planted"):
+    job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+    if job_m is None:
+        raise SystemExit("renovate-presets job is missing")
+    marker = (
+        "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases\n"
+        if sys.argv[2] == "workflow"
+        else "      - name: The Renovate pull helper and preset check refuse their planted cases\n"
+    )
+    if marker not in job_m.group("body"):
+        raise SystemExit(f"{sys.argv[2]} step is missing")
+    section = re.split(r"\n      - ", job_m.group("body").split(marker, 1)[1], maxsplit=1)[0]
 elif sys.argv[2] == "makefile":
     marker = "workflows-lint:"
     if marker not in text:
@@ -759,7 +929,7 @@ else:
 if sys.argv[4] == "present":
     comment_re = re.compile(r"(?:^|(?<=\s))#")
     found = False
-    for line in section.splitlines():
+    for line in section.splitlines()[:256]:
         match = comment_re.search(line)
         code = line if match is None else line[: match.start()]
         if sys.argv[3] in code:
@@ -933,132 +1103,239 @@ assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow \
   "python3 -I tools/ci/renovate_presets.py --image \"\$ref\""
 assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow \
   "renovatebot/renovate/.github/workflows/build.yml" absent
+assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow "renovate_presets_test.sh" absent
+assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow "renovate_image_pull_test.sh" absent
 assert_wiring "$HERE/../../Makefile" makefile \
   "renovatebot/renovate/.github/workflows/build.yml" absent
 assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow "tools/ci/renovate_image_pull.sh"
-assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow "tools/ci/renovate_image_pull_test.sh"
+assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow-planted \
+  "bash tools/ci/renovate_presets_test.sh"
+assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow-planted \
+  "bash tools/ci/renovate_image_pull_test.sh"
+assert_wiring "$HERE/../../.github/workflows/ci.yml" workflow-planted \
+  "BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh"
 assert_wiring "$HERE/../../Makefile" makefile "python3 -I tools/ci/renovate_presets.py"
 assert_wiring "$HERE/../../Makefile" makefile \
   "python3 -I tools/ci/renovate_presets.py --image \"\$\$ref\""
 assert_wiring "$HERE/../../Makefile" makefile "tools/ci/renovate_image_pull.sh"
 assert_wiring "$HERE/../../Makefile" makefile "tools/ci/renovate_image_pull_test.sh"
+assert_wiring "$HERE/../../Makefile" makefile \
+  "BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh"
 test_signed_repo_wiring
 test_wiring_ignores_comments
 
-# assert_workflow_timeout CI_YML [minimum]: require enough budget or print its ceiling in minutes.
+# test_bash3_builtins_wiring: refuse ci.yml or Makefile copies missing the BASH_ENV pull-test run.
+test_bash3_builtins_wiring() {
+  local ci="$HERE/../../.github/workflows/ci.yml" mk="$HERE/../../Makefile"
+  local line="BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh"
+  local rc=0 out
+  sed '/bash3_builtins\.sh/d' "$ci" > "$work/ci-no-bash3.yml"
+  out="$(assert_wiring "$work/ci-no-bash3.yml" workflow-planted "$line" 2>&1)" || rc=$?
+  check_case "bash3-builtins-workflow-wiring" 1 "$rc" "missing wiring: $line" "$out"
+
+  rc=0
+  sed '/bash3_builtins\.sh/d' "$mk" > "$work/make-no-bash3"
+  out="$(assert_wiring "$work/make-no-bash3" makefile "$line" 2>&1)" || rc=$?
+  check_case "bash3-builtins-makefile-wiring" 1 "$rc" "missing wiring: $line" "$out"
+  echo "ok   bash3-builtins-wiring"
+}
+
+test_bash3_builtins_wiring
+
+# assert_workflow_timeout CI_YML [MODE] [PULL_SH] [PRESETS_PY]: check renovate-presets timeouts or print minimum.
 assert_workflow_timeout() {
-  python3 -I - "$1" "$HERE/renovate_image_pull.sh" "${2:-assert}" <<'PY'
+  python3 -I - "$1" "${2:-assert}" "${3:-$HERE/renovate_image_pull.sh}" "${4:-$HERE/renovate_presets.py}" <<'PY'
 import pathlib
 import re
 import sys
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-job_match = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
-if job_match is None:
-    raise SystemExit("workflows job is missing")
-job = job_match.group("body")
-minutes = re.search(r"^    timeout-minutes: ([0-9]+)$", job, re.M)
-if minutes is None:
-    raise SystemExit("workflows job timeout-minutes is missing")
-step = re.search(
-    r"^      - name: Renovate presets reachable from renovate\.json keep Docker release-age coverage, after their planted cases\n(?P<body>.*?)(?=^      - name:|\Z)",
-    job,
-    re.M | re.S,
-)
-if step is None:
+def read_cap(path: str) -> str:
+    with pathlib.Path(path).open("rb") as fh:
+        raw = fh.read(524289)
+    if len(raw) > 524288:
+        raise SystemExit(f"{path}: exceeds 524288 bytes")
+    return raw.decode("utf-8")
+
+text, mode = read_cap(sys.argv[1]), sys.argv[2]
+job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+steps_m = re.search(r"^    steps:\n(?P<body>.*)\Z", job_m.group("body"), re.M | re.S) if job_m else None
+if job_m is None or steps_m is None:
+    raise SystemExit("renovate-presets job or steps block is missing")
+job_mins = re.findall(r"^    timeout-minutes: ([0-9]+)$", job_m.group("body"), re.M)
+if len(job_mins) != 1:
+    raise SystemExit("renovate-presets job timeout-minutes must appear once")
+blocks = re.findall(r"^      - .*?(?=^      - |\Z)", steps_m.group("body"), re.M | re.S)
+marker = "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases"
+step_sum, presets_step, presets_min = 0, None, 0
+for idx in range(len(blocks)):
+    code = "\n".join(ln for ln in blocks[idx].splitlines() if not ln.lstrip().startswith("#"))
+    if code.strip() == "- *stop-draft":
+        continue
+    t_m = re.findall(r"^        timeout-minutes: ([0-9]+)$", code, re.M)
+    if len(t_m) != 1:
+        raise SystemExit(f"step is missing timeout-minutes: {blocks[idx].splitlines()[0].strip()}")
+    step_sum += int(t_m[0])
+    if blocks[idx].splitlines()[0] == marker:
+        presets_step, presets_min = code, int(t_m[0])
+if presets_step is None:
     raise SystemExit("presets workflow step is missing")
-pull_budget = 0
-if "tools/ci/renovate_image_pull.sh" in step.group("body"):
-    pull_text = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
-    cfg = {
-        m.group(1): int(m.group(2))
-        for m in re.finditer(r"^readonly (PULL_[A-Z_]+)=([0-9]+)$", pull_text, re.M)
-    }
-    wait = cfg["PULL_BASE_WAIT_SECONDS"]
-    max_sleeps = 0
-    for _ in range(cfg["PULL_MAX_ATTEMPTS"] - 1):
-        max_sleeps += wait + (wait // 2)
-        wait *= 2
-    pull_budget = cfg["PULL_SOURCES"] * (
-        cfg["PULL_MAX_ATTEMPTS"] * cfg["PULL_TIMEOUT_SECONDS"] + max_sleeps
-    )
-required = (
-    sum(int(value) for value in re.findall(r"^\s*timeout ([0-9]+)\b", step.group("body"), re.M))
-    + pull_budget
-    + 300
-)
-available = int(minutes.group(1)) * 60
-if sys.argv[3] == "minimum":
-    print((required + 59) // 60)
-elif available < required:
-    raise SystemExit(f"workflows timeout {available}s is below required {required}s")
+cfg = {m.group(1): int(m.group(2)) for m in re.finditer(r"^readonly ([A-Z_]+)=([0-9]+)$", read_cap(sys.argv[3]), re.M)}
+dk_m = re.findall(r"^DOCKER_TIMEOUT_SECONDS\s*=\s*([0-9]+)$", read_cap(sys.argv[4]), re.M)
+req_keys = ("PULL_SOURCES", "PULL_MAX_ATTEMPTS", "PULL_TIMEOUT_SECONDS", "PULL_BASE_WAIT_SECONDS", "COSIGN_TIMEOUT_SECONDS")
+if any(k not in cfg for k in req_keys) or len(dk_m) != 1:
+    raise SystemExit("missing timeout constant in renovate_image_pull.sh or renovate_presets.py")
+sleeps = sum((cfg["PULL_BASE_WAIT_SECONDS"] << i) + ((cfg["PULL_BASE_WAIT_SECONDS"] << i) // 2) for i in range(cfg["PULL_MAX_ATTEMPTS"] - 1))
+pull_budget = cfg["PULL_SOURCES"] * (cfg["PULL_MAX_ATTEMPTS"] * cfg["PULL_TIMEOUT_SECONDS"] + sleeps)
+base_req = sum(int(v) for v in re.findall(r"^\s*timeout ([0-9]+)\b", presets_step, re.M)) + pull_budget + cfg["COSIGN_TIMEOUT_SECONDS"]
+required = base_req + int(dk_m[0])
+if mode in ("minimum", "minimum-without-dump"):
+    print(((required if mode == "minimum" else base_req) + 59) // 60)
+elif presets_min * 60 < required:
+    raise SystemExit(f"renovate-presets step timeout {presets_min * 60}s is below required {required}s")
+elif int(job_mins[0]) < step_sum + 1:
+    raise SystemExit(f"renovate-presets job timeout {job_mins[0]}m is below step sum + 1 ({step_sum + 1}m)")
 PY
 }
 
-# write_workflow_timeout SOURCE TARGET MINUTES: rewrite exactly one timeout in the workflows job.
+# write_workflow_timeout SOURCE TARGET MINUTES: rewrite exactly one timeout in the Renovate step.
 write_workflow_timeout() {
   python3 -I - "$1" "$2" "$3" <<'PY'
 import pathlib
 import re
 import sys
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-job_match = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
-if job_match is None:
-    raise SystemExit("workflows job is missing")
-body, changed = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {int(sys.argv[3])}", job_match.group("body"), flags=re.M)
-if changed != 1 or body == job_match.group("body"):
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    raw = fh.read(524289)
+if len(raw) > 524288:
+    raise SystemExit(f"{sys.argv[1]}: exceeds 524288 bytes")
+text = raw.decode("utf-8")
+job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+if job_m is None:
+    raise SystemExit("renovate-presets job is missing")
+job = job_m.group("body")
+step_m = re.search(
+    r"^      - name: Renovate presets reachable from renovate\.json keep Docker release-age coverage, after their planted cases\n(?P<body>.*?)(?=^      - |\Z)",
+    job,
+    re.M | re.S,
+)
+if step_m is None:
+    raise SystemExit("presets workflow step is missing")
+body, changed = re.subn(
+    r"^        timeout-minutes: [0-9]+$",
+    f"        timeout-minutes: {int(sys.argv[3])}",
+    step_m.group("body"),
+    flags=re.M,
+)
+if changed != 1 or body == step_m.group("body"):
     raise SystemExit(f"timeout mutation must change exactly one line (matched {changed})")
+new_job = job[: step_m.start("body")] + body + job[step_m.end("body") :]
 pathlib.Path(sys.argv[2]).write_text(
-    text[:job_match.start("body")] + body + text[job_match.end("body"):], encoding="utf-8"
+    text[: job_m.start("body")] + new_job + text[job_m.end("body") :], encoding="utf-8"
 )
 PY
 }
 
-# test_workflow_timeout: prove value-independent mutation, exact-one-line refusal and both boundaries.
-test_workflow_timeout() {
-  local ci="$HERE/../../.github/workflows/ci.yml" minimum
-  minimum="$(assert_workflow_timeout "$ci" minimum)"
-  python3 -I - "$ci" "$work" "$minimum" <<'PY'
+# seed_workflow_timeout_fixtures CI_YML WORK_DIR MINIMUM: build mutated renovate-presets workflow fixtures.
+seed_workflow_timeout_fixtures() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
 import pathlib
 import re
 import sys
 
-text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-pattern = r"(^  workflows:\n.*?)^    timeout-minutes: [0-9]+$"
-for name, replacement in (
-    ("26", "    timeout-minutes: 26"),
-    ("boundary-source", f"    timeout-minutes: {int(sys.argv[3]) + 1}"),
+with pathlib.Path(sys.argv[1]).open("rb") as fh:
+    raw = fh.read(524289)
+assert len(raw) <= 524288
+text = raw.decode("utf-8")
+out_dir, minimum = pathlib.Path(sys.argv[2]), int(sys.argv[3])
+job_re = re.compile(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", re.M | re.S)
+job_m = job_re.search(text)
+assert job_m is not None
+job = job_m.group("body")
+step_sum = sum(int(v) for v in re.findall(r"^        timeout-minutes: ([0-9]+)$", job, re.M))
+step_re = re.compile(
+    r"(^      - name: Renovate presets reachable from renovate\.json keep Docker release-age coverage, after their planted cases\n.*?)"
+    r"^        timeout-minutes: [0-9]+$",
+    re.M | re.S,
+)
+high_job, n = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {step_sum + 30}", job, flags=re.M)
+assert n == 1
+for name, repl in (
+    ("26", "        timeout-minutes: 26"),
+    ("boundary-source", f"        timeout-minutes: {minimum + 2}"),
     ("missing", ""),
-    ("duplicate", "    timeout-minutes: 25\n    timeout-minutes: 26"),
+    ("duplicate", "        timeout-minutes: 18\n        timeout-minutes: 19"),
 ):
-    fixture, changed = re.subn(pattern, lambda m: m.group(1) + replacement, text, count=1, flags=re.M | re.S)
-    if changed != 1:
-        raise SystemExit("cannot seed workflows timeout fixture")
-    pathlib.Path(sys.argv[2], f"ci-{name}.yml").write_text(fixture, encoding="utf-8")
+    mut, c = step_re.subn(lambda m, r=repl: m.group(1) + r, high_job, count=1)
+    assert c == 1
+    (out_dir / f"ci-{name}.yml").write_text(text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8")
+for tag, mins in (("job-at-step-sum", step_sum), ("job-below-step-sum", step_sum - 1)):
+    mut, c = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {mins}", job, flags=re.M)
+    assert c == 1
+    (out_dir / f"ci-{tag}.yml").write_text(text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8")
+planted_re = re.compile(
+    r"(^      - name: The Renovate pull helper and preset check refuse their planted cases\n)"
+    r"        timeout-minutes: [0-9]+\n",
+    re.M,
+)
+mut_planted, cp = planted_re.subn(r"\1", job, count=1)
+assert cp == 1
+(out_dir / "ci-planted-step-no-timeout.yml").write_text(
+    text[: job_m.start("body")] + mut_planted + text[job_m.end("body") :], encoding="utf-8"
+)
 PY
+}
+
+# test_workflow_timeout: prove step/job timeout bounds, missing-timeout refusal and Docker dump deadline coverage.
+test_workflow_timeout() {
+  local ci="$HERE/../../.github/workflows/ci.yml" minimum no_dump_min rc out
+  minimum="$(assert_workflow_timeout "$ci" minimum)"
+  no_dump_min="$(assert_workflow_timeout "$ci" minimum-without-dump)"
+  seed_workflow_timeout_fixtures "$ci" "$work" "$minimum"
+
   write_workflow_timeout "$work/ci-26.yml" "$work/ci-short-timeout.yml" 10
-  if assert_workflow_timeout "$work/ci-short-timeout.yml"; then
-    echo "FAIL wiring: workflow copy with insufficient timeout passed (source timeout 26)" >&2
-    exit 1
-  fi
+  rc=0; out="$(assert_workflow_timeout "$work/ci-short-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflow-step-short-timeout" 1 "$rc" "renovate-presets step timeout 600s is below required" "$out"
+
   write_workflow_timeout "$work/ci-boundary-source.yml" "$work/ci-boundary.yml" "$minimum"
-  assert_workflow_timeout "$work/ci-boundary.yml"
+  expect_named_pass "workflow-step-boundary" assert_workflow_timeout "$work/ci-boundary.yml"
+
   write_workflow_timeout "$work/ci-boundary-source.yml" "$work/ci-below-boundary.yml" "$((minimum - 1))"
-  if assert_workflow_timeout "$work/ci-below-boundary.yml"; then
-    echo "FAIL wiring: workflow timeout one minute below the boundary passed" >&2
-    exit 1
-  fi
+  rc=0; out="$(assert_workflow_timeout "$work/ci-below-boundary.yml" 2>&1)" || rc=$?
+  check_case "workflow-step-below-boundary" 1 "$rc" "is below required" "$out"
+
+  local name
   for name in missing duplicate; do
-    if write_workflow_timeout "$work/ci-$name.yml" "$work/ci-bad-mutation.yml" 10; then
-      echo "FAIL wiring: $name timeout mutation did not refuse its match count" >&2
-      exit 1
-    fi
+    rc=0; out="$(write_workflow_timeout "$work/ci-$name.yml" "$work/ci-bad-mutation.yml" 10 2>&1)" || rc=$?
+    check_case "workflow-mutation-$name" 1 "$rc" "timeout mutation must change exactly one line" "$out"
+    rc=0; out="$(assert_workflow_timeout "$work/ci-$name.yml" 2>&1)" || rc=$?
+    check_case "workflow-assert-$name" 1 "$rc" "step is missing timeout-minutes" "$out"
   done
+
+  rc=0; out="$(assert_workflow_timeout "$work/ci-job-at-step-sum.yml" 2>&1)" || rc=$?
+  check_case "workflow-job-at-step-sum" 1 "$rc" "renovate-presets job timeout" "$out"
+  rc=0; out="$(assert_workflow_timeout "$work/ci-job-below-step-sum.yml" 2>&1)" || rc=$?
+  check_case "workflow-job-below-step-sum" 1 "$rc" "is below step sum + 1" "$out"
+
+  rc=0; out="$(assert_workflow_timeout "$work/ci-planted-step-no-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflow-planted-step-missing-timeout" 1 "$rc" \
+    "step is missing timeout-minutes: - name: The Renovate pull helper and preset check refuse their planted cases" "$out"
+
+  sed '/^readonly COSIGN_TIMEOUT_SECONDS=/d' "$HERE/renovate_image_pull.sh" > "$work/pull-no-cosign-timeout.sh"
+  rc=0; out="$(assert_workflow_timeout "$ci" assert "$work/pull-no-cosign-timeout.sh" 2>&1)" || rc=$?
+  check_case "workflow-missing-cosign-const" 1 "$rc" "missing timeout constant" "$out"
+
+  sed '/^DOCKER_TIMEOUT_SECONDS =/d' "$check" > "$work/presets-no-docker-timeout.py"
+  rc=0; out="$(assert_workflow_timeout "$ci" assert "$HERE/renovate_image_pull.sh" "$work/presets-no-docker-timeout.py" 2>&1)" || rc=$?
+  check_case "workflow-missing-docker-const" 1 "$rc" "missing timeout constant" "$out"
+
+  write_workflow_timeout "$work/ci-boundary-source.yml" "$work/ci-no-dump-timeout.yml" "$no_dump_min"
+  rc=0; out="$(assert_workflow_timeout "$work/ci-no-dump-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflow-timeout-without-docker-dump" 1 "$rc" "is below required" "$out"
+
   echo "ok   workflow-timeout-26-and-boundaries (minimum=${minimum}m)"
 }
 
-assert_workflow_timeout "$HERE/../../.github/workflows/ci.yml"
+expect_named_pass "real-ci-workflow-timeout" assert_workflow_timeout "$HERE/../../.github/workflows/ci.yml"
 
 sed '/python3 -I tools\/ci\/renovate_presets.py/d' "$HERE/../../.github/workflows/ci.yml" \
   > "$work/ci-no-check.yml"

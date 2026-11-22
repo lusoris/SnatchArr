@@ -99,7 +99,7 @@ if [ "$ref" = "$GHCR_REF" ]; then
   printf 'error from registry: upstream unavailable on ghcr.io for %s\n' "$GHCR_REF" >&2
   exit 1
 fi
-if [ "$ref" = "ghcr.io/a/b/c@sha256:${DIGEST}" ] || [ "$ref" = "registry.example.com:5000/owner/repo@sha256:${DIGEST}" ]; then
+if [ "$ref" = "ghcr.io/a/b/c@sha256:${DIGEST}" ] || [ "$ref" = "registry.example.com:5000/owner/repo@sha256:${DIGEST}" ] || [ "$ref" = "registry.example.com:5000/owner/repo:44.234.0@sha256:${DIGEST}" ]; then
   printf '%s\n' "$ref"
   exit 0
 fi
@@ -172,8 +172,14 @@ assert_log_lines() {
     fail_case "$name" "timeout count $timeout_count != docker+cosign count $want_timeouts"
   fi
   local -a sleeps=()
+  local line
   if [ -s "$STUB_SLEEP_LOG" ]; then
-    mapfile -t sleeps < "$STUB_SLEEP_LOG"
+    while [ "${#sleeps[@]}" -le 64 ] && { IFS= read -r line || [ -n "$line" ]; }; do
+      sleeps+=("$line")
+    done < "$STUB_SLEEP_LOG"
+  fi
+  if [ "${#sleeps[@]}" -gt 64 ]; then
+    fail_case "$name" "sleep log exceeds 64 lines"
   fi
   if [ "${#sleeps[@]}" -ne "$want_sleeps" ]; then
     fail_case "$name" "sleep count ${#sleeps[@]}, want $want_sleeps"
@@ -242,7 +248,8 @@ test_no_digest() {
   for bad_ref in \
     "mirror.gcr.io/renovate/renovate:44.234.0" \
     "mirror.gcr.io/renovate/renovate:latest" \
-    "mirror.gcr.io/renovate/renovate:44.234.0@sha256:short"; do
+    "mirror.gcr.io/renovate/renovate:44.234.0@sha256:short" \
+    "alpine@sha256:${DIGEST}"; do
     invoke_pull "ok" "ok" "1" "$bad_ref" "1" "$SIGNED_REPO"
     if [ "$RUN_RC" -ne 2 ] || [ -n "$RUN_OUT" ] || [ -s "$STUB_COSIGN_LOG" ] || [ -s "$STUB_DOCKER_LOG" ]; then
       fail_case "no-digest" "ref=$bad_ref rc=$RUN_RC (want 2) stdout=[$RUN_OUT]"
@@ -373,18 +380,69 @@ test_repo_accepted() {
       "$MIRROR_REF" "$MIRROR_REF" "$MIRROR_REF" "$want_ref")"
     assert_log_lines "repo-accepted" "$expected_docker" 2
   done
+  local port_img="registry.example.com:5000/owner/repo:44.234.0@sha256:${DIGEST}"
+  invoke_pull "ok" "refuse" "1" "$port_img" "1" "$SIGNED_REPO" "ok"
+  if [ "$RUN_RC" -ne 0 ] || [ "$RUN_OUT" != "$port_img" ]; then
+    fail_case "repo-accepted" "port image rc=$RUN_RC stdout=[$RUN_OUT] stderr=[$RUN_ERR]"
+  fi
+  assert_log_lines "repo-accepted" "pull --quiet $port_img" 0
   echo "ok   repo-accepted"
 }
 
+# test_sleep_log_cap: more than 64 sleep log lines fail closed with an exact bound diagnostic.
+test_sleep_log_cap() {
+  reset_logs
+  printf 'pull --quiet %s\n' "$MIRROR_REF" > "$STUB_DOCKER_LOG"
+  printf '90\n' > "$STUB_TIMEOUT_LOG"
+  local idx
+  for ((idx = 0; idx < 65; idx++)); do
+    printf '6\n' >> "$STUB_SLEEP_LOG"
+  done
+  local cap_rc=0 cap_err
+  cap_err="$(assert_log_lines "sleep-cap-probe" "pull --quiet $MIRROR_REF" 65 2>&1)" || cap_rc=$?
+  if [ "$cap_rc" -ne 1 ]; then
+    fail_case "sleep-log-cap" "expected exit 1 on 65 sleep lines, got $cap_rc"
+  fi
+  case "$cap_err" in
+    *"sleep log exceeds 64 lines"*) ;;
+    *) fail_case "sleep-log-cap" "missing bound message: $cap_err" ;;
+  esac
+  echo "ok   sleep-log-cap"
+}
+
+# test_bash3_builtins_helper: BASH_ENV=tools/ci/bash3_builtins.sh refuses bash-4 mapfile/readarray.
+test_bash3_builtins_helper() {
+  local probe_rc=0 probe_err
+  probe_err="$(BASH_ENV="$HERE/bash3_builtins.sh" bash -c 'set -e; mapfile -t xs <<< a' 2>&1)" || probe_rc=$?
+  if [ "$probe_rc" -eq 0 ]; then
+    fail_case "bash3-builtins-helper" "mapfile succeeded under bash3_builtins.sh"
+  fi
+  case "$probe_err" in
+    *mapfile*) ;;
+    *) fail_case "bash3-builtins-helper" "stderr missing mapfile: $probe_err" ;;
+  esac
+  echo "ok   bash3-builtins-helper"
+}
+
+# record_failure NAME RC: mark SUITE_STATUS=1 and print FAIL NAME on unexpected non-1 exits.
+record_failure() {
+  if [ "$2" -ne 1 ]; then
+    printf 'FAIL %s: command exited %s\n' "$1" "$2" >&2
+  fi
+  SUITE_STATUS=1
+}
+
 SUITE_STATUS=0
-( test_mirror_ok ) || SUITE_STATUS=1
-( test_mirror_refused_fallback ) || SUITE_STATUS=1
-( test_both_refused ) || SUITE_STATUS=1
-( test_no_digest ) || SUITE_STATUS=1
-( test_missing_env ) || SUITE_STATUS=1
-( test_cosign_verified_before_pull ) || SUITE_STATUS=1
-( test_cosign_refused_no_pull ) || SUITE_STATUS=1
-( test_signer_env_missing ) || SUITE_STATUS=1
-( test_repo_malformed ) || SUITE_STATUS=1
-( test_repo_accepted ) || SUITE_STATUS=1
+( test_mirror_ok ) || record_failure "mirror-ok" "$?"
+( test_mirror_refused_fallback ) || record_failure "mirror-refused-fallback" "$?"
+( test_both_refused ) || record_failure "both-refused" "$?"
+( test_no_digest ) || record_failure "no-digest" "$?"
+( test_missing_env ) || record_failure "missing-env" "$?"
+( test_cosign_verified_before_pull ) || record_failure "cosign-verified-before-pull" "$?"
+( test_cosign_refused_no_pull ) || record_failure "cosign-refused-no-pull" "$?"
+( test_signer_env_missing ) || record_failure "signer-env-missing" "$?"
+( test_repo_malformed ) || record_failure "repo-malformed" "$?"
+( test_repo_accepted ) || record_failure "repo-accepted" "$?"
+( test_sleep_log_cap ) || record_failure "sleep-log-cap" "$?"
+( test_bash3_builtins_helper ) || record_failure "bash3-builtins-helper" "$?"
 exit "$SUITE_STATUS"

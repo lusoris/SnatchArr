@@ -23,12 +23,14 @@
 #   2  usage error (positional args, missing env, invalid repo, or ref without @sha256:)
 #   3  signature verification failed (no pull attempted)
 #
-# Worst-case runtime arithmetic against the 25 min (1500 s) workflows job timeout:
+# Worst-case runtime arithmetic against the 18 min (1080 s) Renovate step timeout in the
+# dedicated 30 min renovate-presets CI job (.github/workflows/ci.yml):
 #   - pull timeouts: 2 sources * 3 attempts * 90 s = 540 s
 #   - jittered sleeps: 2 sources * ((6 + 3) s + (12 + 6) s) = 54 s
 #   - cosign verify (run inside this helper before any pull): 300 s
-#   - renovate_presets.py: 120 s
-#   Total: 540 + 54 + 300 + 120 = 1014 s (16 min 54 s) < 1500 s (25 min).
+#   - renovate_presets.py Docker dump deadline (DOCKER_TIMEOUT_SECONDS): 120 s
+#   Total subprocess budget: 540 + 54 + 300 + 120 = 1014 s (ceil(1014 / 60) + 1 = 18 min step;
+#   3 + 3 + 5 + 18 + 1 = 30 min job).
 #
 # Platforms: bash with GNU coreutils timeout, cosign and docker on Linux CI and maintainer hosts;
 # macOS and Windows skipped where GNU timeout, cosign or Docker is absent.
@@ -39,6 +41,7 @@ readonly PULL_MAX_ATTEMPTS=3
 readonly PULL_TIMEOUT_SECONDS=90
 readonly PULL_BASE_WAIT_SECONDS=6
 readonly COSIGN_TIMEOUT_SECONDS=300
+readonly PINNED_PREFIX_RE='[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9._-]+)?'
 
 LAST_FAILURE=""
 
@@ -65,8 +68,7 @@ validate_inputs() {
   if [ -z "${RENOVATE_SIGNER:-}" ]; then
     usage_error "missing environment variable: RENOVATE_SIGNER"
   fi
-  local image_re='^[a-z0-9][a-z0-9./-]*(:[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$'
-  if [[ ! "$RENOVATE_IMAGE" =~ $image_re ]]; then
+  if [[ ! "$RENOVATE_IMAGE" =~ ^(${PINNED_PREFIX_RE})@sha256:[0-9a-f]{64}$ ]]; then
     usage_error "RENOVATE_IMAGE must carry @sha256:<64-hex>: $RENOVATE_IMAGE"
   fi
   local repo_re='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*){2,}$'
@@ -98,8 +100,7 @@ pull_source() {
     return 2
   fi
   local prefix="${target%"@$expected_digest"}"
-  local prefix_re='^[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9._-]+)?$'
-  if [[ ! "$prefix" =~ $prefix_re ]]; then
+  if [[ ! "$prefix" =~ ^(${PINNED_PREFIX_RE})$ ]]; then
     LAST_FAILURE="$label ($target): refused invalid image prefix '$prefix'"
     printf 'renovate_image_pull: %s\n' "$LAST_FAILURE" >&2
     return 2

@@ -19,7 +19,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # Every job ran and succeeded; the change filter selected every component.
 ALL="$(jq -n '
-  [ "workflows", "secret-scan", "semgrep", "trivy", "changes", "commits", "api-lint", "api-test", "api-security", "api-openapi",
+  [ "workflows", "renovate-presets", "secret-scan", "semgrep", "trivy", "changes", "commits", "api-lint", "api-test", "api-security", "api-openapi",
     "worker", "e2e", "image-smoke", "dev-compose", "dlclients-live", "arr-forceimport-live", "arr-pushtitle-live", "integrations-live", "web", "web-e2e-api", "web-visual", "proto", "deploy", "contracts", "governance", "docs", "licences", "logos", "release-e2e-map" ]
   | map({key: ., value: {result: "success", outputs: {}}}) | from_entries
   | .changes.outputs = ( [ "api", "worker", "web", "proto", "deploy", "governance", "contracts", "docs", "licences", "logos" ]
@@ -60,6 +60,8 @@ RELEASE_EXPECTED=true expect 1 "release-please pull request, web-e2e-api skipped
 
 expect 1 "workflows failed" true "$ALL" '.workflows.result = "failure"' "job workflows: failure, must succeed"
 expect 1 "workflows skipped" true "$NONE" '.workflows.result = "skipped"' "job workflows: skipped, must succeed"
+expect 1 "renovate-presets failed" true "$ALL" '.["renovate-presets"].result = "failure"' "job renovate-presets: failure, must succeed"
+expect 1 "renovate-presets skipped" true "$NONE" '.["renovate-presets"].result = "skipped"' "job renovate-presets: skipped, must succeed"
 expect 1 "changes failed, the rest skipped" true "$NONE" \
   '.changes = {result: "failure", outputs: {}}' "job changes: failure, must succeed"
 expect 1 "api selected, api-test skipped" true "$ALL" \
@@ -127,7 +129,9 @@ mirror_refuses() {
   echo "ok   $1"
 }
 
-sh "$HERE/status.sh" mirror "$WORKFLOW" > /dev/null
+mirror_rc=0
+mirror_out="$(sh "$HERE/status.sh" mirror "$WORKFLOW" 2>&1)" || mirror_rc=$?
+check_case "the CI workflow matches the rule table" 0 "$mirror_rc" "matches the rule table" "$mirror_out"
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
 
@@ -179,6 +183,7 @@ mirror_refuses "draft step dropped from the semgrep job" \
    in_job && /^      - (name: Stop on a draft pull request|\*stop-draft)$/ { skip = 1; next }
    skip && /^      - / { skip = 0 } !skip { print }'
 # The jobs share the step through the YAML anchor &stop-draft: an alias reads the anchor's name.
+# shellcheck disable=SC2016 # an awk program: $0 is awk's record, not shell expansion
 mirror_refuses "anchored draft step names another step" \
   'job semgrep: the first step is not "Stop on a draft pull request"' \
   'prev == "      - &stop-draft" { sub(/name: Stop on a draft pull request$/, "name: Stop early") }

@@ -17,6 +17,7 @@ set -eu
 # (RELEASE_EXPECTED), or the outputs of the changes job, any of which selects the job.
 # The mirror form holds ci.yml to this table.
 RULES='workflows always
+renovate-presets always
 secret-scan always
 semgrep always
 trivy always
