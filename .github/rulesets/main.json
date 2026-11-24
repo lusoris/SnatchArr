@@ -80,6 +80,9 @@
           },
           {
             "context": "REUSE lint"
+          },
+          {
+            "context": "Workflow repository references"
           }
         ],
         "strict_required_status_checks_policy": true
