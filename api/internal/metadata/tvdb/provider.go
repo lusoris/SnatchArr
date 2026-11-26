@@ -171,7 +171,8 @@ type Provider struct {
 	detached  chan struct{}
 	// lookup is lookupTimeout; a field so a test can wait on it without the full bound.
 	lookup time.Duration
-	// admitted, fetchStart and loginWait are test hooks; they are nil in production.
+	// lookupBegun, admitted, fetchStart and loginWait are test hooks; they are nil in production.
+	lookupBegun  func(context.Context)
 	admitted     func()
 	fetchStart   func(context.Context)
 	loginWait    func()
@@ -715,6 +716,9 @@ func (p *Provider) beginLookup(ctx context.Context) (context.Context, context.Ca
 		lookupBase = context.WithoutCancel(ctx)
 	}
 	lookupCtx, cancel := context.WithTimeout(lookupBase, p.lookup)
+	if p.lookupBegun != nil {
+		p.lookupBegun(lookupCtx)
+	}
 	if err := p.lookupStopped(ctx, lookupCtx); err != nil {
 		cancel()
 		if detached {

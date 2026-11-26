@@ -1100,45 +1100,48 @@ func TestLookupSingleDeadline(t *testing.T) {
 	t.Cleanup(func() { close(otherRelease) })
 	p := s.provider(t, plantedKey, "", nil)
 	p.lookup = 900 * time.Millisecond
-	deadline, stop := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stop()
-	fetchDeadline := make(chan time.Time, 1)
-	p.fetchStart = func(ctx context.Context) {
-		value, _ := ctx.Deadline()
-		fetchDeadline <- value
-	}
+	deadline := time.After(5 * time.Second)
+	admission := make(chan context.Context, 1)
+	p.lookupBegun = func(ctx context.Context) { admission <- ctx }
+	fetchStart := make(chan context.Context, 1)
+	p.fetchStart = func(ctx context.Context) { fetchStart <- ctx }
 	result := make(chan error, 1)
 	go func() {
 		_, err := p.TitlesFor(t.Context(), Ref{Kind: domain.KindSonarr, TVDBID: 81200}, "de")
 		result <- err
 	}()
-	var startedDeadline time.Time
+	var begunDeadline time.Time
 	select {
-	case startedDeadline = <-fetchDeadline:
-	case <-deadline.Done():
-		t.Fatal("fetch did not start")
+	case ctx := <-admission:
+		begunDeadline, _ = ctx.Deadline()
+	case <-deadline:
+		t.Fatal("lookup was not admitted")
 	}
 	select {
-	case <-s.otherStarted:
-	case <-deadline.Done():
-		t.Fatal("series request did not start")
+	case ctx := <-fetchStart:
+		fetchedDeadline, _ := ctx.Deadline()
+		if begunDeadline.IsZero() || !fetchedDeadline.Equal(begunDeadline) {
+			t.Fatalf("fetch deadline = %v, want admission deadline %v", fetchedDeadline, begunDeadline)
+		}
+	case <-deadline:
+		t.Fatal("fetch did not start")
 	}
 	select {
 	case err := <-result:
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("lookup error = %v, want context.DeadlineExceeded", err)
 		}
-	case <-deadline.Done():
+	case <-deadline:
 		t.Fatal("lookup did not finish")
 	}
 	var canceledAt time.Time
 	select {
 	case canceledAt = <-s.otherCanceled:
-	case <-deadline.Done():
+	case <-deadline:
 		t.Fatal("series request did not observe its lookup deadline")
 	}
-	lowerBound := startedDeadline.Add(-deadlineTolerance)
-	upperBound := startedDeadline.Add(p.lookup / 2)
+	lowerBound := begunDeadline.Add(-deadlineTolerance)
+	upperBound := begunDeadline.Add(p.lookup / 2)
 	if canceledAt.Before(lowerBound) || !canceledAt.Before(upperBound) {
 		t.Fatalf("upstream cancellation = %v, want [%v, %v)", canceledAt, lowerBound, upperBound)
 	}
@@ -1319,14 +1322,51 @@ func testCloseWaitBound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	p.detached <- struct{}{}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releaseWorker := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseWorker)
+	p.admitted = func() {
+		close(entered)
+		<-release
+	}
+	lookupDone := make(chan error, 1)
+	go func() {
+		_, lookupErr := p.TitlesFor(t.Context(), sonarrRef(), "de")
+		lookupDone <- lookupErr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lookup worker was not admitted")
+	}
 	start := time.Now()
-	err = p.Close()
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Close() error = %v, want context.DeadlineExceeded", err)
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- p.Close() }()
+	select {
+	case err = <-closeDone:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close() error = %v, want context.DeadlineExceeded", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not return within the close wait bound")
 	}
 	if elapsed := time.Since(start); elapsed < closeWaitTimeout-100*time.Millisecond || elapsed >= 3*time.Second {
 		t.Fatalf("Close() elapsed = %v, want close wait bound", elapsed)
+	}
+	releaseWorker()
+	workersDone := make(chan struct{})
+	go func() { p.workers.Wait(); close(workersDone) }()
+	select {
+	case <-workersDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("lookup worker did not exit after release")
+	}
+	waitDetached(t, p, 0, time.After(2*time.Second), "detached lookup slot did not drain")
+	select {
+	case <-lookupDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("TitlesFor() did not return after release")
 	}
 }
 
@@ -2013,10 +2053,14 @@ func doPassThrough(t *testing.T, p *Provider, s *stub) {
 	if err != nil && resp == nil {
 		t.Fatalf("429 Do() error = %v", err)
 	}
-	if resp != nil {
-		if closeErr := resp.Body.Close(); closeErr != nil {
-			t.Fatalf("Close(429) error = %v", closeErr)
-		}
+	if resp == nil {
+		t.Fatal("429 Do() response = nil, want HTTP 429")
+	}
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		t.Fatalf("Close(429) error = %v", closeErr)
+	}
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("429 Do() status = %d, want %d", resp.StatusCode, http.StatusTooManyRequests)
 	}
 }
 
