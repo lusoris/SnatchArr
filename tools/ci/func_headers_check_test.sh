@@ -27,13 +27,21 @@ seed_repo() {
     git -C "$dir" commit -q -m base
 }
 
-# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE]:
-# EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file for this check only.
+# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE] [LOCALE]:
+# EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file; LOCALE=c disables UTF-8 mode.
 expect() {
-    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} out status
+    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} out status
+    local -a environment=() command=(python3 -I)
     repo="$work/$(printf '%s' "$name" | tr -c 'a-z0-9' '-')"
     seed_repo "$repo"
     (cd "$repo" && "$edit")
+    if [ "$locale" = c ]; then
+        environment+=(LC_ALL=C)
+        command+=(-X utf8=0)
+    fi
+    if [ -n "$tool_path" ]; then
+        environment+=("PATH=$tool_path")
+    fi
     set +e
     out=$(
         if [ -n "$workspace" ]; then
@@ -42,11 +50,7 @@ expect() {
         if [ -n "$run_dir" ]; then
             cd "$run_dir" 2>&1 || exit 2
         fi
-        if [ -n "$tool_path" ]; then
-            PATH="$tool_path" python3 -I "$check" --root "$repo" "--base=$base" 2>&1
-        else
-            python3 -I "$check" --root "$repo" "--base=$base" 2>&1
-        fi
+        env "${environment[@]}" "${command[@]}" "$check" --root "$repo" "--base=$base" 2>&1
     )
     status=$?
     set -e
@@ -824,6 +828,62 @@ edit_113() {
     sed -i 's/f() { :; }/f() { true; }/' line-coordinate.sh
 }
 
+# edit_114: a non-ASCII value in a documented shell file parses under the C locale.
+edit_114() {
+    printf '%s\n' '#!/usr/bin/env bash' "x=\"$(printf '\303\244')\"" \
+        '# f is documented.' 'f() {' '    :' '}' >locale-source.sh
+    git add locale-source.sh && git commit -q -m locale-source
+    sed -i 's/    :/    echo changed/' locale-source.sh
+}
+
+# edit_115: a non-ASCII shell diff decodes under the C locale.
+edit_115() {
+    printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' '    :' '}' \
+        >locale-diff.sh
+    git add locale-diff.sh && git commit -q -m locale-diff
+    printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' \
+        "    echo \"$(printf '\303\244')\"" '}' >locale-diff.sh
+}
+
+# edit_116: an unencodable committed path fails closed under the C locale.
+edit_116() {
+    local path
+    path=$(printf '\303\244.sh')
+    printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
+    git add "$path" && git commit -q -m locale-path
+    sed -i 's/    :/    echo changed/' "$path"
+}
+
+# edit_117: a committed non-ASCII path remains checkable in UTF-8 mode.
+edit_117() {
+    local path
+    path=$(printf '\303\244.sh')
+    printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
+    git add "$path" && git commit -q -m locale-path
+    sed -i 's/    :/    echo changed/' "$path"
+}
+
+# edit_118: the non-ASCII Python finding prints under the C locale.
+edit_118() {
+    printf 'def \303\251():\n    return 1\n' >lib.py
+    git add lib.py && git commit -q -m locale-python
+    sed -i 's/return 1/return 2/' lib.py
+}
+
+# edit_119: an unencodable untracked path fails closed under the C locale.
+edit_119() {
+    local path
+    path=$(printf '\303\274.sh')
+    printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
+}
+
+# edit_120: an untracked non-ASCII path remains checkable in UTF-8 mode.
+edit_120() {
+    local path
+    path=$(printf '\303\274.sh')
+    printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -944,6 +1004,13 @@ expect "multibyte if-condition inline comment is not a header" 1 "shell function
 expect "case-pattern inline comment is not a header" 1 "shell function f has no header comment" edit_111
 expect "form feed keeps shfmt line coordinates" 0 "ok (" edit_112
 expect "Unicode line separator keeps shfmt line coordinates" 0 "ok (" edit_113
+expect "non-ASCII shell source parses in C locale" 0 "ok (" edit_114 main "" "" "" "" c
+expect "non-ASCII shell diff decodes in C locale" 0 "ok (" edit_115 main "" "" "" "" c
+expect "unencodable committed path fails closed in C locale" 2 "cannot run" edit_116 main "" "" "" "" c
+expect "non-ASCII committed path works in UTF-8 mode" 1 "shell function f has no header comment" edit_117
+expect "non-ASCII Python finding prints in C locale" 1 "has no docstring" edit_118 main "" "" "" "" c
+expect "unencodable untracked path fails closed in C locale" 2 "cannot run" edit_119 main "" "" "" "" c
+expect "non-ASCII untracked path works in UTF-8 mode" 1 "shell function f has no header comment" edit_120
 
 if [ "$failed" -ne 0 ]; then
     exit 1

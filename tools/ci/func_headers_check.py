@@ -19,6 +19,7 @@ import ast
 import json
 import os
 import re
+import stat
 import subprocess  # nosec B404  # fixed argv lists, never a shell
 import sys
 from pathlib import Path
@@ -56,6 +57,7 @@ def git(root: Path, *args: str) -> str:
             cwd=root,
             capture_output=True,
             text=True,  # nosec B603  # fixed git argv list, no shell; option-like refs are refused before the call
+            encoding="utf-8",
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
         )
@@ -132,6 +134,7 @@ def build_shfmt() -> None:
             env=shfmt_env(),
             capture_output=True,
             text=True,  # nosec B603  # pinned go tool argv, no shell
+            encoding="utf-8",
             timeout=SHFMT_RESOLVE_TIMEOUT_SECONDS,
             check=False,
         )
@@ -163,6 +166,7 @@ def parse_shell(path: str, source: str) -> dict:
             input=source,
             capture_output=True,
             text=True,  # nosec B603  # pinned go tool argv, no shell
+            encoding="utf-8",
             timeout=SHELL_PARSE_TIMEOUT_SECONDS,
             check=False,
         )
@@ -198,7 +202,9 @@ def shell_heredoc_end(stmt: dict, path: str) -> int:
     while stack:
         visited += 1
         if visited > MAX_SHELL_NODES:
-            raise CheckError(f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes")
+            raise CheckError(
+                f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes"
+            )
         node = stack.pop()
         if isinstance(node, list):
             stack.extend(node)
@@ -342,7 +348,7 @@ def file_findings(
 ) -> list[str]:
     """Read one changed file from the working tree and check the functions the change touched."""
     full = root / path
-    if not full.is_file() or not path.endswith((*SHELL_SUFFIXES, ".py")):
+    if not regular_file(full, path) or not path.endswith((*SHELL_SUFFIXES, ".py")):
         return []
     try:
         source = full.read_text(encoding="utf-8")
@@ -351,6 +357,17 @@ def file_findings(
     if path.endswith(".py"):
         return python_findings(path, source, touched, gaps)
     return shell_findings(path, source, touched, gaps)
+
+
+def regular_file(full: Path, path: str) -> bool:
+    """Check regularity without Path.is_file hiding an unencodable path and skipping it."""
+    try:
+        info = full.stat()
+    except FileNotFoundError, NotADirectoryError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise CheckError(f"{path}: cannot inspect file: {exc}") from exc
+    return stat.S_ISREG(info.st_mode)
 
 
 def add_untracked(
@@ -372,7 +389,7 @@ def add_untracked(
         if not path:
             continue
         full = root / path
-        if not full.is_file():
+        if not regular_file(full, path):
             continue
         try:
             line_count = len(
@@ -408,7 +425,7 @@ def run(root: Path, base: str) -> list[str]:
     shell_paths = [
         path
         for path in paths
-        if path.endswith(SHELL_SUFFIXES) and (root / path).is_file()
+        if path.endswith(SHELL_SUFFIXES) and regular_file(root / path, path)
     ]
     if shell_paths:
         build_shfmt()
@@ -426,6 +443,8 @@ def run(root: Path, base: str) -> list[str]:
 
 def main() -> int:
     """Parse arguments, run the check and print findings."""
+    # Preserve the locale codec while making non-ASCII finding paths safe to print.
+    sys.stdout.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--base",
