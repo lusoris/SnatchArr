@@ -13,7 +13,8 @@ Pure evaluation runs in `renovate_rules.py`, `renovate_managers.py` and `renovat
 enabled built-in or custom manager pattern may read them).
 
 Exit 0 = ok, 1 = input error, 3 = refused.
-Transient changes between the two tracked-file reads are retried with fresh snapshots.
+Changes between the two tracked-file reads refuse at once on `renovate.json`, exact
+`customManagers` paths or files holding an image pin in either read, and ignore other paths.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ import binascii
 import json
 import subprocess  # nosec B404  # runs child --judge under REGEX_DEADLINE and catches git SubprocessError
 import sys
-import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
@@ -51,9 +51,6 @@ MAX_JUDGE_INPUT_BYTES = (
     + (2 << 20)
 )
 REGEX_DEADLINE = 20
-# Issue 1324: concurrent Go generation may briefly rewrite tracked files in the working tree.
-SNAPSHOT_ATTEMPTS = 3
-SNAPSHOT_RETRY_S = 2.0
 RENOVATE_FILE = "renovate.json"
 CONFIG_FILES = frozenset({RENOVATE_FILE})
 ADVICE = (
@@ -106,35 +103,83 @@ def keep_configs(
 
 def collect_live_pins(
     contents: Iterable[image_pin_check.Content],
-) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str]]:
-    """Map live and record image names in CONTENTS to `file:line` locations and record paths."""
+) -> tuple[dict[str, list[str]], dict[str, list[str]], set[str], set[str]]:
+    """Collect live pins, record pins, record paths and all pinned paths in CONTENTS."""
     found: dict[str, list[str]] = defaultdict(list)
     record_pins: dict[str, list[str]] = defaultdict(list)
     records: set[str] = set()
+    pinned_paths: set[str] = set()
     for rel, lineno, name, _tag, _digest, record in image_pin_check.iter_pins(contents):
+        pinned_paths.add(rel)
         if record:
             records.add(rel)
             record_pins[name].append(f"{rel}:{lineno}")
             continue
         found[name].append(f"{rel}:{lineno}")
-    return found, record_pins, records
+    return found, record_pins, records, pinned_paths
+
+
+def is_judged_path(path: str, wanted: set[str], pinned_paths: set[str]) -> bool:
+    """Report whether PATH is a config file, an exact managed path or a pinned file."""
+    return path in CONFIG_FILES or ascii_lower(path) in wanted or path in pinned_paths
+
+
+def record_pass2_pin(
+    rel: str,
+    raw: bytes | None,
+    entry: renovate_managers.SnapshotEntry,
+    pass1_snapshot: set[renovate_managers.SnapshotEntry],
+    wanted: set[str],
+    pinned_paths: set[str],
+) -> None:
+    """Record REL in PINNED_PATHS when its pass-2 entry changed and holds an image pin."""
+    if entry in pass1_snapshot or is_judged_path(rel, wanted, pinned_paths):
+        return
+    if any(image_pin_check.iter_pins(((rel, raw),))):
+        pinned_paths.add(rel)
+
+
+def check_snapshot_change(
+    pass1_snapshot: set[renovate_managers.SnapshotEntry],
+    pass2_snapshot: set[renovate_managers.SnapshotEntry],
+    wanted: set[str],
+    pinned_paths: set[str],
+) -> None:
+    """Refuse changes to judged paths between passes and ignore other paths.
+
+    Issue 1324: concurrent generators rewrite unrelated tracked files in the working
+    tree while the check runs; a file outside `CONFIG_FILES`, exact `customManagers`
+    paths and files holding an image pin in either read cannot change the verdict.
+    """
+    changed_paths = {path for path, _ in pass1_snapshot ^ pass2_snapshot}
+    if not changed_paths:
+        return
+    judged_changed = sorted(
+        path for path in changed_paths if is_judged_path(path, wanted, pinned_paths)
+    )
+    if judged_changed:
+        raise RefusedError(f"tree changed during check: {judged_changed[0]}")
 
 
 def read_wanted_files(
     root: Path,
     wanted: set[str],
     pass1_snapshot: set[renovate_managers.SnapshotEntry],
+    pass1_pinned: set[str],
     *,
     index: bool = False,
     reader: ContentReader = image_pin_check.read_contents,
 ) -> dict[str, bytes]:
-    """Read exact `customManagers` paths in pass 2 and verify the tree snapshot stayed identical."""
+    """Read exact `customManagers` paths in pass 2 and verify the tree snapshot."""
     pass2_snapshot: set[renovate_managers.SnapshotEntry] = set()
+    pinned_paths = set(pass1_pinned)
     kept: dict[str, bytes] = {}
     unreadable: list[str] = []
     total_bytes = 0
     for rel, raw in reader(root, index=index):
-        pass2_snapshot.add(renovate_managers.snapshot_entry(rel, raw))
+        entry = renovate_managers.snapshot_entry(rel, raw)
+        pass2_snapshot.add(entry)
+        record_pass2_pin(rel, raw, entry, pass1_snapshot, wanted, pinned_paths)
         if ascii_lower(rel) not in wanted:
             continue
         if raw is None or len(raw) > image_pin_check.MAX_BYTES:
@@ -146,7 +191,7 @@ def read_wanted_files(
         if total_bytes > MAX_MANAGED_BYTES:
             raise ConfigError(f"customManagers matched files exceed {MAX_MANAGED_BYTES} bytes")
         kept[rel] = raw
-    renovate_managers.check_same_snapshot(pass1_snapshot, pass2_snapshot)
+    check_snapshot_change(pass1_snapshot, pass2_snapshot, wanted, pinned_paths)
     if unreadable:
         raise RefusedError(
             f"customManagers file {unreadable[0]} cannot be read like Renovate reads it"
@@ -322,18 +367,21 @@ def format_locations(
 def read_snapshot(
     root: Path, index: bool, reader: ContentReader
 ) -> tuple[JudgeRequest, dict[str, list[str]], dict[str, list[str]]]:
-    """Read both tracked-file passes into a request only when their snapshots match."""
+    """Read both tracked-file passes into a request when judged inputs stay unchanged."""
     configs: dict[str, bytes | None] = {}
     pass1_snapshot: set[renovate_managers.SnapshotEntry] = set()
-    live_pins, record_pins, records = collect_live_pins(
+    live_pins, record_pins, records, pass1_pinned = collect_live_pins(
         keep_configs(reader(root, index=index), configs, pass1_snapshot)
     )
     config_text = decode_config(configs.get(RENOVATE_FILE), RENOVATE_FILE)
     wanted = renovate_managers.wanted_manager_paths(config_text)
-    files = (
-        read_wanted_files(root, wanted, pass1_snapshot, index=index, reader=reader)
-        if wanted
-        else {}
+    files = read_wanted_files(
+        root,
+        wanted,
+        pass1_snapshot,
+        pass1_pinned,
+        index=index,
+        reader=reader,
     )
     request = JudgeRequest(
         config=config_text,
@@ -346,34 +394,11 @@ def read_snapshot(
     return request, live_pins, record_pins
 
 
-def read_stable_tree(
-    root: Path,
-    index: bool,
-    reader: ContentReader = image_pin_check.read_contents,
-    sleep: Callable[[float], None] = time.sleep,
-) -> tuple[JudgeRequest, dict[str, list[str]], dict[str, list[str]]]:
-    """Retry a changed two-pass snapshot at most SNAPSHOT_ATTEMPTS times."""
-    for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
-        try:
-            return read_snapshot(root, index, reader)
-        except renovate_managers.SnapshotChangedError as exc:
-            if attempt == SNAPSHOT_ATTEMPTS:
-                raise RefusedError(
-                    f"tree changed during check ({SNAPSHOT_ATTEMPTS} attempts)"
-                ) from exc
-            print(
-                "image_release_age_check: tree changed during check, "
-                f"attempt {attempt} of {SNAPSHOT_ATTEMPTS}, reading again in "
-                f"{SNAPSHOT_RETRY_S:g} s",
-                file=sys.stderr,
-            )
-            sleep(SNAPSHOT_RETRY_S)
-    raise AssertionError("snapshot retry loop exhausted")
-
-
 def check(root: Path, *, index: bool = False) -> int:
     """Refuse any live pin, judged record pin or Docker capture without release-age coverage."""
-    request, live_pins, record_pins = read_stable_tree(root, index)
+    request, live_pins, record_pins = read_snapshot(
+        root, index, image_pin_check.read_contents
+    )
     result = judge_in_child(request)
     if result.uncovered:
         for name in result.uncovered:

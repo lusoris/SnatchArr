@@ -8,6 +8,9 @@ import argparse
 import contextlib
 import io
 import sys
+import time
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from unittest import mock
 
@@ -16,7 +19,186 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import image_release_age_check as check_module
 from renovate_rules import JudgeResult
 
-CONFIG = b'{"customManagers": [{"managerFilePatterns": ["managed.env"]}]}'
+CONFIG_TEXT = '{"customManagers": [{"managerFilePatterns": ["managed.env"]}]}'
+CONFIG = CONFIG_TEXT.encode("ascii")
+EMPTY_CONFIG_TEXT = '{"packageRules": []}'
+EMPTY_CONFIG = EMPTY_CONFIG_TEXT.encode("ascii")
+DIGEST = "a" * 64
+PIN_NAME = "ghcr.io/planted/undated"
+PIN_LINE = f"image: {PIN_NAME}:1@sha256:{DIGEST}\n".encode("ascii")
+PIN_COMMENT = PIN_LINE + b"# comment\n"
+OK_STDOUT = "image_release_age_check: ok (1 images checked, 0 undated covered)"
+ADVICE_TEXT = (
+    "add a renovate.json packageRule (minimumReleaseAge null for media apps, "
+    "overridePackageName to a Docker Hub twin, or timestamp-optional with the "
+    "measurement) for each image above"
+)
+TreeSnapshot = tuple[tuple[str, bytes], ...]
+
+
+def default_result() -> JudgeResult:
+    """Return the default covered `JudgeResult` returned by the stub judge."""
+    return JudgeResult((), ("postgres",), None, {})
+
+
+@dataclass(frozen=True, kw_only=True)
+class CaseSpec:
+    """Stubbed two-pass snapshots and expected observations for one planted case."""
+
+    read1: TreeSnapshot
+    read2: TreeSnapshot
+    status: int
+    request: check_module.JudgeRequest | None
+    result: JudgeResult = field(default_factory=default_result)
+    stdout: tuple[str, ...]
+    pin_scans: int | None = None
+
+
+@dataclass(frozen=True)
+class RunObservation:
+    """Recorded side effects and outputs from one `execute_case` run."""
+
+    status: int
+    reads: list[bool]
+    sleeps: list[float]
+    judged: list[check_module.JudgeRequest]
+    pin_scans: int
+    stdout: str
+    stderr: str
+
+
+def tree(
+    *,
+    config: bytes = CONFIG,
+    managed: bytes = b"stable",
+    unrelated: bytes = b"stable",
+    pin: bytes | None = None,
+) -> TreeSnapshot:
+    """Build one tracked-file snapshot tuple for the stub reader."""
+    base: list[tuple[str, bytes]] = [
+        ("renovate.json", config),
+        ("managed.env", managed),
+        ("unrelated.txt", unrelated),
+    ]
+    if pin is not None:
+        base.append(("a.yml", pin))
+    return tuple(base)
+
+
+CASES: dict[str, CaseSpec] = {
+    "P1": CaseSpec(
+        read1=tree(managed=b"first"),
+        read2=tree(managed=b"first", unrelated=b"partial"),
+        status=0,
+        request=check_module.JudgeRequest(
+            config=CONFIG_TEXT,
+            names=[],
+            records=[],
+            record_names=[],
+            searched=["managed.env"],
+            files={"managed.env": b"first"},
+        ),
+        stdout=(OK_STDOUT,),
+        pin_scans=2,
+    ),
+    "P2": CaseSpec(
+        read1=tree(unrelated=b"churn-1", pin=PIN_LINE),
+        read2=tree(unrelated=b"churn-2", pin=PIN_LINE),
+        status=3,
+        request=check_module.JudgeRequest(
+            config=CONFIG_TEXT,
+            names=[PIN_NAME],
+            records=[],
+            record_names=[],
+            searched=["managed.env"],
+            files={"managed.env": b"stable"},
+        ),
+        result=JudgeResult((PIN_NAME,), (PIN_NAME,), None, {}),
+        stdout=(
+            f"image_release_age_check: {PIN_NAME} (a.yml:1)",
+            ADVICE_TEXT,
+        ),
+    ),
+    "P3": CaseSpec(
+        read1=tree(),
+        read2=tree(),
+        status=0,
+        request=check_module.JudgeRequest(
+            config=CONFIG_TEXT,
+            names=[],
+            records=[],
+            record_names=[],
+            searched=["managed.env"],
+            files={"managed.env": b"stable"},
+        ),
+        stdout=(OK_STDOUT,),
+        pin_scans=1,
+    ),
+    "P4": CaseSpec(
+        read1=tree(managed=b"first"),
+        read2=tree(managed=b"second"),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: managed.env",),
+    ),
+    "P5": CaseSpec(
+        read1=tree(config=CONFIG),
+        read2=tree(config=CONFIG + b"\n"),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: renovate.json",),
+    ),
+    "P6": CaseSpec(
+        read1=tree(pin=PIN_LINE),
+        read2=tree(pin=PIN_COMMENT),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: a.yml",),
+    ),
+    "P7": CaseSpec(
+        read1=tree(unrelated=b"stable\n"),
+        read2=tree(unrelated=PIN_LINE),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: unrelated.txt",),
+        pin_scans=2,
+    ),
+    "P8": CaseSpec(
+        read1=tree(config=EMPTY_CONFIG, pin=PIN_LINE),
+        read2=tree(config=EMPTY_CONFIG, pin=PIN_COMMENT),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: a.yml",),
+    ),
+    "P9": CaseSpec(
+        read1=tree(config=EMPTY_CONFIG),
+        read2=tree(config=EMPTY_CONFIG, unrelated=b"partial"),
+        status=0,
+        request=check_module.JudgeRequest(
+            config=EMPTY_CONFIG_TEXT,
+            names=[],
+            records=[],
+            record_names=[],
+            searched=[],
+            files={},
+        ),
+        stdout=(OK_STDOUT,),
+    ),
+    "P10": CaseSpec(
+        read1=tree(pin=PIN_LINE),
+        read2=tree(pin=b"# pin removed\n"),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: a.yml",),
+    ),
+    "P11": CaseSpec(
+        read1=tree(pin=PIN_LINE),
+        read2=tree(),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: a.yml",),
+    ),
+}
 
 
 def expect(condition: bool, detail: object) -> None:
@@ -25,95 +207,96 @@ def expect(condition: bool, detail: object) -> None:
         raise AssertionError(detail)
 
 
-def check_outcome(
-    case: str,
-    index: bool,
-    status: int,
-    reads: list[bool],
-    sleeps: list[float],
-    judged: list[check_module.JudgeRequest],
-    stdout: str,
-    stderr: str,
-) -> None:
-    """Verify status, fresh reads, retry delays, judge count and diagnostics."""
-    expected_reads = {"P1": 4, "P2": 6, "P3": 2}[case]
-    expected_sleeps = {"P1": [2.0], "P2": [2.0, 2.0], "P3": []}[case]
-    expect(status == (3 if case == "P2" else 0), (case, status, stdout))
-    expect(reads == [index] * expected_reads, (case, index, reads))
-    expect(sleeps == expected_sleeps, (case, sleeps))
-    expect(len(judged) == (0 if case == "P2" else 1), (case, len(judged)))
-    if judged:
-        expect(judged[0].files == {"managed.env": b"stable"}, judged[0].files)
-    retry_count = {"P1": 1, "P2": 2, "P3": 0}[case]
-    expect(stderr.count("tree changed during check, attempt") == retry_count, stderr)
-    if case == "P1":
-        expect("attempt 1 of 3, reading again in 2 s" in stderr, stderr)
-    if case == "P2":
-        expect("tree changed during check (3 attempts)" in stdout, stdout)
-
-
-def run_case(case: str, index: bool) -> None:
-    """Exercise one stable or changed two-pass snapshot with a stub reader and sleep."""
+def execute_case(spec: CaseSpec, index: bool) -> RunObservation:
+    """Run `check_module.main` against SPEC's two snapshots with stubbed collaborators."""
     reads: list[bool] = []
     sleeps: list[float] = []
     judged: list[check_module.JudgeRequest] = []
+    pin_scans = 0
     stdout = io.StringIO()
     stderr = io.StringIO()
+    original_iter_pins = check_module.image_pin_check.iter_pins
 
-    def reader(_root: Path, *, index: bool = False):
-        """Yield an unrelated changed file on selected second passes only."""
+    def reader(
+        _root: Path, *, index: bool = False
+    ) -> Iterator[check_module.image_pin_check.Content]:
+        """Yield the case's stubbed tracked files for pass 1 or pass 2."""
         reads.append(index)
-        pass2 = len(reads) % 2 == 0
-        changed = pass2 and (case == "P2" or (case == "P1" and len(reads) == 2))
-        yield "renovate.json", CONFIG
-        yield "managed.env", b"stable"
-        yield "unrelated.txt", b"partial" if changed else b"stable"
+        yield from (spec.read1 if len(reads) == 1 else spec.read2)
 
     def sleep(seconds: float) -> None:
-        """Record retry delays without waiting."""
+        """Record any unexpected `time.sleep` call."""
         sleeps.append(seconds)
 
     def judge(request: check_module.JudgeRequest) -> JudgeResult:
-        """Record the single request sent to the judge after a stable read."""
+        """Record the request sent to the judge and return the case's stub verdict."""
         judged.append(request)
-        return JudgeResult((), ("postgres",), None, {})
+        return spec.result
 
-    # The origin/main checker has no retry helper; patch its reader directly so P1 tests
-    # the old snapshot refusal rather than failing because a new API is absent.
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(
-            mock.patch.object(check_module.image_pin_check, "read_contents", reader)
-        )
-        stack.enter_context(mock.patch.object(check_module, "judge_in_child", judge))
-        if hasattr(check_module, "read_stable_tree"):
-            original = check_module.read_stable_tree
+    def iter_pins_spy(
+        contents: Iterable[check_module.image_pin_check.Content],
+    ) -> Iterator[check_module.image_pin_check.Pin]:
+        """Count `iter_pins` invocations and delegate to the production scanner."""
+        nonlocal pin_scans
+        pin_scans += 1
+        return original_iter_pins(contents)
 
-            def injected(root: Path, mode: bool):
-                """Supply the stub reader and sleep to the production retry helper."""
-                return original(root, mode, reader=reader, sleep=sleep)
+    with (
+        mock.patch.object(check_module.image_pin_check, "read_contents", reader),
+        mock.patch.object(check_module.image_pin_check, "iter_pins", iter_pins_spy),
+        mock.patch.object(check_module, "judge_in_child", judge),
+        mock.patch.object(time, "sleep", sleep),
+        contextlib.redirect_stdout(stdout),
+        contextlib.redirect_stderr(stderr),
+    ):
+        argv = ["--root", "."] + (["--index"] if index else [])
+        status = check_module.main(argv)
 
-            stack.enter_context(
-                mock.patch.object(check_module, "read_stable_tree", injected)
-            )
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            if case == "P2":
-                argv = ["--root", "."] + (["--index"] if index else [])
-                status = check_module.main(argv)
-            else:
-                status = check_module.check(Path("."), index=index)
-
-    check_outcome(
-        case, index, status, reads, sleeps, judged, stdout.getvalue(), stderr.getvalue()
+    return RunObservation(
+        status=status,
+        reads=reads,
+        sleeps=sleeps,
+        judged=judged,
+        pin_scans=pin_scans,
+        stdout=stdout.getvalue(),
+        stderr=stderr.getvalue(),
     )
+
+
+def check_outcome(case: str, index: bool, obs: RunObservation) -> None:
+    """Verify exit status, two reads, zero sleeps, judge request, stdout and pin scans."""
+    spec = CASES[case]
+    expect(obs.status == spec.status, (case, obs.status, obs.stdout))
+    expect(obs.reads == [index, index], (case, index, obs.reads))
+    expect(not obs.sleeps, (case, obs.sleeps))
+    expected_judged = 0 if spec.request is None else 1
+    expect(len(obs.judged) == expected_judged, (case, len(obs.judged)))
+    if spec.request is not None:
+        expect(obs.judged[0] == spec.request, (case, obs.judged[0], spec.request))
+    for expected_line in spec.stdout:
+        expect(expected_line in obs.stdout, (case, expected_line, obs.stdout))
+    if spec.pin_scans is not None:
+        expect(
+            obs.pin_scans == spec.pin_scans,
+            (case, obs.pin_scans, spec.pin_scans),
+        )
+    expect(not obs.stderr, (case, obs.stderr))
+
+
+def run_case(case: str, index: bool) -> None:
+    """Exercise one stable or changed two-pass snapshot in working-tree or index mode."""
+    obs = execute_case(CASES[case], index)
+    check_outcome(case, index, obs)
     print(f"ok   snapshot-{case}-{('index' if index else 'worktree')}")
 
 
 def main() -> None:
-    """Run all planted cases, or one selected case for the origin/main red check."""
+    """Run all planted cases, or one selected case for the planted red check."""
+    choices = tuple(CASES)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", choices=("P1", "P2", "P3"))
+    parser.add_argument("--case", choices=choices)
     args = parser.parse_args()
-    cases = (args.case,) if args.case else ("P1", "P2", "P3")
+    cases = (args.case,) if args.case else choices
     for case in cases:
         for index in (False, True):
             run_case(case, index)
