@@ -56,47 +56,60 @@ func mustLease(t *testing.T, runs *Runs, worker string, want uuid.UUID) {
 	}
 }
 
+// completionDeadlineCase configures one TestCompleteWithProgressDeadline table entry.
+type completionDeadlineCase struct {
+	name      string
+	txTimeout time.Duration
+	lockRow   bool
+	persist   func(context.Context, *sqlcgen.Queries) error
+	wantErr   error
+	status    domain.RunStatus
+}
+
 func TestCompleteWithProgressDeadline(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct {
-		name    string
-		lockRow bool
-		persist func(context.Context, *sqlcgen.Queries) error
-		wantErr error
-		status  domain.RunStatus
-	}{
-		{name: "persist waits past the deadline", persist: waitForPersistDeadline, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
-		{name: "closing update waits on a row lock", lockRow: true, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
+	for _, tc := range []completionDeadlineCase{
+		{name: "persist waits past the deadline", txTimeout: 200 * time.Millisecond, persist: waitForPersistDeadline, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
+		{name: "closing update waits on a row lock", txTimeout: 200 * time.Millisecond, lockRow: true, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
 		{name: "persist inside the deadline", persist: func(context.Context, *sqlcgen.Queries) error { return nil }, status: domain.RunDone},
+		{name: "persist outlasts the deadline cases' timeout", persist: waitPastDeadlineCaseTimeout, status: domain.RunDone},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			runs, _, instanceID, st := newRunsStoreFixture(t)
-			queued := enqueueRun(t, runs, instanceID)
-			// Start the deadline after the store fixture so slow database setup under load cannot consume it.
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-			defer cancel()
-			leased, err := runs.Lease(ctx, "worker")
-			if err != nil || leased.ID != queued.ID {
-				t.Fatalf("Lease() = %v, %v; want run %s", leased.ID, err, queued.ID)
-			}
-			runs.txTimeout = 200 * time.Millisecond
-			if tc.lockRow {
-				defer lockCompletionRow(ctx, t, st, leased.ID)()
-				runs.st = storeWithAcquireDeadline(ctx, t, st, runs.txTimeout)
-			}
-			c := Completion{RunID: leased.ID, WorkerID: leased.LeasedBy, Status: domain.RunDone}
-			start := time.Now()
-			_, err = runs.CompleteWithProgress(ctx, c, tc.persist)
-			if elapsed := time.Since(start); elapsed >= 2*time.Second {
-				t.Errorf("CompleteWithProgress() took %v; want under 2s", elapsed)
-			}
-			if !errors.Is(err, tc.wantErr) {
-				t.Errorf("CompleteWithProgress() error = %v; want %v", err, tc.wantErr)
-			}
-			assertCompletionState(ctx, t, st, leased, tc.status)
+			runCompletionDeadlineCase(t, tc)
 		})
 	}
+}
+
+// runCompletionDeadlineCase leases a run and checks CompleteWithProgress under tc's transaction timeout.
+func runCompletionDeadlineCase(t *testing.T, tc completionDeadlineCase) {
+	t.Helper()
+	runs, _, instanceID, st := newRunsStoreFixture(t)
+	queued := enqueueRun(t, runs, instanceID)
+	// Start the deadline after the store fixture so slow database setup under load cannot consume it.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	leased, err := runs.Lease(ctx, "worker")
+	if err != nil || leased.ID != queued.ID {
+		t.Fatalf("Lease() = %v, %v; want run %s", leased.ID, err, queued.ID)
+	}
+	if tc.txTimeout > 0 {
+		runs.txTimeout = tc.txTimeout
+	}
+	if tc.lockRow {
+		defer lockCompletionRow(ctx, t, st, leased.ID)()
+		runs.st = storeWithAcquireDeadline(ctx, t, st, runs.txTimeout)
+	}
+	c := Completion{RunID: leased.ID, WorkerID: leased.LeasedBy, Status: domain.RunDone}
+	start := time.Now()
+	_, err = runs.CompleteWithProgress(ctx, c, tc.persist)
+	if elapsed := time.Since(start); tc.wantErr != nil && elapsed >= 2*time.Second {
+		t.Errorf("CompleteWithProgress() took %v; want under 2s", elapsed)
+	}
+	if !errors.Is(err, tc.wantErr) {
+		t.Errorf("CompleteWithProgress() error = %v; want %v", err, tc.wantErr)
+	}
+	assertCompletionState(ctx, t, st, leased, tc.status)
 }
 
 func waitForPersistDeadline(ctx context.Context, _ *sqlcgen.Queries) error {
@@ -105,6 +118,16 @@ func waitForPersistDeadline(ctx context.Context, _ *sqlcgen.Queries) error {
 		return ctx.Err()
 	case <-time.After(5 * time.Second):
 		return errors.New("persist context has no deadline")
+	}
+}
+
+// waitPastDeadlineCaseTimeout holds persist open past the 200 ms deadline cases' timeout.
+func waitPastDeadlineCaseTimeout(ctx context.Context, _ *sqlcgen.Queries) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(300 * time.Millisecond):
+		return nil
 	}
 }
 
