@@ -884,6 +884,32 @@ edit_120() {
     printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
 }
 
+# edit_121: an unencodable committed Python path fails closed under the C locale.
+edit_121() {
+    local path
+    path=$(printf '\155\303\244.py')
+    printf '%s\n' 'def f():' '    return 1' >"$path"
+    git add "$path" && git commit -q -m locale-python-path
+    sed -i 's/return 1/return 2/' "$path"
+}
+
+# edit_122: a committed non-ASCII Python path remains checkable in UTF-8 mode.
+edit_122() {
+    local path
+    path=$(printf '\155\303\244.py')
+    printf '%s\n' 'def f():' '    return 1' >"$path"
+    git add "$path" && git commit -q -m locale-python-path
+    sed -i 's/return 1/return 2/' "$path"
+}
+
+# edit_123: a changed symlink whose target is missing is skipped.
+edit_123() {
+    ln -s lib.sh link.sh
+    git add link.sh && git commit -q -m symlink
+    rm link.sh
+    ln -s missing.sh link.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -1011,6 +1037,9 @@ expect "non-ASCII committed path works in UTF-8 mode" 1 "shell function f has no
 expect "non-ASCII Python finding prints in C locale" 1 "has no docstring" edit_118 main "" "" "" "" c
 expect "unencodable untracked path fails closed in C locale" 2 "cannot run" edit_119 main "" "" "" "" c
 expect "non-ASCII untracked path works in UTF-8 mode" 1 "shell function f has no header comment" edit_120
+expect "unencodable committed Python path fails closed in C locale" 2 "cannot run" edit_121 main "" "" "" "" c
+expect "non-ASCII committed Python path works in UTF-8 mode" 1 "has no docstring" edit_122
+expect "changed symlink to a missing file is skipped" 0 "ok (" edit_123
 
 if [ "$failed" -ne 0 ]; then
     exit 1
