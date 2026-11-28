@@ -30,6 +30,10 @@ import {
 	ruleSelect,
 	saveButton,
 	selectOptionValues,
+	itemOverrideFixture,
+	mockDeadlines,
+	hangUntilAborted,
+	expireDeadline,
 	userLanguageFixture
 } from './library-processing-rules-test-helpers.js';
 
@@ -140,27 +144,37 @@ describe('library processing rules pagination', () => {
 	});
 
 	it('replaces a loaded rule with the later-page row for the same ID, reordered, and saves the fresh content', async () => {
-		const moved = userLanguageFixture(storedRule.id, 'fr', storedRule.created_at);
+		const moved = itemOverrideFixture('ep-moved');
 		const movedLabel = `${moved.scope} · ${moved.id}`;
 		const movedInput = {
-			scope: 'user_language',
-			user_language: 'fr',
-			rule: { track: { languages: ['fr'] } }
+			scope: 'item_override',
+			instance_id: highPrecedenceRule.instance_id,
+			item_id: 'ep-moved',
+			rule: { track: { languages: ['en'] } }
 		};
 		vi.spyOn(api, 'GET')
-			.mockResolvedValueOnce(pageResult([highPrecedenceRule, storedRule], 'cursor-2') as never)
+			.mockResolvedValueOnce(pageResult([secondPageRule, storedRule], 'cursor-2') as never)
 			.mockResolvedValueOnce(pageResult([moved]) as never)
-			.mockResolvedValueOnce(pageResult([highPrecedenceRule, moved]) as never);
+			.mockResolvedValueOnce(pageResult([moved, secondPageRule]) as never);
 		const putSpy = vi.spyOn(api, 'PUT').mockResolvedValueOnce({ data: moved } as never);
 
 		render(LibraryProcessingRules);
 		await screen.findByLabelText(m.modules_rules_select_label());
+
+		// Before: the original rule (global_default) sits AFTER the stable media_type neighbor.
+		expect(selectOptionValues()).toEqual(['', secondPageRule.id, storedRule.id]);
+		expect(screen.getByRole('option', { name: optionLabel })).toBeTruthy();
+		await fireEvent.change(ruleSelect(), { target: { value: storedRule.id } });
+		expect(ruleSelect().value).toBe(storedRule.id);
+
 		await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_load_more() }));
 		await waitFor(() => expect(screen.getByRole('option', { name: movedLabel })).toBeTruthy());
 
+		// After: the same ID now carries item_override scope and CROSSES the stable neighbor.
 		expect(screen.queryByRole('option', { name: optionLabel })).toBeNull();
-		expect(selectOptionValues()).toEqual(['', highPrecedenceRule.id, storedRule.id]);
-		await fireEvent.change(ruleSelect(), { target: { value: storedRule.id } });
+		expect(selectOptionValues()).toEqual(['', storedRule.id, secondPageRule.id]);
+		expect(ruleSelect().value).toBe(storedRule.id);
+
 		await chooseFormat('JSON');
 		await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_export() }));
 		expect(readRuleDocument(documentField().value, 'json')).toEqual(movedInput);
@@ -340,5 +354,61 @@ describe('library processing rules pagination', () => {
 		expect(screen.getByRole('option', { name: createdLabel })).toBeTruthy();
 		expect(screen.queryByRole('button', { name: m.modules_rules_retry() })).toBeNull();
 		expect(getSpy).toHaveBeenCalledTimes(4);
+	});
+
+	it('keeps an off-page imported rule selected and applies new page rows when an explicit page check follows a timed-out unknown import, with no detail GET', async () => {
+		const { deadlines } = mockDeadlines();
+		let page = pageResult([highPrecedenceRule], 'cursor-2');
+		const getSpy = vi.spyOn(api, 'GET').mockImplementation((async (path: string) => {
+			if (path === RULE_DETAIL_PATH) {
+				throw problemError(500, 'Internal Server Error', 'detail lookup must not be used');
+			}
+			return page;
+		}) as never);
+		vi.spyOn(api, 'POST')
+			.mockResolvedValueOnce({ data: storedRule } as never)
+			.mockImplementationOnce(hangUntilAborted as never);
+
+		render(LibraryProcessingRules);
+		await screen.findByLabelText(m.modules_rules_select_label());
+
+		// First import succeeds; A is pinned and selected although page 1 does not contain it.
+		await chooseFormat('YAML');
+		await typeDocument(yamlDocument);
+		await fireEvent.click(importButton());
+		await waitFor(() => expect(ruleSelect().value).toBe(storedRule.id));
+		expect(selectOptionValues()).toEqual(['', highPrecedenceRule.id, storedRule.id]);
+
+		// Second import times out with an unknown outcome.
+		const draft = yamlDocument.replace('- de', '- fr');
+		await typeDocument(draft);
+		await fireEvent.click(importButton());
+		expireDeadline(deadlines[deadlines.length - 1]!);
+		const checkButton = await screen.findByRole('button', { name: m.modules_rules_check_state() });
+
+		// The explicit check returns a partial page that still omits A.
+		page = pageResult([highPrecedenceRule, secondPageRule], 'cursor-3');
+		const callsBefore = getSpy.mock.calls.length;
+		await fireEvent.click(checkButton);
+
+		await waitFor(() => {
+			expect(
+				screen.getByRole('option', { name: `${secondPageRule.scope} · ${secondPageRule.id}` })
+			).toBeTruthy();
+		});
+
+		expect(getSpy).toHaveBeenCalledTimes(callsBefore + 1);
+		expect(getSpy).toHaveBeenLastCalledWith(RULES_PAGE_PATH, expect.anything());
+
+		expect(ruleSelect().value).toBe(storedRule.id);
+		expect(selectOptionValues()).toEqual([
+			'',
+			highPrecedenceRule.id,
+			secondPageRule.id,
+			storedRule.id
+		]);
+		expect(screen.queryByRole('button', { name: m.modules_rules_retry() })).toBeNull();
+		expect(screen.getAllByRole('textbox')).toEqual([documentField()]);
+		expect(documentField().value).toBe(draft);
 	});
 });

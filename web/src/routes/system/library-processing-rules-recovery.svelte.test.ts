@@ -482,3 +482,141 @@ it('missing: an unknown POST rechecked list-only restores Save when the page has
 	expect(spies.getSpy).toHaveBeenCalledTimes(5);
 	expect(spies.putSpy).toHaveBeenCalledTimes(2);
 });
+
+it('reports a confirmed-absent timed-out rule on Check, keeps the draft, and clears the message once it is restored', async () => {
+	const spies = await timeOutOffPagePut({ empty: true });
+	await exportHighBesideTimeout();
+	const draft = documentField().value;
+	const missingA = `Rule ${saved.id} was not found in stored state.`;
+	let aRestored = false;
+	const detailReads: string[] = [];
+	spies.getSpy.mockReset();
+	spies.getSpy.mockImplementation(((path: string, init?: DetailInit) => {
+		if (path === RULES_PAGE_PATH) {
+			const items = aRestored ? [highPrecedenceRule, committed] : [highPrecedenceRule];
+			return Promise.resolve(pageResult(items, aRestored ? undefined : 'more'));
+		}
+		const id = init?.params?.path?.ruleId ?? '';
+		detailReads.push(id);
+		if (id === saved.id) {
+			if (aRestored) return Promise.resolve({ data: committed });
+			return Promise.reject(problemError(404, 'Not Found', 'gone'));
+		}
+		return Promise.resolve({ data: highPrecedenceRule });
+	}) as never);
+
+	expect(screen.queryByText(missingA)).toBeNull();
+	await checkStoredRules();
+
+	// First absence: wait on the authoritative A read and the rendered message, not an alert role.
+	await waitFor(() => expect(detailReads).toContain(saved.id));
+	expect(await screen.findByText(missingA)).toBeTruthy();
+	expect(screen.getByText(m.modules_rules_write_timeout())).toBeTruthy();
+	expect(selectOptionValues()).toEqual(['', highPrecedenceRule.id]);
+	expect(ruleSelect().value).toBe(highPrecedenceRule.id);
+	expect(documentField().value).toBe(draft);
+	expect(saveDisabled()).toBe(false);
+	expect(spies.putSpy).toHaveBeenCalledTimes(2);
+	expect(spies.postSpy).not.toHaveBeenCalled();
+
+	aRestored = true;
+	detailReads.length = 0;
+	await checkStoredRules();
+	expect(detailReads).toEqual([]);
+	await waitFor(() => expect(screen.queryByText(missingA)).toBeNull());
+	expect(selectOptionValues()).toEqual(['', highPrecedenceRule.id, saved.id]);
+	expect(ruleSelect().value).toBe(highPrecedenceRule.id);
+	expect(documentField().value).toBe(draft);
+	expect(saveDisabled()).toBe(false);
+	expect(spies.putSpy).toHaveBeenCalledTimes(2);
+	expect(spies.postSpy).not.toHaveBeenCalled();
+});
+
+async function prepareRestoredEditor() {
+	const spies = await timeOutOffPagePut({ found: committed });
+	await exportHighBesideTimeout();
+	const draft = documentField().value;
+	let highExists = false;
+	let cMoved = false;
+	const detailReads = mockEditorReads(spies.getSpy, { highExists: () => highExists });
+	const base = spies.getSpy.getMockImplementation()!;
+	const movedHigh = {
+		...storedRule,
+		id: highPrecedenceRule.id,
+		rule: highPrecedenceRule.rule
+	} as unknown as StoredRule;
+	const movedLabel = `${movedHigh.scope} · ${movedHigh.id}`;
+	spies.getSpy.mockImplementation(((
+		path: string,
+		init?: { params?: { path?: { ruleId?: string } } }
+	) => {
+		const id = init?.params?.path?.ruleId;
+		if (path === RULES_PAGE_PATH && cMoved) {
+			return Promise.resolve(pageResult([otherRule], 'cursor-2'));
+		}
+		if (path !== RULES_PAGE_PATH && id === highPrecedenceRule.id && highExists) {
+			detailReads.push(id);
+			return Promise.resolve({ data: movedHigh });
+		}
+		if (path !== RULES_PAGE_PATH && id === secondPageRule.id && cMoved) {
+			detailReads.push(id);
+			return Promise.reject(problemError(503, 'Service Unavailable', 'detail down'));
+		}
+		return (base as (p: string, i?: unknown) => unknown)(path, init);
+	}) as never);
+
+	return {
+		spies,
+		draft,
+		detailReads,
+		movedLabel,
+		moveC: () => {
+			cMoved = true;
+		},
+		restoreB: () => {
+			highExists = true;
+		}
+	};
+}
+
+it.each([
+	{ name: 'B returns under a new scope after a confirmed 404', withC: false },
+	{ name: 'B restores before C goes off-page and C detail answers 503', withC: true }
+])('keeps the new editing scope, Save and draft when $name', async ({ withC }) => {
+	const { spies, draft, detailReads, movedLabel, moveC, restoreB } = await prepareRestoredEditor();
+
+	await checkStoredRules();
+	await screen.findByText(highMissing);
+	expect(saveDisabled()).toBe(true);
+	expect(ruleSelect().value).toBe('');
+	expect(selectOptionValues()).not.toContain(highPrecedenceRule.id);
+	if (withC) {
+		await fireEvent.change(ruleSelect(), { target: { value: secondPageRule.id } });
+		expect(selectOptionValues()).toContain(secondPageRule.id);
+		moveC();
+	}
+
+	restoreB();
+	detailReads.length = 0;
+	await checkStoredRules();
+	if (withC) await screen.findByRole('button', { name: m.modules_rules_retry() });
+
+	await waitFor(() => expect(saveDisabled()).toBe(false));
+	expect(screen.getByText(m.modules_rules_editing({ rule: movedLabel }))).toBeTruthy();
+	expect(screen.queryByText(highMissing)).toBeNull();
+	expect(documentField().value).toBe(draft);
+	expect(selectOptionValues()).not.toContain(highPrecedenceRule.id);
+	expect(detailReads.filter((id) => id === highPrecedenceRule.id)).toHaveLength(1);
+	expect(detailReads.filter((id) => id === saved.id).length).toBeLessThanOrEqual(1);
+	if (withC) {
+		const high = detailReads.indexOf(highPrecedenceRule.id);
+		const other = detailReads.indexOf(secondPageRule.id);
+		expect(high).toBeGreaterThanOrEqual(0);
+		expect(other).toBeGreaterThan(high);
+	} else {
+		expect(detailReads).not.toContain(secondPageRule.id);
+	}
+	expect(screen.getByText(m.modules_rules_write_timeout())).toBeTruthy();
+	expect(spies.putSpy).toHaveBeenCalledTimes(2);
+	expect(spies.postSpy).not.toHaveBeenCalled();
+});

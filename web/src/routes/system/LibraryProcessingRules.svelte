@@ -56,6 +56,9 @@
 	// The edited rule ID an authoritative read confirmed absent. A transport error or a 200 without
 	// a body never lands here; a later read that finds it, a new editor target or an import clears it.
 	let missingRuleId = $state('');
+	// A timed-out PUT target that an explicit read found absent from the stored state. It never
+	// concerns the edited rule, and any new read or write clears it.
+	let checkNotFoundId = $state('');
 
 	type RuleInput = ReturnType<typeof readRuleDocument>;
 
@@ -184,6 +187,7 @@
 		more: boolean,
 		prefer: StoredRule | string | undefined,
 		known: StoredRule | undefined,
+		listOnly: boolean,
 		reads: FreshReads,
 		signal: AbortSignal
 	): Promise<{ nextSelectedId: string; nextPinned: StoredRule | null; missingId: string }> {
@@ -198,11 +202,22 @@
 			return { nextSelectedId: '', nextPinned: null, missingId: targetId };
 		}
 		const knownTarget = preferred ?? (known?.id === targetId ? known : null);
+		if (listOnly) return retainSelection(targetId, knownTarget);
 		const resolved = knownTarget ?? (await readFresh(targetId, reads, signal));
 		if (!resolved) {
 			return { nextSelectedId: '', nextPinned: null, missingId: targetId };
 		}
 		return { nextSelectedId: resolved.id, nextPinned: resolved, missingId: '' };
+	}
+
+	// Page-only read: an off-page selection keeps its cached copy and is never fetched. Without a
+	// cached copy there is nothing to retain, so the selection is cleared.
+	function retainSelection(
+		targetId: string,
+		cached: StoredRule | null
+	): { nextSelectedId: string; nextPinned: StoredRule | null; missingId: string } {
+		const kept = cached ?? rules.find((rule) => rule.id === targetId) ?? null;
+		return { nextSelectedId: kept?.id ?? '', nextPinned: kept, missingId: '' };
 	}
 
 	function hasRule(items: StoredRule[], target: StoredRule | null): boolean {
@@ -240,7 +255,13 @@
 		editor: CheckedRule | null;
 		preview: CheckedRule | null;
 	};
-	type ReadContext = { timeoutTarget: string; editorId: string; reverifyEditor: boolean };
+	type ReadContext = {
+		timeoutTarget: string;
+		editorId: string;
+		reverifyEditor: boolean;
+		// Explicit Check after a timed-out POST: page only, no selection detail read.
+		listOnly: boolean;
+	};
 
 	// Synchronous evidence for one ID in this load: its page row, this load's detail read (null =
 	// 404), or absence from a complete list. undefined = no answer (partial list, nothing read).
@@ -285,6 +306,42 @@
 		return { timeout, editor, preview: timeout ?? (ctx.reverifyEditor ? editor : null) };
 	}
 
+	// One ordered read after the page: a required off-page editor (timeout target or confirmed-missing
+	// being re-verified, never in list-only mode) is fetched first. Then the selection is reconciled,
+	// which shares reads with the editor and may add its own detail read. Only then are the editor and
+	// timeout checks computed, so they see the selection's evidence and a failing unrelated timeout
+	// lookup cannot hide it. null = superseded. A throw leaves gathered reads for the keep* helpers.
+	async function readAfterPage(
+		page: ReturnType<typeof parsePageState>,
+		ctx: ReadContext,
+		prefer: StoredRule | string | undefined,
+		known: StoredRule | undefined,
+		reads: FreshReads,
+		seq: number,
+		signal: AbortSignal
+	): Promise<{ selection: Selection; checks: Checks } | null> {
+		const early =
+			ctx.editorId !== '' &&
+			!ctx.listOnly &&
+			(ctx.editorId === ctx.timeoutTarget || ctx.reverifyEditor);
+		if (early) {
+			await checkTarget(ctx.editorId, page, reads, true, signal);
+			if (!isCurrent(seq, signal)) return null;
+		}
+		const selection = await reconcileSelection(
+			page.items,
+			page.more,
+			prefer,
+			known,
+			ctx.listOnly,
+			reads,
+			signal
+		);
+		if (!isCurrent(seq, signal)) return null;
+		const checks = await checkRead(page, reads, ctx, signal);
+		return { selection, checks };
+	}
+
 	// Confirmed-missing belongs to the edited ID only: absent confirms it, found clears it, and no
 	// answer keeps it. The outcome for any other ID (the timeout target) never reaches this state.
 	function nextMissingId(current: string, editor: CheckedRule | null): string {
@@ -310,7 +367,9 @@
 		}
 		pinnedRule = current(pinnedRule);
 		savedRule = current(savedRule);
-		lastSavedRule = current(lastSavedRule);
+		// The positive read of the edited rule persists for its label even after a 404 dropped
+		// every cached copy. It is not a list row, so the selector stays as it was.
+		lastSavedRule = rule;
 	}
 
 	// A later request of a load failed: the rest of that load is not published, but a definitive
@@ -331,6 +390,23 @@
 		}
 		dropRetained(editorId);
 		missingRuleId = editorId;
+	}
+
+	// Records a timed-out PUT target that is authoritatively absent. The edited rule has its own
+	// warning, so it never gets a second message here.
+	function noteCheckNotFound(timeout: CheckedRule | null): void {
+		checkNotFoundId = timeout && !timeout.rule && timeout.id !== editingId ? timeout.id : '';
+	}
+
+	// A failed later request still reports a definitive answer for the timed-out PUT target.
+	function keepTimeoutEvidence(
+		page: ReturnType<typeof parsePageState> | undefined,
+		reads: FreshReads,
+		timeoutId: string
+	): void {
+		if (!page || !timeoutId) return;
+		const rule = evidenceFor(timeoutId, page, reads);
+		if (rule !== undefined) noteCheckNotFound({ id: timeoutId, rule });
 	}
 
 	function previewOf(rule: StoredRule | null | undefined): typeof storedPreview {
@@ -358,25 +434,35 @@
 		pinnedRule = selection.nextPinned;
 		selectedId = selection.nextSelectedId;
 		syncRetainedRules(page, selection.missingId, [checks.timeout, editor]);
+		// Positive evidence for the current editor outlives a 404 that dropped its cached copies.
+		if (editor?.rule) lastSavedRule = editor.rule;
+		noteCheckNotFound(checks.timeout);
 		hasListSnapshot = true;
 	}
 
 	// State at request start. A timed-out POST has no target, so it stays list-only: it also
 	// suppresses the detail re-verification of a confirmed-missing editor, which a timed-out PUT
 	// elsewhere does not.
-	function snapshotReadContext(): ReadContext {
+	function snapshotReadContext(explicit: boolean): ReadContext {
 		const editorId = editingId;
 		const timeoutTarget = writeTimeout?.targetId ?? '';
+		const unknownPost = writeTimeout !== null && timeoutTarget === '';
 		return {
 			timeoutTarget,
 			editorId,
-			reverifyEditor: editorId !== '' && editorId === missingRuleId && writeTimeout?.targetId !== ''
+			listOnly: explicit && unknownPost,
+			reverifyEditor: editorId !== '' && editorId === missingRuleId && !unknownPost
 		};
 	}
 
-	async function loadRules(prefer?: StoredRule | string, known?: StoredRule): Promise<void> {
-		const ctx = snapshotReadContext();
+	async function loadRules(
+		prefer?: StoredRule | string,
+		known?: StoredRule,
+		explicit = false
+	): Promise<void> {
+		const ctx = snapshotReadContext(explicit);
 		const reads: FreshReads = new Map();
+		checkNotFoundId = '';
 		let page: ReturnType<typeof parsePageState> | undefined;
 		const { seq, signal } = startRequest();
 		storedPreview = null;
@@ -391,22 +477,15 @@
 			});
 			if (!isCurrent(seq, signal)) return;
 			page = parsePageState(res.data);
-			const selection = await reconcileSelection(
-				page.items,
-				page.more,
-				prefer,
-				known,
-				reads,
-				signal
-			);
+			const read = await readAfterPage(page, ctx, prefer, known, reads, seq, signal);
+			if (!read) return;
 			if (!isCurrent(seq, signal)) return;
-			const checks = await checkRead(page, reads, ctx, signal);
-			if (!isCurrent(seq, signal)) return;
-			publishRules(page, selection, checks);
+			publishRules(page, read.selection, read.checks);
 		} catch (err) {
 			if (isCurrent(seq, signal)) {
 				loadError = err;
 				keepEditorEvidence(page, reads, ctx.editorId);
+				keepTimeoutEvidence(page, reads, ctx.timeoutTarget);
 			}
 		} finally {
 			if (isCurrent(seq, signal)) loading = false;
@@ -437,6 +516,7 @@
 		if (!cursor) return;
 		const { seq, signal } = startRequest();
 		loadingMore = true;
+		checkNotFoundId = '';
 		loadMoreError = null;
 		try {
 			const res = await api.GET('/library-processing/rules/page', {
@@ -485,6 +565,7 @@
 		loading = false;
 		loadingMore = false;
 		writeTimeout = null;
+		checkNotFoundId = '';
 		storedPreview = null;
 		// Keep the transport deadline independent of navigation: unmount is not a rollback.
 		return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
@@ -579,7 +660,7 @@
 	// Keep the warning until a validated import or save starts.
 	async function checkStoredState(): Promise<void> {
 		if (busy || loading) return;
-		await loadRules();
+		await loadRules(undefined, undefined, true);
 	}
 
 	function exportRule(): void {
@@ -716,6 +797,11 @@
 			{/if}
 			{#if editingMissing}
 				<p class="text-sm text-danger">{m.modules_rules_write_missing({ id: missingRuleId })}</p>
+			{/if}
+			{#if checkNotFoundId}
+				<p class="text-sm text-subtle">
+					{m.modules_rules_check_not_found({ id: checkNotFoundId })}
+				</p>
 			{/if}
 			<div>
 				<button
