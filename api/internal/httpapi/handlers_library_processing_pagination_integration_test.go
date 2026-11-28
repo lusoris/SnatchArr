@@ -239,6 +239,7 @@ func assertStrictPrecedenceOrder(t *testing.T, items []map[string]any) {
 	}
 }
 
+//nolint:tparallel,paralleltest // sequential subtests share fixture and database state
 func TestLibraryProcessingRulesPagingPrecedenceTiesAndOmittedParams(t *testing.T) {
 	t.Parallel()
 	f := newRouterFixture(t)
@@ -248,7 +249,9 @@ func TestLibraryProcessingRulesPagingPrecedenceTiesAndOmittedParams(t *testing.T
 	base := f.srv.URL + PathPrefix
 	lpSetModule(t, f.client, base, csrf, true)
 
-	lpCheckEmptyRulePages(t, f, base)
+	t.Run("empty_pages", func(t *testing.T) {
+		lpCheckEmptyRulePages(t, f, base)
+	})
 
 	seedPrecedenceAndTieRules(t, f, base, csrf)
 
@@ -257,27 +260,42 @@ func TestLibraryProcessingRulesPagingPrecedenceTiesAndOmittedParams(t *testing.T
 	if len(fullList) != 13 {
 		t.Fatalf("full unpaged list len = %d, want 13", len(fullList))
 	}
-	assertStrictPrecedenceOrder(t, fullList)
 
-	lpCheckOmittedRulePageParams(t, f, base, fullList)
+	t.Run("strict_precedence_order", func(t *testing.T) {
+		assertStrictPrecedenceOrder(t, fullList)
+	})
 
-	lpCheckRulePageWalks(t, f, base, fullList)
+	t.Run("omitted_params", func(t *testing.T) {
+		lpCheckOmittedRulePageParams(t, f, base, fullList)
+	})
 
-	lpCheckRulePageBoundaries(t, f, base, fullList)
+	t.Run("page_walks", func(t *testing.T) {
+		lpCheckRulePageWalks(t, f, base, fullList)
+	})
 
-	lpCheckRuleCursorWithOmittedLimit(t, f, base, fullList)
+	t.Run("page_boundaries", func(t *testing.T) {
+		lpCheckRulePageBoundaries(t, f, base, fullList)
+	})
+
+	t.Run("cursor_with_omitted_limit", func(t *testing.T) {
+		lpCheckRuleCursorWithOmittedLimit(t, f, base, fullList)
+	})
 }
 
 func lpCheckEmptyRulePages(t *testing.T, f *routerFixture, base string) {
 	t.Helper()
 	// Empty state: both unpaged array and paged endpoint return empty items and final-page status.
-	if emptyList := lpListRules(t, f.client, base); emptyList == nil || len(emptyList) != 0 {
-		t.Fatalf("empty unpaged list = %#v, want non-nil []", emptyList)
-	}
-	emptyPage := lpGetRulePage(t, f.client, base, "")
-	if emptyPage.Items == nil || len(emptyPage.Items) != 0 || emptyPage.HasMore || emptyPage.NextCursor != nil {
-		t.Fatalf("empty page = %+v, want non-nil 0 items, has_more=false, next_cursor=nil", emptyPage)
-	}
+	t.Run("unpaged_list", func(t *testing.T) {
+		if emptyList := lpListRules(t, f.client, base); emptyList == nil || len(emptyList) != 0 {
+			t.Fatalf("empty unpaged list = %#v, want non-nil []", emptyList)
+		}
+	})
+	t.Run("paged_endpoint", func(t *testing.T) {
+		emptyPage := lpGetRulePage(t, f.client, base, "")
+		if emptyPage.Items == nil || len(emptyPage.Items) != 0 || emptyPage.HasMore || emptyPage.NextCursor != nil {
+			t.Fatalf("empty page = %+v, want non-nil 0 items, has_more=false, next_cursor=nil", emptyPage)
+		}
+	})
 }
 
 func lpCheckOmittedRulePageParams(t *testing.T, f *routerFixture, base string, fullList []map[string]any) {
@@ -309,42 +327,48 @@ func lpCheckRulePageWalks(t *testing.T, f *routerFixture, base string, fullList 
 		{limit: 13, wantPages: 1},
 		{limit: 200, wantPages: 1},
 	} {
-		walked, pages := lpWalkAllRulePages(t, f.client, base, tc.limit)
-		if pages != tc.wantPages {
-			t.Errorf("limit=%d walked %d pages, want %d", tc.limit, pages, tc.wantPages)
-		}
-		if !reflect.DeepEqual(walked, fullList) {
-			t.Errorf("limit=%d walked IDs = %v, want %v", tc.limit, lpRuleIDs(walked), lpRuleIDs(fullList))
-		}
+		t.Run("limit_"+strconv.Itoa(tc.limit), func(t *testing.T) {
+			walked, pages := lpWalkAllRulePages(t, f.client, base, tc.limit)
+			if pages != tc.wantPages {
+				t.Errorf("limit=%d walked %d pages, want %d", tc.limit, pages, tc.wantPages)
+			}
+			if !reflect.DeepEqual(walked, fullList) {
+				t.Errorf("limit=%d walked IDs = %v, want %v", tc.limit, lpRuleIDs(walked), lpRuleIDs(fullList))
+			}
+		})
 	}
 }
 
 func lpCheckRulePageBoundaries(t *testing.T, f *routerFixture, base string, fullList []map[string]any) {
 	t.Helper()
 	// Exact boundary: limit == total (13) returns every row with has_more=false and no cursor.
-	exactPage := lpGetRulePage(t, f.client, base, "limit=13")
-	if len(exactPage.Items) != 13 || exactPage.HasMore || exactPage.NextCursor != nil {
-		t.Fatalf("limit=13 page = len %d has_more=%v next_cursor=%v, want 13/false/nil", len(exactPage.Items), exactPage.HasMore, exactPage.NextCursor)
-	}
-	if !reflect.DeepEqual(exactPage.Items, fullList) {
-		t.Fatalf("limit=13 items != unpaged full list")
-	}
+	t.Run("exact_limit_13", func(t *testing.T) {
+		exactPage := lpGetRulePage(t, f.client, base, "limit=13")
+		if len(exactPage.Items) != 13 || exactPage.HasMore || exactPage.NextCursor != nil {
+			t.Fatalf("limit=13 page = len %d has_more=%v next_cursor=%v, want 13/false/nil", len(exactPage.Items), exactPage.HasMore, exactPage.NextCursor)
+		}
+		if !reflect.DeepEqual(exactPage.Items, fullList) {
+			t.Fatalf("limit=13 items != unpaged full list")
+		}
+	})
 
 	// Partial boundary: limit=12 leaves exactly one row for the cursor remainder.
-	partialPage := lpGetRulePage(t, f.client, base, "limit=12")
-	if len(partialPage.Items) != 12 || !partialPage.HasMore || partialPage.NextCursor == nil {
-		t.Fatalf("limit=12 page = len %d has_more=%v next_cursor=%v, want 12/true/non-nil", len(partialPage.Items), partialPage.HasMore, partialPage.NextCursor)
-	}
-	if !reflect.DeepEqual(partialPage.Items, fullList[:12]) {
-		t.Fatalf("limit=12 items != first 12 of unpaged full list")
-	}
-	tail := lpGetRulePage(t, f.client, base, "limit=12&cursor="+url.QueryEscape(*partialPage.NextCursor))
-	if len(tail.Items) != 1 || tail.HasMore || tail.NextCursor != nil {
-		t.Fatalf("limit=12 tail = len %d has_more=%v next_cursor=%v, want 1/false/nil", len(tail.Items), tail.HasMore, tail.NextCursor)
-	}
-	if !reflect.DeepEqual(tail.Items, fullList[12:]) {
-		t.Fatalf("limit=12 tail items != last row of unpaged full list")
-	}
+	t.Run("partial_limit_12", func(t *testing.T) {
+		partialPage := lpGetRulePage(t, f.client, base, "limit=12")
+		if len(partialPage.Items) != 12 || !partialPage.HasMore || partialPage.NextCursor == nil {
+			t.Fatalf("limit=12 page = len %d has_more=%v next_cursor=%v, want 12/true/non-nil", len(partialPage.Items), partialPage.HasMore, partialPage.NextCursor)
+		}
+		if !reflect.DeepEqual(partialPage.Items, fullList[:12]) {
+			t.Fatalf("limit=12 items != first 12 of unpaged full list")
+		}
+		tail := lpGetRulePage(t, f.client, base, "limit=12&cursor="+url.QueryEscape(*partialPage.NextCursor))
+		if len(tail.Items) != 1 || tail.HasMore || tail.NextCursor != nil {
+			t.Fatalf("limit=12 tail = len %d has_more=%v next_cursor=%v, want 1/false/nil", len(tail.Items), tail.HasMore, tail.NextCursor)
+		}
+		if !reflect.DeepEqual(tail.Items, fullList[12:]) {
+			t.Fatalf("limit=12 tail items != last row of unpaged full list")
+		}
+	})
 }
 
 func lpCheckRuleCursorWithOmittedLimit(t *testing.T, f *routerFixture, base string, fullList []map[string]any) {
@@ -366,6 +390,7 @@ func lpCheckRuleCursorWithOmittedLimit(t *testing.T, f *routerFixture, base stri
 	}
 }
 
+//nolint:tparallel,paralleltest // sequential subtests share fixture and database state
 func TestLibraryProcessingRulesPagingBoundsAndMalformedCursors(t *testing.T) {
 	t.Parallel()
 	f := newRouterFixture(t)
@@ -375,34 +400,52 @@ func TestLibraryProcessingRulesPagingBoundsAndMalformedCursors(t *testing.T) {
 	base := f.srv.URL + PathPrefix
 
 	// Module off -> 404 Problem Details on the paged endpoint as well.
-	lpAssertProblem(t, doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page", "", nil), http.StatusNotFound)
+	t.Run("module_disabled_response", func(t *testing.T) {
+		res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page", "", nil)
+		lpAssertProblem(t, res, http.StatusNotFound)
+	})
 
 	lpSetModule(t, f.client, base, csrf, true)
 
-	lpCheckMalformedRulePageQueries(t, f, base)
+	t.Run("malformed_queries", func(t *testing.T) {
+		lpCheckMalformedRulePageQueries(t, f, base)
+	})
 
-	lpCheckDirectEmptyRulePage(t, f)
+	// Must precede encoded_limit, which inserts rules into the shared store.
+	t.Run("direct_empty_page", func(t *testing.T) {
+		lpCheckDirectEmptyRulePage(t, f)
+	})
 
-	lpCheckEncodedRulePageLimit(t, f, base, csrf)
+	t.Run("encoded_limit", func(t *testing.T) {
+		lpCheckEncodedRulePageLimit(t, f, base, csrf)
+	})
 
-	lpCheckRulePageSchemaViolations(t, f, base)
+	t.Run("schema_violations", func(t *testing.T) {
+		lpCheckRulePageSchemaViolations(t, f, base)
+	})
 
-	lpCheckInvalidRulePageCursors(t, f, base)
+	t.Run("invalid_cursors", func(t *testing.T) {
+		lpCheckInvalidRulePageCursors(t, f, base)
+	})
 }
 
 func lpCheckMalformedRulePageQueries(t *testing.T, f *routerFixture, base string) {
 	t.Helper()
 	// Malformed raw query strings must be rejected with 400 before defaults or cursor decoding apply.
-	malformedRawQueries := []string{
-		"limit=%zz",
-		"cursor=%zz",
-		"limit=1;cursor=abc",
-		"limit=%zz&cursor=not-valid-base64!!!",
-		"unknown=%zz",
-	}
-	for _, rq := range malformedRawQueries {
-		res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+rq, "", nil)
-		lpAssertProblem(t, res, http.StatusBadRequest)
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "bad_limit_escape", query: "limit=%zz"},
+		{name: "bad_cursor_escape", query: "cursor=%zz"},
+		{name: "semicolon_separator", query: "limit=1;cursor=abc"},
+		{name: "bad_limit_with_invalid_cursor", query: "limit=%zz&cursor=not-valid-base64!!!"},
+		{name: "unknown_param_bad_escape", query: "unknown=%zz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+tc.query, "", nil)
+			lpAssertProblem(t, res, http.StatusBadRequest)
+		})
 	}
 }
 
@@ -440,17 +483,21 @@ func lpCheckRulePageSchemaViolations(t *testing.T, f *routerFixture, base string
 	t.Helper()
 	// Generated OpenAPI parse/schema violations -> exactly 400 Problem Details (rejected before the service runs).
 	// Schema: limit integer minimum 1 maximum 200; cursor string minLength 1 maxLength 512.
-	schemaInvalidQueries := []string{
-		"limit=abc", // not an integer (parse error)
-		"limit=0",   // below minimum 1
-		"limit=-5",  // below minimum 1
-		"limit=201", // above maximum 200
-		"cursor=",   // below minLength 1
-		"cursor=" + strings.Repeat("a", libraryprocessing.MaxRuleCursorLen+1), // above maxLength 512
-	}
-	for _, rq := range schemaInvalidQueries {
-		res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+rq, "", nil)
-		lpAssertProblem(t, res, http.StatusBadRequest)
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "limit_non_integer", query: "limit=abc"}, // not an integer (parse error)
+		{name: "limit_zero", query: "limit=0"},          // below minimum 1
+		{name: "limit_negative", query: "limit=-5"},     // below minimum 1
+		{name: "limit_above_max", query: "limit=201"},   // above maximum 200
+		{name: "cursor_empty", query: "cursor="},        // below minLength 1
+		{name: "cursor_above_max_len", query: "cursor=" + strings.Repeat("a", libraryprocessing.MaxRuleCursorLen+1)}, // above maxLength 512
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+tc.query, "", nil)
+			lpAssertProblem(t, res, http.StatusBadRequest)
+		})
 	}
 }
 
@@ -461,21 +508,26 @@ func lpCheckInvalidRulePageCursors(t *testing.T, f *routerFixture, base string) 
 		return base64.RawURLEncoding.EncodeToString([]byte(s))
 	}
 	validID := "018f0000-0000-7000-8000-000000000001"
-	badQueries := []string{
-		"cursor=%20", // length 1 satisfies minLength; not a decodable cursor
-		"cursor=not-valid-base64!!!",
-		"cursor=" + url.QueryEscape(b64(`{"v":2,"s":"global_default","c":"2026-10-25T00:00:00Z","i":"`+validID+`"}`)),
-		"cursor=" + url.QueryEscape(b64(`{"v":1,"s":"bogus","c":"2026-10-25T00:00:00Z","i":"`+validID+`"}`)),
-		"cursor=" + url.QueryEscape(b64(`{"v":1,"s":"global_default","c":"bad-time","i":"`+validID+`"}`)),
-		"cursor=" + url.QueryEscape(b64(`{"v":1,"s":"global_default","c":"2026-10-25T00:00:00Z","i":"00000000-0000-0000-0000-000000000000"}`)),
-		"cursor=" + strings.Repeat("a", libraryprocessing.MaxRuleCursorLen), // exactly maxLength 512: passes schema, fails semantic decode
-	}
-	for _, rq := range badQueries {
-		res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+rq, "", nil)
-		lpAssertProblem(t, res, http.StatusUnprocessableEntity)
+	for _, tc := range []struct {
+		name  string
+		query string
+	}{
+		{name: "whitespace_only", query: "cursor=%20"}, // length 1 satisfies minLength; not a decodable cursor
+		{name: "invalid_base64", query: "cursor=not-valid-base64!!!"},
+		{name: "unsupported_version", query: "cursor=" + url.QueryEscape(b64(`{"v":2,"s":"global_default","c":"2026-10-25T00:00:00Z","i":"`+validID+`"}`))},
+		{name: "unknown_scope", query: "cursor=" + url.QueryEscape(b64(`{"v":1,"s":"bogus","c":"2026-10-25T00:00:00Z","i":"`+validID+`"}`))},
+		{name: "invalid_timestamp", query: "cursor=" + url.QueryEscape(b64(`{"v":1,"s":"global_default","c":"bad-time","i":"`+validID+`"}`))},
+		{name: "nil_uuid", query: "cursor=" + url.QueryEscape(b64(`{"v":1,"s":"global_default","c":"2026-10-25T00:00:00Z","i":"00000000-0000-0000-0000-000000000000"}`))},
+		{name: "max_len_non_json", query: "cursor=" + strings.Repeat("a", libraryprocessing.MaxRuleCursorLen)}, // exactly maxLength 512: passes schema, fails semantic decode
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := doHTTP(t, f.client, http.MethodGet, base+"/library-processing/rules/page?"+tc.query, "", nil)
+			lpAssertProblem(t, res, http.StatusUnprocessableEntity)
+		})
 	}
 }
 
+//nolint:tparallel,paralleltest // sequential subtests share fixture and database state
 func TestLibraryProcessingLegacySnapshotConsistencyAndStreamFailures(t *testing.T) {
 	t.Parallel()
 	f := newRouterFixture(t)
@@ -486,8 +538,8 @@ func TestLibraryProcessingLegacySnapshotConsistencyAndStreamFailures(t *testing.
 	lpSetModule(t, f.client, base, csrf, true)
 	instID := lpCreateInstance(t, f, "lp-snapshot")
 
-	// Seed 5 rules so batchSize=2 spans 3 database batches.
-	for _, root := range []string{"/media/a", "/media/b", "/media/c", "/media/d", "/media/e"} {
+	// Seed 7 library rules so batchSize=2 spans 4 database batches (2+2+2+1).
+	for _, root := range []string{"/media/a", "/media/b", "/media/c", "/media/d", "/media/e", "/media/f", "/media/g"} {
 		lpCreateRule(t, f.client, base, csrf, map[string]any{
 			"scope":       "library",
 			"instance_id": instID,
@@ -497,19 +549,28 @@ func TestLibraryProcessingLegacySnapshotConsistencyAndStreamFailures(t *testing.
 		f.clk.Advance(time.Second)
 	}
 	baseline := lpListRules(t, f.client, base)
-	if len(baseline) != 5 {
-		t.Fatalf("baseline len = %d, want 5", len(baseline))
+	if len(baseline) != 7 {
+		t.Fatalf("baseline len = %d, want 7", len(baseline))
 	}
 
-	lpCheckRuleStreamSnapshot(t, f, base, csrf, instID, baseline)
-	lpCheckMultiBatchRuleStream(t, f)
-	lpCheckRuleStreamPreCommitFailure(t, f)
-	lpCheckRuleStreamMidStreamFailure(t, f)
+	// Must precede snapshot_consistency, which inserts rules into the shared store.
+	t.Run("multi_batch_stream", func(t *testing.T) {
+		lpCheckMultiBatchRuleStream(t, f, baseline)
+	})
+	t.Run("snapshot_consistency", func(t *testing.T) {
+		lpCheckRuleStreamSnapshot(t, f, base, csrf, instID, baseline)
+	})
+	t.Run("pre_commit_failure", func(t *testing.T) {
+		lpCheckRuleStreamPreCommitFailure(t, f)
+	})
+	t.Run("mid_stream_failure", func(t *testing.T) {
+		lpCheckRuleStreamMidStreamFailure(t, f)
+	})
 }
 
 func lpCheckRuleStreamSnapshot(t *testing.T, f *routerFixture, base, csrf string, instID any, baseline []map[string]any) {
 	t.Helper()
-	// 1. Snapshot consistency: mutate rows on another connection after batch 1 inside StreamAll(batchSize=2).
+	// Snapshot consistency: mutate rows on another connection after batch 1 inside StreamAll(batchSize=2).
 	var streamedIDs []string
 	batchesSeen := 0
 	err := f.h.libraryProcessing.StreamAll(t.Context(), 2, func(batch []libraryprocessing.StoredRule) error {
@@ -535,19 +596,19 @@ func lpCheckRuleStreamSnapshot(t *testing.T, f *routerFixture, base, csrf string
 	if err != nil {
 		t.Fatalf("StreamAll: %v", err)
 	}
-	if batchesSeen != 3 {
-		t.Fatalf("batchesSeen = %d, want 3", batchesSeen)
+	if batchesSeen != 4 {
+		t.Fatalf("batchesSeen = %d, want 4", batchesSeen)
 	}
 	if !reflect.DeepEqual(streamedIDs, lpRuleIDs(baseline)) {
 		t.Fatalf("snapshot stream IDs = %v, want pre-mutation snapshot %v", streamedIDs, lpRuleIDs(baseline))
 	}
 }
 
-func lpCheckMultiBatchRuleStream(t *testing.T, f *routerFixture) {
+func lpCheckMultiBatchRuleStream(t *testing.T, f *routerFixture, baseline []map[string]any) {
 	t.Helper()
-	// 2. Multi-batch HTTP streaming handler with batchSize=2 produces the exact 7-item JSON array:
-	// the 3 intermediate flushes inside SnapshotReadTx arm and clear the snapshot deadline before
-	// commit, and the final batch after commit runs under the live request context.
+	// Multi-batch HTTP streaming handler with batchSize=2 produces the exact 7-item JSON array:
+	// the 3 intermediate chunks flush inside SnapshotReadTx under the snapshot context, and the
+	// final batch after commit runs under the response context without touching the native cutoff.
 	dw := newDeadlineRecordingWriter()
 	streamCutoff := time.Now().Add(time.Minute)
 	dw.currentDeadline = streamCutoff
@@ -566,13 +627,16 @@ func lpCheckMultiBatchRuleStream(t *testing.T, f *routerFixture) {
 		t.Fatalf("multi-batch list len = %d, want 7", len(multiBatchList))
 	}
 	assertStrictPrecedenceOrder(t, multiBatchList)
+	if !reflect.DeepEqual(multiBatchList, baseline) {
+		t.Fatalf("multi-batch stream items != baseline (IDs = %v, want %v)", lpRuleIDs(multiBatchList), lpRuleIDs(baseline))
+	}
 	// 7 items with batchSize=2 -> 4 chunks (3 inside the snapshot, 1 after commit); the native cutoff is never touched.
 	dw.assertNativeRulesCutoff(t, streamCutoff, 4)
 }
 
 func lpCheckRuleStreamPreCommitFailure(t *testing.T, f *routerFixture) {
 	t.Helper()
-	// 3. Pre-commit failure (canceled context before batch 1): returns Problem JSON, never 200 or '['.
+	// Pre-commit failure (canceled context before batch 1): returns Problem JSON, never 200 or '['.
 	preCtx, preCancel := context.WithCancel(t.Context())
 	preCancel()
 	preRec := newDeadlineRecordingWriter()
@@ -593,8 +657,8 @@ func lpCheckRuleStreamPreCommitFailure(t *testing.T, f *routerFixture) {
 
 func lpCheckRuleStreamMidStreamFailure(t *testing.T, f *routerFixture) {
 	t.Helper()
-	// 4. Mid-stream failure after batch 1 committed headers: aborts with http.ErrAbortHandler,
-	// clears the write deadline on supported writers, and leaves JSON array unterminated.
+	// Mid-stream failure after batch 1 committed headers: aborts with http.ErrAbortHandler,
+	// expires the native write deadline once, and leaves the JSON array unterminated.
 	midCtx, midCancel := context.WithCancel(t.Context())
 	defer midCancel()
 	abortWriter := &cancelOnWriteResponseWriter{
