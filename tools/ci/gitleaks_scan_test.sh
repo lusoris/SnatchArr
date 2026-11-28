@@ -8,6 +8,7 @@ export LC_ALL=C
 
 cache="${1:?usage: gitleaks_scan_test.sh CACHE_DIR}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+. "$HERE/test_lib.sh"
 platform="$(uname -s)/$(uname -m)"
 if [ "$platform" != "Linux/x86_64" ]; then
   echo "gitleaks scan test: skipped on $platform: the gitleaks pin is the linux x64 archive"
@@ -48,7 +49,7 @@ stub="$work/stub"
 worker_pid=""
 failed=0
 
-# cleanup ARGS: remove the fixture workspace and wait for the background scanner.
+# cleanup ARGS: wait for the background scanner, which run_bounded ends within its bound, then remove the fixture workspace.
 cleanup() {
   rc=$?
   rm -f "$hold"
@@ -87,7 +88,7 @@ fixture_git() {
 run_scan() {
   (
     cd "$repo"
-    fixture_env sh tools/ci/gitleaks_scan.sh "$fixture_cache"
+    run_bounded 120 env -i PATH="$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 sh tools/ci/gitleaks_scan.sh "$fixture_cache"
   )
 }
 
@@ -152,7 +153,7 @@ chmod 700 "$stub/tar"
 : > "$hold"
 (
   cd "$repo"
-  env -i PATH="$stub:$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+  run_bounded 120 env -i PATH="$stub:$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     REAL_TAR="$real_tar" READY="$ready" HOLD="$hold" sh tools/ci/gitleaks_scan.sh "$fixture_cache"
 ) > "$work/second.out" 2>&1 &
 worker_pid=$!
@@ -164,7 +165,7 @@ else
 fi
 final="$fixture_cache/gitleaks-$version/gitleaks"
 rc=0
-reported_version="$("$final" version 2>&1)" || rc=$?
+reported_version="$(run_bounded 30 "$final" version 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] && [ "$reported_version" = "$version" ]; then
   ok 'previous scanner executes during staged extraction'
 else
@@ -181,7 +182,7 @@ fi
 worker_pid=""
 
 rc=0
-reported_version="$("$final" version 2>&1)" || rc=$?
+reported_version="$(run_bounded 30 "$final" version 2>&1)" || rc=$?
 if [ "$rc" -eq 0 ] && [ "$reported_version" = "$version" ]; then
   ok 'final scanner executes'
 else
@@ -207,7 +208,7 @@ cp "$final" "$work/before"
 rc=0
 (
   cd "$repo"
-  env -i PATH="$stub_fail:$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
+  run_bounded 120 env -i PATH="$stub_fail:$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 \
     REAL_TAR="$real_tar" sh tools/ci/gitleaks_scan.sh "$fixture_cache"
 ) > "$work/fail.out" 2> "$work/fail.err" || rc=$?
 if [ "$rc" -eq 2 ]; then
@@ -227,7 +228,7 @@ else
   ok 'failed extraction removes staging directory'
 fi
 rc=0
-reported_version="$("$final" version 2>&1)" || rc=$?
+reported_version="$(run_bounded 30 "$final" version 2>&1)" || rc=$?
 if cmp -s "$final" "$work/before" && [ "$rc" -eq 0 ] && [ "$reported_version" = "$version" ]; then
   ok 'installed scanner unchanged after failed extraction'
 else
