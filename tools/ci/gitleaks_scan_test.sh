@@ -74,14 +74,9 @@ bad() {
   failed=$((failed + 1))
 }
 
-# fixture_env ARGS: run a fixture command with isolated Git configuration.
-fixture_env() {
-  env -i PATH="$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "$@"
-}
-
 # fixture_git ARGS: run Git with isolated configuration in the fixture repository.
 fixture_git() {
-  fixture_env git -C "$repo" "$@"
+  run_bounded 30 env -i PATH="$PATH" HOME="$work/home" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$repo" "$@"
 }
 
 # run_scan ARGS: run the scanner against the disposable fixture repository.
