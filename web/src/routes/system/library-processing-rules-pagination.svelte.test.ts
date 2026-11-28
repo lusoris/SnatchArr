@@ -44,6 +44,12 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+function expectedPageRequest(cursor: string): ReturnType<typeof expect.objectContaining> {
+	return expect.objectContaining({
+		params: { query: { limit: LIBRARY_PROCESSING_RULE_PAGE_LIMIT, cursor } }
+	});
+}
+
 it('pages through multiple bounded pages, preserves selection, reaches later rules for export, and hides load-more on the final page', async () => {
 	const getSpy = vi
 		.spyOn(api, 'GET')
@@ -71,13 +77,7 @@ it('pages through multiple bounded pages, preserves selection, reaches later rul
 		).toBeTruthy();
 	});
 	expect(select.value).toBe(highPrecedenceRule.id);
-	expect(getSpy).toHaveBeenNthCalledWith(
-		2,
-		RULES_PAGE_PATH,
-		expect.objectContaining({
-			params: { query: { limit: LIBRARY_PROCESSING_RULE_PAGE_LIMIT, cursor: 'cursor-page-2' } }
-		})
-	);
+	expect(getSpy).toHaveBeenNthCalledWith(2, RULES_PAGE_PATH, expectedPageRequest('cursor-page-2'));
 
 	// Final page (has_more=false) appends the global_default rule and removes the load-more button.
 	await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_load_more() }));
@@ -86,6 +86,8 @@ it('pages through multiple bounded pages, preserves selection, reaches later rul
 	});
 	expect(screen.queryByRole('button', { name: m.modules_rules_load_more() })).toBeNull();
 	expect(select.value).toBe(highPrecedenceRule.id);
+
+	expect(getSpy).toHaveBeenNthCalledWith(3, RULES_PAGE_PATH, expectedPageRequest('cursor-page-3'));
 
 	// Select and export a rule reached on a later page.
 	await fireEvent.change(select, { target: { value: secondPageRule.id } });
@@ -237,7 +239,8 @@ it('replaces a loaded rule that moves behind the media-type cursor and saves the
 });
 
 it('keeps loaded rules and current selection intact when loading a subsequent page fails, and recovers on retry', async () => {
-	vi.spyOn(api, 'GET')
+	const getSpy = vi
+		.spyOn(api, 'GET')
 		.mockResolvedValueOnce(pageResult([highPrecedenceRule], 'cursor-next') as never)
 		.mockRejectedValueOnce(
 			new ProblemError({
@@ -269,6 +272,13 @@ it('keeps loaded rules and current selection intact when loading a subsequent pa
 	await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_load_more() }));
 	await waitFor(() => expect(screen.getByRole('option', { name: optionLabel })).toBeTruthy());
 	expect(screen.queryByText(/temporary upstream failure/)).toBeNull();
+	for (const callNumber of [2, 3]) {
+		expect(getSpy).toHaveBeenNthCalledWith(
+			callNumber,
+			RULES_PAGE_PATH,
+			expectedPageRequest('cursor-next')
+		);
+	}
 	expect(select.value).toBe(highPrecedenceRule.id);
 });
 

@@ -41,7 +41,17 @@ describe.each(formats)('%s roundtrip', (format) => {
 	});
 
 	it('rejects oversized documents', () => {
-		expect(() => readRuleDocument('x'.repeat(MAX_RULE_DOCUMENT_CHARS + 1), format)).toThrow();
+		const base = writeRuleDocument(stored, format);
+		const pad = (length: number) => base + '\n'.repeat(length - base.length);
+		const atLimit = pad(MAX_RULE_DOCUMENT_CHARS);
+		const overLimit = pad(MAX_RULE_DOCUMENT_CHARS + 1);
+		expect(base.length).toBeLessThan(MAX_RULE_DOCUMENT_CHARS);
+		expect(atLimit.length).toBe(MAX_RULE_DOCUMENT_CHARS);
+		expect(overLimit.length).toBe(MAX_RULE_DOCUMENT_CHARS + 1);
+		expect(readRuleDocument(atLimit, format)).toEqual(toRuleInput(stored));
+		expect(() => readRuleDocument(overLimit, format)).toThrow(
+			new Error(`Rule document exceeds ${MAX_RULE_DOCUMENT_CHARS} characters`)
+		);
 	});
 });
 
