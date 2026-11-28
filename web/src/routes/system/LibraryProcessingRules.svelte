@@ -56,8 +56,8 @@
 	// The edited rule ID an authoritative read confirmed absent. A transport error or a 200 without
 	// a body never lands here; a later read that finds it, a new editor target or an import clears it.
 	let missingRuleId = $state('');
-	// A timed-out PUT target that an explicit read found absent from the stored state. It never
-	// concerns the edited rule, and any new read or write clears it.
+	// An authoritative read found the timed-out PUT target absent. Keep that result until a
+	// read finds the rule or a validated write starts a new recovery context.
 	let checkNotFoundId = $state('');
 
 	type RuleInput = ReturnType<typeof readRuleDocument>;
@@ -70,6 +70,10 @@
 	);
 	const busy = $derived(importing || saving);
 	const editingMissing = $derived(editingId !== '' && editingId === missingRuleId);
+	// The editor warning already reports the same missing ID, so it is not rendered twice.
+	const showCheckNotFound = $derived(
+		checkNotFoundId !== '' && !(editingMissing && checkNotFoundId === missingRuleId)
+	);
 
 	function startRequest(): { seq: number; signal: AbortSignal } {
 		activeLoadController?.abort();
@@ -392,10 +396,9 @@
 		missingRuleId = editorId;
 	}
 
-	// Records a timed-out PUT target that is authoritatively absent. The edited rule has its own
-	// warning, so it never gets a second message here.
 	function noteCheckNotFound(timeout: CheckedRule | null): void {
-		checkNotFoundId = timeout && !timeout.rule && timeout.id !== editingId ? timeout.id : '';
+		if (!timeout || timeout.id !== writeTimeout?.targetId) return;
+		checkNotFoundId = timeout.rule ? '' : timeout.id;
 	}
 
 	// A failed later request still reports a definitive answer for the timed-out PUT target.
@@ -462,7 +465,6 @@
 	): Promise<void> {
 		const ctx = snapshotReadContext(explicit);
 		const reads: FreshReads = new Map();
-		checkNotFoundId = '';
 		let page: ReturnType<typeof parsePageState> | undefined;
 		const { seq, signal } = startRequest();
 		storedPreview = null;
@@ -516,7 +518,6 @@
 		if (!cursor) return;
 		const { seq, signal } = startRequest();
 		loadingMore = true;
-		checkNotFoundId = '';
 		loadMoreError = null;
 		try {
 			const res = await api.GET('/library-processing/rules/page', {
@@ -525,6 +526,9 @@
 			});
 			if (!isCurrent(seq, signal)) return;
 			const page = parsePageState(res.data);
+			if (page.items.some((rule) => rule.id === checkNotFoundId)) {
+				checkNotFoundId = '';
+			}
 			const combined = appendRulePage(loadedRules, page.items);
 			adoptIncomingSaved(page.items, combined);
 			missingRuleId = page.items.some((rule) => rule.id === missingRuleId) ? '' : missingRuleId;
@@ -798,7 +802,7 @@
 			{#if editingMissing}
 				<p class="text-sm text-danger">{m.modules_rules_write_missing({ id: missingRuleId })}</p>
 			{/if}
-			{#if checkNotFoundId}
+			{#if showCheckNotFound}
 				<p class="text-sm text-subtle">
 					{m.modules_rules_check_not_found({ id: checkNotFoundId })}
 				</p>

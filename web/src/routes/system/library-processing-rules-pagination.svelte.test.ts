@@ -8,7 +8,10 @@ import { toast } from 'svelte-sonner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '#lib/api/client.js';
 import { readRuleDocument } from '#lib/library-processing-document.js';
-import { LIBRARY_PROCESSING_RULE_PAGE_LIMIT } from '#lib/library-processing-rule.js';
+import {
+	compareStoredRules,
+	LIBRARY_PROCESSING_RULE_PAGE_LIMIT
+} from '#lib/library-processing-rule.js';
 import { m } from '#lib/paraglide/messages.js';
 import LibraryProcessingRules from './LibraryProcessingRules.svelte';
 import {
@@ -143,46 +146,96 @@ describe('library processing rules pagination', () => {
 		expect(select.value).toBe(storedRule.id);
 	});
 
-	it('replaces a loaded rule with the later-page row for the same ID, reordered, and saves the fresh content', async () => {
-		const moved = itemOverrideFixture('ep-moved');
+	const crossingId = (n: number) => `018f0000-0000-7000-8000-${String(n).padStart(12, '0')}`;
+
+	// Live keyset shape: 48 item_override rows, then user_language B, then media_type A (the cursor row).
+	// A pre-existing media_type "movie" row created after A makes has_more true. B later becomes the only global.
+	function crossingFixture() {
+		const overrides = Array.from({ length: LIBRARY_PROCESSING_RULE_PAGE_LIMIT - 2 }, (_, i) => ({
+			...itemOverrideFixture(`ep-${201 + i}`),
+			id: crossingId(1000 + i),
+			created_at: `2026-10-25T00:00:${String(i).padStart(2, '0')}Z`,
+			updated_at: `2026-10-25T00:00:${String(i).padStart(2, '0')}Z`
+		}));
+		const initial = userLanguageFixture(storedRule.id, 'fr', storedRule.created_at);
+		const anchor = secondPageRule;
+		const trailing = {
+			...secondPageRule,
+			id: crossingId(4),
+			media_type: 'movie',
+			created_at: '2026-10-25T00:02:00Z',
+			updated_at: '2026-10-25T00:02:00Z'
+		} as typeof storedRule;
+		const moved = {
+			scope: 'global_default',
+			rule: { track: { languages: ['fr'] } },
+			id: initial.id,
+			created_at: initial.created_at,
+			updated_at: '2026-10-25T00:06:00Z'
+		} as typeof storedRule;
+		const firstPage = [...overrides, initial, anchor].sort(compareStoredRules);
+		const refreshed = [...overrides, anchor, trailing].sort(compareStoredRules);
+		return { firstPage, refreshed, initial, anchor, trailing, moved };
+	}
+
+	it('replaces a loaded rule that moves behind the media-type cursor and saves the fresh row', async () => {
+		const { firstPage, refreshed, initial, anchor, trailing, moved } = crossingFixture();
+		const initialLabel = `${initial.scope} · ${initial.id}`;
 		const movedLabel = `${moved.scope} · ${moved.id}`;
-		const movedInput = {
-			scope: 'item_override',
-			instance_id: highPrecedenceRule.instance_id,
-			item_id: 'ep-moved',
-			rule: { track: { languages: ['en'] } }
-		};
-		vi.spyOn(api, 'GET')
-			.mockResolvedValueOnce(pageResult([secondPageRule, storedRule], 'cursor-2') as never)
-			.mockResolvedValueOnce(pageResult([moved]) as never)
-			.mockResolvedValueOnce(pageResult([moved, secondPageRule]) as never);
+		const body = { scope: moved.scope, rule: moved.rule };
+		const limit = LIBRARY_PROCESSING_RULE_PAGE_LIMIT;
+
+		// Fixture constraints: the cursor row is last, and the keyset direction is strictly ascending.
+		expect(firstPage).toHaveLength(limit);
+		expect(refreshed).toHaveLength(limit);
+		expect(firstPage.at(-1)?.id).toBe(anchor.id);
+		expect(compareStoredRules(initial, anchor)).toBeLessThan(0);
+		expect(compareStoredRules(anchor, trailing)).toBeLessThan(0);
+		expect(compareStoredRules(anchor, moved)).toBeLessThan(0);
+		expect(compareStoredRules(trailing, moved)).toBeLessThan(0);
+
+		const getSpy = vi
+			.spyOn(api, 'GET')
+			.mockResolvedValueOnce(pageResult(firstPage, 'opaque-after-anchor') as never)
+			.mockResolvedValueOnce(pageResult([trailing, moved]) as never)
+			.mockResolvedValueOnce(pageResult(refreshed, 'opaque-refresh') as never);
 		const putSpy = vi.spyOn(api, 'PUT').mockResolvedValueOnce({ data: moved } as never);
 
 		render(LibraryProcessingRules);
 		await screen.findByLabelText(m.modules_rules_select_label());
 
-		// Before: the original rule (global_default) sits AFTER the stable media_type neighbor.
-		expect(selectOptionValues()).toEqual(['', secondPageRule.id, storedRule.id]);
-		expect(screen.getByRole('option', { name: optionLabel })).toBeTruthy();
-		await fireEvent.change(ruleSelect(), { target: { value: storedRule.id } });
-		expect(ruleSelect().value).toBe(storedRule.id);
+		// Before: B sits right before the anchor on the full first page.
+		expect(selectOptionValues()).toHaveLength(limit + 1);
+		expect(selectOptionValues().slice(-2)).toEqual([initial.id, anchor.id]);
+		expect(screen.getByRole('option', { name: initialLabel })).toBeTruthy();
+		await fireEvent.change(ruleSelect(), { target: { value: initial.id } });
 
 		await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_load_more() }));
 		await waitFor(() => expect(screen.getByRole('option', { name: movedLabel })).toBeTruthy());
 
-		// After: the same ID now carries item_override scope and CROSSES the stable neighbor.
-		expect(screen.queryByRole('option', { name: optionLabel })).toBeNull();
-		expect(selectOptionValues()).toEqual(['', storedRule.id, secondPageRule.id]);
-		expect(ruleSelect().value).toBe(storedRule.id);
+		// The second GET uses the opaque cursor from the first response.
+		expect(getSpy.mock.calls[1]?.[0]).toBe(RULES_PAGE_PATH);
+		expect(getSpy.mock.calls[1]?.[1]).toMatchObject({
+			params: { query: { cursor: 'opaque-after-anchor', limit } }
+		});
+
+		// After: the same ID is now global and sits after the anchor and the trailing media type.
+		expect(screen.queryByRole('option', { name: initialLabel })).toBeNull();
+		expect(selectOptionValues().slice(-3)).toEqual([anchor.id, trailing.id, moved.id]);
+		expect(ruleSelect().value).toBe(moved.id);
 
 		await chooseFormat('JSON');
 		await fireEvent.click(screen.getByRole('button', { name: m.modules_rules_export() }));
-		expect(readRuleDocument(documentField().value, 'json')).toEqual(movedInput);
+		expect(readRuleDocument(documentField().value, 'json')).toEqual(body);
 		expect(screen.getByText(m.modules_rules_editing({ rule: movedLabel }))).toBeTruthy();
 
 		await fireEvent.click(saveButton());
 		await waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1));
-		expect(putSpy.mock.calls[0]?.[1]).toMatchObject({ body: movedInput });
+		expect(putSpy).toHaveBeenCalledWith(RULE_DETAIL_PATH, {
+			params: { path: { ruleId: moved.id } },
+			body,
+			signal: expect.anything()
+		});
 	});
 
 	it('keeps loaded rules and current selection intact when loading a subsequent page fails, and recovers on retry', async () => {

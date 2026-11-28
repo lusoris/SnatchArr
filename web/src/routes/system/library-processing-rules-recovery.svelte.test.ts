@@ -620,3 +620,79 @@ it.each([
 	expect(spies.putSpy).toHaveBeenCalledTimes(2);
 	expect(spies.postSpy).not.toHaveBeenCalled();
 });
+
+const absentA = m.modules_rules_check_not_found({ id: saved.id });
+
+// Time out A's save, then Check against partial page B + A detail 404 so the absence is confirmed.
+async function confirmAbsentA(exportB: boolean) {
+	const { getSpy, postSpy } = await timeOutOffPagePut({ empty: true });
+	if (exportB) await exportHighBesideTimeout();
+	getSpy.mockReset();
+	getSpy
+		.mockResolvedValueOnce(pageResult([highPrecedenceRule], 'cursor-2') as never)
+		.mockRejectedValueOnce(problemError(404, 'Not Found', 'gone'));
+	await checkStoredRules();
+	if (exportB) await screen.findByText(absentA);
+	else {
+		await screen.findByText(m.modules_rules_write_missing({ id: saved.id }));
+		expect(screen.queryByText(absentA)).toBeNull();
+	}
+	return { getSpy, postSpy };
+}
+
+it.each(['failed Load more', 'unrelated Load more', 'failed Check', 'failed detail Check'])(
+	'keeps a confirmed-absent A through %s until a later page lists it',
+	async (label) => {
+		const { getSpy } = await confirmAbsentA(true);
+		const draft = documentField().value;
+		const loadMore = () => screen.getByRole('button', { name: m.modules_rules_load_more() });
+		const detailCheck = label === 'failed detail Check';
+
+		if (label === 'unrelated Load more') {
+			getSpy.mockResolvedValueOnce(pageResult([secondPageRule], 'cursor-3') as never);
+		} else {
+			if (detailCheck) {
+				getSpy.mockResolvedValueOnce(pageResult([highPrecedenceRule], 'cursor-2') as never);
+			}
+			getSpy.mockRejectedValueOnce(problemError(502, 'Bad Gateway', 'down'));
+		}
+		if (label.endsWith('Check')) await checkStoredRules();
+		else await fireEvent.click(loadMore());
+
+		await waitFor(() => {
+			expect(getSpy.mock.calls).toHaveLength(detailCheck ? 4 : 3);
+		});
+		if (label === 'unrelated Load more') {
+			await screen.findByRole('option', {
+				name: `${secondPageRule.scope} · ${secondPageRule.id}`
+			});
+		}
+		await waitFor(() => expect((loadMore() as HTMLButtonElement).disabled).toBe(false));
+		expect(screen.getByText(absentA)).toBeTruthy();
+		expect(screen.getByText(m.modules_rules_write_timeout())).toBeTruthy();
+		expect(documentField().value).toBe(draft);
+		expect(ruleSelect().value).toBe(highPrecedenceRule.id);
+		expect(saveDisabled()).toBe(false);
+
+		getSpy.mockResolvedValueOnce(pageResult([committed]) as never);
+		await fireEvent.click(loadMore());
+		await screen.findByRole('option', { name: committedLabel });
+		await waitFor(() => expect(screen.queryByText(absentA)).toBeNull());
+		expect(screen.getByText(m.modules_rules_write_timeout())).toBeTruthy();
+		expect(documentField().value).toBe(draft);
+		expect(ruleSelect().value).toBe(highPrecedenceRule.id);
+		expect(saveDisabled()).toBe(false);
+	}
+);
+
+it('keeps the confirmed-absent note after switching the editor to B until a validated import starts', async () => {
+	const { postSpy } = await confirmAbsentA(false);
+	await exportHighBesideTimeout();
+	expect(screen.getByText(absentA)).toBeTruthy();
+	expect(saveDisabled()).toBe(false);
+
+	postSpy.mockRejectedValueOnce(problemError(422, 'Rejected', 'test rejection'));
+	await typeDocument(jsonDocument);
+	await fireEvent.click(importButton());
+	await waitFor(() => expect(screen.queryByText(absentA)).toBeNull());
+});
