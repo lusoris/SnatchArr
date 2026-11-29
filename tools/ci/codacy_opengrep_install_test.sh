@@ -5,7 +5,8 @@
 # Offline planted cases for codacy_opengrep_install.sh: install outside tools/, propagate npm
 # failure, replace stale manifests, make the scanner resolve the CLI and adapter registry from
 # the cache, enforce the npm ci deadline and its CODACY_OPENGREP_NPM_DEADLINE_S bounds, and
-# verify Go's ./tools/... walk skips the install directory while listing the pre-fix path.
+# verify Go's ./tools/... walk skips the install directory while listing the pre-fix path,
+# and race repeated real npm ci rounds against a bounded go test ./tools/... loop.
 # Control cases pin the status rules: a recorded npm 0 wins, an early KILL is not a deadline.
 # Keeping node_modules out of Go's ./tools/... walk prevents go test ./tools/... from racing a concurrent npm ci rebuild (#1325).
 set -eu
@@ -441,5 +442,84 @@ P10_DEST="$P10/.cache/codacy_opengrep/node_modules/plant"
 [ -s "$P10/walk.ok" ] || fail P10 "Go walk did not reach the sentinel"
 [ -f "$P10_DEST/p.go" ] || fail P10 "npm did not extract the planted package"
 printf 'ok   P10 Go ./tools/... walk completes while real npm ci is in progress\n'
+
+# P11: bounded race, as issue #1325 asks: P11_ROUNDS real offline npm ci rounds rebuild the
+# cache tree while go test ./tools/... runs in a loop of at most P11_MAX_TESTS runs. The
+# tarball's Go file does not compile, so any go test whose walk enters the npm tree fails.
+P11="$WORK/p11"
+P11_ROUNDS=3
+P11_MAX_TESTS=30
+make_root "$P11"
+mkdir -p "$P11/package" "$P11/tools/ci/sentinel" "$P11/home"
+printf 'module example.com/race\n\ngo 1.21\n' >"$P11/go.mod"
+printf 'package sentinel\n' >"$P11/tools/ci/sentinel/s.go"
+printf 'package sentinel\n\nimport "testing"\n\nfunc TestSentinel(t *testing.T) {}\n' \
+  >"$P11/tools/ci/sentinel/s_test.go"
+printf '{"name":"plant","version":"1.0.0"}\n' >"$P11/package/package.json"
+printf 'package plant\n\nfunc broken( {\n' >"$P11/package/p.go"
+tar -cf "$P11/plant.tar" -C "$P11" package
+cp "$P11/plant.tar" "$P11/tools/plant.tar"
+printf '{"name":"race","dependencies":{"plant":"file:../../plant.tar"}}\n' \
+  >"$P11/tools/ci/codacy_opengrep/package.json"
+printf '{"name":"race","lockfileVersion":3,"packages":{"":{"dependencies":{"plant":"file:../../plant.tar"}},"node_modules/plant":{"version":"1.0.0","resolved":"file:../../plant.tar"}}}\n' \
+  >"$P11/tools/ci/codacy_opengrep/package-lock.json"
+: >"$P11/user.npmrc"
+: >"$P11/global.npmrc"
+
+# p11_env CMD...: run CMD with an empty environment, offline npm and offline Go caches under P11.
+p11_env() {
+  env -i PATH="$PATH" LC_ALL=C HOME="$P11/home" npm_config_offline=true \
+    npm_config_cache="$P11/npm-cache" npm_config_userconfig="$P11/user.npmrc" \
+    npm_config_globalconfig="$P11/global.npmrc" GOENV=off GOWORK=off GOFLAGS='' \
+    GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOCACHE="$P11/go-cache" "$@"
+}
+
+# p11_go_test OUT: run go test over ./tools/... in the P11 root, output to OUT.
+p11_go_test() {
+  (CDPATH='' cd -- "$P11" && p11_env go test -count=1 ./tools/...) >"$1" 2>&1
+}
+
+# Control first: the same go test fails with the package at the pre-fix path, so P11 can fail.
+P11_OLD="$P11/tools/ci/codacy_opengrep/node_modules/plant"
+mkdir -p "$P11_OLD"
+cp "$P11/package/p.go" "$P11_OLD/p.go"
+if p11_go_test "$P11/control.out"; then
+  fail P11 "control: go test passed with an uncompilable package at the pre-fix path"
+fi
+grep -q 'node_modules/plant' "$P11/control.out" ||
+  fail P11 "control: go test failed for another reason: $(cat "$P11/control.out")"
+rm -rf "$P11/tools/ci/codacy_opengrep/node_modules"
+
+(
+  round=0
+  while [ "$round" -lt "$P11_ROUNDS" ]; do
+    round=$((round + 1))
+    p11_env sh "$INSTALLER" "$P11" >"$P11/install.$round" 2>&1 || {
+      printf '%s\n' "$round" >"$P11/install.failed"
+      exit 1
+    }
+  done
+  : >"$P11/installs.done"
+) &
+P11_INSTALL=$!
+P11_TESTS=0
+P11_FAILED=0
+while [ "$P11_TESTS" -lt "$P11_MAX_TESTS" ] && [ ! -f "$P11/installs.done" ]; do
+  P11_TESTS=$((P11_TESTS + 1))
+  p11_go_test "$P11/go.$P11_TESTS" || {
+    P11_FAILED=$P11_TESTS
+    break
+  }
+done
+P11_INSTALL_RC=0
+wait "$P11_INSTALL" || P11_INSTALL_RC=$?
+[ "$P11_FAILED" -eq 0 ] || fail P11 "go test run $P11_FAILED failed: $(cat "$P11/go.$P11_FAILED")"
+[ "$P11_INSTALL_RC" -eq 0 ] ||
+  fail P11 "npm ci round $(cat "$P11/install.failed") failed: $(cat "$P11/install.$(cat "$P11/install.failed")")"
+[ "$P11_TESTS" -gt 0 ] || fail P11 "no go test run started before the npm ci rounds finished"
+[ -f "$P11/.cache/codacy_opengrep/node_modules/plant/p.go" ] || fail P11 "npm did not extract the planted package"
+p11_go_test "$P11/go.after" || fail P11 "go test after the rounds failed: $(cat "$P11/go.after")"
+printf 'ok   P11 %s go test ./tools/... runs pass during %s real npm ci rounds; the pre-fix path fails\n' \
+  "$P11_TESTS" "$P11_ROUNDS"
 
 printf 'codacy-opengrep install: all planted cases passed\n'
