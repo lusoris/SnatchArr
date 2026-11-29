@@ -39,12 +39,14 @@ VALUES('scene',$1,$2,$3,$1::uuid::text,now(),now())`
 
 // External references must wait for deletion of their own provider even when another provider shares the UUID.
 func TestWhisparrExternalRefFKIsProviderSpecific(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct{ kind, deleteParent string }{
 		{"whisparr_v2", deleteWhisparrInstanceSQL},
 		{"whisparr_v3", deleteWhisparrInstanceSQL},
 		{"stashbox", "DELETE FROM adult_stashbox_instances WHERE id = $1"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
+			t.Parallel()
 			pool := storetest.New(t).Pool()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
@@ -128,6 +130,7 @@ func requireSQLState(t *testing.T, err error, want string) {
 }
 
 func TestWhisparrMigrationRefusesAmbiguousReferences(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		start      uint
@@ -140,6 +143,7 @@ func TestWhisparrMigrationRefusesAmbiguousReferences(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 
@@ -193,8 +197,10 @@ AND column_name = 'whisparr_instance_id')`).Scan(&hasCol)
 }
 
 func TestWhisparrProviderDeleteIsolation(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"whisparr_v2", "whisparr_v3"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			pool := storetest.New(t).Pool()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()

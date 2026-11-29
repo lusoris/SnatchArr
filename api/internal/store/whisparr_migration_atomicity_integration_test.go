@@ -57,6 +57,7 @@ type lateDDLCase struct {
 }
 
 func TestWhisparrMigrationLateDDLFailure(t *testing.T) {
+	t.Parallel()
 	cases := []lateDDLCase{
 		{
 			name:      "upgrade_duplicate_index_relation",
@@ -87,6 +88,7 @@ func TestWhisparrMigrationLateDDLFailure(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			runLateDDLCase(t, tc)
 		})
 	}
@@ -183,6 +185,7 @@ func migrationDatabaseError(t *testing.T, err error, code string) *pgconn.PgErro
 }
 
 func TestWhisparrMigrationBoundsParentLockWait(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		configured bool
@@ -190,6 +193,7 @@ func TestWhisparrMigrationBoundsParentLockWait(t *testing.T) {
 		{"default", false}, {"configured", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			st := storetest.New(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()

@@ -496,22 +496,23 @@ func TestAdultCatalog_Positive_StudiosListGet_Filter_Cursor_BoundaryLimit1(t *te
 
 func TestAdultCatalogWhisparrReferenceWire(t *testing.T) {
 	t.Parallel()
-	f := newRouterFixture(t)
-	setupFixtureStubs(f)
-	_ = completeInitialSetup(t, f)
-	enableAdultModuleForTest(t, f, getAdminCsrfToken(t, f))
-	_, perfB, _, _, _, _ := seedCatalogData(t, f)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
 	for _, kind := range []string{"whisparr_v2", "whisparr_v3", "stashbox"} {
 		t.Run(kind, func(t *testing.T) {
-			checkProviderWire(t, ctx, f, perfB, kind)
+			t.Parallel()
+			f := newRouterFixture(t)
+			setupFixtureStubs(f)
+			_ = completeInitialSetup(t, f)
+			enableAdultModuleForTest(t, f, getAdminCsrfToken(t, f))
+			_, perfB, _, _, _, _ := seedCatalogData(t, f)
+			checkProviderWire(t, f, perfB, kind)
 		})
 	}
 }
 
-func checkProviderWire(t *testing.T, ctx context.Context, f *routerFixture, perfB uuid.UUID, kind string) {
+func checkProviderWire(t *testing.T, f *routerFixture, perfB uuid.UUID, kind string) {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
 	now := time.Now().UTC()
 	instID := uuid.New()
 	foreignID := "wire-" + uuid.NewString()
