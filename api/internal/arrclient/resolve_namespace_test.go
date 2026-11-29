@@ -137,11 +137,11 @@ func assertRequest(t *testing.T, tc resolveCase, last *atomic.Value) {
 }
 
 // TestEntityByExternalIDMatrix checks identity, namespace filter, error contract and exact request counts.
+
+//nolint:paralleltest // Run one HTTP fixture at a time to bound concurrent listeners.
 func TestEntityByExternalIDMatrix(t *testing.T) {
-	t.Parallel()
 	for _, tc := range resolveCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			var hits atomic.Int32
 			var last atomic.Value
 			srv := resolveServer(t, tc.status, tc.body, &hits, &last)

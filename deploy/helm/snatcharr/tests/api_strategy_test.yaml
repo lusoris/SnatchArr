@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+suite: api rollout strategy
+templates:
+  - configmap.yaml
+  - api-deployment.yaml
+release:
+  name: snatcharr
+  namespace: media
+tests:
+  - it: api never overlaps old and new pods (Recreate, no inherited rollingUpdate)
+    template: api-deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+            rollingUpdate: null

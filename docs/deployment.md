@@ -130,6 +130,8 @@ Exit codes:
 
 ## Helm
 
+For installations with Seerr links, follow the [Seerr upgrade and rollback procedure](seerr.md#upgrading-and-rolling-back).
+
 Requirements: Kubernetes 1.29+, and the
 [CloudNativePG](https://cloudnative-pg.io/) operator unless you bring your own Postgres.
 

@@ -23,8 +23,9 @@ import (
 // TestResolveEntityTvdbByKind runs the real resolveEntity with the production prober against a
 // local arr with overlapping TPDB and TVDB identifiers (42): WhisparrV2
 // must not be asked at all, Sonarr must be asked once by tvdbId.
+
+//nolint:paralleltest // Run one HTTP fixture at a time to bound concurrent listeners.
 func TestResolveEntityTvdbByKind(t *testing.T) {
-	t.Parallel()
 	const id, tvdb = int64(77), 42
 	cases := []struct {
 		name     string
@@ -37,7 +38,6 @@ func TestResolveEntityTvdbByKind(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			var hits atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				hits.Add(1)

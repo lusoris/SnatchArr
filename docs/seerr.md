@@ -56,3 +56,19 @@ one request.
 | `resolved` | Mapped to an instance and a library entity; snatched first |
 | `unresolved_reason` | What is missing when `resolved` is false |
 | `last_snatched_at` | Last time a snatch searched for it |
+
+## Upgrading and rolling back
+
+Earlier API versions could match a Seerr TVDB identifier to an unrelated Whisparr v2
+entity with the same numeric TPDB identifier. Drain older API processes before running
+the corrected sync against the same database. Both scheduled and manual syncs write links.
+
+- On Helm upgrades, the API Deployment uses `Recreate`. The API and UI are unavailable
+  between revisions. Workers can reconnect once the API returns. If multiple releases
+  share the database, drain every old API across those releases first.
+- For Compose or other deployments, stop every old API process and wait for its database
+  sessions to close before starting the new API.
+- After the upgrade, sync each Seerr link using `POST /api/v1/seerr/{linkId}/sync`.
+  A successful sync removes the incorrect association while preserving the request.
+- Before rolling back, drain all new API processes as well. The previous version can
+  recreate incorrect links. Repeat the drain and resync when rolling forward.

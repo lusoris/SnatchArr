@@ -6,6 +6,7 @@ package arrclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -29,8 +30,14 @@ func (p *GoenvoyProber) EntityByExternalID(ctx context.Context, kind domain.AppK
 	ctx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
 	defer cancel()
 	path, err := lookupPath(kind, tmdbID, tvdbID)
-	if err != nil || path == "" {
+	if errors.Is(err, errSkipLookup) {
+		return 0, false, nil
+	}
+	if err != nil {
 		return 0, false, err
+	}
+	if path == "" {
+		return 0, false, fmt.Errorf("%w: empty lookup path for %s", domain.ErrInvalid, kind)
 	}
 	c, err := p.opts.Base(baseURL, apiKey)
 	if err != nil {
@@ -46,6 +53,9 @@ func (p *GoenvoyProber) EntityByExternalID(ctx context.Context, kind domain.AppK
 	return list[0].ID, true, nil
 }
 
+// errSkipLookup marks a kind that is intentionally never queried.
+var errSkipLookup = errors.New("arrclient: lookup intentionally skipped")
+
 func lookupPath(kind domain.AppKind, tmdbID, tvdbID int) (string, error) {
 	switch kind {
 	case domain.KindRadarr, domain.KindWhisparrV3:
@@ -58,7 +68,7 @@ func lookupPath(kind domain.AppKind, tmdbID, tvdbID int) (string, error) {
 			return "", fmt.Errorf("%w: missing series identifier for %s", domain.ErrInvalid, kind)
 		}
 		// Whisparr v2 uses TPDB site IDs even though its parameter is named tvdbId.
-		return "", nil
+		return "", errSkipLookup
 	case domain.KindSonarr:
 		if tvdbID <= 0 {
 			return "", fmt.Errorf("%w: a TVDB id is required for %s", domain.ErrInvalid, kind)

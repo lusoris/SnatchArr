@@ -10,6 +10,13 @@ metadata:
 spec:
   replicas: {{ .Values.api.replicaCount }}
   revisionHistoryLimit: 3
+  # Recreate: the API owns manual and periodic Seerr sync, so an older API pod must never
+  # run next to a newer one. This costs API downtime on every upgrade. rollingUpdate: null
+  # clears the fields an existing release inherited from the former RollingUpdate default,
+  # which Kubernetes rejects together with type Recreate.
+  strategy:
+    type: Recreate
+    rollingUpdate: null
   selector:
     matchLabels:
       {{- include "snatcharr.selectorLabels" $sel | nindent 6 }}
