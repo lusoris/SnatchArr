@@ -503,20 +503,36 @@ func TestAdultCatalogWhisparrReferenceWire(t *testing.T) {
 	_, perfB, _, _, _, _ := seedCatalogData(t, f)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
+	for _, kind := range []string{"whisparr_v2", "whisparr_v3", "stashbox"} {
+		t.Run(kind, func(t *testing.T) {
+			checkProviderWire(t, ctx, f, perfB, kind)
+		})
+	}
+}
+
+func checkProviderWire(t *testing.T, ctx context.Context, f *routerFixture, perfB uuid.UUID, kind string) {
+	t.Helper()
 	now := time.Now().UTC()
 	instID := uuid.New()
-	foreignID := "whisparr-wire-" + uuid.NewString()
-
-	_, err := f.st.Q().CreateInstance(ctx, sqlcgen.CreateInstanceParams{
-		ID: instID, Kind: "whisparr_v3", Name: "fixture-whisparr", BaseUrl: "http://whisparr.invalid",
-		ApiKeyEnc: []byte("fixture"), Enabled: true, Source: "manual", CreatedAt: now,
-	})
+	foreignID := "wire-" + uuid.NewString()
+	var err error
+	if kind == "stashbox" {
+		_, err = f.st.Q().UpsertAdultStashboxInstance(ctx, sqlcgen.UpsertAdultStashboxInstanceParams{
+			ID: instID, Name: kind, Endpoint: "http://stashbox.invalid", ApiKeyEnc: []byte("fixture"),
+			Enabled: true, CreatedAt: now, UpdatedAt: now,
+		})
+	} else {
+		_, err = f.st.Q().CreateInstance(ctx, sqlcgen.CreateInstanceParams{
+			ID: instID, Kind: kind, Name: kind, BaseUrl: "http://whisparr.invalid",
+			ApiKeyEnc: []byte("fixture"), Enabled: true, Source: "manual", CreatedAt: now,
+		})
+	}
 	if err != nil {
-		t.Fatalf("insert whisparr instance: %v", err)
+		t.Fatalf("insert %s instance: %v", kind, err)
 	}
 	got, err := f.st.Q().UpsertAdultExternalRef(ctx, sqlcgen.UpsertAdultExternalRefParams{
 		ID: uuid.New(), EntityType: "performer", EntityID: perfB,
-		SourceKind: "whisparr_v3", SourceInstanceID: &instID, ForeignID: foreignID,
+		SourceKind: kind, SourceInstanceID: &instID, ForeignID: foreignID,
 		ExtraUrls: []string{}, FetchedAt: now, LastSeenAt: now,
 	})
 	if err != nil {
@@ -530,10 +546,10 @@ func TestAdultCatalogWhisparrReferenceWire(t *testing.T) {
 	if res.statusCode != http.StatusOK {
 		t.Fatalf("get performer status = %d, want 200", res.statusCode)
 	}
-	assertWhisparrReferenceWire(t, res.body, foreignID, instID)
+	assertWhisparrReferenceWire(t, res.body, foreignID, kind, instID, got.ID)
 }
 
-func assertWhisparrReferenceWire(t *testing.T, body []byte, foreignID string, instID uuid.UUID) {
+func assertWhisparrReferenceWire(t *testing.T, body []byte, foreignID, kind string, instID, refID uuid.UUID) {
 	t.Helper()
 	var detail struct {
 		ExternalRefs []map[string]any `json:"external_refs"`
@@ -547,13 +563,9 @@ func assertWhisparrReferenceWire(t *testing.T, body []byte, foreignID string, in
 			continue // other refs for this performer are allowed
 		}
 		matches++
-		if ref["source_kind"] != "whisparr_v3" || ref["source_instance_id"] != instID.String() {
-			t.Errorf("unexpected whisparr ref: %+v", ref)
-		}
-		for _, k := range []string{"stashbox_instance_id", "whisparr_instance_id"} {
-			if _, ok := ref[k]; ok {
-				t.Errorf("ref leaked generated field %q: %+v", k, ref)
-			}
+		if len(ref) != 5 || ref["id"] != refID.String() || ref["is_favorite"] != false ||
+			ref["source_kind"] != kind || ref["source_instance_id"] != instID.String() {
+			t.Errorf("unexpected public reference for %s: %+v", kind, ref)
 		}
 	}
 	if matches != 1 {

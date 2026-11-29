@@ -3,7 +3,17 @@
 
 BEGIN;
 
+-- Acquire both parents before locking their referencing table.
+-- The local 5s lock_timeout applies only when none is set (0); a finite configured value is kept.
+DO $$
+BEGIN
+  IF (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout') = 0 THEN
+    PERFORM set_config('lock_timeout', '5s', true);
+  END IF;
+END
+$$;
 LOCK TABLE instances IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE adult_stashbox_instances IN SHARE ROW EXCLUSIVE MODE;
 LOCK TABLE adult_external_refs IN ACCESS EXCLUSIVE MODE;
 
 DO $$
@@ -23,7 +33,8 @@ ALTER TABLE adult_external_refs
     DROP CONSTRAINT adult_external_refs_whisparr_instance_fkey;
 
 ALTER TABLE adult_external_refs
-    DROP CONSTRAINT adult_external_refs_stashbox_instance_id_fkey;
+    DROP CONSTRAINT adult_external_refs_stashbox_instance_id_fkey,
+    DROP CONSTRAINT adult_external_refs_instance_scope_check;
 
 DROP INDEX idx_adult_external_refs_whisparr_instance;
 DROP INDEX idx_adult_external_refs_stashbox_instance;

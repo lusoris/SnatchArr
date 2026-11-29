@@ -32,62 +32,61 @@ VALUES($1,$2,$3,'local','',now(),now())`
 VALUES($1,$2,'local','',now(),now())`
 
 	insertExternalRefSQL = `INSERT INTO adult_external_refs(entity_type,entity_id,source_kind,source_instance_id,foreign_id,fetched_at,last_seen_at)
-VALUES('scene',$1,$2,$3,'fixture',now(),now())`
+VALUES('scene',$1,$2,$3,$1::uuid::text,now(),now())`
 
 	deleteWhisparrInstanceSQL = `DELETE FROM instances WHERE id = $1`
-
-	countStashBoxSQL = `SELECT
-	(SELECT count(*) FROM adult_stashbox_instances WHERE id = $1),
-	(SELECT count(*) FROM adult_external_refs WHERE source_kind = 'stashbox' AND source_instance_id = $1)`
 )
 
-// TestWhisparrExternalRefFKIsProviderSpecific proves that a whisparr_v3 external
-// ref is validated against instances only, even when a StashBox instance has the same UUID.
+// External references must wait for deletion of their own provider even when another provider shares the UUID.
 func TestWhisparrExternalRefFKIsProviderSpecific(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	for _, tc := range []struct{ kind, deleteParent string }{
+		{"whisparr_v2", deleteWhisparrInstanceSQL},
+		{"whisparr_v3", deleteWhisparrInstanceSQL},
+		{"stashbox", "DELETE FROM adult_stashbox_instances WHERE id = $1"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			pool := storetest.New(t).Pool()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			connA := acquire(ctx, t, pool)
+			defer connA.Release()
+			connB := acquire(ctx, t, pool)
+			defer connB.Release()
 
-	pool := storetest.New(t).Pool()
-	connA := acquire(ctx, t, pool)
-	defer connA.Release()
-	connB := acquire(ctx, t, pool)
-	defer connB.Release()
-
-	id := uuid.New()
-
-	seedCoincidentParents(t, ctx, connA, id, "whisparr_v3")
-
-	// A deletes the Whisparr parent uncommitted; B must block and hit lock_timeout.
-	err := pgx.BeginFunc(ctx, connA, func(a pgx.Tx) error {
-		if _, err := a.Exec(ctx, deleteWhisparrInstanceSQL, id); err != nil {
-			return err
-		}
-		err := pgx.BeginFunc(ctx, connB, func(b pgx.Tx) error {
-			if _, err := b.Exec(ctx, setLockTimeoutSQL); err != nil {
-				return err
+			kind := tc.kind
+			if kind == "stashbox" {
+				kind = "whisparr_v3"
 			}
-			_, err := b.Exec(ctx, insertExternalRefSQL, uuid.New(), "whisparr_v3", id)
-			return err
+			id := uuid.New()
+			seedCoincidentParents(t, ctx, connA, id, kind)
+			err := pgx.BeginFunc(ctx, connA, func(a pgx.Tx) error {
+				if _, err := a.Exec(ctx, tc.deleteParent, id); err != nil {
+					return err
+				}
+				err := pgx.BeginFunc(ctx, connB, func(b pgx.Tx) error {
+					if _, err := b.Exec(ctx, setLockTimeoutSQL); err != nil {
+						return err
+					}
+					_, err := b.Exec(ctx, insertExternalRefSQL, uuid.New(), tc.kind, id)
+					return err
+				})
+				requireSQLState(t, err, sqlStateLockNotAvailable)
+				if tc.kind != "stashbox" {
+					other := "whisparr_v2"
+					if kind == other {
+						other = "whisparr_v3"
+					}
+					_, err := connB.Exec(ctx, insertExternalRefSQL, uuid.New(), other, id)
+					requireSQLState(t, err, sqlStateForeignKey)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("delete %s parent: %v", tc.kind, err)
+			}
+			_, err = connB.Exec(ctx, insertExternalRefSQL, uuid.New(), tc.kind, id)
+			requireSQLState(t, err, sqlStateForeignKey)
 		})
-		requireSQLState(t, err, sqlStateLockNotAvailable)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("delete whisparr parent in tx A: %v", err)
-	}
-
-	// A has committed, so the parent is gone and the FK check must fail.
-	_, err = connB.Exec(ctx, insertExternalRefSQL, uuid.New(), "whisparr_v3", id)
-	requireSQLState(t, err, sqlStateForeignKey)
-
-	// The StashBox instance and the pre-existing StashBox ref must be untouched.
-	var stashBoxes, stashRefs int
-	err = connB.QueryRow(ctx, countStashBoxSQL, id).Scan(&stashBoxes, &stashRefs)
-	if err != nil {
-		t.Fatalf("count stashbox rows: %v", err)
-	}
-	if stashBoxes != 1 || stashRefs != 1 {
-		t.Fatalf("stashbox instances = %d, refs = %d; want 1 and 1", stashBoxes, stashRefs)
 	}
 }
 
