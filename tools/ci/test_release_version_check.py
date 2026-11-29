@@ -127,6 +127,7 @@ class ReleaseSelfTest(unittest.TestCase):
 
 class ReleaseConsistencyRegressions(unittest.TestCase):
     def test_changelog_ignores_backtick_and_tilde_fences(self) -> None:
+        """Verify that fenced changelog blocks are properly excluded."""
         for fence in ("```", "~~~"):
             with self.subTest(fence=fence):
                 text = (
@@ -137,10 +138,12 @@ class ReleaseConsistencyRegressions(unittest.TestCase):
                 self.assertEqual([number for number, _ in headings], [4])
 
     def test_changelog_unclosed_fence_spans_rest(self) -> None:
+        """Check that an open fence hides the remaining headings."""
         text = "````\n## 1.2.3 (2026-02-01)\n```\n## 1.2.2 (2026-01-01)\n"
         self.assertEqual(check.changelog_headings(text, "CHANGELOG.md"), [])
 
     def test_wrong_heading_outside_fence_is_reported(self) -> None:
+        """Check the line number of a mismatched heading after a fence."""
         text = (
             "```\n## 1.2.3 (2026-02-01)\n```\n"
             "## 1.2.2 (2026-01-01)\n"
@@ -151,6 +154,7 @@ class ReleaseConsistencyRegressions(unittest.TestCase):
         )
 
     def _chart(self, image_version: str = "1.2.3", comment: str = "# note") -> str:
+        """Build a marked chart image list with a blank line and a comment."""
         return (
             "annotations:\n"
             "  # x-release-please-start-version\n"
@@ -163,11 +167,13 @@ class ReleaseConsistencyRegressions(unittest.TestCase):
         )
 
     def test_chart_block_allows_blank_and_yaml_comment(self) -> None:
+        """Count the image version through blank and comment lines."""
         findings: list[str] = []
         count = check.check_marked(self._chart(), "Chart.yaml", "1.2.3", findings)
         self.assertEqual((findings, count), ([], 1))
 
     def test_chart_block_still_rejects_stale_version(self) -> None:
+        """Report stale image tags and version-bearing comments."""
         findings: list[str] = []
         check.check_marked(self._chart("1.2.2"), "Chart.yaml", "1.2.3", findings)
         self.assertIn("Chart.yaml:7: 1.2.2 != 1.2.3", findings)
@@ -178,6 +184,7 @@ class ReleaseConsistencyRegressions(unittest.TestCase):
         self.assertTrue(findings)
 
     def test_string_updater_diagnostic_is_accurate(self) -> None:
+        """Check that the diagnostic names both updaters and the generic path form."""
         with self.assertRaises(ValueError) as caught:
             check.string_extra_file("values.yaml")
         message = str(caught.exception)
