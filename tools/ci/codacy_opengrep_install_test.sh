@@ -6,6 +6,7 @@
 # failure, replace stale manifests, make the scanner resolve the CLI and adapter registry from
 # the cache, enforce the npm ci deadline and its CODACY_OPENGREP_NPM_DEADLINE_S bounds, and
 # verify Go's ./tools/... walk skips the install directory while listing the pre-fix path.
+# Control cases pin the status rules: a recorded npm 0 wins, an early KILL is not a deadline.
 # Keeping node_modules out of Go's ./tools/... walk prevents go test ./tools/... from racing a concurrent npm ci rebuild (#1325).
 set -eu
 
@@ -17,6 +18,8 @@ SOURCE_ROOT=$(CDPATH='' cd -- "$HERE/../.." && pwd)
 INSTALLER="$HERE/codacy_opengrep_install.sh"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+# TMPDIR may be a symlink; Go reports physical directories, so every fixture uses the physical root.
+WORK=$(CDPATH='' cd -- "$WORK" && pwd -P)
 
 # fail CASE DETAIL: report one failed planted case and stop.
 fail() {
@@ -204,14 +207,32 @@ run_install "$P6" 0 STUB_CHILD_PID="$P6/child.pid" CODACY_OPENGREP_NPM_DEADLINE_
 [ -f "$P6/child.pid.ready" ] || fail P6-GROUP "TERM-resistant child did not start"
 P6_CHILD=$(cat "$P6/child.pid")
 # A killed orphan may remain a zombie until its new parent reaps it.
-P6_STATE=$(ps -o stat= -p "$P6_CHILD") || P6_STATE=
-case "$P6_STATE" in
-  '' | Z*) ;;
-  *)
-    kill -KILL "$P6_CHILD" 2>/dev/null || fail P6-GROUP "cleanup failed: could not kill TERM-resistant child (PID $P6_CHILD)"
-    fail P6-GROUP "TERM-resistant child survived the deadline (state $P6_STATE)"
-    ;;
-esac
+# Only a failed kill -0 or a reported Z state proves exit; a ps failure alone proves nothing.
+P6_STATE=
+P6_GONE=0
+P6_POLL=0
+while [ "$P6_POLL" -lt 10 ]; do
+  if ! kill -0 "$P6_CHILD" 2>/dev/null; then
+    P6_GONE=1
+    break
+  fi
+  P6_STATE=$(ps -o stat= -p "$P6_CHILD" 2>/dev/null) || P6_STATE=
+  case "$P6_STATE" in
+    Z*)
+      P6_GONE=1
+      break
+      ;;
+  esac
+  P6_POLL=$((P6_POLL + 1))
+  sleep 1
+done
+if [ "$P6_GONE" -eq 0 ]; then
+  if ! kill -KILL "$P6_CHILD" 2>/dev/null && kill -0 "$P6_CHILD" 2>/dev/null; then
+    fail P6-GROUP "cleanup failed: could not kill TERM-resistant child (PID $P6_CHILD)"
+  fi
+  [ -n "$P6_STATE" ] || fail P6-GROUP "inconclusive: PID $P6_CHILD still answers kill -0 and ps gave no state"
+  fail P6-GROUP "TERM-resistant child survived the deadline (state $P6_STATE)"
+fi
 printf 'ok   P6-GROUP kills a TERM-resistant child after npm exits\n'
 
 for P6_EXIT in 124 137; do
@@ -226,29 +247,49 @@ for P6_EXIT in 124 137; do
 done
 
 # Plant control results only after the inner command has written its marker.
+# STUB_TIMEOUT_SLEEP delays the control result; STUB_TIMEOUT_RUN=0 skips the inner command.
 cat >"$P6/bin/timeout" <<'EOF'
 #!/bin/sh
 set -eu
 shift 2
-if [ "$STUB_TIMEOUT_RC" -ne 0 ]; then
+if [ "${STUB_TIMEOUT_RUN:-1}" -eq 1 ] && [ "$STUB_TIMEOUT_RC" -ne 0 ]; then
   "$@" || exit 99
 fi
+sleep "${STUB_TIMEOUT_SLEEP:-0}"
 exit "$STUB_TIMEOUT_RC"
 EOF
 chmod +x "$P6/bin/timeout"
-for P6_CONTROL in 124 137; do
-  P6_RC=0
-  run_install "$P6" 17 STUB_TIMEOUT_RC="$P6_CONTROL" CODACY_OPENGREP_NPM_DEADLINE_S=1 \
-    >"$P6/out" 2>"$P6/err" || P6_RC=$?
-  [ "$P6_RC" -eq 124 ] || fail P6-CONTROL "control $P6_CONTROL with npm marker: got $P6_RC, want 124"
-  grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CONTROL "missing deadline diagnostic"
-done
+# control NPM_EXIT CONTROL_RC WANT_RC [ENV=VALUE...]: run the installer under the stub timeout.
+control() {
+  ct_rc=0
+  ct_npm=$1
+  ct_control=$2
+  ct_want=$3
+  shift 3
+  run_install "$P6" "$ct_npm" STUB_TIMEOUT_RC="$ct_control" CODACY_OPENGREP_NPM_DEADLINE_S=1 "$@" \
+    >"$P6/out" 2>"$P6/err" || ct_rc=$?
+  [ "$ct_rc" -eq "$ct_want" ] ||
+    fail P6-CONTROL "npm $ct_npm, control $ct_control, $*: got $ct_rc, want $ct_want ($(cat "$P6/err"))"
+}
+control 17 124 124
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CONTROL "124 with npm 17: missing deadline diagnostic"
+control 17 137 124 STUB_TIMEOUT_SLEEP=1
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CONTROL "137 after the deadline: missing deadline diagnostic"
+control 17 137 137 CODACY_OPENGREP_NPM_DEADLINE_S=30
+grep -Fq 'killed (exit 137) before the 30 s deadline' "$P6/err" || fail P6-CONTROL "early 137: missing kill diagnostic"
+if grep -Fq 'timed out' "$P6/err"; then fail P6-CONTROL "early 137 was reported as a timeout"; fi
+control 0 124 0
+[ ! -s "$P6/err" ] || fail P6-CONTROL "124 with npm 0: unexpected stderr $(cat "$P6/err")"
+control 0 137 0 STUB_TIMEOUT_SLEEP=1
+[ ! -s "$P6/err" ] || fail P6-CONTROL "137 with npm 0: unexpected stderr $(cat "$P6/err")"
+control 0 137 124 STUB_TIMEOUT_RUN=0 STUB_TIMEOUT_SLEEP=1
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CONTROL "137 without npm status: missing deadline diagnostic"
 P6_RC=0
 run_install "$P6" 0 STUB_TIMEOUT_RC=0 >"$P6/out" 2>"$P6/err" || P6_RC=$?
 [ "$P6_RC" -eq 1 ] || fail P6-MARKER "missing marker: got $P6_RC, want 1"
 grep -Fq 'missing or invalid npm ci exit status' "$P6/err" || fail P6-MARKER "missing protocol diagnostic"
 rm "$P6/bin/timeout"
-printf 'ok   P6-CONTROL prioritizes timeout status and rejects a missing marker\n'
+printf 'ok   P6-CONTROL lets npm 0 win, splits 137 by elapsed time and rejects a missing marker\n'
 
 P7_IDX=0
 for P7_BAD in 0 3601 abc ''; do
@@ -386,8 +427,10 @@ Module._load = function (id, ...args) {
 EOF
 : >"$P10/user.npmrc"
 : >"$P10/global.npmrc"
+# Node splits NODE_OPTIONS at spaces: quote the preload path and escape \ and " inside it.
+P10_PRELOAD=$(printf '%s' "$P10/barrier.cjs" | sed 's/[\\"]/\\&/g')
 if ! env -i PATH="$PATH" LC_ALL=C HOME="$P10/home" P10_ROOT="$P10" \
-  NODE_OPTIONS="--require=$P10/barrier.cjs" npm_config_offline=true \
+  NODE_OPTIONS="--require \"$P10_PRELOAD\"" npm_config_offline=true \
   npm_config_cache="$P10/npm-cache" npm_config_userconfig="$P10/user.npmrc" npm_config_globalconfig="$P10/global.npmrc" \
   GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOCACHE="$P10/go-cache" \
   sh "$INSTALLER" "$P10" >"$P10/out" 2>"$P10/err"; then
