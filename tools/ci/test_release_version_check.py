@@ -9,6 +9,7 @@ from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import release_version_check as check
 from release_version_check import main
 
 
@@ -27,6 +28,7 @@ def _history_cases() -> tuple[tuple[str, str, int], ...]:
             56,
         ),
         ("linked predecessor", current + linked + older, 56),
+        ("fenced copy of current heading", "~~~markdown\n" + current + "~~~\n" + current + linked, 56),
         ("linked predecessor without older heading", current + linked, 56),
     )
 
@@ -73,6 +75,33 @@ def _write_fixture(root: Path, quote: str, app_quote: str, history: str) -> None
 
 
 class ReleaseSelfTest(unittest.TestCase):
+    def test_self_test_with_versions_colliding_with_wrong_version(self) -> None:
+        """Self-test stays correct when releases overlap the old 9.9.9 sentinel."""
+        history = {label: text for label, text, _ in _history_cases()}["linked predecessor"]
+        for current, previous, older in (
+            ("9.9.9", "9.9.8", "9.9.7"),
+            ("10.0.0", "9.9.9", "9.9.8"),
+        ):
+            with (
+                self.subTest(current=current, previous=previous),
+                TemporaryDirectory() as tmp,
+            ):
+                root = Path(tmp)
+                _write_fixture(root, "", "", history)
+                for path in root.iterdir():
+                    text = path.read_text(encoding="utf-8")
+                    for old, new in zip(
+                        ("1.2.3", "1.2.2", "1.2.1"), (current, previous, older)
+                    ):
+                        text = text.replace(old, new)
+                    path.write_text(text, encoding="utf-8")
+                stdout, stderr = StringIO(), StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    status = main(["--root", str(root), "--self-test"])
+                self.assertEqual(status, 0, stderr.getvalue())
+                self.assertEqual(stdout.getvalue().strip(), "self-test ok 56 cases")
+
+
     def test_chart_quotes_and_changelog_history(self) -> None:
         """Run the bounded self-test against plain and mixed-quote fixtures."""
         histories = _history_cases()
@@ -94,6 +123,67 @@ class ReleaseSelfTest(unittest.TestCase):
                         stdout.getvalue().strip(),
                         f"self-test ok {expected_cases} cases",
                     )
+
+
+class ReleaseConsistencyRegressions(unittest.TestCase):
+    def test_changelog_ignores_backtick_and_tilde_fences(self) -> None:
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                text = (
+                    f"{fence}md\n## 9.9.9 (2026-03-01)\n{fence}  \n"
+                    "## 1.2.3 (2026-02-01)\n"
+                )
+                headings = check.changelog_headings(text, "CHANGELOG.md")
+                self.assertEqual([number for number, _ in headings], [4])
+
+    def test_changelog_unclosed_fence_spans_rest(self) -> None:
+        text = "````\n## 1.2.3 (2026-02-01)\n```\n## 1.2.2 (2026-01-01)\n"
+        self.assertEqual(check.changelog_headings(text, "CHANGELOG.md"), [])
+
+    def test_wrong_heading_outside_fence_is_reported(self) -> None:
+        text = (
+            "```\n## 1.2.3 (2026-02-01)\n```\n"
+            "## 1.2.2 (2026-01-01)\n"
+        )
+        self.assertEqual(
+            check.check_changelog(text, "CHANGELOG.md", "1.2.3"),
+            ["CHANGELOG.md:4: 1.2.2 != 1.2.3"],
+        )
+
+    def _chart(self, image_version: str = "1.2.3", comment: str = "# note") -> str:
+        return (
+            "annotations:\n"
+            "  # x-release-please-start-version\n"
+            "  artifacthub.io/images: |\n"
+            "\n"
+            f"    {comment}\n"
+            "    - name: api\n"
+            f"      image: registry.example/api:{image_version}@sha256:abcd\n"
+            "  # x-release-please-end\n"
+        )
+
+    def test_chart_block_allows_blank_and_yaml_comment(self) -> None:
+        findings: list[str] = []
+        count = check.check_marked(self._chart(), "Chart.yaml", "1.2.3", findings)
+        self.assertEqual((findings, count), ([], 1))
+
+    def test_chart_block_still_rejects_stale_version(self) -> None:
+        findings: list[str] = []
+        check.check_marked(self._chart("1.2.2"), "Chart.yaml", "1.2.3", findings)
+        self.assertIn("Chart.yaml:7: 1.2.2 != 1.2.3", findings)
+        findings = []
+        check.check_marked(
+            self._chart(comment="# image: 1.2.2"), "Chart.yaml", "1.2.3", findings
+        )
+        self.assertTrue(findings)
+
+    def test_string_updater_diagnostic_is_accurate(self) -> None:
+        with self.assertRaises(ValueError) as caught:
+            check.string_extra_file("values.yaml")
+        message = str(caught.exception)
+        self.assertIn("YAML updater", message)
+        self.assertIn('{"type": "generic", "path": ...}', message)
+        self.assertNotIn("drops the markers", message)
 
 
 if __name__ == "__main__":

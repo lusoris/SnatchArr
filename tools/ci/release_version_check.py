@@ -33,6 +33,8 @@ VALUE_LINE = re.compile(
     rf"(?:@[^\s'\"]+)?(?P=image_quote))(?=$|[ \t]+#)"
     rf"|\[!\[Release\]\(\S*?[?&]message=v{CORE}(?=[&)])"
 )
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 HEADING = re.compile(r"^ {0,3}##(?:[ \t]+|(?=\r?$))", re.MULTILINE)
 HEADING_LINK = re.compile(r"^\[([^\]]+)\]\(([^)]*)\)")
 COMPARE_LINK = re.compile(rf"^(.+)/compare/v({CORE})\.\.\.v({CORE})$")
@@ -145,9 +147,9 @@ def string_extra_file(entry: str) -> str:
     suffix = next((item for item in formats if path.endswith(item)), "")
     if suffix:
         raise ValueError(
-            f"{CONFIG}:1: {path}: a string path ending {suffix} also runs "
-            f"release-please's {formats[suffix]} updater, which rewrites the file "
-            'and drops the markers; use {"type": "generic", "path": ...}'
+            f"{CONFIG}:1: {path}: a string path ending {suffix} also runs the "
+            f"{formats[suffix]} updater in addition to Generic; use explicit "
+            '{"type": "generic", "path": ...}'
         )
     return path
 
@@ -176,6 +178,12 @@ def marker(line: str) -> str:
     return "invalid"
 
 
+def skippable_block_line(line: str) -> bool:
+    """Allow blank lines and unversioned standalone comments inside a block."""
+    text = line.strip()
+    return (not text or text.startswith("#")) and not VERSION.search(line)
+
+
 def check_block(
     numbered: Iterator[tuple[int, str]],
     name: str,
@@ -197,7 +205,7 @@ def check_block(
                 "nested version block" if kind == START else "invalid release marker"
             )
             findings.append(f"{where}: {problem}")
-        else:
+        elif kind or not skippable_block_line(line):
             count += compare_line(line, where, version, findings)
     findings.append(f"{name}:{start}: unterminated version block")
     return count
@@ -279,13 +287,40 @@ def check_changelog(text: str, name: str, version: str) -> list[str]:
     )
 
 
+def fence_open(line: str) -> str:
+    """Return the opening fence run, or an empty string if the line is not one."""
+    match = FENCE_OPEN.match(line)
+    if not match:
+        return ""
+    run, info = match.groups()
+    if run[0] == "`" and "`" in info:
+        return ""
+    return run
+
+
+def fence_closes(line: str, opener: str) -> bool:
+    """Return whether line closes a fence opened with the given run."""
+    match = FENCE_CLOSE.match(line)
+    return bool(
+        match and match[1][0] == opener[0] and len(match[1]) >= len(opener)
+    )
+
+
 def changelog_headings(text: str, name: str) -> list[tuple[int, str]]:
-    """Return CommonMark level-two ATX headings without their prefix."""
-    return [
-        (number, line[match.end() :].rstrip())
-        for number, line in enumerate(lines(text, name), 1)
-        if (match := HEADING.match(line))
-    ]
+    """Return CommonMark level-two ATX headings outside fenced code."""
+    result: list[tuple[int, str]] = []
+    opener = ""
+    for number, line in enumerate(lines(text, name), 1):
+        if opener:
+            if fence_closes(line, opener):
+                opener = ""
+            continue
+        opener = fence_open(line)
+        if opener:
+            continue
+        if match := HEADING.match(line):
+            result.append((number, line[match.end() :].rstrip()))
+    return result
 
 
 def heading_version(text: str) -> str:
@@ -383,6 +418,15 @@ def case(
     return label, changes, expected, substring, arguments
 
 
+def replace_line(text: str, number: int, old: str, new: str) -> str:
+    """Replace one occurrence on a specific fixture line without altering other lines."""
+    rows = text.splitlines(keepends=True)
+    if old not in rows[number - 1]:
+        raise ValueError(f"line {number}: fixture lacks {old!r}")
+    rows[number - 1] = rows[number - 1].replace(old, new, 1)
+    return "".join(rows)
+
+
 def stale_line(name: str, text: str, prefix: str, version: str, old: str) -> Case:
     """Plant a stale value and require the diagnostic at its original line."""
     needle = prefix + version
@@ -440,7 +484,12 @@ def planted_cases(
         *stale_chart_fields(chart, files[chart], version, old),
         stale_line(chart, files[chart], "snatcharr-api:", version, old),
         stale_line(badge, files[badge], "&message=v", version, old),
-        stale_line(changelog, history, first_prefix, version, old),
+        case(
+            "stale current changelog heading",
+            {changelog: replace_line(history, first_number, first_prefix + version, first_prefix + old)},
+            1,
+            f"{changelog}:{first_number}: {old} != {version}",
+        ),
     ]
     return (
         cases
@@ -542,16 +591,25 @@ def base_input_cases(
     ]
 
 
+def wrong_version(*exclude: str) -> str:
+    """Pick a sentinel version guaranteed distinct from every excluded value."""
+    for candidate in ("9.9.9", "10.0.0", "0.0.0", "1.2.3"):
+        if candidate not in exclude:
+            return candidate
+    raise ValueError(f"no wrong version available for {exclude}")
+
+
 def tag_cases(version: str) -> list[Case]:
     """Cover a release tag matching and differing from the manifest version."""
+    other = wrong_version(version)
     return [
         case("tag matches", {}, 0, f"release {version},", ("--tag-version", version)),
         case(
             "tag differs",
             {},
             1,
-            f"manifest {version} != tag 9.9.9",
-            ("--tag-version", "9.9.9"),
+            f"manifest {version} != tag {other}",
+            ("--tag-version", other),
         ),
     ]
 
@@ -701,7 +759,8 @@ def changelog_link_cases(
     history: str, changelog: str, version: str, previous: str, base: str, first: str
 ) -> list[Case]:
     """Cover malformed and mismatched release-please compare links."""
-    second_number, second = changelog_headings(history, changelog)[1]
+    (first_number, _), (second_number, second) = changelog_headings(history, changelog)[:2]
+    wrong = wrong_version(version, previous)
     different_base = history.splitlines(keepends=True)
     i = second_number - 1
     if BARE_HEADING.fullmatch(second):
@@ -715,8 +774,8 @@ def changelog_link_cases(
         case(
             "changelog link to the wrong release",
             {
-                changelog: history.replace(
-                    first, f"{base}/compare/v{previous}...v9.9.9", 1
+                changelog: replace_line(
+                    history, first_number, first, f"{base}/compare/v{previous}...v{wrong}"
                 )
             },
             1,
@@ -725,8 +784,8 @@ def changelog_link_cases(
         case(
             "changelog link from the wrong release",
             {
-                changelog: history.replace(
-                    first, f"{base}/compare/v9.9.9...v{version}", 1
+                changelog: replace_line(
+                    history, first_number, first, f"{base}/compare/v{wrong}...v{version}"
                 )
             },
             1,
@@ -740,7 +799,7 @@ def changelog_link_cases(
         ),
         case(
             "changelog heading truncated",
-            {changelog: history.replace(first, f"{base}/compare/v{previous}", 1)},
+            {changelog: replace_line(history, first_number, first, f"{base}/compare/v{previous}")},
             1,
             "expected ## [",
         ),
@@ -751,9 +810,12 @@ def changelog_indent_cases(
     history: str, changelog: str, version: str, previous: str, base: str
 ) -> list[Case]:
     """Cover CommonMark's three-space heading indentation boundary."""
+    headings = changelog_headings(history, changelog)
+    first_number = headings[0][0]
+    first_line = history.splitlines()[first_number - 1]
+    prefix = HEADING.match(first_line)[0]
     hidden_first = f"{changelog}:1: no level-two heading"
     if previous:
-        headings = changelog_headings(history, changelog)
         number, heading = headings[1]
         if len(headings) == 2:
             if BARE_HEADING.fullmatch(heading):
@@ -765,24 +827,25 @@ def changelog_indent_cases(
         else:
             problem = f"expected heading starting with ## [{version}]("
         hidden_first = f"{changelog}:{number}: {problem}"
+    other = wrong_version(version, previous)
     return [
         case(
             "indented first changelog heading",
             {
-                changelog: f"   ## [9.9.9]({base}/compare/v{version}...v9.9.9) (2026-01-01)\n{history}"
+                changelog: f"   ## [{other}]({base}/compare/v{version}...v{other}) (2026-01-01)\n{history}"
             },
             1,
-            f"9.9.9 != {version}",
+            f"{other} != {version}",
         ),
         case(
             "real first heading indented three spaces",
-            {changelog: HEADING.sub("   ## ", history, count=1)},
+            {changelog: replace_line(history, first_number, prefix, "   ## ")},
             0,
             f"release {version},",
         ),
         case(
             "real first heading indented four spaces",
-            {changelog: HEADING.sub("    ## ", history, count=1)},
+            {changelog: replace_line(history, first_number, prefix, "    ## ")},
             1,
             hidden_first,
         ),
