@@ -5,7 +5,9 @@
 # Planted cases for semgrep_scan.py: a minimal repository with one rule, one fixture and one
 # Go file, unchanged and with one defect planted at a time. A stub stands in for docker, so no
 # image is pulled; it logs every call, and a defect in the rules, the fixtures or the image
-# reference must be refused before the stub runs. Last: the pinned image comes from
+# reference must be refused before the stub runs. So must a --docker value that is not the name
+# docker on PATH or an absolute path to an executable file named docker, and a --root that is
+# not a directory (issue 1100). Last: the pinned image comes from
 # tools/ci/tool-versions.env and the scan is wired into Makefile, lefthook, CI and Renovate.
 #
 #   tools/ci/semgrep_scan_test.sh
@@ -17,6 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
 SCAN="$HERE/semgrep_scan.py"
+PYTHON="$(command -v python3)"
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -142,6 +145,8 @@ refused=0
 
 # expect WANT NAME MODE CALLED NEEDLE [SH EDIT]: after EDIT runs in a fresh repository, the scan
 # must exit WANT, print NEEDLE, and call the stub (CALLED yes) or never call it (CALLED no).
+# IMAGE_OVERRIDE, DOCKER_OVERRIDE (may be empty), ROOT_OVERRIDE and PATH_OVERRIDE replace the
+# --image, --docker and --root values and the scan's PATH for one call.
 expect() {
   want="$1" name="$2" mode="$3" called="$4" needle="$5" edit="${6:-:}" image="${IMAGE_OVERRIDE:-$IMAGE}"
   root="$WORK/root"
@@ -149,8 +154,8 @@ expect() {
   (cd "$root" && sh -c "$edit")
   : > "$WORK/calls"
   got=0
-  out="$(STUB_MODE="$mode" STUB_LOG="$WORK/calls" python3 -I "$SCAN" --root "$root" --docker "$STUB" \
-    --image "$image" 2>&1)" || got=$?
+  out="$(PATH="${PATH_OVERRIDE:-$PATH}" STUB_MODE="$mode" STUB_LOG="$WORK/calls" "$PYTHON" -I "$SCAN" \
+    --root "${ROOT_OVERRIDE:-$root}" --docker "${DOCKER_OVERRIDE-$STUB}" --image "$image" 2>&1)" || got=$?
   check_case "$name" "$want" "$got" "$needle" "$out" "output lacks"
   if [ "$called" = no ] && [ -s "$WORK/calls" ]; then
     printf 'FAIL %s: refused only after running docker\n' "$name" >&2
@@ -192,6 +197,25 @@ expect 1 "rule without an ok line" clean no 'no `ok:` fixture line for rule(s): 
   "sed -i '/ok:/d' $FX/demo-rule.go"
 expect 1 "second rule without a fixture" clean no "fixture line for rule(s): second-rule" \
   'printf "  - id: second-rule\n    pattern: x\n" >> .semgrep.yml'
+
+# --docker and --root values refused before any process starts (issue 1100).
+BAD_DOCKER="must be the name docker or an absolute path to an executable file named docker"
+mkdir -p "$WORK/dir/docker" "$WORK/noexec" "$WORK/empty" "$WORK/pathbin"
+cp "$STUB" "$WORK/evil"
+cp "$STUB" "$WORK/noexec/docker"
+chmod -x "$WORK/noexec/docker"
+cp "$STUB" "$WORK/pathbin/docker"
+DOCKER_OVERRIDE="$WORK/evil" expect 1 "--docker names another executable" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="bin/docker" expect 1 "--docker is a relative path" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="$WORK/dir/docker" expect 1 "--docker is a directory" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="$WORK/noexec/docker" expect 1 "--docker is not executable" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="" expect 1 "--docker is empty" clean no "--docker '' $BAD_DOCKER"
+DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/empty" \
+  expect 1 "--docker docker missing from PATH" clean no "--docker 'docker' not found on PATH"
+DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/pathbin:$PATH" \
+  expect 0 "--docker docker found on PATH" clean yes "Semgrep: 1 files scanned, 0 findings"
+ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "--root is a file" clean no "is not a directory"
+ROOT_OVERRIDE="$WORK/missing" expect 1 "--root is missing" clean no "--root '$WORK/missing' is not a directory"
 
 # Defects only Semgrep's own answer reveals.
 expect 1 "fixture replay fails" fixture-fails yes "fixture tools/ci/semgrep/testdata/demo-rule.go did not pass (exit 1)"

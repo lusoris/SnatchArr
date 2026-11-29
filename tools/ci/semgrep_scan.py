@@ -9,15 +9,22 @@ the tracked Go files trusted. The scan fails on any finding, on any Semgrep
 error, and when the report does not list exactly the files that were passed.
 
 Copied from tekmora/discord-bot tools/ci/semgrep_scan.py (EUPL-1.2, same author)
-at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph.
+at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph and
+the --docker and --root checks.
+
+`--docker` must be the name docker, found on PATH, or an absolute path to an executable file
+named docker; `--root` must resolve to an existing directory. Anything else is refused before
+any process starts, and every child runs with a literal argv[0] (docker or git).
 
 Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
 """
 
 import argparse
 import json
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 
@@ -31,25 +38,68 @@ IMAGE_RE = re.compile(r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 RULE_ID_RE = re.compile(r"^  - id: ([a-z0-9-]+)$", re.MULTILINE)
 ANNOTATION_RE = re.compile(r"//\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE)
 SEMGREP_FLAGS = ["--metrics=off", "--disable-version-check", "--oss-only", "--jobs", "1"]
+ALLOWED_DOCKER = ("docker",)
 
 
 class ScanError(Exception):
     """A scan that cannot be trusted or that found a violation."""
 
 
-def run(command, root):
+def resolve_docker(value):
+    """Return the executable for --docker: docker on PATH, or an absolute executable docker file."""
+    if value in ALLOWED_DOCKER:
+        found = shutil.which(value)
+        if not found:
+            raise ScanError(f"--docker '{value}' not found on PATH")
+        return found
+    path = pathlib.Path(value)
     try:
-        return subprocess.run(command, cwd=root, capture_output=True, text=True,
+        usable = (path.is_absolute() and path.name in ALLOWED_DOCKER
+                  and path.is_file() and os.access(path, os.X_OK))
+    except OSError as err:
+        raise ScanError(f"--docker '{value}' cannot be checked: {err}") from err
+    if not usable:
+        raise ScanError(f"--docker '{value}' must be the name docker or an absolute path to "
+                        "an executable file named docker")
+    return value
+
+
+def checked_root(value):
+    """Return --root resolved, refusing anything that is not an existing directory."""
+    try:
+        root = pathlib.Path(value).resolve()
+        is_dir = root.is_dir()
+    except OSError as err:
+        raise ScanError(f"--root '{value}' is not a directory: {err}") from err
+    if not is_dir:
+        raise ScanError(f"--root '{value}' is not a directory")
+    return root
+
+
+def run_docker(docker, args, root):
+    """Run docker ARGS in ROOT; DOCKER is the checked executable, argv[0] stays docker."""
+    try:
+        return subprocess.run(["docker", *args], executable=docker, cwd=root, capture_output=True,
+                              text=True, timeout=TIMEOUT_SECONDS, check=False)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise ScanError(f"docker did not complete: {err}") from err
+
+
+def run_git(args, root):
+    """Run git ARGS in ROOT."""
+    try:
+        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
                               timeout=TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as err:
-        raise ScanError(f"{command[0]} did not complete: {err}") from err
+        raise ScanError(f"git did not complete: {err}") from err
 
 
 def semgrep(docker, image, root, args):
-    command = [docker, "run", "--rm", "--network", "none",
-               "--volume", f"{root}:/src:ro", "--workdir", "/src",
-               "--entrypoint", "semgrep", image, *args]
-    return run(command, root)
+    """Run semgrep ARGS in IMAGE without network, ROOT mounted read-only at /src."""
+    docker_args = ["run", "--rm", "--network", "none",
+                   "--volume", f"{root}:/src:ro", "--workdir", "/src",
+                   "--entrypoint", "semgrep", image, *args]
+    return run_docker(docker, docker_args, root)
 
 
 def rule_ids(root):
@@ -92,7 +142,8 @@ def self_test(docker, image, root, ids):
 
 
 def targets(root):
-    listed = run(["git", "ls-files", "-z", "--", "*.go"], root)
+    """Return the tracked Go files under ROOT, fixtures excluded, refusing none or too many."""
+    listed = run_git(["ls-files", "-z", "--", "*.go"], root)
     if listed.returncode != 0:
         raise ScanError(f"git ls-files failed: {listed.stderr.strip()}")
     names = [n for n in listed.stdout.split("\0") if n and not n.startswith(FIXTURES + "/")]
@@ -127,18 +178,20 @@ def scan(docker, image, root):
 
 
 def main():
+    """Check the arguments, replay the fixtures, then scan; return the exit status."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--image", required=True, help="Semgrep image pinned by digest")
     parser.add_argument("--docker", default="docker")
     parser.add_argument("--root", default=".")
     args = parser.parse_args()
-    root = pathlib.Path(args.root).resolve()
     try:
         if not IMAGE_RE.match(args.image):
             raise ScanError(f"image '{args.image}' is not pinned as NAME:TAG@sha256:DIGEST")
+        root = checked_root(args.root)
+        docker = resolve_docker(args.docker)
         ids = rule_ids(root)
-        self_test(args.docker, args.image, root, ids)
-        scan(args.docker, args.image, root)
+        self_test(docker, args.image, root, ids)
+        scan(docker, args.image, root)
     except ScanError as err:
         print(f"Semgrep scan failed: {err}", file=sys.stderr)
         return 1
