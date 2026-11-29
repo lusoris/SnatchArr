@@ -11,8 +11,10 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
 
-// Resolver finds the library entity an external id refers to: a Radarr movie by TMDB id
-// or a Sonarr series by TVDB id. found is false when the instance does not have it.
+// Resolver finds the library entity an external id refers to: a Radarr or Whisparr v3 movie by
+// TMDB id or a Sonarr series by TVDB id. found is false when the instance does not have it.
+// Whisparr v2 is never queried: its tvdbId parameter is a TPDB id, not a TVDB id, so Seerr's
+// TVDB series id has no meaning there and an equal number would link an unrelated entity.
 type Resolver interface {
 	EntityByExternalID(ctx context.Context, kind domain.AppKind, baseURL, apiKey string, tmdbID, tvdbID int) (id int64, found bool, err error)
 }
@@ -27,7 +29,7 @@ func (p *GoenvoyProber) EntityByExternalID(ctx context.Context, kind domain.AppK
 	ctx, cancel := context.WithTimeout(ctx, p.opts.Timeout)
 	defer cancel()
 	path, err := lookupPath(kind, tmdbID, tvdbID)
-	if err != nil {
+	if err != nil || path == "" {
 		return 0, false, err
 	}
 	c, err := p.opts.Base(baseURL, apiKey)
@@ -51,7 +53,13 @@ func lookupPath(kind domain.AppKind, tmdbID, tvdbID int) (string, error) {
 			return "", fmt.Errorf("%w: a TMDB id is required for %s", domain.ErrInvalid, kind)
 		}
 		return fmt.Sprintf("/api/v3/movie?tmdbId=%d", tmdbID), nil
-	case domain.KindSonarr, domain.KindWhisparrV2:
+	case domain.KindWhisparrV2:
+		if tvdbID <= 0 {
+			return "", fmt.Errorf("%w: missing series identifier for %s", domain.ErrInvalid, kind)
+		}
+		// Whisparr v2 uses TPDB site IDs even though its parameter is named tvdbId.
+		return "", nil
+	case domain.KindSonarr:
 		if tvdbID <= 0 {
 			return "", fmt.Errorf("%w: a TVDB id is required for %s", domain.ErrInvalid, kind)
 		}
