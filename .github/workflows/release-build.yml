@@ -105,7 +105,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/lusoris/snatcharr-${{ matrix.component }}
-          # Semver only: no floating `latest`, so every deployment pins what it runs.
+          # Versioned tags only: `latest` stopped at 0.8.1, so every deployment pins what it runs.
           flavor: latest=false
           tags: |
             type=semver,pattern={{version}},value=${{ inputs.tag }}
@@ -114,17 +114,14 @@ jobs:
             org.opencontainers.image.title=snatcharr-${{ matrix.component }}
             org.opencontainers.image.licenses=EUPL-1.2
             org.opencontainers.image.documentation=https://lusoris.github.io/SnatchArr/
+      # The tags must be exactly X.Y.Z and X.Y (a prerelease: X.Y.Z alone); `latest` stays on
+      # 0.8.1 and never moves again (docs/deployment.md, "Image tags").
       - name: Check release image tags
         env:
           TAGS: ${{ steps.tags.outputs.tags }}
+          TAG: ${{ inputs.tag }}
           COMPONENT: ${{ matrix.component }}
-        run: |
-          jq -en --arg tags "$TAGS" --arg prefix "$REGISTRY/lusoris/snatcharr-$COMPONENT:" '
-            ($tags | split("\n")) as $lines |
-            ($lines | length > 0) and all($lines[];
-              startswith($prefix) and (ltrimstr($prefix) |
-                test("^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$") and ascii_downcase != "latest"))
-          ' > /dev/null || { echo "::error::Unexpected release image tag"; exit 1; }
+        run: python3 -I tools/release/image_tags_check.py --tag "$TAG" --prefix "$REGISTRY/lusoris/snatcharr-$COMPONENT:"
       # No cache-from: a build cache written by other runs would feed this build files it did
       # not make. Both Dockerfiles cross-compile on the build platform, so a cold build fits.
       - id: build

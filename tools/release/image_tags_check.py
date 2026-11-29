@@ -1,0 +1,373 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""Refuse release image tags other than the version and, for a stable release, major.minor.
+
+Releases up to 0.8.1 also pushed `latest`; later releases must not move it again (PR 1360,
+docs/deployment.md "Image tags"). Two checks:
+
+1. Tags, at release time: `--tag vX.Y.Z[-pre] --prefix REGISTRY/IMAGE:` with the
+   docker/metadata-action output in the environment variable TAGS, one tag per line. The lines
+   must be exactly `<prefix>X.Y.Z` then `<prefix>X.Y` for a stable release, or
+   `<prefix>X.Y.Z-pre` alone for a prerelease. `latest`, a missing alias, a duplicate or any
+   other tag is refused before the build pushes anything.
+2. Workflows, on every pull request: `--workflows-dir DIR` (default .github/workflows). Every
+   docker/metadata-action step has an id, sets `flavor: latest=false`, lists only the semver
+   patterns `{{version}}` and `{{major}}.{{minor}}` of `inputs.tag`, and is followed by a step
+   that runs this check on its tags before any step that consumes them. A tree with no
+   metadata-action step is refused, so a renamed workflow cannot pass by having none.
+
+`--self-test` replays the tag sets measured from the pinned metadata-action
+(testdata/image_tags/metadata-action-v6.2.0.jsonl: the default flavor adds `latest` to every
+stable tag, `latest=false` does not) and planted tag and workflow cases in both directions.
+Exit 0 = ok, 1 = input or parse error, 3 = refused.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_WORKFLOWS_DIR = Path(".github/workflows")
+MEASURED = Path(__file__).resolve().parent / "testdata" / "image_tags" / "metadata-action-v6.2.0.jsonl"
+SCRIPT = "tools/release/image_tags_check.py"
+METADATA_ACTION = "docker/metadata-action@"
+ALLOWED_TAG_LINES = (
+    "type=semver,pattern={{version}},value=${{ inputs.tag }}",
+    "type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}",
+)
+# SemVer 2.0.0 core and pre-release, no build metadata (a Docker tag has no "+").
+RELEASE_TAG = re.compile(
+    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+    r"(-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+)
+DOCKER_TAG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
+MAX_TAG_LINES = 16
+MAX_FILES = 64
+MAX_JOBS = 64
+MAX_STEPS = 128
+MAX_MEASURED_ROWS = 64
+
+
+class CheckError(Exception):
+    """Input or parse error that prevents the check from running."""
+
+
+class SelfTestError(Exception):
+    """A planted or measured self-test case did not behave as required."""
+
+
+def expected_tags(tag: str, prefix: str) -> list[str]:
+    """Return the tags a release tag may publish, in metadata-action order."""
+    match = RELEASE_TAG.fullmatch(tag)
+    if match is None:
+        raise CheckError(f"--tag {tag!r} is not a vMAJOR.MINOR.PATCH[-PRERELEASE] release tag")
+    if not prefix.endswith(":") or prefix.count(":") > 2 or "@" in prefix:
+        raise CheckError(f"--prefix {prefix!r} must be REGISTRY/IMAGE: ending in one colon")
+    version = tag[1:]
+    names = [version] if match.group(4) else [version, f"{match.group(1)}.{match.group(2)}"]
+    for name in names:
+        if DOCKER_TAG.fullmatch(name) is None:
+            raise CheckError(f"{name!r} is not a valid Docker tag")
+    return [prefix + name for name in names]
+
+
+def check_tags(tags: str, tag: str, prefix: str) -> list[str]:
+    """Compare the metadata-action tag lines with the tags the release may publish."""
+    want = expected_tags(tag, prefix)
+    lines = tags.splitlines()
+    if len(lines) > MAX_TAG_LINES:
+        return [f"{len(lines)} tag lines exceed {MAX_TAG_LINES}"]
+    if lines == want:
+        return []
+    reasons = [f"unexpected tag {line!r}" for line in lines if line not in want]
+    reasons += [f"missing tag {name!r}" for name in want if name not in lines]
+    if not reasons:
+        reasons.append(f"tags {lines!r} are not exactly {want!r}")
+    return reasons
+
+
+def yaml_reader():
+    """Load the duplicate-key-refusing YAML reader of the release publish order check."""
+    path = ROOT / "tools" / "ci" / "release_publish_order_check.py"
+    spec = importlib.util.spec_from_file_location("release_publish_order_check", path)
+    if spec is None or spec.loader is None:
+        raise CheckError(f"cannot load the YAML reader from {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.load_unique
+
+
+def metadata_reasons(step: dict, where: str) -> list[str]:
+    """Check one metadata-action step's id, flavor and tag patterns."""
+    reasons = []
+    with_cfg = step.get("with")
+    with_cfg = with_cfg if isinstance(with_cfg, dict) else {}
+    if not isinstance(step.get("id"), str):
+        reasons.append(f"{where}: metadata-action step has no id")
+    if str(with_cfg.get("flavor", "")).strip() != "latest=false":
+        reasons.append(f"{where}: metadata-action must set flavor: latest=false")
+    lines = [line.strip() for line in str(with_cfg.get("tags", "")).splitlines() if line.strip()]
+    if sorted(lines) != sorted(ALLOWED_TAG_LINES):
+        reasons.append(f"{where}: metadata-action tags {lines!r} are not exactly {list(ALLOWED_TAG_LINES)!r}")
+    return reasons
+
+
+def runs_check(step: dict, ref: str) -> bool:
+    """Return whether a step runs this check on the tags output ref."""
+    env = step.get("env")
+    env = env if isinstance(env, dict) else {}
+    return SCRIPT in str(step.get("run", "")) and str(env.get("TAGS", "")).strip() == ref
+
+
+def consumes(step: dict, ref: str) -> bool:
+    """Return whether a step that is not the check reads the tags output ref."""
+    return ref in json.dumps(step) and not runs_check(step, ref)
+
+
+def order_reasons(steps: list, index: int, step_id: str, where: str) -> list[str]:
+    """Require the check step after the metadata step and before any consumer of its tags."""
+    ref = "${{ steps." + step_id + ".outputs.tags }}"
+    for later in steps[index + 1 :]:
+        if not isinstance(later, dict):
+            continue
+        if runs_check(later, ref):
+            return []
+        if consumes(later, ref):
+            return [f"{where}: a step reads {ref} before {SCRIPT} checks it"]
+    return [f"{where}: no step runs {SCRIPT} with TAGS: {ref}"]
+
+
+def job_reasons(job: dict, where: str) -> tuple[int, list[str]]:
+    """Check every metadata-action step of one job; return the step count and reasons."""
+    steps = job.get("steps")
+    steps = steps if isinstance(steps, list) else []
+    if len(steps) > MAX_STEPS:
+        raise CheckError(f"{where}: {len(steps)} steps exceed {MAX_STEPS}")
+    found, reasons = 0, []
+    for index, step in enumerate(steps):
+        if not isinstance(step, dict) or not str(step.get("uses", "")).startswith(METADATA_ACTION):
+            continue
+        found += 1
+        at = f"{where} step {index}"
+        reasons += metadata_reasons(step, at)
+        if isinstance(step.get("id"), str):
+            reasons += order_reasons(steps, index, step["id"], at)
+    return found, reasons
+
+
+def check_documents(documents: dict[str, object]) -> list[str]:
+    """Check parsed workflow documents, keyed by file name."""
+    found, reasons = 0, []
+    for name, doc in sorted(documents.items()):
+        jobs = doc.get("jobs") if isinstance(doc, dict) else None
+        jobs = jobs if isinstance(jobs, dict) else {}
+        if len(jobs) > MAX_JOBS:
+            raise CheckError(f"{name}: {len(jobs)} jobs exceed {MAX_JOBS}")
+        for job_id, job in jobs.items():
+            if isinstance(job, dict):
+                count, job_found = job_reasons(job, f"{name} job {job_id}")
+                found += count
+                reasons += job_found
+    if found == 0:
+        reasons.append("no docker/metadata-action step found: the release image tags are unchecked")
+    return reasons
+
+
+def check_workflows(directory: Path) -> list[str]:
+    """Parse every workflow file in a directory and check its metadata-action steps."""
+    files = sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])
+    if not files:
+        raise CheckError(f"no workflow files in {directory}")
+    if len(files) > MAX_FILES:
+        raise CheckError(f"{len(files)} workflow files exceed {MAX_FILES}")
+    load = yaml_reader()
+    documents = {}
+    for path in files:
+        try:
+            documents[path.name] = load(path.read_text(encoding="utf-8"))
+        except Exception as err:  # any parse failure is an input error
+            raise CheckError(f"{path}: {err}") from err
+    return check_documents(documents)
+
+
+def measured_rows() -> list[dict]:
+    """Read the tag sets measured from the pinned metadata-action."""
+    rows = [json.loads(line) for line in MEASURED.read_text(encoding="utf-8").splitlines() if line]
+    if not rows or len(rows) > MAX_MEASURED_ROWS:
+        raise SelfTestError(f"{MEASURED}: {len(rows)} rows, want 1..{MAX_MEASURED_ROWS}")
+    return rows
+
+
+def expect(name: str, got: list[str], refused: bool) -> None:
+    """Fail the self-test when a case was refused or accepted against its expectation."""
+    if bool(got) != refused:
+        raise SelfTestError(f"{name}: want {'refused' if refused else 'accepted'}, got {got!r}")
+
+
+def expect_input_error(name: str, tag: str, prefix: str) -> None:
+    """Fail the self-test unless a release tag or prefix is an input error."""
+    try:
+        expected_tags(tag, prefix)
+    except CheckError:
+        return
+    raise SelfTestError(f"{name}: {tag!r} {prefix!r} was accepted as input")
+
+
+def self_test_measured() -> int:
+    """Replay the measured tag sets: the default flavor is refused, latest=false accepted."""
+    prefix = "ghcr.io/lusoris/snatcharr-api:"
+    rows = measured_rows()
+    for row in rows:
+        has_latest = any(name.endswith(":latest") for name in row["tags"])
+        if row["flavor"] == "latest=false" and has_latest:
+            raise SelfTestError(f"measured {row['tag']}: latest=false still published latest")
+        if row["flavor"] != "latest=false" and "-" not in row["tag"] and not has_latest:
+            raise SelfTestError(f"measured {row['tag']}: the default flavor no longer adds latest")
+        got = check_tags("\n".join(row["tags"]), row["tag"], prefix)
+        expect(f"measured {row['tag']} {row['flavor']}", got, has_latest)
+    if not any(row["flavor"] == "latest=false" and "-" in row["tag"] for row in rows):
+        raise SelfTestError("measured rows hold no prerelease with latest=false")
+    return len(rows)
+
+
+def self_test_tags() -> int:
+    """Run planted tag cases: positive, negative and boundary."""
+    p = "ghcr.io/lusoris/snatcharr-worker:"
+    long_pre = "v1.2.3-" + "a" * 122
+    cases = [
+        ("stable", f"{p}0.9.0\n{p}0.9", "v0.9.0", False),
+        ("stable with trailing newline", f"{p}0.9.0\n{p}0.9\n", "v0.9.0", False),
+        ("prerelease", f"{p}0.9.0-rc.1", "v0.9.0-rc.1", False),
+        ("boundary 0.0.0", f"{p}0.0.0\n{p}0.0", "v0.0.0", False),
+        ("boundary 128-char tag", f"{p}{long_pre[1:]}", long_pre, False),
+        ("latest added", f"{p}0.9.0\n{p}0.9\n{p}latest", "v0.9.0", True),
+        ("upper-case LATEST", f"{p}0.9.0\n{p}0.9\n{p}LATEST", "v0.9.0", True),
+        ("alias missing", f"{p}0.9.0", "v0.9.0", True),
+        ("prerelease alias", f"{p}0.9.0-rc.1\n{p}0.9", "v0.9.0-rc.1", True),
+        ("other image", "ghcr.io/lusoris/snatcharr-api:0.9.0\nghcr.io/lusoris/snatcharr-api:0.9", "v0.9.0", True),
+        ("duplicate", f"{p}0.9.0\n{p}0.9\n{p}0.9", "v0.9.0", True),
+        ("order swapped", f"{p}0.9\n{p}0.9.0", "v0.9.0", True),
+        ("empty", "", "v0.9.0", True),
+        ("blank line", f"{p}0.9.0\n\n{p}0.9", "v0.9.0", True),
+        ("over line limit", "\n".join([f"{p}0.9.0"] * (MAX_TAG_LINES + 1)), "v0.9.0", True),
+    ]
+    for name, tags, tag, refused in cases:
+        expect(name, check_tags(tags, tag, p), refused)
+    bad_inputs = [
+        ("no v", "0.9.0", p), ("major.minor", "v0.9", p), ("build metadata", "v0.9.0+b.1", p),
+        ("leading zero", "v01.2.3", p), ("latest", "latest", p), ("empty pre-release", "v1.2.3-", p),
+        ("129-char tag", long_pre + "a", p), ("prefix without colon", "v0.9.0", p[:-1]),
+        ("prefix with digest", "v0.9.0", "ghcr.io/x@sha256:0:"),
+    ]
+    for name, tag, prefix in bad_inputs:
+        expect_input_error(name, tag, prefix)
+    return len(cases) + len(bad_inputs)
+
+
+GOOD_WORKFLOW = """\
+jobs:
+  build:
+    steps:
+      - id: tags
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302
+        with:
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}},value=${{ inputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}
+      - name: Check release image tags
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: python3 -I tools/release/image_tags_check.py --tag "$TAG" --prefix "$P"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+        with:
+          tags: ${{ steps.tags.outputs.tags }}
+"""
+
+CHECK_STEP = """\
+      - name: Check release image tags
+        env:
+          TAGS: ${{ steps.tags.outputs.tags }}
+        run: python3 -I tools/release/image_tags_check.py --tag "$TAG" --prefix "$P"
+"""
+
+WORKFLOW_CASES = (
+    ("good", GOOD_WORKFLOW, False),
+    ("no flavor", GOOD_WORKFLOW.replace("          flavor: latest=false\n", ""), True),
+    ("flavor latest=auto", GOOD_WORKFLOW.replace("latest=false", "latest=auto"), True),
+    ("flavor latest=true", GOOD_WORKFLOW.replace("latest=false", "latest=true"), True),
+    (
+        "raw latest tag",
+        GOOD_WORKFLOW.replace("            type=semver,pattern={{major}}", "            type=raw,value=latest\n            type=semver,pattern={{major}}"),
+        True,
+    ),
+    ("major-only alias", GOOD_WORKFLOW.replace("pattern={{major}}.{{minor}}", "pattern={{major}}"), True),
+    ("no id", GOOD_WORKFLOW.replace("      - id: tags\n        uses", "      - uses"), True),
+    ("no check step", GOOD_WORKFLOW.replace(CHECK_STEP, ""), True),
+    ("check after build", GOOD_WORKFLOW.replace(CHECK_STEP, "") + CHECK_STEP, True),
+    ("check on other output", GOOD_WORKFLOW.replace("TAGS: ${{ steps.tags.outputs.tags }}", "TAGS: ${{ steps.x.outputs.tags }}"), True),
+    ("no metadata step", "jobs:\n  build:\n    steps:\n      - run: echo\n", True),
+)
+
+
+def self_test_workflows() -> int:
+    """Run planted workflow cases through the duplicate-key-refusing reader."""
+    load = yaml_reader()
+    for name, text, refused in WORKFLOW_CASES:
+        expect(f"workflow {name}", check_documents({"release-build.yml": load(text)}), refused)
+    try:
+        load(GOOD_WORKFLOW + "jobs: {}\n")
+    except Exception:  # noqa: BLE001 -- the duplicate key must fail to parse
+        return len(WORKFLOW_CASES) + 1
+    raise SelfTestError("workflow with a duplicate jobs key parsed")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Parse the command line."""
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--self-test", action="store_true", help="replay measured and planted cases")
+    parser.add_argument("--tag", help="release tag vX.Y.Z[-pre]; the tags come from env TAGS")
+    parser.add_argument("--prefix", help="REGISTRY/IMAGE: that every tag must start with")
+    parser.add_argument("--workflows-dir", type=Path, default=DEFAULT_WORKFLOWS_DIR)
+    args = parser.parse_args(argv)
+    if (args.tag is None) != (args.prefix is None):
+        parser.error("--tag and --prefix go together")
+    return args
+
+
+def run(args: argparse.Namespace) -> list[str]:
+    """Run the self-test, the tag check or the workflow check; return refusal reasons."""
+    if args.self_test:
+        count = self_test_measured() + self_test_tags() + self_test_workflows()
+        print(f"image tags check: {count} measured and planted cases behaved")
+        return []
+    if args.tag is not None:
+        if "TAGS" not in os.environ:
+            raise CheckError("environment variable TAGS is not set")
+        return check_tags(os.environ["TAGS"], args.tag, args.prefix)
+    return check_workflows(args.workflows_dir)
+
+
+def main(argv: list[str]) -> int:
+    """Entry point."""
+    args = parse_args(argv)
+    try:
+        reasons = run(args)
+    except (CheckError, SelfTestError, OSError, ValueError) as err:
+        print(f"image tags check: {err}", file=sys.stderr)
+        return 1
+    for reason in reasons:
+        print(f"image tags check: {reason}", file=sys.stderr)
+    return 3 if reasons else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

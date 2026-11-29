@@ -20,8 +20,8 @@ Every image and the chart are signed with cosign (keyless, GitHub OIDC) and carr
 build provenance attestation in the registry. The GitHub release holds the chart archive, an
 SPDX SBOM per image, a checksum file `snatcharr-<version>-SHA256SUMS` over those files, and
 `snatcharr-<version>-provenance.sigstore.json`: one provenance attestation that names every
-file of the page, the checksum file included, as its subject. Tags are semver only: there is
-no `latest`.
+file of the page, the checksum file included, as its subject. Images carry version tags only
+(see [Image tags](#image-tags)); `latest` stopped moving at 0.8.1.
 
 Verify an artifact before you deploy it. The check needs only `cosign` (2.4 or later) and no
 forge login. It requires the signing certificate to name one of this repository's release
@@ -86,6 +86,75 @@ the charts up to 0.1.4 are signed only. 0.1.1 was rebuilt by hand from `main`: v
 `refs/heads/main` and commit `e0b3e17b1fd0cc81ed8756e43da2bb690fe3e53e`. A rebuild runs on the
 tag it builds (`gh workflow run release.yml --ref v0.2.1 -f tag=v0.2.1`); the workflow
 refuses to start on any other ref.
+
+### Image tags
+
+Each release tags both images with these names and no others:
+
+| Release | Image tags |
+| --- | --- |
+| Stable, `vX.Y.Z` | `X.Y.Z`, `X.Y` |
+| Prerelease, `vX.Y.Z-rc.N` | `X.Y.Z-rc.N` |
+
+`X.Y.Z` always names the same image. `X.Y` moves to the newest patch of that minor release, a
+backport included; a prerelease never moves it. Pin `X.Y.Z`, ideally with its digest, when a
+deployment must not change on its own. The chart is published under its version only.
+
+`.github/workflows/release-build.yml` sets `flavor: latest=false` on `docker/metadata-action`
+and runs `tools/release/image_tags_check.py` on its output before the build pushes anything:
+the release stops when the tags are not exactly the set above. The CI `workflows` job and
+`make workflows-verify` run the same script on every pull request. It replays the tag sets
+measured from the pinned action
+(`tools/release/testdata/image_tags/metadata-action-v6.2.0.jsonl`; the default flavor adds
+`latest` to every stable release) and refuses a workflow that drops the flavor, adds a tag
+pattern or skips the check:
+
+```sh
+python3 -I tools/release/image_tags_check.py --self-test
+python3 -I tools/release/image_tags_check.py
+```
+
+Exit 0 means the tags or workflows pass, 3 lists each refusal, 1 is an input or parse error.
+
+Releases up to 0.8.1 also tagged both images `latest`. Later releases do not push it, so it
+stays on 0.8.1:
+
+| Image | `latest`, `0.8.1` and `0.8` resolve to |
+| --- | --- |
+| `ghcr.io/lusoris/snatcharr-api` | `sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49` |
+| `ghcr.io/lusoris/snatcharr-worker` | `sha256:6f1649ba6f905b1fb6f1895af1ad1d2866987cc0b158fb9fb8cc2d0b9df8226c` |
+
+`latest` stays rather than being deleted. The registry deletes a whole package version, not a
+single tag, and the version that carries `latest` also carries `0.8.1` and `0.8`: deleting it
+would break every pull of `0.8.1`, `0.8` and those digests, including deployments that already
+pinned them. Moving `latest` to each new release would bring back the floating tag this change
+removes.
+
+#### Migrate off latest
+
+A deployment that pulls `latest` keeps running 0.8.1 and gets no later release. To move it:
+
+1. Confirm what it runs. Either command prints the digest of the tag; for `latest` it is the
+   0.8.1 digest in the table above:
+
+   ```sh
+   skopeo inspect --format '{{.Digest}}' docker://ghcr.io/lusoris/snatcharr-api:latest
+   docker buildx imagetools inspect ghcr.io/lusoris/snatcharr-worker:latest --format '{{json .Manifest.Digest}}'
+   ```
+
+2. Pin the same image by version and digest. Nothing changes on restart, because it is the
+   image `latest` already pulls:
+   - Docker and Compose: `image: ghcr.io/lusoris/snatcharr-api:0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49`,
+     and the worker likewise. Docker pulls by the digest and keeps the tag for reading.
+   - Helm: leave `image.api.tag` and `image.worker.tag` empty to take the chart's
+     `appVersion`, or set `0.8.1@sha256:<digest>`. The chart fails the render for `latest`,
+     with or without a digest, and names this section (`deploy/helm/snatcharr/tests/image_test.yaml`).
+   - skopeo and other tools that refuse a tag and a digest together: use the digest alone,
+     `docker://ghcr.io/lusoris/snatcharr-api@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49`.
+
+3. Upgrade as usual: [Compose](install-compose.md#upgrade) or [Helm](#helm). Every release's
+   `compose.yaml` and chart pin both images by version and digest, and Renovate can move a
+   `X.Y.Z@sha256:` pin from release to release.
 
 ### Release notes closing claims
 
