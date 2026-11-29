@@ -5,7 +5,8 @@
 # Install the pinned Codacy analysis CLI under the repository cache, outside Go's ./tools/... walk,
 # bounded by a 300 s timeout (overridden by CODACY_OPENGREP_NPM_DEADLINE_S, 1..3600).
 # A recorded npm exit 0 wins over a supervisor exit 124 or 137; a supervisor 137 counts as the
-# deadline only after DEADLINE seconds, and earlier it reports the kill and exits 137.
+# deadline only once DEADLINE seconds of monotonic time (python3 time.monotonic_ns, milliseconds)
+# have passed around the supervised npm ci, and earlier it reports the kill and exits 137.
 set -eu
 
 DEADLINE=${CODACY_OPENGREP_NPM_DEADLINE_S-300}
@@ -21,6 +22,10 @@ if [ "$DEADLINE" -lt 1 ] || [ "$DEADLINE" -gt 3600 ]; then
 fi
 if ! command -v timeout >/dev/null 2>&1; then
   printf 'codacy-opengrep install: timeout not found on PATH\n' >&2
+  exit 2
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  printf 'codacy-opengrep install: python3 not found on PATH\n' >&2
   exit 2
 fi
 
@@ -40,6 +45,19 @@ valid_status() {
   [ "$1" -le 255 ]
 }
 
+# now_ms: print a monotonic clock reading in whole milliseconds, or exit 1 with a diagnostic. The
+# wall clock can step, and date +%s counts whole seconds, so two readings 0.2 s apart can differ by 1.
+now_ms() {
+  nm_value=$(python3 -I -B -c 'import time; print(time.monotonic_ns() // 1000000)') || nm_value=''
+  case "$nm_value" in
+    '' | *[!0-9]*)
+      printf 'codacy-opengrep install: cannot read the monotonic clock\n' >&2
+      exit 1
+      ;;
+  esac
+  printf '%s\n' "$nm_value"
+}
+
 # deadline_exit: report the npm ci deadline and exit 124.
 deadline_exit() {
   printf 'codacy-opengrep install: npm ci timed out after %s s\n' "$DEADLINE" >&2
@@ -47,7 +65,7 @@ deadline_exit() {
 }
 
 TIMEOUT_RC=0
-START=$(date +%s)
+START_MS=$(now_ms)
 # Keep the wrapper alive through the KILL grace period, even if npm exits on TERM.
 # Report ordinary exits separately without capturing npm output or giving it fd 3.
 {
@@ -66,7 +84,8 @@ NPM_STATUS=$(
     ' 3>&1 >&4 4>&-
 ) || TIMEOUT_RC=$?
 } 4>&1
-ELAPSED=$(($(date +%s) - START))
+END_MS=$(now_ms)
+ELAPSED_MS=$((END_MS - START_MS))
 # npm ci completed: a late TERM or the group-wide KILL left no npm child behind.
 case "$TIMEOUT_RC" in
   124 | 137)
@@ -79,7 +98,7 @@ case "$TIMEOUT_RC" in
   137)
     # The wrapper's own deadline path ends in the KILL escalation (137), so only elapsed time
     # separates it from a KILL that arrived from elsewhere before the deadline.
-    [ "$ELAPSED" -lt "$DEADLINE" ] || deadline_exit
+    [ "$ELAPSED_MS" -lt "$((DEADLINE * 1000))" ] || deadline_exit
     printf 'codacy-opengrep install: npm ci was killed (exit 137) before the %s s deadline\n' "$DEADLINE" >&2
     exit 137
     ;;

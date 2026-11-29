@@ -8,6 +8,8 @@
 # verify Go's ./tools/... walk skips the install directory while listing the pre-fix path,
 # and race repeated real npm ci rounds against a bounded go test ./tools/... loop.
 # Control cases pin the status rules: a recorded npm 0 wins, an early KILL is not a deadline.
+# Clock cases stub python3 and date on PATH: a KILL 0.2 s after start that crosses a whole-second
+# boundary stays an early KILL, and exactly DEADLINE seconds of monotonic time is the deadline.
 # Keeping node_modules out of Go's ./tools/... walk prevents go test ./tools/... from racing a concurrent npm ci rebuild (#1325).
 set -eu
 
@@ -289,8 +291,47 @@ P6_RC=0
 run_install "$P6" 0 STUB_TIMEOUT_RC=0 >"$P6/out" 2>"$P6/err" || P6_RC=$?
 [ "$P6_RC" -eq 1 ] || fail P6-MARKER "missing marker: got $P6_RC, want 1"
 grep -Fq 'missing or invalid npm ci exit status' "$P6/err" || fail P6-MARKER "missing protocol diagnostic"
-rm "$P6/bin/timeout"
 printf 'ok   P6-CONTROL lets npm 0 win, splits 137 by elapsed time and rejects a missing marker\n'
+
+# Clock stub: each call prints the next value of STUB_CLOCK_PY (as python3) or STUB_CLOCK_DATE (as
+# date), space-separated, and records the call count in STUB_CLOCK_STATE.<name>. Both lists encode
+# the same two instants, epoch 100.9 s and 101.1 s, so only the clock the installer reads differs.
+cat >"$P6/bin/clock-stub" <<'EOF'
+#!/bin/sh
+set -eu
+cs_name=$(basename -- "$0")
+cs_state="$STUB_CLOCK_STATE.$cs_name"
+cs_n=$(cat "$cs_state" 2>/dev/null || printf '0')
+cs_n=$((cs_n + 1))
+printf '%s\n' "$cs_n" >"$cs_state"
+case "$cs_name" in
+  python3) cs_values=$STUB_CLOCK_PY ;;
+  *) cs_values=$STUB_CLOCK_DATE ;;
+esac
+printf '%s\n' "$cs_values" | tr ' ' '\n' | sed -n "${cs_n}p"
+EOF
+chmod +x "$P6/bin/clock-stub"
+ln -s clock-stub "$P6/bin/python3"
+ln -s clock-stub "$P6/bin/date"
+# clock PY_VALUES WANT_RC: run an early 137 without an npm status under the stubbed clocks.
+clock() {
+  rm -f "$P6"/clock.state.*
+  control 17 137 "$2" STUB_TIMEOUT_RUN=0 STUB_CLOCK_STATE="$P6/clock.state" \
+    STUB_CLOCK_PY="$1" STUB_CLOCK_DATE='100 101'
+}
+clock '100900 101100' 137
+grep -Fq 'killed (exit 137) before the 1 s deadline' "$P6/err" ||
+  fail P6-CLOCK "0.2 s across a second boundary: missing kill diagnostic ($(cat "$P6/err"))"
+[ "$(cat "$P6/clock.state.python3")" -eq 2 ] || fail P6-CLOCK "monotonic clock not read twice"
+[ ! -e "$P6/clock.state.date" ] || fail P6-CLOCK "the installer read the wall clock"
+clock '100000 100999' 137
+grep -Fq 'killed (exit 137)' "$P6/err" || fail P6-CLOCK "999 ms: missing kill diagnostic"
+clock '100000 101000' 124
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CLOCK "exactly 1000 ms: missing deadline diagnostic"
+clock 'x 101000' 1
+grep -Fq 'cannot read the monotonic clock' "$P6/err" || fail P6-CLOCK "bad clock value: missing diagnostic"
+rm -f "$P6/bin/timeout" "$P6/bin/python3" "$P6/bin/date" "$P6/bin/clock-stub" "$P6"/clock.state.*
+printf 'ok   P6-CLOCK splits 137 by monotonic milliseconds: 200 ms across a second boundary is a kill\n'
 
 P7_IDX=0
 for P7_BAD in 0 3601 abc ''; do
@@ -331,7 +372,21 @@ fi
 [ "$P7_RC" -eq 2 ] || fail P7 "missing timeout: exit $P7_RC, want 2"
 grep -Fq 'timeout' "$P7_NOTIMEOUT/err" || fail P7 "missing timeout: stderr does not name timeout"
 [ ! -e "$P7_NOTIMEOUT/npm.args" ] || fail P7 "missing timeout: npm ran"
-printf 'ok   P7 validates CODACY_OPENGREP_NPM_DEADLINE_S bounds and timeout presence\n'
+P7_NOPY="$WORK/p7-nopython"
+make_root "$P7_NOPY"
+make_stub "$P7_NOPY/bin/npm"
+ln -s "$(command -v timeout)" "$P7_NOPY/bin/timeout"
+P7_RC=0
+if env STUB_PWD="$P7_NOPY/npm.pwd" STUB_ARGS="$P7_NOPY/npm.args" STUB_EXIT=0 \
+  PATH="$P7_NOPY/bin" "$P7_SH" "$INSTALLER" "$P7_NOPY" >"$P7_NOPY/out" 2>"$P7_NOPY/err"; then
+  fail P7 "missing python3 on PATH was accepted"
+else
+  P7_RC=$?
+fi
+[ "$P7_RC" -eq 2 ] || fail P7 "missing python3: exit $P7_RC, want 2"
+grep -Fq 'python3 not found' "$P7_NOPY/err" || fail P7 "missing python3: stderr does not name python3"
+[ ! -e "$P7_NOPY/npm.args" ] || fail P7 "missing python3: npm ran"
+printf 'ok   P7 validates CODACY_OPENGREP_NPM_DEADLINE_S bounds, timeout and python3 presence\n'
 
 command -v go >/dev/null 2>&1 || fail P8 "go not on PATH"
 P8="$WORK/p8"
