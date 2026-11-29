@@ -18,6 +18,8 @@ import (
 
 var _ arrclient.Resolver = (*arrclient.GoenvoyProber)(nil)
 
+const hitBody = `[{"id":123}]`
+
 // resolveServer counts every request and answers a lookup with the given status and body.
 func resolveServer(t *testing.T, status int, body string, hits *atomic.Int32, last *atomic.Value) *httptest.Server {
 	t.Helper()
@@ -35,131 +37,126 @@ func resolveServer(t *testing.T, status int, body string, hits *atomic.Int32, la
 	return srv
 }
 
-// TestEntityByExternalIDNamespaceMatrix checks which kinds reach the network and with which filter.
-func TestEntityByExternalIDNamespaceMatrix(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name      string
-		kind      domain.AppKind
-		tmdb      int
-		tvdb      int
-		wantID    int64
-		wantFound bool
-		wantHits  int32
-		wantReq   string
-	}{
-		{"sonarr tvdb", domain.KindSonarr, 0, 123, 123, true, 1, "/api/v3/series?tvdbId=123"},
-		{"sonarr ignores tmdb", domain.KindSonarr, 555, 123, 123, true, 1, "/api/v3/series?tvdbId=123"},
-		{"radarr tmdb", domain.KindRadarr, 123, 0, 123, true, 1, "/api/v3/movie?tmdbId=123"},
-		{"whisparr v3 tmdb", domain.KindWhisparrV3, 123, 0, 123, true, 1, "/api/v3/movie?tmdbId=123"},
+// resolveCase is one row of the shared regression matrix.
+// Defaults: HTTP 200 with a single id-123 hit, no error, no request expected.
+type resolveCase struct {
+	name      string
+	kind      domain.AppKind
+	tmdb      int
+	tvdb      int
+	status    int
+	body      string
+	wantID    int64
+	wantFound bool
+	wantErr   error
+	wantHits  int32
+	minHits   bool
+	wantReq   string
+}
+
+func newCase(name string, kind domain.AppKind, tmdb, tvdb int) resolveCase {
+	return resolveCase{name: name, kind: kind, tmdb: tmdb, tvdb: tvdb, status: http.StatusOK, body: hitBody}
+}
+
+func (c resolveCase) reply(status int, body string) resolveCase {
+	c.status, c.body = status, body
+	return c
+}
+
+// sent sets the exact number of expected HTTP requests.
+func (c resolveCase) sent(n int32) resolveCase {
+	c.wantHits = n
+	return c
+}
+
+// atLeast expects n or more HTTP requests (client may retry).
+func (c resolveCase) atLeast(n int32) resolveCase {
+	c.wantHits, c.minHits = n, true
+	return c
+}
+
+// finds expects a positive identity, one request, and the given path+query.
+func (c resolveCase) finds(req string) resolveCase {
+	c.wantID, c.wantFound, c.wantHits, c.wantReq = 123, true, 1, req
+	return c
+}
+
+func (c resolveCase) errs(err error) resolveCase {
+	c.wantErr = err
+	return c
+}
+
+func resolveCases() []resolveCase {
+	const (
+		series = "/api/v3/series?tvdbId=123"
+		movie  = "/api/v3/movie?tmdbId=123"
+	)
+	return []resolveCase{
+		// Namespace matrix: which kinds reach the network and with which filter.
+		newCase("sonarr tvdb", domain.KindSonarr, 0, 123).finds(series),
+		newCase("sonarr ignores tmdb", domain.KindSonarr, 555, 123).finds(series),
+		newCase("radarr tmdb", domain.KindRadarr, 123, 0).finds(movie),
+		newCase("whisparr v3 tmdb", domain.KindWhisparrV3, 123, 0).finds(movie),
 		// Planted equal-number negatives: the server WOULD return id 123 for tvdbId=123.
-		{"whisparr v2 tvdb only equal number", domain.KindWhisparrV2, 0, 123, 0, false, 0, ""},
-		{"whisparr v2 tvdb and tmdb equal number", domain.KindWhisparrV2, 123, 123, 0, false, 0, ""},
-	} {
+		newCase("whisparr v2 tvdb only equal number", domain.KindWhisparrV2, 0, 123),
+		newCase("whisparr v2 tvdb and tmdb equal number", domain.KindWhisparrV2, 123, 123),
+		// Unsupported kinds: ErrInvalid, no network.
+		newCase("unsupported lidarr", domain.KindLidarr, 123, 123).errs(domain.ErrInvalid),
+		newCase("unsupported readarr", domain.KindReadarr, 123, 123).errs(domain.ErrInvalid),
+		newCase("unsupported stash", domain.KindStash, 123, 123).errs(domain.ErrInvalid),
+		newCase("unsupported bogus", domain.AppKind("bogus"), 123, 123).errs(domain.ErrInvalid),
+		// Missing ids: ErrInvalid, no network.
+		newCase(string(domain.KindSonarr)+" missing tvdb id", domain.KindSonarr, 123, 0).errs(domain.ErrInvalid),
+		newCase(string(domain.KindWhisparrV2)+" missing tvdb id", domain.KindWhisparrV2, 123, 0).errs(domain.ErrInvalid),
+		newCase("radarr missing tmdb id", domain.KindRadarr, 0, 123).errs(domain.ErrInvalid),
+		// Empty result and HTTP failure stay unchanged.
+		newCase("sonarr empty list", domain.KindSonarr, 0, 123).reply(http.StatusOK, `[]`).sent(1),
+		newCase("sonarr http failure", domain.KindSonarr, 0, 123).
+			reply(http.StatusUnauthorized, `{}`).errs(domain.ErrUnreachable).atLeast(1),
+	}
+}
+
+func assertHits(t *testing.T, tc resolveCase, got int32) {
+	t.Helper()
+	if tc.minHits && got < tc.wantHits {
+		t.Errorf("requests = %d, want at least %d", got, tc.wantHits)
+	}
+	if !tc.minHits && got != tc.wantHits {
+		t.Errorf("requests = %d, want %d", got, tc.wantHits)
+	}
+}
+
+func assertRequest(t *testing.T, tc resolveCase, last *atomic.Value) {
+	t.Helper()
+	if tc.wantReq == "" {
+		return
+	}
+	if got, _ := last.Load().(string); got != tc.wantReq {
+		t.Errorf("request = %q, want %q", got, tc.wantReq)
+	}
+}
+
+// TestEntityByExternalIDMatrix checks identity, namespace filter, error contract and exact request counts.
+func TestEntityByExternalIDMatrix(t *testing.T) {
+	t.Parallel()
+	for _, tc := range resolveCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			var hits atomic.Int32
 			var last atomic.Value
-			srv := resolveServer(t, http.StatusOK, `[{"id":123}]`, &hits, &last)
+			srv := resolveServer(t, tc.status, tc.body, &hits, &last)
 			p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
+
 			id, found, err := p.EntityByExternalID(t.Context(), tc.kind, srv.URL, "test-key", tc.tmdb, tc.tvdb)
-			if err != nil {
-				t.Fatalf("err = %v", err)
+
+			if !errors.Is(err, tc.wantErr) {
+				t.Errorf("err = %v, want %v", err, tc.wantErr)
 			}
 			if id != tc.wantID || found != tc.wantFound {
 				t.Errorf("id, found = %d, %v; want %d, %v", id, found, tc.wantID, tc.wantFound)
 			}
-			if got := hits.Load(); got != tc.wantHits {
-				t.Errorf("requests = %d, want %d", got, tc.wantHits)
-			}
-			if tc.wantHits > 0 {
-				if got, _ := last.Load().(string); got != tc.wantReq {
-					t.Errorf("request = %q, want %q", got, tc.wantReq)
-				}
-			}
+			assertHits(t, tc, hits.Load())
+			assertRequest(t, tc, &last)
 		})
 	}
-}
-
-// TestEntityByExternalIDKeepsErrors keeps unsupported kinds, missing ids, empty results and HTTP failures unchanged.
-func TestEntityByExternalIDKeepsErrors(t *testing.T) {
-	t.Parallel()
-	for _, kind := range []domain.AppKind{domain.KindLidarr, domain.KindReadarr, domain.KindStash, domain.AppKind("bogus")} {
-		t.Run("unsupported "+string(kind), func(t *testing.T) {
-			t.Parallel()
-			var hits atomic.Int32
-			var last atomic.Value
-			srv := resolveServer(t, http.StatusOK, `[{"id":123}]`, &hits, &last)
-			p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
-			_, found, err := p.EntityByExternalID(t.Context(), kind, srv.URL, "test-key", 123, 123)
-			if !errors.Is(err, domain.ErrInvalid) || found {
-				t.Errorf("found, err = %v, %v; want ErrInvalid", found, err)
-			}
-			if got := hits.Load(); got != 0 {
-				t.Errorf("requests = %d, want 0", got)
-			}
-		})
-	}
-
-	for _, kind := range []domain.AppKind{domain.KindSonarr, domain.KindWhisparrV2} {
-		t.Run(string(kind)+" missing tvdb id", func(t *testing.T) {
-			t.Parallel()
-			var hits atomic.Int32
-			var last atomic.Value
-			srv := resolveServer(t, http.StatusOK, `[{"id":123}]`, &hits, &last)
-			p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
-			_, _, err := p.EntityByExternalID(t.Context(), kind, srv.URL, "test-key", 123, 0)
-			if !errors.Is(err, domain.ErrInvalid) {
-				t.Errorf("err = %v, want ErrInvalid", err)
-			}
-			if got := hits.Load(); got != 0 {
-				t.Errorf("requests = %d, want 0", got)
-			}
-		})
-	}
-
-	t.Run("radarr missing tmdb id", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		var last atomic.Value
-		srv := resolveServer(t, http.StatusOK, `[{"id":123}]`, &hits, &last)
-		p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
-		_, _, err := p.EntityByExternalID(t.Context(), domain.KindRadarr, srv.URL, "test-key", 0, 123)
-		if !errors.Is(err, domain.ErrInvalid) {
-			t.Errorf("err = %v, want ErrInvalid", err)
-		}
-		if got := hits.Load(); got != 0 {
-			t.Errorf("requests = %d, want 0", got)
-		}
-	})
-
-	t.Run("sonarr empty list", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		var last atomic.Value
-		srv := resolveServer(t, http.StatusOK, `[]`, &hits, &last)
-		p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
-		id, found, err := p.EntityByExternalID(t.Context(), domain.KindSonarr, srv.URL, "test-key", 0, 123)
-		if err != nil || found || id != 0 {
-			t.Errorf("id, found, err = %d, %v, %v; want 0, false, nil", id, found, err)
-		}
-		if got := hits.Load(); got != 1 {
-			t.Errorf("requests = %d, want 1", got)
-		}
-	})
-
-	t.Run("sonarr http failure", func(t *testing.T) {
-		t.Parallel()
-		var hits atomic.Int32
-		var last atomic.Value
-		srv := resolveServer(t, http.StatusUnauthorized, `{}`, &hits, &last)
-		p := arrclient.NewGoenvoyProber(arrclient.Options{Timeout: 2 * time.Second})
-		_, found, err := p.EntityByExternalID(t.Context(), domain.KindSonarr, srv.URL, "test-key", 0, 123)
-		if !errors.Is(err, domain.ErrUnreachable) || found {
-			t.Errorf("found, err = %v, %v; want ErrUnreachable", found, err)
-		}
-		if hits.Load() == 0 {
-			t.Error("expected at least one request")
-		}
-	})
 }
