@@ -70,5 +70,17 @@ the corrected sync against the same database. Both scheduled and manual syncs wr
   sessions to close before starting the new API.
 - After the upgrade, sync each Seerr link using `POST /api/v1/seerr/{linkId}/sync`.
   A successful sync removes the incorrect association while preserving the request.
-- Before rolling back, drain all new API processes as well. The previous version can
-  recreate incorrect links. Repeat the drain and resync when rolling forward.
+
+For a Helm rollback to an older chart, pause any GitOps reconciliation or API autoscaler
+that could restore replicas during the drain.
+
+1. For each release sharing the database, find its API Deployment in the release namespace
+   by the labels `app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api`.
+   Take the intended replica count from `helm get manifest <release> --revision <N>` in
+   that namespace. Target revisions can specify different counts.
+2. Scale all those API Deployments to zero. Wait for all matching pods to terminate and
+   their database sessions to close before running `helm rollback <release> <N>`.
+3. Restore the target replica count for each release, verify the API rollout completes,
+   and resume reconciliation against the intended revision.
+
+The previous version can recreate incorrect links. Drain and resync again when rolling forward.
