@@ -132,10 +132,17 @@ def record_pass2_pin(
     wanted: set[str],
     pinned_paths: set[str],
 ) -> None:
-    """Record REL in PINNED_PATHS when its pass-2 entry changed and holds an image pin."""
+    """Record REL in PINNED_PATHS when its pass-2 entry changed and holds an image pin.
+
+    Text beyond `image_pin_check.MAX_BYTES` cannot be classified, so it refuses the run.
+    """
     if entry in pass1_snapshot or is_judged_path(rel, wanted, pinned_paths):
         return
-    if any(image_pin_check.iter_pins(((rel, raw),))):
+    try:
+        holds_pin = any(image_pin_check.iter_pins(((rel, raw),)))
+    except ValueError as exc:
+        raise RefusedError(f"tree changed during check: {rel} ({exc})") from exc
+    if holds_pin:
         pinned_paths.add(rel)
 
 

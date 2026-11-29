@@ -27,6 +27,18 @@ DIGEST = "a" * 64
 PIN_NAME = "ghcr.io/planted/undated"
 PIN_LINE = f"image: {PIN_NAME}:1@sha256:{DIGEST}\n".encode("ascii")
 PIN_COMMENT = PIN_LINE + b"# comment\n"
+# Short comment lines keep the scan fast; 4 MiB is a whole number of 64-byte lines.
+MAX_TEXT = (b"#" * 63 + b"\n") * (check_module.image_pin_check.MAX_BYTES // 64)
+OVERSIZED_TEXT = MAX_TEXT + b"\n"
+OVERSIZED_BINARY = b"\0" + MAX_TEXT
+STABLE_REQUEST = check_module.JudgeRequest(
+    config=CONFIG_TEXT,
+    names=[],
+    records=[],
+    record_names=[],
+    searched=["managed.env"],
+    files={"managed.env": b"stable"},
+)
 OK_STDOUT = "image_release_age_check: ok (1 images checked, 0 undated covered)"
 ADVICE_TEXT = (
     "add a renovate.json packageRule (minimumReleaseAge null for media apps, "
@@ -197,6 +209,31 @@ CASES: dict[str, CaseSpec] = {
         status=3,
         request=None,
         stdout=("image_release_age_check: tree changed during check: a.yml",),
+    ),
+    # Issue 1324 review: unrelated text past MAX_BYTES cannot be classified and refuses.
+    "P12": CaseSpec(
+        read1=tree(),
+        read2=tree(unrelated=OVERSIZED_TEXT),
+        status=3,
+        request=None,
+        stdout=("image_release_age_check: tree changed during check: unrelated.txt (",),
+        pin_scans=2,
+    ),
+    "P13": CaseSpec(
+        read1=tree(),
+        read2=tree(unrelated=MAX_TEXT),
+        status=0,
+        request=STABLE_REQUEST,
+        stdout=(OK_STDOUT,),
+        pin_scans=2,
+    ),
+    "P14": CaseSpec(
+        read1=tree(),
+        read2=tree(unrelated=OVERSIZED_BINARY),
+        status=0,
+        request=STABLE_REQUEST,
+        stdout=(OK_STDOUT,),
+        pin_scans=2,
     ),
 }
 
