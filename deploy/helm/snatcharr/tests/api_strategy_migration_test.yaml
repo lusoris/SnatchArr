@@ -182,7 +182,7 @@ tests:
           pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
       - equal:
           path: metadata.name
-          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-7d3e74a0-api-strategy-migration
         documentIndex: 3
       - equal:
           path: rules[0].resourceNames
@@ -194,17 +194,60 @@ tests:
         documentIndex: 3
       - equal:
           path: spec.template.spec.serviceAccountName
-          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-7d3e74a0-api-strategy-migration
         documentIndex: 3
 
-  # Boundary: a cut that ends on a hyphen drops it, so the name stays a DNS label.
-  - it: boundary - a cut ending on a hyphen drops the hyphen
+  # Boundary: a 40-character full name stays whole (40 + 23 = 63 characters).
+  - it: boundary - a 40-character full name stays whole
     set:
-      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbb
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     asserts:
       - equal:
           path: metadata.name
-          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+
+  # Boundary: a 41-character full name takes the hash form.
+  - it: boundary - a 41-character full name takes 31 characters plus a hash
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-c0f8bd4d-api-strategy-migration
+
+  # Boundary: a cut that ends on a hyphen drops it, so the name has no double hyphen.
+  - it: boundary - a cut ending on a hyphen drops the hyphen
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-d178db85-api-strategy-migration
+
+  # Negative: two long full names that share their first 40 characters (two releases in one
+  # namespace) get distinct hook objects, so one release's hook never replaces the other's.
+  - it: negative - long full names sharing a prefix do not collide (blue)
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-blue
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-b0c596b2-api-strategy-migration
+      - equal:
+          path: rules[0].resourceNames
+          value: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-blue-api]
+        documentIndex: 1
+  - it: negative - long full names sharing a prefix do not collide (green)
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-green
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-71f52022-api-strategy-migration
+      - equal:
+          path: rules[0].resourceNames
+          value: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-green-api]
+        documentIndex: 1
 
   # Boundary: helm upgrade --reuse-values from a chart without the key keeps the hook on.
   - it: boundary - api values without strategyMigration still render the hook

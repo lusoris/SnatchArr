@@ -214,8 +214,10 @@ merge patch with field manager `snatcharr-strategy-migration`:
   Deployment by name and nothing else. Helm deletes them and the Job once the hook succeeds.
   When the Job fails, Helm still deletes the ServiceAccount, Role and RoleBinding, which
   succeeded before it, and keeps the failed Job for its log until the next hook run.
-- Names: the hook objects take the chart's full name cut to 40 characters plus
-  `-api-strategy-migration`, so the Job name stays within the 63-character label limit.
+- Names: the hook objects take the chart's full name plus `-api-strategy-migration`. A full
+  name longer than 40 characters becomes its first 31 characters, a hyphen and 8 hex digits
+  of its SHA-256, so the Job name stays within the 63-character label limit and two releases
+  in one namespace whose long full names share a prefix keep separate hook objects.
 - Deadline: the Job has 240 seconds, image pull included, and retries twice.
 - Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
   Job exits 0 without a change.

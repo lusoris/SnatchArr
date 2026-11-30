@@ -6,12 +6,19 @@ RollingUpdate default still carries. Server-side apply cannot remove that defaul
 manager owns it), so without this hook the upgrade fails validation. On a fresh install the
 Deployment does not exist yet and the hook exits 0. RBAC: patch on the one API Deployment by name.
 `dig` with default true: `helm upgrade --reuse-values` from a chart without this key keeps it on.
-Hook object names cut the full name to 40 characters: a Job name becomes the job-name label, at most
-63 characters (40 + "-api-strategy-migration"). The Deployment name stays the full name.
+Hook object names keep the job-name label within 63 characters (at most 40 + "-api-strategy-migration"):
+a full name of up to 40 characters stays whole; a longer one becomes its first 31 characters plus
+"-" and 8 hex digits of its sha256, so two long full names that share a prefix still get distinct
+hook objects. The Deployment name stays the full name.
 */ -}}
 {{- if dig "strategyMigration" "enabled" true .Values.api }}
-{{- $name := printf "%s-api-strategy-migration" (include "snatcharr.fullname" . | trunc 40 | trimSuffix "-") }}
-{{- $target := printf "%s-api" (include "snatcharr.fullname" .) }}
+{{- $full := include "snatcharr.fullname" . }}
+{{- $base := $full }}
+{{- if gt (len $full) 40 }}
+{{- $base = printf "%s-%s" ($full | trunc 31 | trimSuffix "-") ($full | sha256sum | trunc 8) }}
+{{- end }}
+{{- $name := printf "%s-api-strategy-migration" $base }}
+{{- $target := printf "%s-api" $full }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
