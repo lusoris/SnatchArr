@@ -38,6 +38,21 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
           python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md"
+      # The scope check reads the exempt generated paths from .codacy.yml, so it needs PyYAML.
+      - name: PyYAML for the scope check (pinned by hash)
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/pyyaml"
+      # A changed file the description does not name is where out-of-scope changes hide (PRs 1267, 1293).
+      - name: Check that the description names every changed file
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/scope-body.md"
+          git diff --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths.txt"
+          "$RUNNER_TEMP/pyyaml/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths.txt"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
