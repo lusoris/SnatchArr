@@ -182,6 +182,20 @@ edit_25() {
     sed -i "s/echo bare/echo changed/" "my script.sh"
 }
 
+# edit_26: an edit to the decorator line alone of a bare Python function is refused (decorators open the function span).
+edit_26() {
+    printf '%s\n' '' '@functools.cache' 'def deco():' '    return 3' >>lib.py
+    git add lib.py && git commit -q -m deco
+    sed -i "s/@functools.cache/@functools.lru_cache/" lib.py
+}
+
+# edit_27: the same decorator-only edit of a documented Python function passes.
+edit_27() {
+    printf '%s\n' '' '@functools.cache' 'def deco_doc():' '    """Return three."""' '    return 3' >>lib.py
+    git add lib.py && git commit -q -m deco-doc
+    sed -i "s/@functools.cache/@functools.lru_cache/" lib.py
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -207,6 +221,8 @@ expect "closing brace inside heredoc body does not end function early" 1 "shell 
 expect "arithmetic shift is not a heredoc" 1 "shell function undoc_shift has no header comment" edit_23
 expect "untracked name with leading space checked" 1 "shell function bare_space has no header comment" edit_24
 expect "committed file with space in name in diff checked" 1 "my script.sh" edit_25
+expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_26
+expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_27
 
 if [ "$failed" -ne 0 ]; then
     exit 1
