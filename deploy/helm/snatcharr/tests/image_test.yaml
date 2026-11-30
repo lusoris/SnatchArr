@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
+# image-pin-check: record (the frozen 0.8.1 digests that latest resolves to, measured in docs/deployment.md; Renovate ignores tests/ paths, so no updater moves them)
 suite: image tag defaults to appVersion and refuses releases older than the templates need
 templates:
   - configmap.yaml
