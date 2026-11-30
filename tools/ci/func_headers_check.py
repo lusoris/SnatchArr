@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Refuse shell and Python functions touched by a change that carry no header comment.
+"""Refuse shell, Python and Go functions touched by a change that carry no header comment.
 
-The local form of CodeRabbit's docstring coverage check (#960): every function whose body a
-change touches, measured against the merge base with the base ref, must carry a header. A shell
-function needs a comment line directly above its definition (shellcheck directives do not
-count); a Python function needs a docstring. The working tree is compared, so uncommitted edits
-count. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
+The local form of CodeRabbit's docstring coverage check (#960, #971): every function whose body
+a change touches, measured against the merge base with the base ref, must carry a header. A
+shell function needs a comment line directly above its definition (shellcheck directives do not
+count); a Python function needs a docstring; a top-level Go function or method needs a // or
+/* */ comment directly above it (directives such as //go:noinline do not count), and Go files
+marked `// Code generated ... DO NOT EDIT.` before the package clause are skipped. The working
+tree is compared, so uncommitted edits count. Exit 0 = no finding, 1 = findings, 2 = the check
+could not run.
 """
 
 from __future__ import annotations
@@ -35,15 +38,14 @@ ESCAPE_MAP = {
     b"\"": 34, b"\\": 92,
 }
 
-# Go function and header detection: a Go function is defined starting with 'func' (possibly
-# with a receiver) and has its opening '{' and/or is one line; compiler directives
-# (//go:generate, etc.) do not count against header requirement; generated files (a '// Code
-# generated ... DO NOT EDIT.' line before the package declaration) are exempt.
+# Top-level Go function or method (gofmt keeps `func` in column 0): group 1 is the name.
 GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]")
-# Compiler directives: inline Go directives that are not header comments
+# Go directive comment (//go:noinline, //nolint:gosec): not a doc comment.
 GO_DIRECTIVE = re.compile(r"^//[a-z0-9]+:\S")
-# Generated files exemption: any // Code generated ... header line satisfies it
+# Go generated-file marker (https://go.dev/s/generatedcode), valid before the package clause.
 GO_GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$")
+CHECKED_SUFFIXES = (*SHELL_SUFFIXES, ".py", ".go")
+PATHSPECS = ("*.sh", "*.bash", "*.py", "*.go")
 
 
 class CheckError(Exception):
@@ -186,10 +188,71 @@ def python_findings(path: str, source: str, touched: set[int], gaps: set[int]) -
     return found
 
 
+def go_header_ok(lines: list[str], def_idx: int) -> bool:
+    """Report whether a comment other than a Go directive sits directly above def_idx."""
+    i = def_idx - 1
+    while i >= 0 and GO_DIRECTIVE.match(lines[i].strip()):
+        i -= 1
+    if i < 0:
+        return False
+    above = lines[i].strip()
+    return above.startswith("//") or above.endswith("*/")
+
+
+def go_function_end(lines: list[str], idx: int) -> int:
+    """Find the closing line index (0-based) of the top-level Go function starting at idx.
+
+    gofmt ends a function body with `}` alone in column 0 and opens it with `{` at the end of
+    the signature line; a one-line function closes on its own line, and a declaration without
+    a body ends at the line before the next blank line.
+    """
+    first = lines[idx].rstrip()
+    if first.endswith("}"):
+        return idx
+    opened = first.endswith("{")
+    for j in range(idx + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
+        text = lines[j].rstrip()
+        if opened and text == "}":
+            return j
+        if not opened and not text:
+            return j - 1
+        opened = opened or text.endswith("{")
+    return len(lines) - 1
+
+
+def go_generated(lines: list[str]) -> bool:
+    """Report whether a generated-code marker precedes the package clause."""
+    for text in lines:
+        if GO_GENERATED.match(text):
+            return True
+        if text.startswith("package "):
+            return False
+    return False
+
+
+def go_findings(path: str, lines: list[str], touched: set[int], gaps: set[int]) -> list[str]:
+    """List touched Go functions and methods in path that lack a doc comment."""
+    if go_generated(lines):
+        return []
+    found = []
+    for idx, text in enumerate(lines):
+        m = GO_FUNC.match(text)
+        if not m:
+            continue
+        first, last = idx + 1, go_function_end(lines, idx) + 1
+        is_touched = (
+            bool(touched.intersection(range(first, last + 1)))
+            or any(first <= s < last for s in gaps)
+        )
+        if is_touched and not go_header_ok(lines, idx):
+            found.append(f"{path}:{first}: Go function {m.group(1)} has no doc comment")
+    return found
+
+
 def file_findings(root: Path, path: str, touched: set[int], gaps: set[int]) -> list[str]:
     """Read one changed file from the working tree and check the functions the change touched."""
     full = root / path
-    if not full.is_file() or not path.endswith((*SHELL_SUFFIXES, ".py")):
+    if not full.is_file() or not path.endswith(CHECKED_SUFFIXES):
         return []
     try:
         source = full.read_text(encoding="utf-8")
@@ -198,6 +261,8 @@ def file_findings(root: Path, path: str, touched: set[int], gaps: set[int]) -> l
     lines = source.splitlines()[:MAX_FILE_LINES]
     if path.endswith(".py"):
         return python_findings(path, source, touched, gaps)
+    if path.endswith(".go"):
+        return go_findings(path, lines, touched, gaps)
     return shell_findings(path, lines, touched, gaps)
 
 
@@ -206,11 +271,9 @@ def run(root: Path, base: str) -> list[str]:
     if base.startswith("-"):
         raise CheckError(f"base ref {base} starts with '-'")
     merge_base = git(root, "merge-base", base, "HEAD").strip()
-    diff = git(root, "diff", "-U0", "--no-color", "--no-ext-diff", merge_base, "--",
-               "*.sh", "*.bash", "*.py")
+    diff = git(root, "diff", "-U0", "--no-color", "--no-ext-diff", merge_base, "--", *PATHSPECS)
     touched_by_file, gaps_by_file = changed_lines(diff)
-    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--",
-                    "*.sh", "*.bash", "*.py")
+    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *PATHSPECS)
     for path in untracked.split("\0"):
         if not path:
             continue
@@ -247,7 +310,7 @@ def main() -> int:
     if findings:
         print(f"func_headers_check: {len(findings)} touched function(s) without a header", file=sys.stderr)
         return 1
-    print(f"func_headers_check: ok (touched shell and Python functions since {args.base} carry a header)")
+    print(f"func_headers_check: ok (touched shell, Python and Go functions since {args.base} carry a header)")
     return 0
 
 
