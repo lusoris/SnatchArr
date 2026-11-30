@@ -128,6 +128,12 @@ const notFound = `{"kind":"Status","apiVersion":"v1","status":"Failure",` +
 	`"message":"deployments.apps \"snatcharr-api\" not found","reason":"NotFound",` +
 	`"details":{"name":"snatcharr-api","group":"apps","kind":"deployments"},"code":404}`
 
+// patched is a 200 answer for the test Deployment with the given spec.strategy JSON.
+func patched(strategy string) string {
+	return `{"kind":"Deployment","apiVersion":"apps/v1","metadata":{"name":"snatcharr-api"},` +
+		`"spec":{"strategy":` + strategy + `}}`
+}
+
 func TestRunAnswers(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -137,11 +143,11 @@ func TestRunAnswers(t *testing.T) {
 		wantOut  string
 	}{
 		{
-			name: "patched to Recreate", reply: reply{200, `{"spec":{"strategy":{"type":"Recreate"}}}`},
+			name: "patched to Recreate", reply: reply{200, patched(`{"type":"Recreate"}`)},
 			wantOut: "media/snatcharr-api: strategy Recreate\n",
 		},
 		{
-			name: "patched, rollingUpdate null", reply: reply{200, `{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}`},
+			name: "patched, rollingUpdate null", reply: reply{200, patched(`{"type":"Recreate","rollingUpdate":null}`)},
 			wantOut: "media/snatcharr-api: strategy Recreate\n",
 		},
 		{name: "fresh install", reply: reply{404, notFound}, wantOut: "media/snatcharr-api: not found, nothing to migrate\n"},
@@ -152,11 +158,16 @@ func TestRunAnswers(t *testing.T) {
 		{name: "forbidden", reply: reply{403, `{"kind":"Status","reason":"Forbidden"}`}, wantCode: 1},
 		{name: "conflict", reply: reply{409, `{"kind":"Status","reason":"Conflict"}`}, wantCode: 1},
 		{name: "server error", reply: reply{500, `{}`}, wantCode: 1},
-		{name: "still rollingUpdate", reply: reply{200, `{"spec":{"strategy":{"type":"Recreate","rollingUpdate":{"maxSurge":"25%"}}}}`}, wantCode: 1},
-		{name: "type RollingUpdate", reply: reply{200, `{"spec":{"strategy":{"type":"RollingUpdate"}}}`}, wantCode: 1},
+		{name: "still rollingUpdate", reply: reply{200, patched(`{"type":"Recreate","rollingUpdate":{"maxSurge":"25%"}}`)}, wantCode: 1},
+		{name: "type RollingUpdate", reply: reply{200, patched(`{"type":"RollingUpdate"}`)}, wantCode: 1},
+		{name: "200 for another name", reply: reply{200, strings.Replace(patched(`{"type":"Recreate"}`),
+			`"name":"snatcharr-api"`, `"name":"other"`, 1)}, wantCode: 1},
+		{name: "200 for another kind", reply: reply{200, strings.Replace(patched(`{"type":"Recreate"}`),
+			`"kind":"Deployment"`, `"kind":"StatefulSet"`, 1)}, wantCode: 1},
+		{name: "200 without kind or name", reply: reply{200, `{"spec":{"strategy":{"type":"Recreate"}}}`}, wantCode: 1},
 		{name: "invalid JSON", reply: reply{200, `{"spec":`}, wantCode: 1},
-		{name: "no strategy", reply: reply{200, `{"spec":{}}`}, wantCode: 1},
-		{name: "type not a string", reply: reply{200, `{"spec":{"strategy":{"type":1}}}`}, wantCode: 1},
+		{name: "no strategy", reply: reply{200, strings.Replace(patched(`{}`), `"strategy":{}`, `"x":{}`, 1)}, wantCode: 1},
+		{name: "type not a string", reply: reply{200, patched(`{"type":1}`)}, wantCode: 1},
 		{name: "answer over 1 MiB", reply: reply{200, `{"spec":{"strategy":{"type":"Recreate"}},"pad":"` +
 			strings.Repeat("x", maxBody) + `"}`}, wantCode: 1},
 	}

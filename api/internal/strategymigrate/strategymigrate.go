@@ -194,7 +194,7 @@ func PatchURL(t Target) string {
 }
 
 // Migrate sends Patch to the Deployment and returns the line to print. It succeeds when the
-// answer shows type Recreate without rollingUpdate, or when the Deployment does not exist.
+// answer is that Deployment with type Recreate without rollingUpdate, or when it does not exist.
 func Migrate(ctx context.Context, client *http.Client, t Target) (string, error) {
 	code, body, err := send(ctx, client, t)
 	if err != nil {
@@ -202,7 +202,7 @@ func Migrate(ctx context.Context, client *http.Client, t Target) (string, error)
 	}
 	id := t.Namespace + "/" + t.Name
 	switch {
-	case code == http.StatusOK && recreated(body):
+	case code == http.StatusOK && recreated(body, t.Name):
 		return id + ": strategy Recreate", nil
 	case code == http.StatusNotFound && missing(body, t.Name):
 		return id + ": not found, nothing to migrate", nil
@@ -244,15 +244,22 @@ func send(ctx context.Context, client *http.Client, t Target) (code int, body []
 // deployment is the part of an apps/v1 Deployment the migration checks. The strategy stays a map
 // keyed by the API's own field names (type, rollingUpdate).
 type deployment struct {
+	Kind     string `json:"kind"`
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
 	Spec struct {
 		Strategy map[string]json.RawMessage `json:"strategy"`
 	} `json:"spec"`
 }
 
-// recreated reports whether body is a Deployment with type Recreate and no rollingUpdate.
-func recreated(body []byte) bool {
+// recreated reports whether body is the Deployment name with type Recreate and no rollingUpdate.
+func recreated(body []byte, name string) bool {
 	var d deployment
 	if err := json.Unmarshal(body, &d); err != nil {
+		return false
+	}
+	if d.Kind != "Deployment" || d.Metadata.Name != name {
 		return false
 	}
 	var kind string

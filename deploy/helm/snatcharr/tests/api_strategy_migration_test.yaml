@@ -89,7 +89,7 @@ tests:
           value: 2
       - equal:
           path: spec.activeDeadlineSeconds
-          value: 120
+          value: 240
       - equal:
           path: spec.template.metadata.labels["app.kubernetes.io/component"]
           value: api-strategy-migration
@@ -170,6 +170,41 @@ tests:
             helm.sh/hook-weight: "-10"
             helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
         documentIndex: 3
+
+  # Boundary: a 63-character full name keeps every hook name within the 63-character Job name
+  # limit, while the Role and the Job still target the full API Deployment name.
+  - it: boundary - a 63-character full name keeps every hook name within 63 characters
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+        documentIndex: 3
+      - equal:
+          path: rules[0].resourceNames
+          value: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api]
+        documentIndex: 1
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [migrate-deployment-strategy, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api]
+        documentIndex: 3
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
+        documentIndex: 3
+
+  # Boundary: a cut that ends on a hyphen drops it, so the name stays a DNS label.
+  - it: boundary - a cut ending on a hyphen drops the hyphen
+    set:
+      fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbb
+    asserts:
+      - equal:
+          path: metadata.name
+          value: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-api-strategy-migration
 
   # Boundary: helm upgrade --reuse-values from a chart without the key keeps the hook on.
   - it: boundary - api values without strategyMigration still render the hook

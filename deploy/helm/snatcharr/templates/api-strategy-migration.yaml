@@ -6,9 +6,11 @@ RollingUpdate default still carries. Server-side apply cannot remove that defaul
 manager owns it), so without this hook the upgrade fails validation. On a fresh install the
 Deployment does not exist yet and the hook exits 0. RBAC: patch on the one API Deployment by name.
 `dig` with default true: `helm upgrade --reuse-values` from a chart without this key keeps it on.
+Hook object names cut the full name to 40 characters: a Job name becomes the job-name label, at most
+63 characters (40 + "-api-strategy-migration"). The Deployment name stays the full name.
 */ -}}
 {{- if dig "strategyMigration" "enabled" true .Values.api }}
-{{- $name := printf "%s-api-strategy-migration" (include "snatcharr.fullname" .) }}
+{{- $name := printf "%s-api-strategy-migration" (include "snatcharr.fullname" . | trunc 40 | trimSuffix "-") }}
 {{- $target := printf "%s-api" (include "snatcharr.fullname" .) }}
 apiVersion: v1
 kind: ServiceAccount
@@ -77,7 +79,7 @@ metadata:
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 2
-  activeDeadlineSeconds: 120
+  activeDeadlineSeconds: 240
   template:
     metadata:
       labels:

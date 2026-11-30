@@ -157,7 +157,8 @@ attempts by any client will lock out the proxy IP and block all users from loggi
 
 CI installs the chart on every pull request that touches `deploy/` or a Dockerfile
 (`make e2e-chart-install`, `tools/e2e/chart_install.sh`): the defaults on CloudNativePG and an
-upgrade from the last published chart, each until the API and worker Deployments are Available
+upgrade from published chart 0.8.1 (`CHART_ROLLING_VERSION`) and from the newest published
+chart when that differs, each until the API and worker Deployments are Available
 and `/readyz` answers 200, and the upgrade must keep the generated Secret. A planted install
 whose Secret holds the published development crypto key must be refused first, with the API's
 error named.
@@ -211,6 +212,11 @@ merge patch with field manager `snatcharr-strategy-migration`:
 
 - RBAC: the hook's own ServiceAccount, Role and RoleBinding grant `patch` on the one API
   Deployment by name and nothing else. Helm deletes them and the Job once the hook succeeds.
+  When the Job fails, Helm still deletes the ServiceAccount, Role and RoleBinding, which
+  succeeded before it, and keeps the failed Job for its log until the next hook run.
+- Names: the hook objects take the chart's full name cut to 40 characters plus
+  `-api-strategy-migration`, so the Job name stays within the 63-character label limit.
+- Deadline: the Job has 240 seconds, image pull included, and retries twice.
 - Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
   Job exits 0 without a change.
 - ArgoCD runs the hook as a `PreSync` hook.
@@ -238,9 +244,12 @@ hook migrates the Deployment again.
 
 Checks: `tests/api_strategy_migration_test.yaml` in the chart holds the rendered hook, its RBAC
 and the opt-out; `api/internal/strategymigrate` tests the patch, the 404 path and refused
-answers. `tools/e2e/chart_install.sh` (CI job `e2e-chart-install`) upgrades from the last
-published chart with its original Deployment, then drains, rolls back, restores replicas and
-upgrades again, and requires the strategy to be exactly `{"type":"Recreate"}` after each upgrade.
+answers, including a 200 answer for another object. `tools/e2e/chart_install.sh` (CI job
+`e2e-chart-install`) installs chart 0.8.1, the last published chart on `RollingUpdate`, fails
+unless its Deployment persisted `rollingUpdate`, upgrades with that original Deployment, then
+drains, rolls back, restores replicas and upgrades again, and requires the strategy to be
+exactly `{"type":"Recreate"}` after each upgrade. It repeats the same steps from the newest
+published chart when that is another version.
 
 ### Worker autoscaling
 
