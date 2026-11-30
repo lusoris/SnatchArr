@@ -374,9 +374,9 @@ func (d *document) target(s *schema) (*schema, string, error) {
 }
 
 // alternative returns the schema s stands for: the entry of an allOf with one entry, the first
-// alternative of anyOf and oneOf, or s itself when it is none of them. The builder does not merge
-// schemas, so an allOf with more entries, or with a keyword beside it that is no annotation, is
-// refused.
+// alternative of anyOf or oneOf, or s itself when it has none of them. The builder takes one entry
+// alone and does not merge schemas, so it refuses an allOf with more entries, anyOf beside oneOf,
+// and a keyword beside the list that changes or narrows the value: taking the entry would drop it.
 func alternative(s *schema) (*schema, error) {
 	switch {
 	case len(s.AllOf) == 1 && s.wrapper():
@@ -384,13 +384,26 @@ func alternative(s *schema) (*schema, error) {
 	case len(s.AllOf) > 0:
 		return nil, errors.New(`schema keyword "allOf" is supported only with one entry` +
 			` and no keyword beside it but annotations`)
+	case len(s.AnyOf) > 0 && len(s.OneOf) > 0:
+		return nil, errors.New(`schema keywords "anyOf" and "oneOf" are supported only one at a time`)
 	case len(s.AnyOf) > 0:
-		return s.AnyOf[0], nil
+		return first("anyOf", s, s.AnyOf)
 	case len(s.OneOf) > 0:
-		return s.OneOf[0], nil
+		return first("oneOf", s, s.OneOf)
 	default:
 		return s, nil
 	}
+}
+
+// first returns the first entry of the anyOf or oneOf list of s, unless a keyword beside the list
+// narrows the value. A keyword the builder does not read and a required name without a property
+// of s pass here: buildable, which resolve asks next, refuses them.
+func first(keyword string, s *schema, entries []*schema) (*schema, error) {
+	if s.narrows() {
+		return nil, fmt.Errorf("schema keyword %q is supported only with no keyword beside it but"+
+			" annotations", keyword)
+	}
+	return entries[0], nil
 }
 
 // wrapper reports whether s holds no keyword beside allOf that changes or narrows the value. It
@@ -398,17 +411,25 @@ func alternative(s *schema) (*schema, error) {
 // $ref beside allOf.
 func (s *schema) wrapper() bool {
 	beside := []bool{
-		s.Type != "", s.Format != "", len(s.Enum) > 0, len(s.Properties) > 0, s.Items != nil,
-		len(s.Required) > 0, len(s.AnyOf) > 0, len(s.OneOf) > 0, len(s.assertions) > 0,
-		len(s.unsupported) > 0,
+		s.narrows(), len(s.Required) > 0, len(s.AnyOf) > 0, len(s.OneOf) > 0, len(s.unsupported) > 0,
 	}
 	return !slices.Contains(beside, true)
 }
 
+// narrows reports whether s has type, format, enum, properties, items or an assertion: the
+// keywords that change or narrow the value and that buildable lets through.
+func (s *schema) narrows() bool {
+	beside := []bool{
+		s.Type != "", s.Format != "", len(s.Enum) > 0, len(s.Properties) > 0, s.Items != nil,
+		len(s.assertions) > 0,
+	}
+	return slices.Contains(beside, true)
+}
+
 // buildable refuses a schema whose example would not be valid against it: one with a keyword the
-// builder does not read, or one whose required names a property it does not document, which its
-// example lacks. resolve asks it of every schema on the way to the value, so a keyword beside
-// anyOf or oneOf is not dropped either.
+// builder does not read, one whose required names a property it does not document, which its
+// example lacks, or one with an enum the builder cannot check. resolve asks it of every schema on
+// the way to the value, so a keyword beside anyOf or oneOf is not dropped either.
 func (s *schema) buildable() error {
 	if len(s.unsupported) > 0 {
 		return fmt.Errorf("schema keyword %q is not supported", s.unsupported[0])
@@ -419,7 +440,55 @@ func (s *schema) buildable() error {
 				" no property for", name)
 		}
 	}
+	return s.enumerable()
+}
+
+// kinds lists, per schema type, the kinds of value the type accepts.
+var kinds = map[string][]string{
+	"array": {"array"}, "boolean": {"boolean"}, "integer": {"integer"},
+	"number": {"integer", "number"}, "object": {"object"}, "string": {"string"},
+}
+
+// enumerable refuses an enum whose first value, which expand emits as it stands, the builder does
+// not check against the schema: an enum is supported beside type and annotations only, and its
+// first value must be of the type. A required beside an enum needs properties, so it is refused
+// too.
+func (s *schema) enumerable() error {
+	if len(s.Enum) == 0 {
+		return nil
+	}
+	beside := []bool{s.Format != "", len(s.Properties) > 0, s.Items != nil, len(s.assertions) > 0}
+	if slices.Contains(beside, true) {
+		return errors.New(`schema keyword "enum" is supported only with no keyword beside it but` +
+			` type and annotations`)
+	}
+	if got := kind(s.Enum[0]); s.Type != "" && !slices.Contains(kinds[s.Type], got) {
+		return fmt.Errorf(`schema keyword "enum" starts with a value of kind %q, which type %q`+
+			" does not accept", got, s.Type)
+	}
 	return nil
+}
+
+// kind returns the JSON kind of a value YAML decoded into an interface.
+func kind(value any) string {
+	switch value.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "boolean"
+	case int, int64, uint64:
+		return "integer"
+	case float64:
+		return "number"
+	case string:
+		return "string"
+	case []any:
+		return "array"
+	case map[string]any, map[any]any:
+		return "object"
+	default:
+		return "unknown"
+	}
 }
 
 // scalar returns the example of a schema that is neither object nor array. A schema without a

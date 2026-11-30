@@ -247,6 +247,30 @@ func checkRefusals(t *testing.T, tests []refusal) {
 	}
 }
 
+// example is one response schema, the named schemas beside it and the example the builder
+// should make of it.
+type example struct {
+	name, response, schemas, want string
+}
+
+// checkExamples builds the example of each response schema and compares it with the one wanted.
+func checkExamples(t *testing.T, tests []example) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fmt.Sprintf(schemaDocument(test.response, test.schemas), "")
+			file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
+			if err != nil {
+				t.Fatalf("contractOf: %v", err)
+			}
+			if got := string(file.Operations["GET /x"].Response); got != test.want {
+				t.Errorf("response = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
 func TestExampleRefusesAllOf(t *testing.T) {
 	t.Parallel()
 	wrappers := strings.Repeat("{allOf: [", maxHops) + "{type: string}" + strings.Repeat("]}", maxHops)
@@ -340,12 +364,81 @@ func TestExampleRefusesConstraints(t *testing.T) {
 	})
 }
 
+// TestExampleRefusesAlternatives covers a keyword beside anyOf or oneOf that changes or narrows
+// the value: the builder takes the first entry alone, so its example would drop the keyword.
+func TestExampleRefusesAlternatives(t *testing.T) {
+	t.Parallel()
+	anyOf := `response: schema keyword "anyOf" is supported only with no keyword beside it but annotations`
+	oneOf := `response: schema keyword "oneOf" is supported only with no keyword beside it but annotations`
+	checkRefusals(t, []refusal{
+		{
+			"a required property beside anyOf", "",
+			"{allOf: [{type: object, properties: {a: {type: string}}, required: [a], " +
+				"anyOf: [{type: object, properties: {b: {type: integer}}}]}]}", "{}", anyOf,
+		},
+		{"properties beside anyOf", "", "{properties: {b: {type: string}}, anyOf: [{type: object, properties: {b: {type: integer}}}]}", "{}", anyOf},
+		{"type beside oneOf", "", "{type: object, oneOf: [{type: string}]}", "{}", oneOf},
+		{"format beside anyOf", "", "{format: uuid, anyOf: [{type: string}]}", "{}", anyOf},
+		{"enum beside anyOf", "", "{enum: [a], anyOf: [{type: integer}]}", "{}", anyOf},
+		{
+			"items beside anyOf below a property", "",
+			"{type: object, properties: {l: {items: {type: string}, anyOf: [{type: array, items: {type: integer}}]}}}",
+			"{}", `response.l: schema keyword "anyOf" is supported only with no keyword beside it`,
+		},
+		{"an assertion beside oneOf", "", "{additionalProperties: false, oneOf: [{type: object, properties: {b: {type: integer}}}]}", "{}", oneOf},
+		{"anyOf beside oneOf", "", "{anyOf: [{type: string}], oneOf: [{type: integer}]}", "{}", `schema keywords "anyOf" and "oneOf" are supported only one at a time`},
+	})
+}
+
+// TestExampleRefusesEnums covers an enum whose first value, the example, the builder does not
+// check against the keywords beside it.
+func TestExampleRefusesEnums(t *testing.T) {
+	t.Parallel()
+	beside := `response: schema keyword "enum" is supported only with no keyword beside it but type and annotations`
+	checkRefusals(t, []refusal{
+		{"a repeated first value beside uniqueItems", "", "{type: array, items: {type: integer}, enum: [[1, 1], [1]], uniqueItems: true}", "{}", beside},
+		{"an enum beside uniqueItems alone", "", "{type: array, enum: [[1, 1]], uniqueItems: true}", "{}", beside},
+		{"an enum beside additionalProperties", "", "{type: object, enum: [{a: 1}], additionalProperties: false}", "{}", beside},
+		{"an enum beside format", "", "{type: string, format: uuid, enum: [abc]}", "{}", beside},
+		{"an enum beside properties", "", "{type: object, properties: {a: {type: string}}, required: [a], enum: [{}]}", "{}", beside},
+		{"an enum below a property", "", "{type: object, properties: {e: {enum: [x], items: {type: string}}}}", "{}", `response.e: schema keyword "enum" is supported only`},
+		{"a string first value of an integer", "", "{type: integer, enum: [x, 1]}", "{}", `schema keyword "enum" starts with a value of kind "string", which type "integer" does not accept`},
+		{"a fraction first value of an integer", "", "{type: integer, enum: [1.5]}", "{}", `a value of kind "number", which type "integer"`},
+		{"an object first value of an array", "", "{type: array, enum: [{a: 1}]}", "{}", `a value of kind "object", which type "array"`},
+		{"an array first value of an object", "", "{type: object, enum: [[1]]}", "{}", `a value of kind "array", which type "object"`},
+		{"a number first value of a boolean", "", "{type: boolean, enum: [0]}", "{}", `a value of kind "integer", which type "boolean"`},
+		{"a boolean first value of a string", "", "{type: string, enum: [true]}", "{}", `a value of kind "boolean", which type "string"`},
+		{"a null first value of a string", "", "{type: string, enum: [~, a]}", "{}", `a value of kind "null", which type "string"`},
+	})
+}
+
+// TestExampleAlternativesAndEnums covers the anyOf, oneOf and enum schemas the builder keeps
+// supporting.
+func TestExampleAlternativesAndEnums(t *testing.T) {
+	t.Parallel()
+	checkExamples(t, []example{
+		{"the first of several alternatives", "{oneOf: [{type: string}, {type: integer}]}", "{}", `"string"`},
+		// Boundary: annotations beside anyOf change no value.
+		{"annotations beside anyOf", "{anyOf: [{type: integer}], nullable: true, description: a count}", "{}", `1`},
+		{"a string enum", "{type: string, enum: [queued, done]}", "{}", `"queued"`},
+		// Boundary: an integer is a number.
+		{"an integer first value of a number", "{type: number, enum: [2, 2.5]}", "{}", `2`},
+		{"a fraction first value of a number", "{type: number, enum: [2.5]}", "{}", `2.5`},
+		{"a boolean enum", "{type: boolean, enum: [false]}", "{}", `false`},
+		{"an integer enum", "{type: integer, enum: [7]}", "{}", `7`},
+		{"an integer beyond int64", "{type: integer, enum: [18446744073709551615]}", "{}", `18446744073709551615`},
+		// Boundary: without uniqueItems, a repeated element is valid.
+		{"an array enum", "{type: array, enum: [[1, 1]]}", "{}", `[1,1]`},
+		{"an object enum", "{type: object, enum: [{a: 1}]}", "{}", `{"a":1}`},
+		{"an enum without type", "{enum: [{a: 1}, x]}", "{}", `{"a":1}`},
+		{"a null first value without type", "{enum: [~, x]}", "{}", `null`},
+	})
+}
+
 // TestExampleAllOf covers the one-entry allOf wrappers the Chaptarr v0.9.1000 spec uses.
 func TestExampleAllOf(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name, response, schemas, want string
-	}{
+	tests := []example{
 		{
 			"a reference with annotations beside it",
 			"{type: object, properties: {owner: {allOf: [{$ref: '#/components/schemas/O'}], " +
@@ -383,28 +476,14 @@ func TestExampleAllOf(t *testing.T) {
 			"{}", `"string"`,
 		},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			spec := fmt.Sprintf(schemaDocument(test.response, test.schemas), "")
-			file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
-			if err != nil {
-				t.Fatalf("contractOf: %v", err)
-			}
-			if got := string(file.Operations["GET /x"].Response); got != test.want {
-				t.Errorf("response = %s, want %s", got, test.want)
-			}
-		})
-	}
+	checkExamples(t, tests)
 }
 
 // TestExampleKeywords covers the keywords every example satisfies, the null values the parser
 // takes and lists named by a YAML alias.
 func TestExampleKeywords(t *testing.T) {
 	t.Parallel()
-	tests := []struct {
-		name, response, schemas, want string
-	}{
+	tests := []example{
 		{
 			"required names documented properties", "{type: object, properties: {a: {type: string}, b: {type: boolean}}, " +
 				"required: [a, b], additionalProperties: false}", "{}", `{"a":"string","b":true}`,
@@ -423,19 +502,7 @@ func TestExampleKeywords(t *testing.T) {
 		},
 		{"an enum named by an alias", "{type: object, x-values: &values [first, second], properties: {e: {enum: *values}}}", "{}", `{"e":"first"}`},
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			t.Parallel()
-			spec := fmt.Sprintf(schemaDocument(test.response, test.schemas), "")
-			file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
-			if err != nil {
-				t.Fatalf("contractOf: %v", err)
-			}
-			if got := string(file.Operations["GET /x"].Response); got != test.want {
-				t.Errorf("response = %s, want %s", got, test.want)
-			}
-		})
-	}
+	checkExamples(t, tests)
 }
 
 func TestExampleBounds(t *testing.T) {
