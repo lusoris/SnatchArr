@@ -14,7 +14,9 @@ the --docker and --root checks.
 
 `--docker` must be the name docker, found on PATH, or an absolute path to an executable file
 named docker; `--root` must resolve to an existing directory. Anything else is refused before
-any process starts, and every child runs with a literal argv[0] (docker or git).
+any process starts, and every child runs with a literal argv[0] (docker or git). A PATH match
+is made absolute against the caller's directory, so the file found is the file that runs,
+even though docker runs with --root as its working directory.
 
 Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
 """
@@ -51,7 +53,7 @@ def resolve_docker(value):
         found = shutil.which(value)
         if not found:
             raise ScanError(f"--docker '{value}' not found on PATH")
-        return found
+        return os.path.abspath(found)
     path = pathlib.Path(value)
     try:
         usable = (path.is_absolute() and path.name in ALLOWED_DOCKER

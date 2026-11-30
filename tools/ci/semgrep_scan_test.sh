@@ -154,7 +154,7 @@ expect() {
   (cd "$root" && sh -c "$edit")
   : > "$WORK/calls"
   got=0
-  out="$(PATH="${PATH_OVERRIDE:-$PATH}" STUB_MODE="$mode" STUB_LOG="$WORK/calls" "$PYTHON" -I "$SCAN" \
+  out="$(cd "${CALLER_DIR:-.}" || exit 3; PATH="${PATH_OVERRIDE:-$PATH}" STUB_MODE="$mode" STUB_LOG="$WORK/calls" "$PYTHON" -I "$SCAN" \
     --root "${ROOT_OVERRIDE:-$root}" --docker "${DOCKER_OVERRIDE-$STUB}" --image "$image" 2>&1)" || got=$?
   check_case "$name" "$want" "$got" "$needle" "$out" "output lacks"
   if [ "$called" = no ] && [ -s "$WORK/calls" ]; then
@@ -214,6 +214,11 @@ DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/empty" \
   expect 1 "--docker docker missing from PATH" clean no "--docker 'docker' not found on PATH"
 DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/pathbin:$PATH" \
   expect 0 "--docker docker found on PATH" clean yes "Semgrep: 1 files scanned, 0 findings"
+# A relative PATH entry: the match is checked from the caller's directory, so it must also
+# run from there, not from --root (docker's working directory).
+DOCKER_OVERRIDE=docker CALLER_DIR="$WORK" PATH_OVERRIDE="pathbin:$PATH" \
+  expect 0 "--docker docker found through a relative PATH entry" clean yes \
+  "Semgrep: 1 files scanned, 0 findings"
 ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "--root is a file" clean no "is not a directory"
 ROOT_OVERRIDE="$WORK/missing" expect 1 "--root is missing" clean no "--root '$WORK/missing' is not a directory"
 
