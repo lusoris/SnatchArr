@@ -4,17 +4,6 @@
     {
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
       "filePath": ".config/lefthook/scripts/common.py",
-      "contentSha256": "e3dd00f14a981030b9bb7d8452501d3010aa2acf6510fc3b88ccfd768f0d79fa",
-      "count": "1",
-      "category": "A",
-      "entered": "2026-11-12",
-      "expires": "2026-11-30",
-      "issue": "1102",
-      "reason": "run() passes the inherited environment and a PATH-resolved executable unchecked; #1102 allow-lists both before this entry expires."
-    },
-    {
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "filePath": ".config/lefthook/scripts/common.py",
       "contentSha256": "ffc6e8cdd930bef655cb6b13553746b975512415c7f72bd5152abe3c2284d7d9",
       "count": "1",
       "category": "D",
@@ -22,17 +11,6 @@
       "expires": "2027-03-12",
       "issue": "1098",
       "reason": "_spawn_bounded starts the hook argv its callers build from fixed tool names, with start_new_session and a deadline; no shell."
-    },
-    {
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
-      "filePath": ".config/lefthook/scripts/common.py",
-      "contentSha256": "0cb722a3b77e474bc0c75feb9976f0872b762529f5c55ced015983a20a2f3bf2",
-      "count": "1",
-      "category": "A",
-      "entered": "2026-11-12",
-      "expires": "2026-11-30",
-      "issue": "1102",
-      "reason": "Same Popen call as the run() audit entry: under --taint-intrafile the inherited environment reaches the argv; #1102 allow-lists the executable and environment before this entry expires."
     },
     {
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
