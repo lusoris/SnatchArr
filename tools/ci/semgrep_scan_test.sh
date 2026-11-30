@@ -222,7 +222,13 @@ DOCKER_OVERRIDE=docker CALLER_DIR="$WORK" PATH_OVERRIDE="pathbin:$PATH" \
   expect 0 "--docker docker found through a relative PATH entry" clean yes \
   "Semgrep: 1 files scanned, 0 findings"
 # The same for git: a decoy bin/git inside --root must not run in place of the git found from
-# the caller's directory.
+# the caller's directory. The caller's bin/git links to the real git, so the PATH match is the
+# relative bin/git, and only the absolute path the scan makes of it reaches the real git once
+# git runs in --root.
+GIT="$(command -v git)"
+case "$GIT" in /*) ;; *) GIT="$PWD/$GIT" ;; esac
+mkdir -p "$WORK/bin"
+ln -s "$GIT" "$WORK/bin/git"
 CALLER_DIR="$WORK" PATH_OVERRIDE="bin:$PATH" \
   expect 0 "git found through a relative PATH entry runs from the caller's directory" clean yes \
   "Semgrep: 1 files scanned, 0 findings" \
