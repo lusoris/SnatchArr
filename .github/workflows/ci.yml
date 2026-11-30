@@ -337,6 +337,7 @@ jobs:
               - 'tools/ci/clones_check.py'
               - 'tools/ci/clones_check_test.sh'
               - 'tools/ci/clones_check_launch_test.py'
+              - 'tools/ci/lefthook_run_allowlist_test.py'
               - 'tools/ci/clone-free.txt'
               - 'tools/ci/testdata/clones/**'
             contracts:
@@ -1074,6 +1075,9 @@ jobs:
         run: |
           bash tools/ci/test_levels_check_test.sh
           python3 -I tools/ci/test_levels_check.py
+      # The hook library's run() starts git alone, with the allow-listed environment (#1102).
+      - name: Hook process allow-lists
+        run: python3 -I tools/ci/lefthook_run_allowlist_test.py
       - name: Flavor audit
         # .workingdir/ ledgers are gitignored by praetor itself; the flavor requires them.
         run: |

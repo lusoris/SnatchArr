@@ -42,42 +42,6 @@
     },
     {
       "category": "Security",
-      "column": 14,
-      "endColumn": 10,
-      "endLine": 336,
-      "filePath": ".config/lefthook/scripts/common.py",
-      "line": 328,
-      "lineContent": "        with subprocess.Popen(",
-      "message": "Detected subprocess function 'Popen' without a static string.",
-      "multilineContent": [
-        "        with subprocess.Popen(",
-        "            args,",
-        "            cwd=cwd,",
-        "            env=settings,",
-        "            start_new_session=True,",
-        "            stdin=subprocess.PIPE if data is not None else None,",
-        "            stdout=subprocess.PIPE if capture else None,",
-        "            stderr=subprocess.PIPE if capture else None,",
-        "        ) as process:"
-      ],
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 13,
-      "endColumn": 17,
-      "filePath": ".config/lefthook/scripts/common.py",
-      "line": 329,
-      "lineContent": "            args,",
-      "message": "Detected subprocess function 'Popen' with user controlled data.",
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
       "column": 16,
       "endColumn": 129,
       "filePath": "tools/ci/codacy_opengrep_scan.py",
@@ -470,7 +434,7 @@
           {
             "category": "Security",
             "fileCount": 16,
-            "issueCount": 17,
+            "issueCount": 16,
             "noisy": false,
             "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
             "severity": "Error",
@@ -480,8 +444,8 @@
           },
           {
             "category": "Security",
-            "fileCount": 2,
-            "issueCount": 2,
+            "fileCount": 1,
+            "issueCount": 1,
             "noisy": false,
             "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
             "severity": "Error",
@@ -492,7 +456,7 @@
         ],
         "severity": "Error",
         "severityLabel": "CRITICAL",
-        "totalIssues": 19,
+        "totalIssues": 17,
         "totalPatterns": 2
       },
       {
@@ -519,7 +483,7 @@
     ],
     "noisyPatternCount": 0,
     "noisyThreshold": 500,
-    "totalIssues": 22,
+    "totalIssues": 20,
     "totalPatterns": 3
   },
   "toolResults": [
@@ -527,7 +491,7 @@
       "durationMs": 14037,
       "errorCount": 0,
       "filesAnalyzed": 50,
-      "issueCount": 22,
+      "issueCount": 20,
       "status": "success",
       "toolId": "Semgrep"
     }
