@@ -239,6 +239,8 @@ tools-opengrep: ## Codacy Opengrep Python rules over tracked Python files, again
 
 # ── worker/ (Rust) ────────────────────────────────────────────────────────────
 worker-verify: ## cargo fmt/clippy(-D warnings)/audit/deny/test
+	bash tools/ci/rust_msrv_check_test.sh
+	python3 -I tools/ci/rust_msrv_check.py
 	cargo fmt --all --check
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 	cargo audit
@@ -261,7 +263,7 @@ worker-cover: ## cargo-llvm-cov line coverage gate for the Rust workspace
 # ── end-to-end smoke (#19) ────────────────────────────────────────────────────
 E2E_BIN := api/tmp/e2e
 # The Postgres the integration tests pin (storetest), through the Docker Hub mirror.
-E2E_POSTGRES ?= mirror.gcr.io/library/postgres:18-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+E2E_POSTGRES ?= mirror.gcr.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
 E2E_API_IMAGE ?= snatcharr-api:e2e
 E2E_WORKER_IMAGE ?= snatcharr-worker:e2e
 e2e-smoke: ## Postgres + api + two workers + fakearr end to end (needs Docker unless SMOKE_DSN is set)
@@ -335,6 +337,7 @@ e2e-compose-app-upgrade: ## Homelab compose bundle: application upgrade from pre
 	  docker build -t $(E2E_WORKER_IMAGE) -f worker/Dockerfile . ; \
 	fi
 	bash tools/e2e/schema_check_test.sh
+	bash tools/e2e/compose_app_upgrade.sh --selftest-modules
 	SMOKE_API_IMAGE=$(E2E_API_IMAGE) SMOKE_WORKER_IMAGE=$(E2E_WORKER_IMAGE) \
 	  bash tools/e2e/planted.sh UPGRADE_PLANT tools/e2e/compose_app_upgrade.sh \
 	  "drop-row:api read-back differs" \
@@ -439,6 +442,7 @@ web-verify: ## pnpm lint/typecheck/test(+coverage)/build + OpenAPI type drift
 	cd web
 	pnpm install --frozen-lockfile
 	sh ../tools/ci/clones_check_test.sh
+	bash ../tools/ci/install_pnpm_test.sh
 	PRAETORCTL='$(PRAETORCTL)' python3 ../tools/ci/clones_check.py
 	pnpm gen:api
 	git diff --exit-code -- src/lib/api/schema.d.ts
@@ -520,6 +524,8 @@ deploy-verify: ## helm unittest + render.sh + chart_checks.sh planted cases + he
 	if ! helm plugin list 2>/dev/null | grep -E -q '^unittest[[:space:]]'; then \
 	  echo "deploy-verify: helm plugin 'unittest' is missing; install helm-unittest (https://github.com/helm-unittest/helm-unittest)" >&2; exit 1; \
 	fi
+	python3 -I tools/deploy/unittest_lint.py --self-test
+	python3 -I tools/deploy/unittest_lint.py
 	helm unittest deploy/helm/snatcharr
 	sh tools/deploy/render_test.sh
 	helm lint --strict deploy/helm/snatcharr
@@ -666,8 +672,9 @@ semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixt
 	docker pull --quiet "$$SEMGREP_IMAGE"
 	python3 -I tools/ci/semgrep_scan.py --image "$$SEMGREP_IMAGE"
 
-secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/)
+secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/, parallel-setup planted case)
 	sh tools/ci/gitleaks_scan.sh .cache/gitleaks
+	sh tools/ci/gitleaks_scan_test.sh .cache/gitleaks
 
 py-lint: ## ruff over every tracked Python file, pinned, config shared with Codacy (ruff.toml), with planted cases
 	bash tools/ci/ruff_check_test.sh
@@ -724,6 +731,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/image_release_age_check.py
 	python3 -I tools/ci/image_release_age_check.py --index
 	bash tools/ci/renovate_presets_test.sh
+	bash tools/ci/workflow_refs_test.sh
+	bash tools/ci/guard_definition_check_test.sh
 	bash tools/ci/release_body_check_test.sh
 	bash tools/e2e/live_lib_test.sh
 	python3 -I tools/release/dogfood_gate.py --self-test
@@ -731,6 +740,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/release_publish_order_check.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py
 	python3 -I tools/ci/release_closes_check.py --self-test
+	python3 -I tools/jellyfin/naming_census.py --self-test
 
 # Not part of verify-all: needs Docker, the network and a forge token (GH_TOKEN, read access).
 # The CI job "workflows" runs it on every pull request.
