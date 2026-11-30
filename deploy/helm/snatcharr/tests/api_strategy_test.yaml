@@ -8,11 +8,15 @@ release:
   name: snatcharr
   namespace: media
 tests:
-  - it: api never overlaps old and new pods (Recreate, no inherited rollingUpdate)
+  # rollingUpdate: null in the manifest does nothing under server-side apply (#1359); the
+  # strategy is exactly type Recreate, and the hook in api-strategy-migration.yaml clears an
+  # inherited rollingUpdate.
+  - it: api never overlaps old and new pods (Recreate, nothing else)
     template: api-deployment.yaml
     asserts:
       - equal:
           path: spec.strategy
           value:
             type: Recreate
-            rollingUpdate: null
+      - notExists:
+          path: spec.strategy.rollingUpdate

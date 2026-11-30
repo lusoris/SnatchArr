@@ -78,10 +78,26 @@ tests:
     asserts:
       - notFailedTemplate: {}
 
-  - it: boundary - api 0.1.0 renders
+  # API: the migrate-deployment-strategy hook subcommand ships from 0.9.0 (#1359).
+  - it: negative - api 0.8.1 lacks the strategy migration subcommand and fails the render
     template: api-deployment.yaml
     set:
-      image.api.tag: 0.1.0
+      image.api.tag: 0.8.1
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.api.tag: 0.8.1 is older than this chart supports"
+
+  - it: boundary - api 0.9.0 renders
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.9.0
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: boundary - api 0.9.0-rc.1 renders
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.9.0-rc.1
     asserts:
       - notFailedTemplate: {}
 

@@ -1,0 +1,192 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+suite: api strategy migration hook (#1359)
+templates:
+  - api-strategy-migration.yaml
+release:
+  name: snatcharr
+  namespace: media
+tests:
+  # Positive: on by default, four hook documents in creation order.
+  - it: positive - renders ServiceAccount, Role, RoleBinding and Job by default
+    asserts:
+      - hasDocuments:
+          count: 4
+      - isKind:
+          of: ServiceAccount
+        documentIndex: 0
+      - isKind:
+          of: Role
+        documentIndex: 1
+      - isKind:
+          of: RoleBinding
+        documentIndex: 2
+      - isKind:
+          of: Job
+        documentIndex: 3
+      - equal:
+          path: metadata.name
+          value: snatcharr-api-strategy-migration
+
+  - it: positive - the Role patches the one API Deployment by name, nothing else
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: rules
+          value:
+            - apiGroups: ["apps"]
+              resources: ["deployments"]
+              resourceNames: ["snatcharr-api"]
+              verbs: ["patch"]
+
+  - it: positive - fullnameOverride names the same Deployment the chart renders
+    documentIndex: 1
+    set:
+      fullnameOverride: media-snatch
+    asserts:
+      - equal:
+          path: rules[0].resourceNames
+          value: ["media-snatch-api"]
+      - equal:
+          path: metadata.name
+          value: media-snatch-api-strategy-migration
+
+  - it: positive - the RoleBinding binds that Role to the hook ServiceAccount only
+    documentIndex: 2
+    asserts:
+      - equal:
+          path: roleRef
+          value:
+            apiGroup: rbac.authorization.k8s.io
+            kind: Role
+            name: snatcharr-api-strategy-migration
+      - equal:
+          path: subjects
+          value:
+            - kind: ServiceAccount
+              name: snatcharr-api-strategy-migration
+              namespace: media
+
+  - it: positive - the Job runs the API image subcommand on the API Deployment name
+    documentIndex: 3
+    set:
+      image.api.tag: 0.9.0
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-api:0.9.0
+      - equal:
+          path: spec.template.spec.containers[0].args
+          value: [migrate-deployment-strategy, snatcharr-api]
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: snatcharr-api-strategy-migration
+      - equal:
+          path: spec.template.spec.restartPolicy
+          value: Never
+      - equal:
+          path: spec.backoffLimit
+          value: 2
+      - equal:
+          path: spec.activeDeadlineSeconds
+          value: 120
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: api-strategy-migration
+      - equal:
+          path: spec.template.spec.containers[0].resources
+          value:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 64Mi
+
+  - it: positive - token mounted on the hook pod only, never by the ServiceAccount
+    asserts:
+      - equal:
+          path: automountServiceAccountToken
+          value: false
+        documentIndex: 0
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: true
+        documentIndex: 3
+
+  - it: positive - pod and container security contexts are the chart defaults
+    documentIndex: 3
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+
+  - it: positive - security context values reach the hook pod
+    documentIndex: 3
+    set:
+      podSecurityContext.runAsUser: 1234
+      containerSecurityContext.readOnlyRootFilesystem: false
+    asserts:
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 1234
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: false
+
+  - it: positive - hook annotations order RBAC before the Job and delete after success
+    asserts:
+      - equal:
+          path: metadata.annotations
+          value:
+            helm.sh/hook: pre-install,pre-upgrade
+            helm.sh/hook-weight: "-20"
+            helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+        documentIndex: 0
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-20"
+        documentIndex: 1
+      - equal:
+          path: metadata.annotations["helm.sh/hook-weight"]
+          value: "-20"
+        documentIndex: 2
+      - equal:
+          path: metadata.annotations
+          value:
+            helm.sh/hook: pre-install,pre-upgrade
+            helm.sh/hook-weight: "-10"
+            helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+        documentIndex: 3
+
+  # Boundary: helm upgrade --reuse-values from a chart without the key keeps the hook on.
+  - it: boundary - api values without strategyMigration still render the hook
+    set:
+      api.strategyMigration: null
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 64Mi
+        documentIndex: 3
+
+  # Negative: disabled renders nothing.
+  - it: negative - strategyMigration.enabled=false renders no hook
+    set:
+      api.strategyMigration.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

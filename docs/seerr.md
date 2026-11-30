@@ -65,7 +65,9 @@ the corrected sync against the same database. Both scheduled and manual syncs wr
 
 - On Helm upgrades, the API Deployment uses `Recreate`. The API and UI are unavailable
   between revisions. Workers can reconnect once the API returns. If multiple releases
-  share the database, drain every old API across those releases first.
+  share the database, drain every old API across those releases first. A pre-upgrade hook
+  moves a Deployment that an earlier chart created from `RollingUpdate` to `Recreate`; see
+  [API Deployment strategy migration](deployment.md#api-deployment-strategy-migration).
 - For Compose or other deployments, stop every old API process and wait for its database
   sessions to close before starting the new API.
 - After the upgrade, sync each Seerr link using `POST /api/v1/seerr/{linkId}/sync`.
@@ -82,5 +84,9 @@ that could restore replicas during the drain.
    their database sessions to close before running `helm rollback <release> <N>`.
 3. Restore the target replica count for each release, verify the API rollout completes,
    and resume reconciliation against the intended revision.
+
+A rollback to an earlier chart keeps `Recreate` when the release uses server-side apply and
+returns to `RollingUpdate` when it uses client-side apply. Either way the drain above keeps
+older and newer API processes apart, and the next upgrade's hook migrates the Deployment again.
 
 The previous version can recreate incorrect links. Drain and resync again when rolling forward.
