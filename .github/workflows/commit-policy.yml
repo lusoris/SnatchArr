@@ -1,7 +1,13 @@
 name: Commit policy
 
+# ci.yml calls this workflow on every pull request push. The edited trigger reruns only the
+# description check when a description changes without a push, so an edit cannot keep an
+# earlier green result; the commit steps skip on it.
 on:
   workflow_call:
+  pull_request:
+    branches: [main]
+    types: [edited]
 
 permissions:
   contents: read
@@ -9,6 +15,8 @@ permissions:
 jobs:
   commits:
     name: Commit messages (Conventional Commits + DCO)
+    # An edit to a draft runs nothing; the draft stop below belongs to the full gate run.
+    if: github.event.action != 'edited' || !github.event.pull_request.draft
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -29,17 +37,23 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check the policy against its cases
+        if: github.event.action != 'edited'
         run: sh .config/hooks/commit-msg_test.sh
-      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script through a file, never the shell line.
+      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
+      # through a file, never the shell line. The template comes from the base commit, so a pull
+      # request that edits it is still judged by the one it would change.
       - name: Check the pull request description against the template
         if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
         env:
           BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
-          python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
+        if: github.event.action != 'edited'
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}

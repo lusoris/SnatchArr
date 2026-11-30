@@ -76,14 +76,71 @@ expect "third-level heading is not the section" 1 "missing section: ## Descripti
 
 expect "missing body file" 2 "cannot run" "$work/absent.md"
 
-printf '%s\n' '# Title only' '- [ ] item' >"$work/no-heading-template.md"
+printf '%s\n' '# Title only' 'Some text.' >"$work/no-heading-template.md"
 expect "template without a section heading" 2 "no ## heading" "$work/good.md" "$work/no-heading-template.md"
 
+printf '%s\n' '# Title' '- [ ] item' '## Section' >"$work/item-first-template.md"
+expect "template item before its first heading" 2 "item before its first ## heading" "$work/good.md" "$work/item-first-template.md"
+
+last_item=$(items | tail -n 1)
+grep -vF -- "- [x] $last_item" "$work/good.md" >"$work/deleted-last.md"
+expect "last item line deleted" 1 "missing checklist item: $last_item" "$work/deleted-last.md"
+
+{
+    printf '%s\n' '## Description' '' 'Adds the description check.' ''
+    items | sed 's/^/- [x] /'
+    printf '%s\n' '' '## Pre-Merge Verification Checklist' ''
+} >"$work/items-elsewhere.md"
+expect "checked items under another heading" 1 "missing checklist item: $first_item" "$work/items-elsewhere.md"
+
+for mark in '```' '~~~~'; do
+    {
+        printf '%s\n' 'An example of the form:' '' "${mark}markdown"
+        cat "$work/good.md"
+        printf '%s\n' "$mark"
+    } >"$work/fenced.md"
+    expect "sections only inside a $mark fence" 1 "missing section: ## Description" "$work/fenced.md"
+done
+
+{
+    printf '%s\n' '```' '## Description' '- [x] junk' '````'
+    cat "$work/good.md"
+} >"$work/fence-closed.md"
+expect "fenced example before the real sections" 0 "ok (" "$work/fence-closed.md"
+
+# Each would-be closer alone: when it wrongly closes the fence, the sections after it count.
+# shellcheck disable=SC2016 # the backticks are literal fence text
+for case in 'shorter run:````:```' 'run of the other character:```:~~~' 'run with text after it:```:``` not a closer'; do
+    IFS=: read -r name open close <<<"$case"
+    {
+        printf '%s\n' "$open" '## Description' "$close"
+        cat "$work/good.md"
+    } >"$work/fence-open.md"
+    expect "fence not closed by a $name" 1 "missing section: ## Description" "$work/fence-open.md"
+done
+
+# GitHub refuses a description over 65536 characters, so 65536 newlines plus the one the workflow
+# adds is the longest body CI can hand over; the cap must let it through and refuse one more.
+max_lines=65537
+{
+    printf '%s\n' '## Description' ''
+    awk -v n="$((max_lines - 2 - $(sed -n '/^## Pre-Merge/,$p' "$work/good.md" | wc -l)))" \
+        'BEGIN { for (i = 0; i < n; i++) print "x" }'
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/long.md"
+expect "description of MAX_LINES lines" 0 "ok (" "$work/long.md"
+printf '%s\n' 'one line too many' >>"$work/long.md"
+expect "description of MAX_LINES + 1 lines" 2 "more than $max_lines" "$work/long.md"
+
+policy=$HERE/../../.github/workflows/commit-policy.yml
+# shellcheck disable=SC2016 # the workflow lines hold literal $RUNNER_TEMP and $BASE
 if grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile" &&
-    grep -qF 'tools/ci/pr_body_check.py --body-file' "$HERE/../../.github/workflows/commit-policy.yml"; then
-    echo "ok   wired into hooks-verify and the commit policy workflow"
+    grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' "$policy" &&
+    grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' "$policy" &&
+    grep -qxF '    types: [edited]' "$policy"; then
+    echo "ok   wired into hooks-verify and the commit policy workflow (base template, edited trigger)"
 else
-    echo "FAIL wiring: Makefile hooks-verify or commit-policy.yml does not run the check"
+    echo "FAIL wiring: hooks-verify, the base template or the edited trigger of commit-policy.yml is missing"
     failed=1
 fi
 

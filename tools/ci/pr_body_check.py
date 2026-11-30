@@ -7,8 +7,11 @@ The local form of CodeRabbit's pre-merge Description check (PRs 1331, 1356): the
 at run time, so it stays the single source of the headings and checklist items. Text from the
 first bot section on (a line starting `## Summary by ` or `<!-- This is an auto-generated
 comment`) is ignored, and so are HTML comments, so the template's own hints never fill a
-section. An unchecked item passes only with a reason written after it. Exit 0 = no finding,
-1 = findings, 2 = the check could not run.
+section. Fenced code blocks of the description are ignored too, so an example never fills a
+section. Each checklist item counts only under the heading it stands under in the template. An
+unchecked item passes only with a reason written after it. CI passes the template of the pull
+request's base commit, so a pull request cannot weaken the check it is judged by. Exit 0 = no
+finding, 1 = findings, 2 = the check could not run.
 """
 
 from __future__ import annotations
@@ -23,7 +26,9 @@ from func_headers_check import CheckError
 
 TEMPLATE = ".github/pull_request_template.md"
 BOT_MARKERS = ("## Summary by ", "<!-- This is an auto-generated comment")
-MAX_LINES = 5000
+# GitHub refuses a description over 65536 characters; the workflow adds one newline.
+MAX_LINES = 65537
+FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 CHECKED = ("- [x] ", "- [X] ")
 UNCHECKED = "- [ ] "
@@ -40,15 +45,21 @@ def read_lines(path: Path) -> list[str]:
     return lines
 
 
-def template_parts(lines: list[str]) -> tuple[list[str], list[str]]:
-    """Return the template's `## ` headings and `- [ ] ` checklist items, in order."""
-    headings = [line[3:].strip() for line in lines if line.startswith("## ")]
-    items = [
-        line[len(UNCHECKED) :].strip() for line in lines if line.startswith(UNCHECKED)
-    ]
-    if not headings:
+def template_parts(lines: list[str]) -> list[tuple[str, list[str]]]:
+    """Return each `## ` heading of the template with the `- [ ] ` items under it, in order."""
+    parts: list[tuple[str, list[str]]] = []
+    for line in lines:
+        if line.startswith("## "):
+            parts.append((line[3:].strip(), []))
+        elif line.startswith(UNCHECKED):
+            if not parts:
+                raise CheckError(
+                    "template has a checklist item before its first ## heading"
+                )
+            parts[-1][1].append(line[len(UNCHECKED) :].strip())
+    if not parts:
         raise CheckError("template has no ## heading")
-    return headings, items
+    return parts
 
 
 def human_part(lines: list[str]) -> list[str]:
@@ -62,6 +73,30 @@ def human_part(lines: list[str]) -> list[str]:
 def strip_comments(lines: list[str]) -> list[str]:
     """Return LINES with every <!-- ... --> span removed, spans across lines and an unclosed one included."""
     return COMMENT.sub("", "\n".join(lines)).split("\n")
+
+
+def closes(line: str, fence: str) -> bool:
+    """Report whether LINE closes the code block opened by FENCE: the same character, at least
+    as many of it, indented up to three spaces, and nothing but blanks after it."""
+    match = FENCE.match(line)
+    if not match or line[match.end() :].strip():
+        return False
+    return match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+
+
+def strip_fences(lines: list[str]) -> list[str]:
+    """Return LINES without fenced code blocks (three or more ` or ~); an unclosed block runs
+    to the end, as GitHub renders it."""
+    out: list[str] = []
+    fence = ""
+    for line in lines:
+        if fence:
+            fence = "" if closes(line, fence) else fence
+        elif match := FENCE.match(line):
+            fence = match.group(1)
+        else:
+            out.append(line)
+    return out
 
 
 def section(lines: list[str], heading: str) -> list[str]:
@@ -91,24 +126,18 @@ def item_finding(lines: list[str], item: str) -> str | None:
 
 def findings(body_lines: list[str], template_lines: list[str]) -> list[str]:
     """Return every finding of the description BODY_LINES against the template TEMPLATE_LINES."""
-    template = strip_comments(template_lines)
-    headings, items = template_parts(template)
-    body = strip_comments(human_part(body_lines))
+    parts = template_parts(strip_comments(template_lines))
+    body = strip_fences(strip_comments(human_part(body_lines)))
     present = {line.rstrip() for line in body}
     out = []
-    for heading in headings:
+    for heading, items in parts:
         if f"## {heading}" not in present:
             out.append(f"missing section: ## {heading}")
             continue
-        has_items = any(
-            line.startswith(UNCHECKED) for line in section(template, heading)
-        )
-        if not has_items and not section(body, heading):
+        lines = section(body, heading)
+        if not items and not lines:
             out.append(f"empty section: ## {heading}")
-    for item in items:
-        finding = item_finding(body, item)
-        if finding:
-            out.append(finding)
+        out.extend(f for f in (item_finding(lines, item) for item in items) if f)
     return out
 
 
