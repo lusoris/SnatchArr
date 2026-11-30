@@ -14,11 +14,16 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
 
-# expect NAME WANT_STATUS WANT_TEXT BODYFILE PATHSFILE: run the check and compare status and output.
+# expect NAME WANT_STATUS WANT_TEXT BODYFILE PATHSFILE [CONFIG]: run the check (against CONFIG
+# instead of the real .codacy.yml when given) and compare status and output.
 expect() {
     local name=$1 want=$2 text=$3 body=$4 paths=$5 out status
+    local args=(--body-file "$body" --paths-file "$paths")
+    if [ "$#" -ge 6 ]; then
+        args+=(--config "$6")
+    fi
     set +e
-    out=$(python3 -I "$check" --body-file "$body" --paths-file "$paths" 2>&1)
+    out=$(python3 -I "$check" "${args[@]}" 2>&1)
     status=$?
     set -e
     if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
@@ -98,6 +103,24 @@ expect "look-alike file name" 1 "not named" "$work/lookalike.md" "$work/server.t
 expect "no changed path" 0 "ok (0 changed paths" "$work/plain.md" "$work/empty.txt"
 
 expect "missing paths file" 2 "cannot run" "$work/plain.md" "$work/absent.txt"
+
+# Boundary: exactly MAX_PATHS (2000) paths run; one more refuses to run.
+seq -f 'bulk/f%g.txt' 1 2000 >"$work/2000.txt"
+seq -f 'bulk/f%g.txt' 1 2001 >"$work/2001.txt"
+body "$work/bulk.md" "Every file under \`bulk/\` changes."
+expect "exactly 2000 changed paths" 0 "ok (2000 changed paths" "$work/bulk.md" "$work/2000.txt"
+expect "2001 changed paths" 2 "lists 2001 paths, more than 2000" "$work/bulk.md" "$work/2001.txt"
+
+# A Codacy configuration without a usable exclude_paths list fails closed.
+printf '%s\n' 'exclude_paths:' '  - a/**' 'exclude_paths:' '  - b/**' >"$work/dup.yml"
+printf '%s\n' 'exclude_paths: api/**' >"$work/str.yml"
+printf '%s\n' 'exclude_paths: [1, 2]' >"$work/int.yml"
+printf '%s\n' 'exclude_paths: [' >"$work/broken.yml"
+expect "configuration file missing" 2 "cannot read" "$work/plain.md" "$work/server.txt" "$work/absent.yml"
+expect "configuration with a duplicate key" 2 "duplicate key 'exclude_paths'" "$work/plain.md" "$work/server.txt" "$work/dup.yml"
+expect "exclude_paths not a list" 2 "has no exclude_paths list of strings" "$work/plain.md" "$work/server.txt" "$work/str.yml"
+expect "exclude_paths entries not strings" 2 "has no exclude_paths list of strings" "$work/plain.md" "$work/server.txt" "$work/int.yml"
+expect "configuration that is no YAML" 2 "cannot read" "$work/plain.md" "$work/server.txt" "$work/broken.yml"
 
 if grep -qE '^\s+bash tools/ci/pr_scope_check_test.sh$' "$HERE/../../Makefile" &&
     grep -qF 'tools/ci/pr_scope_check.py --body-file' "$HERE/../../.github/workflows/commit-policy.yml"; then
