@@ -66,6 +66,14 @@ def resolve_docker(value):
     return value
 
 
+def resolve_git():
+    """Return the absolute path of git on PATH, looked up from the caller's directory."""
+    found = shutil.which("git")
+    if not found:
+        raise ScanError("git not found on PATH")
+    return os.path.abspath(found)
+
+
 def checked_root(value):
     """Return --root resolved, refusing anything that is not an existing directory."""
     try:
@@ -87,11 +95,11 @@ def run_docker(docker, args, root):
         raise ScanError(f"docker did not complete: {err}") from err
 
 
-def run_git(args, root):
-    """Run git ARGS in ROOT."""
+def run_git(git, args, root):
+    """Run git ARGS in ROOT; GIT is the resolved executable, argv[0] stays git."""
     try:
-        return subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,
-                              timeout=TIMEOUT_SECONDS, check=False)
+        return subprocess.run(["git", *args], executable=git, cwd=root, capture_output=True,
+                              text=True, timeout=TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise ScanError(f"git did not complete: {err}") from err
 
@@ -143,9 +151,9 @@ def self_test(docker, image, root, ids):
     print(f"Semgrep self-test: {len(names)} fixtures passed, {len(ids)} rules covered both ways")
 
 
-def targets(root):
+def targets(git, root):
     """Return the tracked Go files under ROOT, fixtures excluded, refusing none or too many."""
-    listed = run_git(["ls-files", "-z", "--", "*.go"], root)
+    listed = run_git(git, ["ls-files", "-z", "--", "*.go"], root)
     if listed.returncode != 0:
         raise ScanError(f"git ls-files failed: {listed.stderr.strip()}")
     names = [n for n in listed.stdout.split("\0") if n and not n.startswith(FIXTURES + "/")]
@@ -154,8 +162,9 @@ def targets(root):
     return names
 
 
-def scan(docker, image, root):
-    names = targets(root)
+def scan(docker, git, image, root):
+    """Scan the tracked Go files under ROOT in IMAGE; raise ScanError unless every file is clean."""
+    names = targets(git, root)
     result = semgrep(docker, image, root,
                      ["scan", "--config", RULES, "--error", "--strict", "--json", *SEMGREP_FLAGS, "--", *names])
     try:
@@ -191,9 +200,10 @@ def main():
             raise ScanError(f"image '{args.image}' is not pinned as NAME:TAG@sha256:DIGEST")
         root = checked_root(args.root)
         docker = resolve_docker(args.docker)
+        git = resolve_git()
         ids = rule_ids(root)
         self_test(docker, args.image, root, ids)
-        scan(docker, args.image, root)
+        scan(docker, git, args.image, root)
     except ScanError as err:
         print(f"Semgrep scan failed: {err}", file=sys.stderr)
         return 1

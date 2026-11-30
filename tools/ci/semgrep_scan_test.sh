@@ -20,6 +20,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/test_lib.sh"
 SCAN="$HERE/semgrep_scan.py"
 PYTHON="$(command -v python3)"
+# A relative PATH entry gives a relative match, which breaks once a case runs from CALLER_DIR.
+case "$PYTHON" in /*) ;; *) PYTHON="$PWD/$PYTHON" ;; esac
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -219,6 +221,13 @@ DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/pathbin:$PATH" \
 DOCKER_OVERRIDE=docker CALLER_DIR="$WORK" PATH_OVERRIDE="pathbin:$PATH" \
   expect 0 "--docker docker found through a relative PATH entry" clean yes \
   "Semgrep: 1 files scanned, 0 findings"
+# The same for git: a decoy bin/git inside --root must not run in place of the git found from
+# the caller's directory.
+CALLER_DIR="$WORK" PATH_OVERRIDE="bin:$PATH" \
+  expect 0 "git found through a relative PATH entry runs from the caller's directory" clean yes \
+  "Semgrep: 1 files scanned, 0 findings" \
+  'mkdir -p bin && printf "#!/bin/sh\nexit 9\n" > bin/git && chmod +x bin/git'
+PATH_OVERRIDE="$WORK/empty" expect 1 "git missing from PATH" clean no "git not found on PATH"
 ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "--root is a file" clean no "is not a directory"
 ROOT_OVERRIDE="$WORK/missing" expect 1 "--root is missing" clean no "--root '$WORK/missing' is not a directory"
 
