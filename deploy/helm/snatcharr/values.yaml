@@ -7,7 +7,8 @@ image:
     repository: ghcr.io/lusoris/snatcharr-api
     # Defaults to the chart's appVersion. A pinned release tag older than the chart supports
     # fails the render (snatcharr.minImageVersion in templates/_helpers.tpl); leave the tags
-    # empty to keep chart and images in step.
+    # empty to keep chart and images in step. Pin a digest as 0.8.1@sha256:<digest>; `latest`
+    # fails the render, since it stopped at 0.8.1.
     tag: ""
     pullPolicy: IfNotPresent
   worker:
@@ -77,6 +78,15 @@ auth:
     adminGroups: []
     requesterGroups: []
     viewerGroups: []
+
+# Opt-in metadata providers (ADR-0048). Credentials are NEVER stored in values.yaml.
+metadata:
+  tvdb:
+    # Existing Secret with the TheTVDB API key and, for a user-supported key, the PIN
+    # (optional key). Empty keeps the provider off: SnatchArr makes no TVDB request.
+    existingSecret: ""
+    apiKeyKey: tvdb-api-key
+    pinKey: tvdb-pin
 
 # Secrets the control plane needs. Either point at an existing Secret with the keys
 # crypto-key (hex, 16/24/32 bytes), csrf-secret, apikey-secret, worker-token, and setup-secret

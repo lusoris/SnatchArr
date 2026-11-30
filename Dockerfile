@@ -6,10 +6,12 @@
 # idmatchparity target: docker build --target idmatchparity .
 
 # ── web build ─────────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM node:24-bookworm-slim@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54 AS web
+FROM --platform=$BUILDPLATFORM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS web
 WORKDIR /src/web
-RUN corepack enable
 COPY web/package.json web/pnpm-lock.yaml web/pnpm-workspace.yaml ./
+COPY web/scripts/install-pnpm.sh ./scripts/install-pnpm.sh
+# Node 25+ ships no corepack; install pnpm from npm at the packageManager version and verify any declared digest.
+RUN bash scripts/install-pnpm.sh
 # patchedDependencies in pnpm-workspace.yaml points here; install fails without it.
 COPY web/patches/ ./patches/
 RUN pnpm install --frozen-lockfile
@@ -18,7 +20,7 @@ COPY api/openapi/openapi.yaml /src/api/openapi/openapi.yaml
 RUN pnpm gen:api && pnpm build
 
 # ── go build ──────────────────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -39,7 +41,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -trimpath -tags
          echo "snatcharr-api is dynamically linked" >&2; exit 1; fi
 
 # ── idmatchparity build ───────────────────────────────────────────────────────
-FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS idmatchparity-build
+FROM --platform=$BUILDPLATFORM golang:1.27-bookworm@sha256:ce59b41415e2524ae99926fe1f37ce48ba8c194dcbd2a56a65436cdcefa2bd34 AS idmatchparity-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -50,13 +52,13 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -p 4 -trimpath 
       -o /out/idmatchparity ./tools/idmatchparity
 
 # ── idmatchparity runtime ─────────────────────────────────────────────────────
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931 AS idmatchparity
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS idmatchparity
 COPY --from=idmatchparity-build /out/idmatchparity /idmatchparity
 USER 65532:65532
 ENTRYPOINT ["/idmatchparity"]
 
 # ── runtime ───────────────────────────────────────────────────────────────────
-FROM gcr.io/distroless/static-debian13:nonroot@sha256:aafe993665bf6200db38a02c11a9351e782a84b6a45e7f33b6695638c88e3931
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 COPY --from=build /out/snatcharr-api /snatcharr-api
 USER 65532:65532
 EXPOSE 8080 9090
