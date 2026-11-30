@@ -659,9 +659,10 @@ governance-verify: ## compile-context --verify, audit, release test levels as a 
 	$(PRAETORCTL) state audit .
 	$(PRAETORCTL) flavor audit --flavor=go-service .
 
-hooks-verify: ## Commit-message policy, pull request description and pushed-range scan against planted cases
+hooks-verify: ## Commit-message policy, pull request description, changed-file scope and pushed-range scan against planted cases
 	sh .config/hooks/commit-msg_test.sh
 	bash tools/ci/pr_body_check_test.sh
+	bash tools/ci/pr_scope_check_test.sh
 	sh tools/ci/prepush_secret_scan_test.sh
 
 semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixtures replayed first
