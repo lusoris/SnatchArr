@@ -8,16 +8,22 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/redis/rueidis"
+	"github.com/redis/rueidis/mock"
+	"go.uber.org/mock/gomock"
 
 	rediscache "github.com/golusoris/golusoris/cache/redis"
+
+	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
 
 // redisTestBackstop only makes a broken bound fail instead of hanging the test;
@@ -198,6 +204,144 @@ func (c blockingRedisClient) wait(ctx context.Context) error {
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+var errUnexpectedRedisCommand = errors.New("unexpected Redis command")
+
+// heldSetRedisClient answers every GET with a miss and every SET with OK while unarmed. Once
+// armed, a SET of a key it did not store before arming waits until release closes or the call's
+// context ends, so a test sees a stalled L2 write. held closes when the first such SET starts
+// waiting and ended closes when that SET returns. The embedded rueidis mock supplies the command
+// builder and fails the test on any other call.
+type heldSetRedisClient struct {
+	*mock.Client
+	release <-chan struct{}
+	held    chan struct{}
+	ended   chan struct{}
+	mu      sync.Mutex
+	primed  map[string]struct{}
+	armed   bool
+	sawHeld bool
+}
+
+func newHeldSetRedisClient(t *testing.T, release <-chan struct{}) *heldSetRedisClient {
+	t.Helper()
+	return &heldSetRedisClient{
+		Client: mock.NewClient(gomock.NewController(t)), release: release,
+		held: make(chan struct{}), ended: make(chan struct{}), primed: map[string]struct{}{},
+	}
+}
+
+func (*heldSetRedisClient) Close() {}
+
+func (c *heldSetRedisClient) Do(ctx context.Context, cmd rueidis.Completed) rueidis.RedisResult {
+	parts := cmd.Commands()
+	switch {
+	case len(parts) >= 2 && parts[0] == "GET":
+		return rueidis.NewErrorResult(rueidis.Nil)
+	case len(parts) >= 2 && parts[0] == "SET":
+		return rueidis.NewResult(rueidis.RedisMessage{}, c.set(ctx, parts[1]))
+	default:
+		return rueidis.NewErrorResult(fmt.Errorf("%w: %v", errUnexpectedRedisCommand, parts))
+	}
+}
+
+func (c *heldSetRedisClient) DoMulti(ctx context.Context, multi ...rueidis.Completed) []rueidis.RedisResult {
+	results := make([]rueidis.RedisResult, len(multi))
+	for i := range multi {
+		results[i] = c.Do(ctx, multi[i])
+	}
+	return results
+}
+
+func (c *heldSetRedisClient) arm() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.armed = true
+}
+
+// claim records key while unarmed. Once armed it reports whether this SET waits and whether it
+// is the first SET that does.
+func (c *heldSetRedisClient) claim(key string) (hold, first bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.armed {
+		c.primed[key] = struct{}{}
+		return false, false
+	}
+	if _, ok := c.primed[key]; ok {
+		return false, false
+	}
+	first = !c.sawHeld
+	c.sawHeld = true
+	return true, first
+}
+
+func (c *heldSetRedisClient) set(ctx context.Context, key string) error {
+	hold, first := c.claim(key)
+	if !hold {
+		return nil
+	}
+	if first {
+		close(c.held)
+		defer close(c.ended)
+	}
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("held Redis SET %s: %w", key, ctx.Err())
+	}
+}
+
+// TestRedisHeldSetLeavesWarmHit holds the L2 SET of a cold lookup and requires a warm L1 hit for
+// another title to return while that SET still waits. golusoris v0.22.4 held the store-wide
+// mutation lock across Redis writes, so the warm read waited until the SET's store timeout ended.
+func TestRedisHeldSetLeavesWarmHit(t *testing.T) {
+	t.Parallel()
+	s := newStub(t)
+	s.series[81200] = "Other Series DE"
+	release := make(chan struct{})
+	var once sync.Once
+	releaseSet := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(releaseSet)
+	client := newHeldSetRedisClient(t, release)
+	p := s.providerWith(t, plantedKey, plantedPIN, nil, testPool(t),
+		WithL2("redis", rediscache.Options{Addr: "dragonfly.test:6379"}), withRedisClient(client))
+	ref := Ref{Kind: domain.KindSonarr, TVDBID: 81200}
+	if got, err := p.TitlesFor(t.Context(), ref, "de"); err != nil || len(got) == 0 || titlesOf(got)[0] != "Other Series DE" {
+		t.Fatalf("prime TitlesFor() = %v, %v", got, err)
+	}
+	client.arm()
+	cold := make(chan error, 1)
+	go func() { _, coldErr := p.TitlesFor(t.Context(), sonarrRef(), "de"); cold <- coldErr }()
+	waitForRedisHeld(t, client.held)
+	before := s.total.Load()
+	assertWarmBeforeHeldSet(t, p, ref, client.ended)
+	if after := s.total.Load(); after != before {
+		t.Fatalf("warm cache hit made %d requests", after-before)
+	}
+	releaseSet()
+	if err := waitForRedisResult(t, cold); err != nil {
+		t.Fatalf("cold TitlesFor() error = %v", err)
+	}
+}
+
+// assertWarmBeforeHeldSet runs a warm lookup under a 2 s deadline and requires its titles to
+// arrive while the held Redis SET has not returned.
+func assertWarmBeforeHeldSet(t *testing.T, p *Provider, ref Ref, setEnded <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	got, err := p.TitlesFor(ctx, ref, "de")
+	select {
+	case <-setEnded:
+		t.Fatal("warm TitlesFor() returned only after the held Redis SET ended")
+	default:
+	}
+	if err != nil || len(got) == 0 || titlesOf(got)[0] != "Other Series DE" {
+		t.Fatalf("warm TitlesFor() = %v, %v", got, err)
+	}
 }
 
 type redisDeadlineContext struct {
