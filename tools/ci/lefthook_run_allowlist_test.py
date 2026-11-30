@@ -80,8 +80,17 @@ class RunAllowlistTest(unittest.TestCase):
         self.assertEqual(_Recorder.calls[0][0], ["git", "rev-parse", "HEAD"])
 
     def test_other_program_refused_before_spawn(self):
-        """Negative: another program, a path to git, or a near name is refused before Popen."""
-        for argv in (["sh", "-c", "true"], ["/usr/bin/git", "status"], ["git2"], ["Git"]):
+        """Negative: another program, a path to git, or a near name is refused before Popen.
+
+        A name with trailing whitespace is a near name too: "git " is refused, not stripped.
+        """
+        for argv in (
+            ["sh", "-c", "true"],
+            ["/usr/bin/git", "status"],
+            ["git2"],
+            ["Git"],
+            ["git ", "status"],
+        ):
             with self.subTest(argv=argv), self.assertRaisesRegex(
                 common.HookError, r"run\(\) starts git alone"
             ):
@@ -89,8 +98,8 @@ class RunAllowlistTest(unittest.TestCase):
         self.assertEqual(_Recorder.calls, [])
 
     def test_empty_argv_refused_before_spawn(self):
-        """Boundary: an empty argv is refused before Popen."""
-        for argv in ([], ()):
+        """Boundary: an empty argv, or None in its place, is refused before Popen."""
+        for argv in ([], (), None):
             with self.subTest(argv=argv), self.assertRaisesRegex(
                 common.HookError, r"^'': run\(\) starts git alone$"
             ):
