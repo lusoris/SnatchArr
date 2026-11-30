@@ -119,6 +119,53 @@ for case in 'shorter run:````:```' 'run of the other character:```:~~~' 'run wit
     expect "fence not closed by a $name" 1 "missing section: ## Description" "$work/fence-open.md"
 done
 
+# GitHub allows only spaces and tabs after a closing fence: a tab closes, a no-break space does not.
+{
+    printf '%s\n' '```' '## Description' "$(printf '```\t')"
+    cat "$work/good.md"
+} >"$work/fence-tab.md"
+expect "fence closed by a run with a tab after it" 0 "ok (" "$work/fence-tab.md"
+{
+    printf '%s\n' '```' '## Description' "$(printf '```\xc2\xa0')"
+    cat "$work/good.md"
+} >"$work/fence-nbsp.md"
+expect "fence not closed by a run with a no-break space after it" 1 "missing section: ## Description" "$work/fence-nbsp.md"
+
+# A backtick in the info string of a backtick run makes the line inline code, not a fence;
+# a tilde fence may carry one.
+# shellcheck disable=SC2016 # the backticks are literal fence text
+{
+    printf '%s\n' '```example```' ''
+    cat "$work/good.md"
+} >"$work/inline-code.md"
+expect "inline code of three backticks opens no fence" 0 "ok (" "$work/inline-code.md"
+# shellcheck disable=SC2016 # the backticks are literal info string text
+{
+    printf '%s\n' '~~~ a`b' '## Description'
+    cat "$work/good.md"
+} >"$work/tilde-tick.md"
+expect "tilde fence with a backtick in its info string" 1 "missing section: ## Description" "$work/tilde-tick.md"
+
+# Inside a code block a bot heading or a comment opener is literal text and cuts nothing;
+# inside a comment a fence is.
+for literal in '## Summary by Example' '<!-- This is an auto-generated comment' '<!-- left open'; do
+    {
+        printf '%s\n' '```' "$literal" '```'
+        cat "$work/good.md"
+    } >"$work/fenced-literal.md"
+    expect "fenced '$literal' before the real sections" 0 "ok (" "$work/fenced-literal.md"
+done
+{
+    printf '%s\n' '<!--' '```' '-->'
+    cat "$work/good.md"
+} >"$work/comment-fence.md"
+expect "fence inside a comment opens no block" 0 "ok (" "$work/comment-fence.md"
+
+# GitHub ends a line only at a newline: a description joined with U+2028 is one line to it.
+python3 -I -c 'import sys; t = open(sys.argv[1], encoding="utf-8").read(); open(sys.argv[2], "w", encoding="utf-8").write(t.replace("\n", " ") + "\n")' \
+    "$work/good.md" "$work/separators.md"
+expect "description joined by U+2028 is one line" 1 "missing section: ## Description" "$work/separators.md"
+
 # GitHub refuses a description over 65536 characters, so 65536 newlines plus the one the workflow
 # adds is the longest body CI can hand over; the cap must let it through and refuse one more.
 max_lines=65537
