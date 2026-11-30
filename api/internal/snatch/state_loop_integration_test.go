@@ -16,6 +16,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -111,7 +112,7 @@ func TestStateLoop_Stamina(t *testing.T) {
 	instID := storetest.Instance(t, f.st, f.clk.Now())
 
 	// Update policy hourly cap to 50
-	_, err := f.st.Pool().Exec(t.Context(), `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_policies (instance_id, hourly_cap, updated_at)
 		VALUES ($1, 50, $2)
 		ON CONFLICT (instance_id) DO UPDATE SET hourly_cap = 50
@@ -132,7 +133,7 @@ func TestStateLoop_Stamina(t *testing.T) {
 	}
 
 	// Acquire 20 items
-	if _, err = f.budget.Acquire(t.Context(), instID, 50, 100, 20); err != nil {
+	if _, err = f.budget.Acquire(testctx.Deadline(t, storetest.DBTimeout), instID, 50, 100, 20); err != nil {
 		t.Fatalf("budget.Acquire: %v", err)
 	}
 
@@ -140,7 +141,7 @@ func TestStateLoop_Stamina(t *testing.T) {
 		t.Fatalf("Tick() = %v", err)
 	}
 
-	instRow, err := f.st.Q().GetInstance(t.Context(), instID)
+	instRow, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -169,7 +170,7 @@ func TestStateLoop_SeerrPending(t *testing.T) {
 
 	// Create enabled Seerr link
 	linkID := uuid.New()
-	_, err := f.st.Q().CreateSeerrLink(t.Context(), sqlcgen.CreateSeerrLinkParams{
+	_, err := f.st.Q().CreateSeerrLink(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateSeerrLinkParams{
 		ID: linkID, Name: "seerr-main", BaseUrl: "http://seerr.invalid", ApiKeyEnc: []byte("enc"), Enabled: true, CreatedAt: f.clk.Now(),
 	})
 	if err != nil {
@@ -179,7 +180,7 @@ func TestStateLoop_SeerrPending(t *testing.T) {
 	// Insert 3 requests
 	now := f.clk.Now()
 	for i := range 3 {
-		err := f.st.Q().UpsertSeerrRequest(t.Context(), sqlcgen.UpsertSeerrRequestParams{
+		err := f.st.Q().UpsertSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertSeerrRequestParams{
 			LinkID: linkID, RequestID: int32(i + 1), MediaType: "movie", TmdbID: int32(100 + i),
 			Title: "Test Movie", RequestStatus: 1, MediaStatus: 1, RequestedAt: &now, LastSeenAt: now,
 			Seasons: []int32{},
@@ -268,7 +269,7 @@ func TestStateLoop_RefreshInstanceStamina_CreatesNoPolicyRow(t *testing.T) {
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
 
-	if _, err := f.st.Q().GetPolicy(t.Context(), instID); err == nil {
+	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); err == nil {
 		t.Fatal("GetPolicy before tick succeeded, want ErrNoRows")
 	}
 
@@ -276,7 +277,7 @@ func TestStateLoop_RefreshInstanceStamina_CreatesNoPolicyRow(t *testing.T) {
 		t.Fatalf("Tick() = %v", err)
 	}
 
-	if _, err := f.st.Q().GetPolicy(t.Context(), instID); err == nil {
+	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); err == nil {
 		t.Fatal("GetPolicy after tick succeeded: metrics loop must be read-only and not create a policy row")
 	}
 }
@@ -286,7 +287,7 @@ func TestStateLoop_RefreshStamina_RemovesSeriesForDisabledInstance(t *testing.T)
 	t.Parallel()
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -298,7 +299,7 @@ func TestStateLoop_RefreshStamina_RemovesSeriesForDisabledInstance(t *testing.T)
 		t.Fatalf("snatcharr_stamina_remaining_items{%s} not found after tick 1", inst.Name)
 	}
 
-	_, err = f.st.Q().UpdateInstance(t.Context(), sqlcgen.UpdateInstanceParams{
+	_, err = f.st.Q().UpdateInstance(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpdateInstanceParams{
 		ID:        instID,
 		Name:      inst.Name,
 		Kind:      inst.Kind,
@@ -339,7 +340,7 @@ func TestStateLoop_InstanceRuns_StashExcluded(t *testing.T) {
 	t.Parallel()
 	f := newStateLoopFixture(t)
 	stashID := uuid.New()
-	_, err := f.st.Pool().Exec(t.Context(), `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO instances (id, kind, name, base_url, api_key_enc, enabled, source, created_at, updated_at)
 		VALUES ($1, 'stash', $2, 'http://stash.invalid', 'placeholder', true, 'manual', $3, $3)
 	`, stashID, "stash-"+stashID.String(), f.clk.Now())
@@ -361,7 +362,7 @@ func testInstanceRunsPositiveAndRestart(t *testing.T) {
 	t.Parallel()
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -400,7 +401,7 @@ func testInstanceRunsNegative(t *testing.T) {
 	t.Parallel()
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -425,7 +426,7 @@ func testInstanceRunsNegative(t *testing.T) {
 
 	// Queued and leased runs (finished_at NULL) give no series.
 	instQID := storetest.Instance(t, f.st, f.clk.Now())
-	instQ, err := f.st.Q().GetInstance(t.Context(), instQID)
+	instQ, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instQID)
 	if err != nil {
 		t.Fatalf("GetInstance instQ: %v", err)
 	}
@@ -434,7 +435,7 @@ func testInstanceRunsNegative(t *testing.T) {
 
 	// Policy with missing_per_cycle=0 and upgrade_per_cycle=0 gives no interval series.
 	instZeroID := storetest.Instance(t, f.st, f.clk.Now())
-	instZero, err := f.st.Q().GetInstance(t.Context(), instZeroID)
+	instZero, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instZeroID)
 	if err != nil {
 		t.Fatalf("GetInstance instZero: %v", err)
 	}
@@ -454,7 +455,7 @@ func testInstanceRunsBoundary(t *testing.T) {
 
 	// Instance with no finished run has interval series but no last-run series.
 	instID := storetest.Instance(t, f.st, f.clk.Now())
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -486,7 +487,7 @@ func testInstanceRunsScheduleClosed(t *testing.T) {
 	t.Parallel()
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -501,7 +502,7 @@ func testInstanceRunsScheduleClosed(t *testing.T) {
 
 func pauseStateLoopAlways(t *testing.T, st *store.Store, now time.Time) {
 	t.Helper()
-	_, err := st.Pool().Exec(t.Context(), `
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO schedules (id, name, days_mask, start_time, end_time, tz, action, enabled, created_at, updated_at)
 		VALUES ($1, 'always paused', 127, '00:00:00'::time, '24:00:00'::time, 'UTC', 'pause', true, $2, $2)
 	`, uuid.New(), now)
@@ -536,7 +537,7 @@ func assertNoMetric(t *testing.T, reg prometheus.Gatherer, metric string, labels
 
 func insertTestPolicy(t *testing.T, st *store.Store, instID uuid.UUID, missing, interval int, now time.Time) {
 	t.Helper()
-	_, err := st.Pool().Exec(t.Context(), `
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_policies (instance_id, missing_per_cycle, upgrade_per_cycle, cycle_interval_s, updated_at)
 		VALUES ($1, $2, 0, $3, $4)
 		ON CONFLICT (instance_id) DO UPDATE
@@ -549,7 +550,7 @@ func insertTestPolicy(t *testing.T, st *store.Store, instID uuid.UUID, missing, 
 
 func insertTestRun(t *testing.T, st *store.Store, runID, instID uuid.UUID, status string, finishedAt time.Time) {
 	t.Helper()
-	_, err := st.Pool().Exec(t.Context(), `
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_runs (id, instance_id, kind, status, queued_at, finished_at)
 		VALUES ($1, $2, 'missing', $3, $4, $5)
 	`, runID, instID, status, finishedAt, finishedAt)
@@ -560,7 +561,7 @@ func insertTestRun(t *testing.T, st *store.Store, runID, instID uuid.UUID, statu
 
 func insertTestRunNullFinished(t *testing.T, st *store.Store, runID, instID uuid.UUID, status string) {
 	t.Helper()
-	_, err := st.Pool().Exec(t.Context(), `
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_runs (id, instance_id, kind, status, queued_at, finished_at)
 		VALUES ($1, $2, 'missing', $3, NOW(), NULL)
 	`, runID, instID, status)
@@ -571,7 +572,7 @@ func insertTestRunNullFinished(t *testing.T, st *store.Store, runID, instID uuid
 
 func setInstanceEnabled(t *testing.T, st *store.Store, instID uuid.UUID, enabled bool, now time.Time) {
 	t.Helper()
-	_, err := st.Pool().Exec(t.Context(), `
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		UPDATE instances SET enabled = $2, updated_at = $3 WHERE id = $1
 	`, instID, enabled, now)
 	if err != nil {

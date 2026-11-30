@@ -15,6 +15,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -128,7 +129,7 @@ func TestAcquireBudgetBoundsItems(t *testing.T) {
 func TestAcquireBudgetFailsClosedOnAnUnreadableSchedule(t *testing.T) {
 	t.Parallel()
 	srv, st, instanceID, runID := budgetServerOn(t)
-	_, err := st.Pool().Exec(t.Context(), `INSERT INTO schedules
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `INSERT INTO schedules
 		(id, instance_id, name, days_mask, start_time, end_time, tz, action, cap_value, enabled, created_at, updated_at)
 		VALUES ($1, $2, 'cap', 127, '00:00', '24:00', 'Mars/Olympus_Mons', 'cap_override', 5, TRUE, now(), now())`,
 		uuid.New(), instanceID)

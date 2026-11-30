@@ -27,6 +27,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/adult"
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
@@ -469,7 +470,7 @@ func seedTestSeerrRequest(t *testing.T, f *integrationFixture, linkID uuid.UUID,
 	t.Helper()
 	reqID := int(testRequestSeq.Add(1))
 	now := f.clk.Now()
-	err := f.st.Q().UpsertSeerrRequest(t.Context(), sqlcgen.UpsertSeerrRequestParams{
+	err := f.st.Q().UpsertSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertSeerrRequestParams{
 		LinkID:        linkID,
 		RequestID:     int32(reqID),
 		MediaType:     string(domain.SeerrMovie),
@@ -2273,7 +2274,7 @@ func TestCreateStashInstanceEncryptedKeyAndExclusions(t *testing.T) {
 
 func assertStashEncryptedAtRest(t *testing.T, f *integrationFixture, instID uuid.UUID, wantPlaintext string) {
 	t.Helper()
-	row, err := f.st.Q().GetInstance(t.Context(), instID)
+	row, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance(stash) = %v", err)
 	}

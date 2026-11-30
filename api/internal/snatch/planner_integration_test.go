@@ -25,6 +25,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -94,7 +95,7 @@ func newPlannerFixture(t *testing.T, gate Gate) plannerFixture {
 // pauseAlways inserts a global pause window that covers every minute of every day.
 func pauseAlways(t *testing.T, f plannerFixture) {
 	t.Helper()
-	_, err := f.st.Q().CreateSchedule(t.Context(), sqlcgen.CreateScheduleParams{
+	_, err := f.st.Q().CreateSchedule(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateScheduleParams{
 		ID: uuid.New(), Name: "always paused", DaysMask: 0b1111111, Tz: "UTC", Action: string(ActionPause), Enabled: true,
 		StartTime: pgtype.Time{Valid: true},
 		EndTime:   pgtype.Time{Microseconds: (24 * time.Hour).Microseconds(), Valid: true},
@@ -109,7 +110,7 @@ func pauseAlways(t *testing.T, f plannerFixture) {
 func count(t *testing.T, st *store.Store, query string) int {
 	t.Helper()
 	var n int
-	if err := st.Pool().QueryRow(t.Context(), query).Scan(&n); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), query).Scan(&n); err != nil {
 		t.Fatalf("%s: %v", query, err)
 	}
 	return n
@@ -259,7 +260,7 @@ func TestNewTicker_RecordsTheLastSuccess(t *testing.T) {
 func TestNewTicker_CountsAFailedTick(t *testing.T) {
 	t.Parallel()
 	f := newPlannerFixture(t, AllowAll{})
-	if _, err := f.st.Pool().Exec(t.Context(), `DROP TABLE instances CASCADE`); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DROP TABLE instances CASCADE`); err != nil {
 		t.Fatalf("drop instances: %v", err)
 	}
 	startTicker(t, f)
@@ -427,7 +428,7 @@ func TestPlannerQueuedRunSingleEventAndRow(t *testing.T) {
 // instance, as decimal strings in ascending string order.
 func storedEventIDs(t *testing.T, st *store.Store, eventType string, instanceID uuid.UUID) []string {
 	t.Helper()
-	rows, err := st.Pool().Query(t.Context(), `SELECT id FROM snatch_events WHERE type = $1 AND instance_id = $2`, eventType, instanceID)
+	rows, err := st.Pool().Query(testctx.Deadline(t, storetest.DBTimeout), `SELECT id FROM snatch_events WHERE type = $1 AND instance_id = $2`, eventType, instanceID)
 	if err != nil {
 		t.Fatalf("query snatch_events ids: %v", err)
 	}
