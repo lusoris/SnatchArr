@@ -13,7 +13,10 @@ docs/deployment.md "Image tags"). Two checks:
 2. Workflows, on every pull request: `--workflows-dir DIR` (default .github/workflows). Every
    docker/metadata-action step has an id, sets `flavor: latest=false`, lists only the semver
    patterns `{{version}}` and `{{major}}.{{minor}}` of `inputs.tag`, and is followed by a step
-   that runs this check on its tags before any step that consumes them. A tree with no
+   that runs this check on its tags before any step that consumes them. That step must run
+   exactly `python3 -I <this script> --tag V --prefix V` (no second command, no substitution),
+   with no `if:`, no `continue-on-error` and the default or bash shell; a later step that
+   reads the tags must not run under `always()`, `failure()` or `cancelled()`. A tree with no
    metadata-action step is refused, so a renamed workflow cannot pass by having none.
 
 `--self-test` replays the tag sets measured from the pinned metadata-action
@@ -29,6 +32,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -50,6 +54,16 @@ MAX_FILES = 64
 MAX_JOBS = 64
 MAX_STEPS = 128
 MAX_MEASURED_ROWS = 64
+# One value of the check invocation: plain words and $VAR references, no substitution,
+# quoting trick or second command.
+CHECK_VALUE = re.compile(r"[A-Za-z0-9_.:/$-]+")
+CHECK_FLAGS = frozenset({"--tag", "--prefix"})
+FUNCTION_CALL = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+# Expression functions that keep the implicit success() of a step condition. Anything else
+# (always, failure, cancelled) lets the step run after the check failed.
+SUCCESS_KEEPING_FUNCTIONS = frozenset(
+    {"success", "contains", "startsWith", "endsWith", "format", "join", "toJSON", "fromJSON", "hashFiles"}
+)
 
 
 class CheckError(Exception):
@@ -141,32 +155,79 @@ def metadata_reasons(step: dict, where: str) -> list[str]:
     return reasons
 
 
-def runs_check(step: dict, ref: str) -> bool:
-    """Return whether a step runs this check on the tags output ref."""
+def names_check(step: dict, ref: str) -> bool:
+    """Return whether a step names this check and passes it the tags output ref as TAGS."""
     env = step.get("env")
     env = env if isinstance(env, dict) else {}
     return SCRIPT in str(step.get("run", "")) and str(env.get("TAGS", "")).strip() == ref
 
 
-def consumes(step: dict, ref: str) -> bool:
-    """Return whether a step that is not the check reads the tags output ref."""
-    return ref in json.dumps(step) and not runs_check(step, ref)
+def invokes_check(run: str) -> bool:
+    """Return whether run is exactly one isolated call of this check with --tag and --prefix."""
+    lexer = shlex.shlex(run.strip(), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return False
+    if len(words) != 7 or tuple(words[:3]) != ("python3", "-I", SCRIPT):
+        return False
+    return {words[3], words[5]} == CHECK_FLAGS and all(
+        CHECK_VALUE.fullmatch(value) for value in (words[4], words[6])
+    )
 
 
-def order_reasons(steps: list, index: int, step_id: str, where: str) -> list[str]:
-    """Require the check step after the metadata step and before any consumer of its tags."""
+def check_step_reasons(step: dict, where: str, shell: object) -> list[str]:
+    """Require the check step to run the check alone, unconditionally, in bash."""
+    reasons = []
+    if "if" in step:
+        reasons.append(f"{where}: the check step has an if: condition")
+    if step.get("continue-on-error", False) is not False:
+        reasons.append(f"{where}: the check step sets continue-on-error")
+    step_shell = step.get("shell", shell)
+    if step_shell not in (None, "bash"):
+        reasons.append(f"{where}: the check step runs in shell {step_shell!r}, not bash")
+    if not invokes_check(str(step.get("run", ""))):
+        reasons.append(f"{where}: the check step must run only python3 -I {SCRIPT} --tag V --prefix V")
+    return reasons
+
+
+def consumer_reasons(steps: list, where: str, ref: str) -> list[str]:
+    """Refuse a step that reads the tags after the check and can run when the check failed."""
+    reasons = []
+    for later in steps:
+        if not isinstance(later, dict) or ref not in json.dumps(later):
+            continue
+        calls = set(FUNCTION_CALL.findall(str(later.get("if", ""))))
+        unsafe = sorted(calls - SUCCESS_KEEPING_FUNCTIONS)
+        if unsafe:
+            reasons.append(f"{where}: a step reads {ref} under if: {', '.join(unsafe)}(), after a failed check")
+    return reasons
+
+
+def order_reasons(steps: list, index: int, step_id: str, where: str, shell: object) -> list[str]:
+    """Require an enforcing check step after the metadata step and before any reader of its tags."""
     ref = "${{ steps." + step_id + ".outputs.tags }}"
-    for later in steps[index + 1 :]:
+    for offset, later in enumerate(steps[index + 1 :], index + 1):
         if not isinstance(later, dict):
             continue
-        if runs_check(later, ref):
-            return []
-        if consumes(later, ref):
+        if names_check(later, ref):
+            at = f"{where}, check step {offset}"
+            return check_step_reasons(later, at, shell) + consumer_reasons(steps[offset + 1 :], at, ref)
+        if ref in json.dumps(later):
             return [f"{where}: a step reads {ref} before {SCRIPT} checks it"]
     return [f"{where}: no step runs {SCRIPT} with TAGS: {ref}"]
 
 
-def job_reasons(job: dict, where: str) -> tuple[int, list[str]]:
+def run_shell(container: dict, inherited: object) -> object:
+    """Return the defaults.run.shell of a workflow or job, else the inherited one."""
+    defaults = container.get("defaults")
+    run = defaults.get("run") if isinstance(defaults, dict) else None
+    return run.get("shell", inherited) if isinstance(run, dict) else inherited
+
+
+def job_reasons(job: dict, where: str, shell: object) -> tuple[int, list[str]]:
     """Check every metadata-action step of one job; return the step count and reasons."""
     steps = job.get("steps")
     steps = steps if isinstance(steps, list) else []
@@ -180,7 +241,7 @@ def job_reasons(job: dict, where: str) -> tuple[int, list[str]]:
         at = f"{where} step {index}"
         reasons += metadata_reasons(step, at)
         if isinstance(step.get("id"), str):
-            reasons += order_reasons(steps, index, step["id"], at)
+            reasons += order_reasons(steps, index, step["id"], at, run_shell(job, shell))
     return found, reasons
 
 
@@ -192,9 +253,10 @@ def check_documents(documents: dict[str, object]) -> list[str]:
         jobs = jobs if isinstance(jobs, dict) else {}
         if len(jobs) > MAX_JOBS:
             raise CheckError(f"{name}: {len(jobs)} jobs exceed {MAX_JOBS}")
+        shell = run_shell(doc, None) if isinstance(doc, dict) else None
         for job_id, job in jobs.items():
             if isinstance(job, dict):
-                count, job_found = job_reasons(job, f"{name} job {job_id}")
+                count, job_found = job_reasons(job, f"{name} job {job_id}", shell)
                 found += count
                 reasons += job_found
     if found == 0:
@@ -341,6 +403,10 @@ CHECK_STEP = """\
         run: python3 -I tools/release/image_tags_check.py --tag "$TAG" --prefix "$P"
 """
 
+CHECK_RUN = 'python3 -I tools/release/image_tags_check.py --tag "$TAG" --prefix "$P"'
+CHECK_ENV = "        env:\n          TAGS:"
+BUILD_STEP = "      - uses: docker/build-push-action@"
+
 WORKFLOW_CASES = (
     ("good", GOOD_WORKFLOW, False),
     ("no flavor", GOOD_WORKFLOW.replace("          flavor: latest=false\n", ""), True),
@@ -357,6 +423,23 @@ WORKFLOW_CASES = (
     ("check after build", GOOD_WORKFLOW.replace(CHECK_STEP, "") + CHECK_STEP, True),
     ("check on other output", GOOD_WORKFLOW.replace("TAGS: ${{ steps.tags.outputs.tags }}", "TAGS: ${{ steps.x.outputs.tags }}"), True),
     ("no metadata step", "jobs:\n  build:\n    steps:\n      - run: echo\n", True),
+    ("check only echoes the script", GOOD_WORKFLOW.replace(CHECK_RUN, "echo tools/release/image_tags_check.py"), True),
+    ("check echoed with its arguments", GOOD_WORKFLOW.replace("python3 -I", "echo -n"), True),
+    ("check result ignored", GOOD_WORKFLOW.replace(CHECK_RUN, CHECK_RUN + " || true"), True),
+    ("check after another command", GOOD_WORKFLOW.replace(CHECK_RUN, "exit 0; " + CHECK_RUN), True),
+    ("check in a script", GOOD_WORKFLOW.replace("run: " + CHECK_RUN, "run: |\n          exit 0\n          " + CHECK_RUN), True),
+    ("check without isolation", GOOD_WORKFLOW.replace(CHECK_RUN, CHECK_RUN.replace(" -I", "")), True),
+    ("check value substituted", GOOD_WORKFLOW.replace('"$P"', '"$(cat p)"'), True),
+    ("check disabled", GOOD_WORKFLOW.replace(CHECK_ENV, "        if: false\n" + CHECK_ENV), True),
+    ("check continues on error", GOOD_WORKFLOW.replace(CHECK_ENV, "        continue-on-error: true\n" + CHECK_ENV), True),
+    ("check in another shell", GOOD_WORKFLOW.replace(CHECK_ENV, "        shell: cat {0}\n" + CHECK_ENV), True),
+    ("job default shell", GOOD_WORKFLOW.replace("    steps:", "    defaults:\n      run:\n        shell: cat {0}\n    steps:"), True),
+    ("workflow default shell", "defaults:\n  run:\n    shell: cat {0}\n" + GOOD_WORKFLOW, True),
+    ("build after a failed check", GOOD_WORKFLOW.replace(BUILD_STEP, "      - if: always()\n" + BUILD_STEP.replace("      - ", "        ")), True),
+    ("build unless cancelled", GOOD_WORKFLOW.replace(BUILD_STEP, "      - if: ${{ !cancelled() }}\n" + BUILD_STEP.replace("      - ", "        ")), True),
+    ("check flags swapped", GOOD_WORKFLOW.replace(CHECK_RUN, 'python3 -I tools/release/image_tags_check.py --prefix "$P" --tag "$TAG"'), False),
+    ("check step shell bash", GOOD_WORKFLOW.replace(CHECK_ENV, "        shell: bash\n" + CHECK_ENV), False),
+    ("build on success and input", GOOD_WORKFLOW.replace(BUILD_STEP, "      - if: success() && inputs.push\n" + BUILD_STEP.replace("      - ", "        ")), False),
 )
 
 
