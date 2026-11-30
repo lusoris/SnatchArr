@@ -3,4 +3,4 @@
 #
 # The logo check toolchain, read by the CI job logos: fetch.py reads the app kinds from
 # api/openapi/openapi.yaml.
-pyyaml==6.0.3
+pyyaml==6.0.4
