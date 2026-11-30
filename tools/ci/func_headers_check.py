@@ -35,6 +35,16 @@ ESCAPE_MAP = {
     b"\"": 34, b"\\": 92,
 }
 
+# Go function and header detection: a Go function is defined starting with 'func' (possibly
+# with a receiver) and has its opening '{' and/or is one line; compiler directives
+# (//go:generate, etc.) do not count against header requirement; generated files (a '// Code
+# generated ... DO NOT EDIT.' line before the package declaration) are exempt.
+GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]")
+# Compiler directives: inline Go directives that are not header comments
+GO_DIRECTIVE = re.compile(r"^//[a-z0-9]+:\S")
+# Generated files exemption: any // Code generated ... header line satisfies it
+GO_GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$")
+
 
 class CheckError(Exception):
     """Raised when git cannot answer or a file cannot be read."""
