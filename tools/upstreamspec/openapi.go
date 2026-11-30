@@ -22,7 +22,7 @@ const (
 	parameterPrefix = "#/components/parameters/"
 	// maxNodes bounds one example; the largest one built from the pinned specs has a few thousand.
 	maxNodes = 200_000
-	// maxHops bounds the chain of $ref, anyOf and oneOf that leads to one schema.
+	// maxHops bounds the chain of $ref, allOf, anyOf and oneOf that leads to one schema.
 	maxHops = 32
 )
 
@@ -68,6 +68,7 @@ type schema struct {
 	Enum        []any
 	Properties  map[string]*schema
 	Items       *schema
+	AllOf       []*schema
 	AnyOf       []*schema
 	OneOf       []*schema
 	unsupported []string
@@ -89,7 +90,8 @@ func (s *schema) UnmarshalYAML(node *yaml.Node) error {
 	}
 	targets := map[string]any{
 		"$ref": &s.Ref, "type": &s.Type, "format": &s.Format, "enum": &s.Enum,
-		"properties": &s.Properties, "items": &s.Items, "anyOf": &s.AnyOf, "oneOf": &s.OneOf,
+		"properties": &s.Properties, "items": &s.Items,
+		"allOf": &s.AllOf, "anyOf": &s.AnyOf, "oneOf": &s.OneOf,
 	}
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
@@ -215,8 +217,9 @@ type job struct {
 }
 
 // example returns a value in which every property the schema documents is present: one element
-// per array, the first value of an enumeration, the first alternative of anyOf and oneOf. A named
-// schema that contains itself is cut off with null at the inner occurrence.
+// per array, the first value of an enumeration, the first alternative of anyOf and oneOf, the
+// entry of an allOf with one entry. A named schema that contains itself is cut off with null at
+// the inner occurrence.
 func (d *document) example(root *schema) (any, error) {
 	var result any
 	queue := []job{{schema: root, put: func(value any) { result = value }}}
@@ -270,8 +273,8 @@ func (d *document) expand(j job) ([]job, error) {
 	return nil, nil
 }
 
-// resolve follows $ref, anyOf and oneOf to the schema that describes the value. It returns nil
-// for a named schema that is already being built above.
+// resolve follows $ref, allOf, anyOf and oneOf to the schema that describes the value. It returns
+// nil for a named schema that is already being built above.
 func (d *document) resolve(s *schema, open []string) (*schema, []string, error) {
 	for range maxHops {
 		switch {
@@ -287,15 +290,44 @@ func (d *document) resolve(s *schema, open []string) (*schema, []string, error) 
 				return nil, open, nil
 			}
 			s, open = target, append(slices.Clone(open), name)
-		case len(s.AnyOf) > 0:
-			s = s.AnyOf[0]
-		case len(s.OneOf) > 0:
-			s = s.OneOf[0]
 		default:
-			return s, open, nil
+			inner, err := alternative(s)
+			switch {
+			case err != nil:
+				return nil, nil, err
+			case inner == s:
+				return s, open, nil
+			}
+			s = inner
 		}
 	}
 	return nil, nil, fmt.Errorf("more than %d references in a row", maxHops)
+}
+
+// alternative returns the schema s stands for: the entry of an allOf with one entry, the first
+// alternative of anyOf and oneOf, or s itself when it is none of them. The builder does not merge
+// schemas, so an allOf with more entries, or with a keyword beside it that is no annotation, is
+// refused.
+func alternative(s *schema) (*schema, error) {
+	switch {
+	case len(s.AllOf) == 1 && s.wrapper():
+		return s.AllOf[0], nil
+	case len(s.AllOf) > 0:
+		return nil, errors.New(`schema keyword "allOf" is supported only with one entry` +
+			` and no keyword beside it but annotations`)
+	case len(s.AnyOf) > 0:
+		return s.AnyOf[0], nil
+	case len(s.OneOf) > 0:
+		return s.OneOf[0], nil
+	default:
+		return s, nil
+	}
+}
+
+// wrapper reports whether s holds no keyword beside allOf that changes the value.
+func (s *schema) wrapper() bool {
+	return s.Type == "" && s.Format == "" && len(s.Enum) == 0 && len(s.Properties) == 0 &&
+		s.Items == nil && len(s.AnyOf) == 0 && len(s.OneOf) == 0 && len(s.unsupported) == 0
 }
 
 // scalar returns the example of a schema that is neither object nor array. A schema without a

@@ -210,8 +210,10 @@ What the real releases showed:
 The check says "the spec documents what the client uses". It does not say more than that.
 
 - The example of an array has one element, an enumeration its first value, `anyOf` and
-  `oneOf` their first alternative. `required` and `nullable` are not read, so a field the
-  spec documents as optional counts as present.
+  `oneOf` their first alternative, and an `allOf` with one entry that entry. The tool does
+  not merge schemas, so an `allOf` with more entries, or with a keyword beside it other than
+  an annotation, is refused. `required` and `nullable` are not read, so a field the spec
+  documents as optional counts as present.
 - A command body is checked for field names only, not for value types or ranges. The class
   properties are read as text, not compiled: a property with `[JsonIgnore]`, a computed one,
   an override, a static one and one without a public setter are skipped.

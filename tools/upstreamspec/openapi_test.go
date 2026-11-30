@@ -73,6 +73,13 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Tagged'}
+  /negated:
+    get:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Negated'}
   /silent:
     get:
       responses:
@@ -113,6 +120,8 @@ components:
     Tagged:
       allOf:
         - {$ref: '#/components/schemas/Owner'}
+    Negated:
+      not: {type: string}
 `
 
 func parse(t *testing.T, spec string) *document {
@@ -130,7 +139,8 @@ func samplePin(operations ...string) pin {
 
 func TestContractOf(t *testing.T) {
 	t.Parallel()
-	file, err := parse(t, sampleSpec).contractOf(samplePin("GET /api/v1/status", "GET /api/v1/items", "GET /api/v1/items/{id}"))
+	file, err := parse(t, sampleSpec).contractOf(samplePin(
+		"GET /api/v1/status", "GET /api/v1/items", "GET /api/v1/items/{id}", "GET /api/v1/tagged"))
 	if err != nil {
 		t.Fatalf("contractOf: %v", err)
 	}
@@ -148,6 +158,8 @@ func TestContractOf(t *testing.T) {
 		// Path-level and operation-level parameters, once each; the response with the lowest 2xx code.
 		"GET /api/v1/items":      {[]string{"page", "sortKey"}, `{"records":[` + item + `],"totalRecords":1}`},
 		"GET /api/v1/items/{id}": {[]string{}, item},
+		// A one-entry allOf stands for its entry.
+		"GET /api/v1/tagged": {[]string{}, `{"name":"string"}`},
 	}
 	if len(file.Operations) != len(want) {
 		t.Fatalf("contract has %d operation(s), want %d", len(file.Operations), len(want))
@@ -180,7 +192,10 @@ func TestContractOfRefuses(t *testing.T) {
 		{"a method the path lacks", "POST /api/v1/status", "the spec has no such method on that path"},
 		{"an operation without a successful response", "GET /api/v1/silent", "the spec documents no successful response"},
 		{"a response that is no JSON", "POST /api/v1/items", "response 200 documents no JSON schema"},
-		{"a keyword the builder does not read", "GET /api/v1/tagged", `GET /api/v1/tagged: response: schema keyword "allOf" is not supported`},
+		{
+			"a keyword the builder does not read", "GET /api/v1/negated",
+			`GET /api/v1/negated: response: schema keyword "not" is not supported`,
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -218,6 +233,8 @@ func TestExampleRefuses(t *testing.T) {
 	for i := range maxHops + 1 {
 		chain = append(chain, fmt.Sprintf("C%d: {$ref: '#/components/schemas/C%d'}", i, i+1))
 	}
+	wrappers := strings.Repeat("{allOf: [", maxHops) + "{type: string}" + strings.Repeat("]}", maxHops)
+	oneEntry := `response: schema keyword "allOf" is supported only with one entry`
 	tests := []struct {
 		name       string
 		parameters string
@@ -225,6 +242,23 @@ func TestExampleRefuses(t *testing.T) {
 		schemas    string
 		want       string
 	}{
+		{
+			"allOf with two entries", "",
+			"{allOf: [{$ref: '#/components/schemas/A'}, {$ref: '#/components/schemas/B'}]}",
+			"{A: {type: string}, B: {type: integer}}", oneEntry,
+		},
+		{
+			"allOf beside properties", "",
+			"{allOf: [{$ref: '#/components/schemas/A'}], properties: {b: {type: string}}}",
+			"{A: {type: object, properties: {a: {type: string}}}}", oneEntry,
+		},
+		{
+			"allOf beside an unread keyword", "",
+			"{type: object, properties: {a: {allOf: [{type: string}], not: {type: integer}}}}",
+			"{}", `response.a: schema keyword "allOf" is supported only with one entry`,
+		},
+		{"a missing allOf entry", "", "{allOf: [~]}", "{}", "a schema is missing"},
+		{"a chain of exactly maxHops allOf wrappers", "", wrappers, "{}", "references in a row"},
 		{"a reference to a schema the document lacks", "", "{$ref: '#/components/schemas/Absent'}", "{}", `response: reference "#/components/schemas/Absent" does not name a schema`},
 		{"a reference into another document", "", "{$ref: 'other.yaml#/Item'}", "{}", "does not name a schema"},
 		{"an array without items", "", "{type: object, properties: {list: {type: array}}}", "{}", "response.list[]: a schema is missing"},
@@ -241,6 +275,50 @@ func TestExampleRefuses(t *testing.T) {
 			_, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("contractOf = %v, want an error with %q", err, test.want)
+			}
+		})
+	}
+}
+
+// TestExampleAllOf covers the one-entry allOf wrappers the Chaptarr v0.9.1000 spec uses.
+func TestExampleAllOf(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name, response, schemas, want string
+	}{
+		{
+			"a reference with annotations beside it",
+			"{type: object, properties: {owner: {allOf: [{$ref: '#/components/schemas/O'}], " +
+				"nullable: true, description: the owner, readOnly: true}}}",
+			"{O: {type: object, properties: {name: {type: string}}}}", `{"owner":{"name":"string"}}`,
+		},
+		{
+			"an inline schema", "{allOf: [{type: string, format: uuid}]}", "{}",
+			`"00000000-0000-4000-8000-000000000000"`,
+		},
+		{"a wrapper inside an array", "{type: array, items: {allOf: [{type: boolean}]}}", "{}", `[true]`},
+		{
+			"a wrapper that closes a cycle", "{$ref: '#/components/schemas/A'}",
+			"{A: {type: object, properties: {self: {allOf: [{$ref: '#/components/schemas/A'}]}, " +
+				"n: {type: integer}}}}", `{"n":1,"self":null}`,
+		},
+		// Boundary: a chain of maxHops-1 wrappers still resolves.
+		{
+			"a chain of maxHops-1 allOf wrappers",
+			strings.Repeat("{allOf: [", maxHops-1) + "{type: string}" + strings.Repeat("]}", maxHops-1),
+			"{}", `"string"`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fmt.Sprintf(schemaDocument(test.response, test.schemas), "")
+			file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
+			if err != nil {
+				t.Fatalf("contractOf: %v", err)
+			}
+			if got := string(file.Operations["GET /x"].Response); got != test.want {
+				t.Errorf("response = %s, want %s", got, test.want)
 			}
 		})
 	}
@@ -264,7 +342,7 @@ func TestExampleBounds(t *testing.T) {
 	}
 	// An unread keyword on a schema no example reaches does not stop the others.
 	if _, err = parse(t, sampleSpec).contractOf(samplePin("GET /api/v1/status")); err != nil {
-		t.Errorf("a spec with allOf elsewhere was refused: %v", err)
+		t.Errorf("a spec with an unread keyword elsewhere was refused: %v", err)
 	}
 	// Two schemas that contain each other end with null where the cycle closes.
 	cyclic := "{A: {type: object, properties: {b: {$ref: '#/components/schemas/B'}}}, B: {type: object, properties: {a: {$ref: '#/components/schemas/A'}, n: {type: integer}}}}"
