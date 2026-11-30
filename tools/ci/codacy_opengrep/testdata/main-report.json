@@ -1,15 +1,15 @@
 {
   "capability": {
-    "checkedAt": "2026-11-12T20:16:25.528Z",
+    "checkedAt": "2026-11-21T18:52:00.126Z",
     "ready": [
       {
         "configSource": "codacy",
         "displayName": "Opengrep",
-        "filesRouted": 45,
+        "filesRouted": 50,
         "installation": "codacy",
         "runner": "local",
         "toolId": "Semgrep",
-        "version": "1.30.0"
+        "version": "1.33.1"
       }
     ],
     "unavailable": []
@@ -79,82 +79,12 @@
     {
       "category": "Security",
       "column": 16,
-      "endColumn": 10,
-      "endLine": 114,
-      "filePath": "tools/ci/clones_check.py",
-      "line": 106,
-      "lineContent": "        proc = subprocess.run(",
-      "message": "Detected subprocess function 'run' without a static string.",
-      "multilineContent": [
-        "        proc = subprocess.run(",
-        "            cmd,",
-        "            cwd=str(root),",
-        "            env=env,",
-        "            capture_output=True,",
-        "            text=True,",
-        "            timeout=TIMEOUT_SECONDS,",
-        "            check=False,",
-        "        )"
-      ],
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 13,
-      "endColumn": 16,
-      "filePath": "tools/ci/clones_check.py",
-      "line": 107,
-      "lineContent": "            cmd,",
-      "message": "Detected subprocess function 'run' with user controlled data.",
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 16,
       "endColumn": 129,
       "filePath": "tools/ci/codacy_opengrep_scan.py",
       "line": 156,
       "lineContent": "        return subprocess.run(argv, cwd=cwd, env=env, input=stdin, capture_output=True, text=True, timeout=timeout, check=False)  # nosec B603  # argument lists built in this file, no shell",
       "message": "Detected subprocess function 'run' without a static string.",
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 16,
-      "endColumn": 10,
-      "endLine": 125,
-      "filePath": "tools/ci/dependency_snapshot.py",
-      "line": 119,
-      "lineContent": "        proc = subprocess.run(",
-      "message": "Detected subprocess function 'run' without a static string.",
-      "multilineContent": [
-        "        proc = subprocess.run(",
-        "            command,",
-        "            input=tar_bytes,",
-        "            capture_output=True,",
-        "            timeout=TIMEOUT_SECONDS,",
-        "            check=False,",
-        "        )"
-      ],
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 13,
-      "endColumn": 20,
-      "filePath": "tools/ci/dependency_snapshot.py",
-      "line": 120,
-      "lineContent": "            command,",
-      "message": "Detected subprocess function 'run' with user controlled data.",
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
       "severity": "Error",
       "toolId": "Semgrep"
     },
@@ -518,18 +448,18 @@
     }
   ],
   "metadata": {
-    "completedAt": "2026-11-12T20:16:39.539Z",
-    "durationMs": 15159,
+    "completedAt": "2026-11-21T18:52:14.179Z",
+    "durationMs": 15601,
     "executionMode": "strict",
     "phaseTimings": {
-      "availabilityMs": 1128,
-      "fileDiscoveryMs": 6,
+      "availabilityMs": 1519,
+      "fileDiscoveryMs": 10,
       "fileRoutingMs": 3,
       "installMs": 0,
-      "toolExecutionMs": 13998,
-      "toolUpdateMs": 1
+      "toolExecutionMs": 14038,
+      "toolUpdateMs": 0
     },
-    "startedAt": "2026-11-12T20:16:24.380Z"
+    "startedAt": "2026-11-21T18:51:58.578Z"
   },
   "patternSummary": {
     "groups": [
@@ -539,8 +469,8 @@
         "patterns": [
           {
             "category": "Security",
-            "fileCount": 18,
-            "issueCount": 19,
+            "fileCount": 16,
+            "issueCount": 17,
             "noisy": false,
             "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
             "severity": "Error",
@@ -550,8 +480,8 @@
           },
           {
             "category": "Security",
-            "fileCount": 4,
-            "issueCount": 4,
+            "fileCount": 2,
+            "issueCount": 2,
             "noisy": false,
             "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-tainted-env-args.dangerous-subprocess-use-tainted-env-args",
             "severity": "Error",
@@ -562,7 +492,7 @@
         ],
         "severity": "Error",
         "severityLabel": "CRITICAL",
-        "totalIssues": 23,
+        "totalIssues": 19,
         "totalPatterns": 2
       },
       {
@@ -589,15 +519,15 @@
     ],
     "noisyPatternCount": 0,
     "noisyThreshold": 500,
-    "totalIssues": 26,
+    "totalIssues": 22,
     "totalPatterns": 3
   },
   "toolResults": [
     {
-      "durationMs": 13996,
+      "durationMs": 14037,
       "errorCount": 0,
-      "filesAnalyzed": 45,
-      "issueCount": 26,
+      "filesAnalyzed": 50,
+      "issueCount": 22,
       "status": "success",
       "toolId": "Semgrep"
     }
