@@ -7,8 +7,11 @@ The local form of CodeRabbit's pre-merge Description check (PRs 1331, 1356): the
 at run time, so it stays the single source of the headings and checklist items. Text from the
 first bot section on (a line starting `## Summary by ` or `<!-- This is an auto-generated
 comment`) is ignored, and so are HTML comments, so the template's own hints never fill a
-section. Fenced code blocks are ignored too, so an example never fills a section; a bot marker,
-a comment opener or a heading inside a code block is literal text and cuts nothing, as on GitHub.
+section. A comment opener inside a code span is literal text, and a comment that opens a line
+hides its whole closing line, as GitHub ends an HTML block there, so text after `-->` on that
+line is never a heading. Fenced code blocks are ignored too, so an example never fills a
+section; a bot marker, a comment opener or a heading inside a code block is literal text and
+cuts nothing, as on GitHub.
 Lines end only at a newline: GitHub does not break a line at U+2028 or other separators. Each
 checklist item counts only under the heading it stands under in the template. An
 unchecked item passes only with a reason written after it. CI passes the template of the pull
@@ -31,7 +34,12 @@ BOT_MARKERS = ("## Summary by ", "<!-- This is an auto-generated comment")
 # GitHub refuses a description over 65536 characters; the workflow adds one newline.
 MAX_LINES = 65537
 FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-COMMENT = re.compile(r"<!--.*?-->")
+# A line whose first non-space text (up to three spaces in) is <!-- opens an HTML block.
+BLOCK_COMMENT = re.compile(r" {0,3}<!--")
+BACKTICKS = re.compile(r"`+")
+TOKEN = re.compile(r"`+|<!--")
+BLOCK = "block"
+INLINE = "inline"
 CHECKED = ("- [x] ", "- [X] ")
 UNCHECKED = "- [ ] "
 
@@ -67,11 +75,62 @@ def template_parts(lines: list[str]) -> list[tuple[str, list[str]]]:
     return parts
 
 
+def span_end(line: str, run: re.Match[str]) -> int:
+    """Return where the code span opened by backtick RUN ends in LINE: after the next run of
+    the same length, or right after RUN when none follows, so the run stays literal."""
+    for later in BACKTICKS.finditer(line, run.end()):
+        if len(later.group()) == len(run.group()):
+            return later.end()
+    return run.end()
+
+
 def uncomment(line: str) -> tuple[str, bool]:
-    """Return LINE without its <!-- ... --> spans, and whether a <!-- left open runs past it."""
-    line = COMMENT.sub("", line)
-    start = line.find("<!--")
-    return (line, False) if start < 0 else (line[:start], True)
+    """Return LINE without its <!-- ... --> spans, and whether a <!-- left open runs past it.
+
+    Read left to right as GitHub reads inline text: a code span is literal, a <!-- inside one
+    included, and a backtick run that no later run of its length closes is literal backticks.
+    """
+    kept: list[str] = []
+    pos = 0
+    for _ in range(len(line) + 1):  # every pass moves POS forward, so this bound is never reached
+        token = TOKEN.search(line, pos)
+        if not token:
+            break
+        if token.group() != "<!--":
+            end = span_end(line, token)
+            kept.append(line[pos:end])
+            pos = end
+            continue
+        kept.append(line[pos : token.start()])
+        close = line.find("-->", token.end())
+        if close < 0:
+            return "".join(kept), True
+        pos = close + 3
+    return "".join(kept) + line[pos:], False
+
+
+def keep(line: str, out: list[str]) -> str:
+    """Append LINE without its comments to OUT; return INLINE when a comment stays open past it."""
+    text, still = uncomment(line)
+    out.append(text)
+    return INLINE if still else ""
+
+
+def after_comment(line: str, kind: str, out: list[str]) -> str:
+    """Read LINE inside an open comment of KIND and return the comment state after it.
+
+    A BLOCK comment (one that opened a line) ends with its whole closing line, as GitHub ends an
+    HTML block; an INLINE comment hands the text after --> back to the line it opened on, so that
+    text never starts a line, and a heading cannot hide there.
+    """
+    end = line.find("-->")
+    if end < 0:
+        return kind
+    if kind == BLOCK:
+        return ""
+    text, still = uncomment(line[end + 3 :])
+    out[-1] += text
+    return INLINE if still else ""
 
 
 def opens(line: str) -> str:
@@ -97,25 +156,24 @@ def visible(lines: list[str]) -> list[str]:
 
     One pass in reading order: inside a code block a bot marker or <!-- is literal text, inside
     a comment a fence is; a comment or code block left open runs to the end, as GitHub renders it.
+    A comment that opens a line is an HTML block and hides its closing line whole.
     """
     out: list[str] = []
     fence = ""
-    commented = False
+    comment = ""
     for line in lines:
-        if commented:
-            end = line.find("-->")
-            if end < 0:
-                continue
-            line, commented = line[end + 3 :], False
+        if comment:
+            comment = after_comment(line, comment, out)
         elif fence:
             fence = "" if closes(line, fence) else fence
-            continue
         elif line.startswith(BOT_MARKERS):
             return out
         elif fence := opens(line):
             continue
-        line, commented = uncomment(line)
-        out.append(line)
+        elif BLOCK_COMMENT.match(line):
+            comment = "" if "-->" in line else BLOCK
+        else:
+            comment = keep(line, out)
     return out
 
 

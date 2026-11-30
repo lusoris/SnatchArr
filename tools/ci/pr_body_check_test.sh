@@ -179,6 +179,49 @@ expect "description of MAX_LINES lines" 0 "ok (" "$work/long.md"
 printf '%s\n' 'one line too many' >>"$work/long.md"
 expect "description of MAX_LINES + 1 lines" 2 "more than $max_lines" "$work/long.md"
 
+# describe NAME LINE: write good.md with its description line replaced by LINE to $work/NAME.md.
+describe() {
+    awk -v line="$2" '$0 == "Adds the description check." { print line; next } { print }' \
+        "$work/good.md" >"$work/$1.md"
+}
+# A code span is literal text to GitHub, a comment opener inside one included; the span closes
+# only at a backtick run of the opener's length, and an unmatched run is literal backticks.
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+{
+    describe codespan 'Handle `<!--` as literal text.'
+    expect "comment opener inside a code span" 0 "ok (" "$work/codespan.md"
+    describe codespan2 'Use ``a ` <!-- b`` here.'
+    expect "comment opener inside a double-backtick span" 0 "ok (" "$work/codespan2.md"
+    describe codespanlong 'Span `a ``<!--`` b` here.'
+    expect "a longer backtick run does not close a span" 0 "ok (" "$work/codespanlong.md"
+    describe codespanrun 'Mixed ``` run and `<!--` span.'
+    expect "an unmatched backtick run stays literal" 0 "ok (" "$work/codespanrun.md"
+}
+
+# A line starting with <!-- opens an HTML block that ends with the whole line holding -->, so
+# text after --> on that line is never a heading; a heading on the next line still counts.
+{
+    printf '%s\n' '<!-- note' '-->## Description' 'Details' ''
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/blocksuffix.md"
+expect "heading after a comment block closer on its line" 1 "missing section: ## Description" "$work/blocksuffix.md"
+{
+    printf '%s\n' '<!-- note -->## Description' 'Details' ''
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/blocksuffix1.md"
+expect "heading after a one-line comment block" 1 "missing section: ## Description" "$work/blocksuffix1.md"
+{
+    printf '%s\n' '   <!-- note' '-->' '## Description' 'Details' ''
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/blockvalid.md"
+expect "heading on the line after an indented comment block" 0 "ok (" "$work/blockvalid.md"
+# A comment opened inside a line keeps the text after its closer on that same line.
+{
+    printf '%s\n' 'Text <!-- a' '-->## Description' 'Details' ''
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/inlinesuffix.md"
+expect "heading after an inline comment closer on its line" 1 "missing section: ## Description" "$work/inlinesuffix.md"
+
 policy=$HERE/../../.github/workflows/commit-policy.yml
 # The Pull request description job: from its key line to the next job key or the end of the file.
 job=$(awk '/^  description:$/ { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "$policy")
