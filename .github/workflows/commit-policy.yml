@@ -30,6 +30,14 @@ jobs:
           persist-credentials: false
       - name: Check the policy against its cases
         run: sh .config/hooks/commit-msg_test.sh
+      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script through a file, never the shell line.
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
