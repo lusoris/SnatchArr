@@ -272,6 +272,36 @@ rules:
       - pattern: context.WithTimeout($T.Context(), time.Microsecond)
       - pattern: context.WithTimeout($T.Context(), time.Nanosecond)
 
+  # ── HISS-02 · deadline on every database call in tests ──────────────────────
+  # t.Context() ends only when the test ends, so a stuck query on it hangs until
+  # the go test timeout and names no call; storetest.DBTimeout bounds each call.
+  - id: test-db-call-bare-t-context
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+        - "api/internal/store/storetest/*.go"
+    message: >-
+      a database call on bare t.Context() has no deadline, so a stuck query
+      hangs until the go test timeout; pass testctx.Deadline(t,
+      storetest.DBTimeout) (golusoris testutil/testctx).
+    pattern-either:
+      - pattern: $X.Exec($T.Context(), ...)
+      - pattern: $X.Query($T.Context(), ...)
+      - pattern: $X.QueryRow($T.Context(), ...)
+      - pattern: $X.Begin($T.Context(), ...)
+      - pattern: $X.BeginTx($T.Context(), ...)
+      - pattern: $X.SendBatch($T.Context(), ...)
+      - pattern: $X.CopyFrom($T.Context(), ...)
+      - pattern: $X.Ping($T.Context(), ...)
+      - pattern: $X.Acquire($T.Context(), ...)
+      - pattern: $S.Q().$M($T.Context(), ...)
+    fix-regex:
+      regex: '\(\s*(\w+)\.Context\(\)'
+      replacement: '(testctx.Deadline(\1, storetest.DBTimeout)'
+      count: 1
+
   # ── HISS-02 · no sub-second HTTP client timeout in tests ───────────────────
   # Client.Timeout starts before the handler holds the request: dial latency
   # and scheduling can consume it before the behavior under test is reached.
