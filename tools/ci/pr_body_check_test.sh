@@ -180,14 +180,20 @@ printf '%s\n' 'one line too many' >>"$work/long.md"
 expect "description of MAX_LINES + 1 lines" 2 "more than $max_lines" "$work/long.md"
 
 policy=$HERE/../../.github/workflows/commit-policy.yml
+# The Pull request description job: from its key line to the next job key or the end of the file.
+job=$(awk '/^  description:$/ { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "$policy")
+direct="contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@')"
 # shellcheck disable=SC2016 # the workflow lines hold literal $RUNNER_TEMP and $BASE
 if grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile" &&
-    grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' "$policy" &&
-    grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' "$policy" &&
-    grep -qxF '    types: [edited]' "$policy"; then
-    echo "ok   wired into hooks-verify and the commit policy workflow (base template, edited trigger)"
+    grep -qxF '    types: [opened, edited, reopened, synchronize, ready_for_review]' "$policy" &&
+    grep -qxF "    if: \${{ !$direct }}" "$policy" &&
+    printf '%s\n' "$job" | grep -qxF '    name: Pull request description' &&
+    printf '%s\n' "$job" | grep -qxF "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}" &&
+    printf '%s\n' "$job" | grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' &&
+    printf '%s\n' "$job" | grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"'; then
+    echo "ok   wired into hooks-verify and the Pull request description job of commit-policy.yml (own trigger, base template)"
 else
-    echo "FAIL wiring: hooks-verify, the base template or the edited trigger of commit-policy.yml is missing"
+    echo "FAIL wiring: hooks-verify, the trigger types, a job condition or the base template check of the Pull request description job in commit-policy.yml is missing"
     failed=1
 fi
 
