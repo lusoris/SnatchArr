@@ -88,6 +88,9 @@ jobs:
           fi
       - name: The release publish order check refuses its planted cases
         run: python3 -I tools/ci/release_publish_order_check.py --self-test && python3 -I tools/ci/release_publish_order_check.py
+      # Releases publish X.Y.Z and X.Y only; `latest` stays on 0.8.1 (docs/deployment.md, Image tags).
+      - name: The release image tags check refuses its measured and planted cases
+        run: python3 -I tools/release/image_tags_check.py --self-test && python3 -I tools/release/image_tags_check.py
       # A dependency-only change must still run deploy (Helm).
       - name: The deploy path filter covers the root Go module files, after its planted cases
         run: python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
