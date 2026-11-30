@@ -58,9 +58,9 @@ type response struct {
 	} `yaml:"content"`
 }
 
-// schema is one schema object. unsupported holds the keywords that change which values are valid
-// and that the example builder does not read; a schema with one of them is refused when an
-// example needs it.
+// schema is one schema object. assertions holds the keywords of the assertions list the schema
+// has. unsupported holds the keywords that change which values are valid and that the example
+// builder does not read; a schema with one of them is refused when an example needs it.
 type schema struct {
 	Ref         string
 	Type        string
@@ -71,16 +71,29 @@ type schema struct {
 	AllOf       []*schema
 	AnyOf       []*schema
 	OneOf       []*schema
+	assertions  []string
 	unsupported []string
 }
 
-// annotations are the keywords that do not change which properties an example has.
+// annotations are the keywords that neither narrow which values are valid nor change which
+// properties an example has.
 var annotations = []string{
-	"additionalProperties", "default", "deprecated", "description", "example", "examples",
-	"exclusiveMaximum", "exclusiveMinimum", "externalDocs", "maxItems", "maxLength",
-	"maxProperties", "maximum", "minItems", "minLength", "minProperties", "minimum", "multipleOf",
-	"nullable", "pattern", "readOnly", "required", "title", "uniqueItems", "writeOnly", "xml",
+	"default", "deprecated", "description", "example", "examples", "externalDocs", "nullable",
+	"readOnly", "title", "writeOnly", "xml",
 }
+
+// assertions are the keywords that narrow which values are valid without changing which properties
+// an example has. The builder ignores them, but refuses an allOf beside one of them: taking the
+// entry alone would drop the constraint.
+var assertions = []string{
+	"additionalProperties", "exclusiveMaximum", "exclusiveMinimum", "maxItems", "maxLength",
+	"maxProperties", "maximum", "minItems", "minLength", "minProperties", "minimum", "multipleOf",
+	"pattern", "required", "uniqueItems",
+}
+
+// lists are the keywords whose value is a list with at least one entry. Decoded into a Go slice,
+// a null or empty list would read like an absent keyword, so the decoder refuses both.
+var lists = []string{"allOf", "anyOf", "enum", "oneOf"}
 
 // UnmarshalYAML decodes the keywords the builder reads and records every other keyword that is no
 // annotation.
@@ -98,13 +111,32 @@ func (s *schema) UnmarshalYAML(node *yaml.Node) error {
 		target, read := targets[key]
 		switch {
 		case read:
-			if err := value.Decode(target); err != nil {
-				return fmt.Errorf("line %d: schema keyword %q: %w", value.Line, key, err)
+			if err := decodeKeyword(key, value, target); err != nil {
+				return err
 			}
 		case strings.HasPrefix(key, "x-") || slices.Contains(annotations, key):
+		case slices.Contains(assertions, key):
+			s.assertions = append(s.assertions, key)
 		default:
 			s.unsupported = append(s.unsupported, key)
 		}
+	}
+	return nil
+}
+
+// decodeKeyword decodes the value of one keyword the builder reads into target. A null value, and
+// for a list keyword anything but a list with entries, is refused: decoded, it would read like an
+// absent keyword.
+func decodeKeyword(key string, value *yaml.Node, target any) error {
+	switch {
+	case value.ShortTag() == "!!null":
+		return fmt.Errorf("line %d: schema keyword %q is null", value.Line, key)
+	case slices.Contains(lists, key) && (value.Kind != yaml.SequenceNode || len(value.Content) == 0):
+		return fmt.Errorf("line %d: schema keyword %q needs a list with at least one entry",
+			value.Line, key)
+	}
+	if err := value.Decode(target); err != nil {
+		return fmt.Errorf("line %d: schema keyword %q: %w", value.Line, key, err)
 	}
 	return nil
 }
@@ -281,10 +313,9 @@ func (d *document) resolve(s *schema, open []string) (*schema, []string, error) 
 		case s == nil:
 			return nil, nil, errors.New("a schema is missing (array without items, or an empty alternative)")
 		case s.Ref != "":
-			name, ok := strings.CutPrefix(s.Ref, schemaPrefix)
-			target, found := d.Components.Schemas[name]
-			if !ok || !found || target == nil {
-				return nil, nil, fmt.Errorf("reference %q does not name a schema of the document", s.Ref)
+			target, name, err := d.target(s)
+			if err != nil {
+				return nil, nil, err
 			}
 			if slices.Contains(open, name) {
 				return nil, open, nil
@@ -301,7 +332,23 @@ func (d *document) resolve(s *schema, open []string) (*schema, []string, error) 
 			s = inner
 		}
 	}
-	return nil, nil, fmt.Errorf("more than %d references in a row", maxHops)
+	return nil, nil, fmt.Errorf("the chain of $ref, allOf, anyOf and oneOf steps to one schema"+
+		" reaches the limit of %d", maxHops)
+}
+
+// target returns the named schema the $ref of s points to, and its name. The builder follows the
+// $ref alone, so a $ref beside allOf, anyOf or oneOf is refused: one of the two would be dropped.
+func (d *document) target(s *schema) (*schema, string, error) {
+	if len(s.AllOf) > 0 || len(s.AnyOf) > 0 || len(s.OneOf) > 0 {
+		return nil, "", errors.New(`schema keyword "$ref" is supported only without allOf, anyOf` +
+			` or oneOf beside it`)
+	}
+	name, ok := strings.CutPrefix(s.Ref, schemaPrefix)
+	target := d.Components.Schemas[name]
+	if !ok || target == nil {
+		return nil, "", fmt.Errorf("reference %q does not name a schema of the document", s.Ref)
+	}
+	return target, name, nil
 }
 
 // alternative returns the schema s stands for: the entry of an allOf with one entry, the first
@@ -324,10 +371,15 @@ func alternative(s *schema) (*schema, error) {
 	}
 }
 
-// wrapper reports whether s holds no keyword beside allOf that changes the value.
+// wrapper reports whether s holds no keyword beside allOf that changes or narrows the value. It
+// needs no $ref check: resolve follows a $ref before it asks alternative, and target refuses a
+// $ref beside allOf.
 func (s *schema) wrapper() bool {
-	return s.Type == "" && s.Format == "" && len(s.Enum) == 0 && len(s.Properties) == 0 &&
-		s.Items == nil && len(s.AnyOf) == 0 && len(s.OneOf) == 0 && len(s.unsupported) == 0
+	beside := []bool{
+		s.Type != "", s.Format != "", len(s.Enum) > 0, len(s.Properties) > 0, s.Items != nil,
+		len(s.AnyOf) > 0, len(s.OneOf) > 0, len(s.assertions) > 0, len(s.unsupported) > 0,
+	}
+	return !slices.Contains(beside, true)
 }
 
 // scalar returns the example of a schema that is neither object nor array. A schema without a

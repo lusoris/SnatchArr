@@ -235,6 +235,8 @@ func TestExampleRefuses(t *testing.T) {
 	}
 	wrappers := strings.Repeat("{allOf: [", maxHops) + "{type: string}" + strings.Repeat("]}", maxHops)
 	oneEntry := `response: schema keyword "allOf" is supported only with one entry`
+	refBeside := `response: schema keyword "$ref" is supported only without allOf, anyOf or oneOf beside it`
+	hopLimit := fmt.Sprintf("the chain of $ref, allOf, anyOf and oneOf steps to one schema reaches the limit of %d", maxHops)
 	tests := []struct {
 		name       string
 		parameters string
@@ -258,13 +260,37 @@ func TestExampleRefuses(t *testing.T) {
 			"{}", `response.a: schema keyword "allOf" is supported only with one entry`,
 		},
 		{"a missing allOf entry", "", "{allOf: [~]}", "{}", "a schema is missing"},
-		{"a chain of exactly maxHops allOf wrappers", "", wrappers, "{}", "references in a row"},
+		{
+			"allOf beside an assertion", "",
+			"{type: object, properties: {a: {allOf: [{type: string}], maxLength: 3}}}",
+			"{}", `response.a: schema keyword "allOf" is supported only with one entry`,
+		},
+		{
+			"allOf beside minProperties", "",
+			"{allOf: [{$ref: '#/components/schemas/O'}], minProperties: 1}",
+			"{O: {type: object, properties: {name: {type: string}}}}", oneEntry,
+		},
+		{
+			"$ref beside allOf", "",
+			"{$ref: '#/components/schemas/A', allOf: [{$ref: '#/components/schemas/B'}]}",
+			"{A: {type: string}, B: {type: integer}}", refBeside,
+		},
+		{
+			"$ref beside anyOf", "", "{$ref: '#/components/schemas/A', anyOf: [{type: integer}]}",
+			"{A: {type: string}}", refBeside,
+		},
+		{
+			"$ref beside oneOf below a property", "",
+			"{type: object, properties: {a: {$ref: '#/components/schemas/A', oneOf: [{type: integer}]}}}",
+			"{A: {type: string}}", `response.a: schema keyword "$ref" is supported only without`,
+		},
+		{"a chain of exactly maxHops allOf wrappers", "", wrappers, "{}", hopLimit},
 		{"a reference to a schema the document lacks", "", "{$ref: '#/components/schemas/Absent'}", "{}", `response: reference "#/components/schemas/Absent" does not name a schema`},
 		{"a reference into another document", "", "{$ref: 'other.yaml#/Item'}", "{}", "does not name a schema"},
 		{"an array without items", "", "{type: object, properties: {list: {type: array}}}", "{}", "response.list[]: a schema is missing"},
 		{"an unknown type", "", "{type: object, properties: {a: {type: array, items: {type: file}}}}", "{}", `response.a[]: schema type "file" is not supported`},
 		{"an unread keyword below a property", "", "{type: object, properties: {a: {not: {type: string}}}}", "{}", `response.a: schema keyword "not" is not supported`},
-		{"a chain of references longer than the bound", "", "{$ref: '#/components/schemas/C0'}", "{" + strings.Join(chain, ", ") + "}", "references in a row"},
+		{"a chain of references longer than the bound", "", "{$ref: '#/components/schemas/C0'}", "{" + strings.Join(chain, ", ") + "}", hopLimit},
 		{"a parameter reference the document lacks", "{$ref: '#/components/parameters/Absent'}", "{type: string}", "{}", "does not name a parameter"},
 		{"a parameter reference to a reference", "{$ref: '#/components/parameters/Loop'}", "{type: string}", "{}", "does not name a parameter"},
 	}
@@ -301,6 +327,20 @@ func TestExampleAllOf(t *testing.T) {
 			"a wrapper that closes a cycle", "{$ref: '#/components/schemas/A'}",
 			"{A: {type: object, properties: {self: {allOf: [{$ref: '#/components/schemas/A'}]}, " +
 				"n: {type: integer}}}}", `{"n":1,"self":null}`,
+		},
+		// Boundary: an assertion inside the entry stays ignored, as on any schema; only one
+		// beside allOf is refused.
+		{"an assertion inside the entry", "{allOf: [{type: string, maxLength: 3}]}", "{}", `"string"`},
+		// Boundary: a $ref beside an annotation (the Seerr spec has one) follows the $ref.
+		{
+			"a reference beside an annotation",
+			"{type: object, properties: {a: {$ref: '#/components/schemas/A', nullable: true}}}",
+			"{A: {type: integer}}", `{"a":1}`,
+		},
+		// Boundary: every list keyword with exactly one entry.
+		{
+			"one-entry lists", "{allOf: [{oneOf: [{anyOf: [{type: string, enum: [only]}]}]}]}", "{}",
+			`"only"`,
 		},
 		// Boundary: a chain of maxHops-1 wrappers still resolves.
 		{
@@ -365,6 +405,16 @@ func TestParseDocumentRefuses(t *testing.T) {
 		{"text that is no YAML", "paths: [\n", "decode"},
 		{"a schema that is no mapping", fmt.Sprintf(schemaDocument("[1, 2]", "{}"), ""), "a schema must be a mapping"},
 		{"a keyword of the wrong kind", fmt.Sprintf(schemaDocument("{type: [string]}", "{}"), ""), `schema keyword "type"`},
+		{"a null allOf", fmt.Sprintf(schemaDocument("{allOf: ~}", "{}"), ""), `schema keyword "allOf" is null`},
+		{"a null $ref", fmt.Sprintf(schemaDocument("{$ref: null}", "{}"), ""), `schema keyword "$ref" is null`},
+		{"null items", fmt.Sprintf(schemaDocument("{type: array, items: ~}", "{}"), ""), `schema keyword "items" is null`},
+		{"an empty allOf", fmt.Sprintf(schemaDocument("{allOf: []}", "{}"), ""), `schema keyword "allOf" needs a list with at least one entry`},
+		{"an empty anyOf", fmt.Sprintf(schemaDocument("{anyOf: []}", "{}"), ""), `schema keyword "anyOf" needs a list`},
+		{"an empty oneOf", fmt.Sprintf(schemaDocument("{oneOf: []}", "{}"), ""), `schema keyword "oneOf" needs a list`},
+		{"an empty enum", fmt.Sprintf(schemaDocument("{type: string, enum: []}", "{}"), ""), `schema keyword "enum" needs a list`},
+		{"an allOf that is a mapping", fmt.Sprintf(schemaDocument("{allOf: {type: string}}", "{}"), ""), `schema keyword "allOf" needs a list`},
+		{"an enum that is a scalar", fmt.Sprintf(schemaDocument("{type: string, enum: only}", "{}"), ""), `schema keyword "enum" needs a list`},
+		{"an empty enum in a named schema", fmt.Sprintf(schemaDocument("{type: string}", "{A: {enum: []}}"), ""), `schema keyword "enum" needs a list`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

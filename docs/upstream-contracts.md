@@ -211,9 +211,12 @@ The check says "the spec documents what the client uses". It does not say more t
 
 - The example of an array has one element, an enumeration its first value, `anyOf` and
   `oneOf` their first alternative, and an `allOf` with one entry that entry. The tool does
-  not merge schemas, so an `allOf` with more entries, or with a keyword beside it other than
-  an annotation, is refused. `required` and `nullable` are not read, so a field the spec
-  documents as optional counts as present.
+  not merge schemas, so it refuses an `allOf` with more entries, an `allOf` with a keyword
+  beside it other than an annotation such as `description`, `nullable` or `readOnly` (a
+  constraint such as `maxLength` or `required` counts as no annotation), and a `$ref` beside
+  `allOf`, `anyOf` or `oneOf`. A null keyword, or an empty `allOf`, `anyOf`, `oneOf` or
+  `enum`, fails the parse. `required` and `nullable` are not read otherwise, so a field the
+  spec documents as optional counts as present.
 - A command body is checked for field names only, not for value types or ranges. The class
   properties are read as text, not compiled: a property with `[JsonIgnore]`, a computed one,
   an override, a static one and one without a public setter are skipped.
