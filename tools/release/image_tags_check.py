@@ -41,12 +41,9 @@ ALLOWED_TAG_LINES = (
     "type=semver,pattern={{version}},value=${{ inputs.tag }}",
     "type=semver,pattern={{major}}.{{minor}},value=${{ inputs.tag }}",
 )
-# SemVer 2.0.0 core and pre-release, no build metadata (a Docker tag has no "+").
-RELEASE_TAG = re.compile(
-    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
-    r"(-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
-    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
-)
+# A SemVer 2.0.0 numeric identifier. The release tag is split with str methods, not one regex
+# with nested quantifiers (Codacy Opengrep regex_dos, CWE-1333).
+NUMERIC = re.compile(r"0|[1-9][0-9]*")
 DOCKER_TAG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$")
 MAX_TAG_LINES = 16
 MAX_FILES = 64
@@ -63,15 +60,39 @@ class SelfTestError(Exception):
     """A planted or measured self-test case did not behave as required."""
 
 
+def pre_release_identifier(ident: str) -> bool:
+    """Return whether ident is a SemVer pre-release identifier: [0-9A-Za-z-]+, numeric without a leading zero."""
+    if not ident or not all(c.isascii() and (c.isalnum() or c == "-") for c in ident):
+        return False
+    return not ident.isdigit() or NUMERIC.fullmatch(ident) is not None
+
+
+def release_parts(tag: str) -> tuple[str, str, str] | None:
+    """Split vMAJOR.MINOR.PATCH[-PRERELEASE] (SemVer 2.0.0, no build metadata: a Docker tag has no "+").
+
+    Returns (major, minor, pre-release or ""), or None when the tag is not such a release tag.
+    """
+    if not tag.startswith("v"):
+        return None
+    core, dash, pre = tag[1:].partition("-")
+    numbers = core.split(".")
+    if len(numbers) != 3 or any(NUMERIC.fullmatch(n) is None for n in numbers):
+        return None
+    if dash and not all(pre_release_identifier(i) for i in pre.split(".")):
+        return None
+    return numbers[0], numbers[1], pre
+
+
 def expected_tags(tag: str, prefix: str) -> list[str]:
     """Return the tags a release tag may publish, in metadata-action order."""
-    match = RELEASE_TAG.fullmatch(tag)
-    if match is None:
+    parts = release_parts(tag)
+    if parts is None:
         raise CheckError(f"--tag {tag!r} is not a vMAJOR.MINOR.PATCH[-PRERELEASE] release tag")
     if not prefix.endswith(":") or prefix.count(":") > 2 or "@" in prefix:
         raise CheckError(f"--prefix {prefix!r} must be REGISTRY/IMAGE: ending in one colon")
     version = tag[1:]
-    names = [version] if match.group(4) else [version, f"{match.group(1)}.{match.group(2)}"]
+    major, minor, pre = parts
+    names = [version] if pre else [version, f"{major}.{minor}"]
     for name in names:
         if DOCKER_TAG.fullmatch(name) is None:
             raise CheckError(f"{name!r} is not a valid Docker tag")
@@ -246,6 +267,8 @@ def self_test_tags() -> int:
         ("stable", f"{p}0.9.0\n{p}0.9", "v0.9.0", False),
         ("stable with trailing newline", f"{p}0.9.0\n{p}0.9\n", "v0.9.0", False),
         ("prerelease", f"{p}0.9.0-rc.1", "v0.9.0-rc.1", False),
+        ("prerelease hyphens and 0", f"{p}0.9.0-rc-1.0.x-y", "v0.9.0-rc-1.0.x-y", False),
+        ("prerelease alphanumeric 0a", f"{p}0.9.0-0a.1", "v0.9.0-0a.1", False),
         ("boundary 0.0.0", f"{p}0.0.0\n{p}0.0", "v0.0.0", False),
         ("boundary 128-char tag", f"{p}{long_pre[1:]}", long_pre, False),
         ("latest added", f"{p}0.9.0\n{p}0.9\n{p}latest", "v0.9.0", True),
@@ -265,11 +288,30 @@ def self_test_tags() -> int:
         ("no v", "0.9.0", p), ("major.minor", "v0.9", p), ("build metadata", "v0.9.0+b.1", p),
         ("leading zero", "v01.2.3", p), ("latest", "latest", p), ("empty pre-release", "v1.2.3-", p),
         ("129-char tag", long_pre + "a", p), ("prefix without colon", "v0.9.0", p[:-1]),
+        ("pre-release leading zero", "v1.2.3-rc.01", p), ("empty identifier", "v1.2.3-rc..1", p),
+        ("non-ASCII pre-release", "v1.2.3-rc\u00e9", p), ("non-ASCII digit", "v1.2.\u0663", p),
+        ("four numbers", "v1.2.3.4", p), ("underscore pre-release", "v1.2.3-rc_1", p),
         ("prefix with digest", "v0.9.0", "ghcr.io/x@sha256:0:"),
     ]
     for name, tag, prefix in bad_inputs:
         expect_input_error(name, tag, prefix)
     return len(cases) + len(bad_inputs)
+
+
+def self_test_parts() -> int:
+    """Check release_parts alone, where the Docker tag check behind it cannot mask a parse."""
+    cases = [
+        ("stable", "v0.9.0", ("0", "9", "")),
+        ("prerelease", "v0.9.0-rc.1", ("0", "9", "rc.1")),
+        ("non-ASCII letter", "v1.2.3-rc\u00e9", None),
+        ("superscript digit", "v1.2.3-\u00b2", None),
+        ("Arabic-Indic digit", "v1.2.\u0663", None),
+    ]
+    for name, tag, want in cases:
+        got = release_parts(tag)
+        if got != want:
+            raise SelfTestError(f"release_parts {name}: {tag!r} gave {got!r}, want {want!r}")
+    return len(cases)
 
 
 GOOD_WORKFLOW = """\
@@ -346,7 +388,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def run(args: argparse.Namespace) -> list[str]:
     """Run the self-test, the tag check or the workflow check; return refusal reasons."""
     if args.self_test:
-        count = self_test_measured() + self_test_tags() + self_test_workflows()
+        count = self_test_measured() + self_test_tags() + self_test_parts() + self_test_workflows()
         print(f"image tags check: {count} measured and planted cases behaved")
         return []
     if args.tag is not None:
