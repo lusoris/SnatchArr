@@ -15,8 +15,8 @@ the --docker and --root checks.
 `--docker` must be the name docker, found on PATH, or an absolute path to an executable file
 named docker; `--root` must resolve to an existing directory. Anything else is refused before
 any process starts, and every child runs with a literal argv[0] (docker or git). A PATH match
-is made absolute against the caller's directory, so the file found is the file that runs,
-even though docker runs with --root as its working directory.
+is made absolute against the caller's directory without collapsing `..`, so the file found is
+the file that runs, even though docker runs with --root as its working directory.
 
 Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
 """
@@ -53,7 +53,7 @@ def resolve_docker(value):
         found = shutil.which(value)
         if not found:
             raise ScanError(f"--docker '{value}' not found on PATH")
-        return os.path.abspath(found)
+        return str(pathlib.Path(found).absolute())
     path = pathlib.Path(value)
     try:
         usable = (path.is_absolute() and path.name in ALLOWED_DOCKER
@@ -71,7 +71,7 @@ def resolve_git():
     found = shutil.which("git")
     if not found:
         raise ScanError("git not found on PATH")
-    return os.path.abspath(found)
+    return str(pathlib.Path(found).absolute())
 
 
 def checked_root(value):
@@ -89,7 +89,7 @@ def checked_root(value):
 def run_docker(docker, args, root):
     """Run docker ARGS in ROOT; DOCKER is the checked executable, argv[0] stays docker."""
     try:
-        return subprocess.run(["docker", *args], executable=docker, cwd=root, capture_output=True,
+        return subprocess.run(["docker", *args], executable=docker, cwd=root, capture_output=True,  # nosec B603  # fixed docker argv list, no shell; executable is the checked absolute path
                               text=True, timeout=TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise ScanError(f"docker did not complete: {err}") from err
@@ -98,7 +98,7 @@ def run_docker(docker, args, root):
 def run_git(git, args, root):
     """Run git ARGS in ROOT; GIT is the resolved executable, argv[0] stays git."""
     try:
-        return subprocess.run(["git", *args], executable=git, cwd=root, capture_output=True,
+        return subprocess.run(["git", *args], executable=git, cwd=root, capture_output=True,  # nosec B603  # fixed git argv list, no shell; executable is the checked absolute path
                               text=True, timeout=TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise ScanError(f"git did not complete: {err}") from err

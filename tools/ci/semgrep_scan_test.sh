@@ -221,6 +221,14 @@ DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/pathbin:$PATH" \
 DOCKER_OVERRIDE=docker CALLER_DIR="$WORK" PATH_OVERRIDE="pathbin:$PATH" \
   expect 0 "--docker docker found through a relative PATH entry" clean yes \
   "Semgrep: 1 files scanned, 0 findings"
+# A PATH entry through a symlink and "..": the kernel follows the link before "..", so the
+# absolute path must keep "link/.." instead of collapsing it to a directory with no docker.
+mkdir -p "$WORK/sdk/sub" "$WORK/sdk/bin" "$WORK/via"
+cp "$STUB" "$WORK/sdk/bin/docker"
+ln -s "$WORK/sdk/sub" "$WORK/via/link"
+DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/via/link/../bin:$PATH" \
+  expect 0 "--docker docker found through a symlink and .. PATH entry" clean yes \
+  "Semgrep: 1 files scanned, 0 findings"
 # The same for git: a decoy bin/git inside --root must not run in place of the git found from
 # the caller's directory. The caller's bin/git links to the real git, so the PATH match is the
 # relative bin/git, and only the absolute path the scan makes of it reaches the real git once
@@ -233,6 +241,13 @@ CALLER_DIR="$WORK" PATH_OVERRIDE="bin:$PATH" \
   expect 0 "git found through a relative PATH entry runs from the caller's directory" clean yes \
   "Semgrep: 1 files scanned, 0 findings" \
   'mkdir -p bin && printf "#!/bin/sh\nexit 9\n" > bin/git && chmod +x bin/git'
+# The same symlink and ".." PATH entry for git.
+mkdir -p "$WORK/gsdk/sub" "$WORK/gsdk/bin" "$WORK/gvia"
+ln -s "$GIT" "$WORK/gsdk/bin/git"
+ln -s "$WORK/gsdk/sub" "$WORK/gvia/link"
+PATH_OVERRIDE="$WORK/gvia/link/../bin:$PATH" \
+  expect 0 "git found through a symlink and .. PATH entry" clean yes \
+  "Semgrep: 1 files scanned, 0 findings"
 PATH_OVERRIDE="$WORK/empty" expect 1 "git missing from PATH" clean no "git not found on PATH"
 ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "--root is a file" clean no "is not a directory"
 ROOT_OVERRIDE="$WORK/missing" expect 1 "--root is missing" clean no "--root '$WORK/missing' is not a directory"
