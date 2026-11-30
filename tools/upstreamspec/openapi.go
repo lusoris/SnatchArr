@@ -68,6 +68,7 @@ type schema struct {
 	Enum        []any
 	Properties  map[string]*schema
 	Items       *schema
+	Required    []string
 	AllOf       []*schema
 	AnyOf       []*schema
 	OneOf       []*schema
@@ -82,14 +83,15 @@ var annotations = []string{
 	"readOnly", "title", "writeOnly", "xml",
 }
 
-// assertions are the keywords that narrow which values are valid without changing which properties
-// an example has. The builder ignores them, but refuses an allOf beside one of them: taking the
-// entry alone would drop the constraint.
-var assertions = []string{
-	"additionalProperties", "exclusiveMaximum", "exclusiveMinimum", "maxItems", "maxLength",
-	"maxProperties", "maximum", "minItems", "minLength", "minProperties", "minimum", "multipleOf",
-	"pattern", "required", "uniqueItems",
-}
+// assertions are the keywords that narrow which values are valid and that every example the
+// builder emits satisfies: an object has the documented properties only, an array one element.
+// The builder ignores them, but refuses an allOf beside one of them: taking the entry alone would
+// drop the constraint. Every other assertion, such as maxLength or minimum, counts as unsupported:
+// the builder makes no value to fit it.
+var assertions = []string{"additionalProperties", "uniqueItems"}
+
+// anyValue are the keywords whose value may be any value, null included.
+var anyValue = []string{"const", "default", "example"}
 
 // lists are the keywords whose value is a list with at least one entry. Decoded into a Go slice,
 // a null or empty list would read like an absent keyword, so the decoder refuses both.
@@ -103,11 +105,15 @@ func (s *schema) UnmarshalYAML(node *yaml.Node) error {
 	}
 	targets := map[string]any{
 		"$ref": &s.Ref, "type": &s.Type, "format": &s.Format, "enum": &s.Enum,
-		"properties": &s.Properties, "items": &s.Items,
+		"properties": &s.Properties, "items": &s.Items, "required": &s.Required,
 		"allOf": &s.AllOf, "anyOf": &s.AnyOf, "oneOf": &s.OneOf,
 	}
+	seen := make(map[string]int, len(node.Content)/2)
 	for i := 0; i+1 < len(node.Content); i += 2 {
 		key, value := node.Content[i].Value, node.Content[i+1]
+		if err := checkEntry(seen, node.Content[i], value); err != nil {
+			return err
+		}
 		target, read := targets[key]
 		switch {
 		case read:
@@ -124,14 +130,29 @@ func (s *schema) UnmarshalYAML(node *yaml.Node) error {
 	return nil
 }
 
-// decodeKeyword decodes the value of one keyword the builder reads into target. A null value, and
-// for a list keyword anything but a list with entries, is refused: decoded, it would read like an
-// absent keyword.
+// checkEntry refuses a keyword the schema already has, since decoding would keep the last value
+// only, and a null value of a keyword other than an x- extension and those of anyValue: null is no
+// valid value for them, and a decoded null would read like an absent keyword.
+func checkEntry(seen map[string]int, key, value *yaml.Node) error {
+	if first, twice := seen[key.Value]; twice {
+		return fmt.Errorf("line %d: schema keyword %q is already defined at line %d", key.Line, key.Value, first)
+	}
+	seen[key.Value] = key.Line
+	if value.ShortTag() == "!!null" && !strings.HasPrefix(key.Value, "x-") && !slices.Contains(anyValue, key.Value) {
+		return fmt.Errorf("line %d: schema keyword %q is null", value.Line, key.Value)
+	}
+	return nil
+}
+
+// decodeKeyword decodes the value of one keyword the builder reads into target. For a list keyword
+// anything but a list with entries is refused, after following a YAML alias to the node it names:
+// decoded, it would read like an absent keyword.
 func decodeKeyword(key string, value *yaml.Node, target any) error {
-	switch {
-	case value.ShortTag() == "!!null":
-		return fmt.Errorf("line %d: schema keyword %q is null", value.Line, key)
-	case slices.Contains(lists, key) && (value.Kind != yaml.SequenceNode || len(value.Content) == 0):
+	listed := value
+	if listed.Kind == yaml.AliasNode && listed.Alias != nil {
+		listed = listed.Alias
+	}
+	if slices.Contains(lists, key) && (listed.Kind != yaml.SequenceNode || len(listed.Content) == 0) {
 		return fmt.Errorf("line %d: schema keyword %q needs a list with at least one entry",
 			value.Line, key)
 	}
@@ -279,8 +300,6 @@ func (d *document) expand(j job) ([]job, error) {
 	switch {
 	case s == nil:
 		j.put(nil)
-	case len(s.unsupported) > 0:
-		return nil, fmt.Errorf("schema keyword %q is not supported", s.unsupported[0])
 	case len(s.Enum) > 0:
 		j.put(s.Enum[0])
 	case s.Type == "object" || len(s.Properties) > 0:
@@ -323,6 +342,9 @@ func (d *document) resolve(s *schema, open []string) (*schema, []string, error) 
 			s, open = target, append(slices.Clone(open), name)
 		default:
 			inner, err := alternative(s)
+			if err == nil {
+				err = s.buildable()
+			}
 			switch {
 			case err != nil:
 				return nil, nil, err
@@ -377,9 +399,27 @@ func alternative(s *schema) (*schema, error) {
 func (s *schema) wrapper() bool {
 	beside := []bool{
 		s.Type != "", s.Format != "", len(s.Enum) > 0, len(s.Properties) > 0, s.Items != nil,
-		len(s.AnyOf) > 0, len(s.OneOf) > 0, len(s.assertions) > 0, len(s.unsupported) > 0,
+		len(s.Required) > 0, len(s.AnyOf) > 0, len(s.OneOf) > 0, len(s.assertions) > 0,
+		len(s.unsupported) > 0,
 	}
 	return !slices.Contains(beside, true)
+}
+
+// buildable refuses a schema whose example would not be valid against it: one with a keyword the
+// builder does not read, or one whose required names a property it does not document, which its
+// example lacks. resolve asks it of every schema on the way to the value, so a keyword beside
+// anyOf or oneOf is not dropped either.
+func (s *schema) buildable() error {
+	if len(s.unsupported) > 0 {
+		return fmt.Errorf("schema keyword %q is not supported", s.unsupported[0])
+	}
+	for _, name := range s.Required {
+		if _, documented := s.Properties[name]; !documented {
+			return fmt.Errorf(`schema keyword "required" names %q, which the schema documents`+
+				" no property for", name)
+		}
+	}
+	return nil
 }
 
 // scalar returns the example of a schema that is neither object nor array. A schema without a
