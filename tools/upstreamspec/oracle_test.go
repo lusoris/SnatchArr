@@ -8,6 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -15,48 +20,36 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// maxOracleNodes bounds the schema mappings toJSONSchema visits.
+// maxOracleNodes bounds both YAML nodes decoded and schema mappings converted by the oracle.
 const maxOracleNodes = 1 << 14
 
 // draft202012 is the dialect the oracle states; jsonschema-go validates it and draft-07 only.
 const draft202012 = "https://json-schema.org/draft/2020-12/schema"
 
-// responsePath is where schemaDocument puts the response schema of GET /x.
-var responsePath = []string{"paths", "/x", "get", "responses", "200", "content", "application/json", "schema"}
+// errNoSchema reports a spec whose GET /x operation documents no 2xx JSON response schema.
+var errNoSchema = errors.New("no 2xx JSON response schema mapping on GET /x")
 
-// errNoSchema reports a spec without a mapping at responsePath.
-var errNoSchema = errors.New("no response schema mapping at " + strings.Join(responsePath, "."))
+// errOutsideOracle reports a YAML feature or document size outside the domain of the oracle.
+var errOutsideOracle = errors.New("spec uses YAML features or exceeds the bound of the oracle")
 
-// exampleSchema reads the response schema of a schemaDocument spec as a resolved JSON Schema
-// 2020-12 document whose $defs hold the named schemas of components.schemas. It reads the spec
-// with a plain YAML decoder, apart from the builder's parser, so the two never share a mistake.
+// exampleSchema reads the response schema of GET /x as a resolved JSON Schema 2020-12 document.
+// It decodes the YAML tree itself and builds path-sensitive $defs variants so the builder and the
+// oracle never share a parser or accept null where openapi.go resolve does not cut a cycle.
 func exampleSchema(spec string) (*jsonschema.Resolved, error) {
-	var doc map[string]any
-	if err := yaml.Unmarshal([]byte(spec), &doc); err != nil {
-		return nil, fmt.Errorf("decode spec: %w", err)
+	doc, err := decodeSpec(spec)
+	if err != nil {
+		return nil, err
 	}
-	response, ok := mappingAt(doc, responsePath)
-	if !ok {
-		return nil, errNoSchema
+	response, err := selectResponse(doc)
+	if err != nil {
+		return nil, err
 	}
-	defs, ok := mappingAt(doc, []string{"components", "schemas"})
-	if !ok {
-		defs = map[string]any{}
-	}
-	roots := []map[string]any{response}
-	for _, named := range defs {
-		inner, isMapping := named.(map[string]any)
-		if !isMapping {
-			return nil, fmt.Errorf("convert: a named schema is a %T, not a mapping", named)
-		}
-		roots = append(roots, inner)
-	}
-	if err := toJSONSchema(roots); err != nil {
+	components := componentSchemas(doc)
+	converted, err := compileSchema(response, components)
+	if err != nil {
 		return nil, fmt.Errorf("convert: %w", err)
 	}
-	response["$schema"] = draft202012
-	response["$defs"] = defs
-	data, err := json.Marshal(response)
+	data, err := json.Marshal(converted)
 	if err != nil {
 		return nil, fmt.Errorf("encode schema: %w", err)
 	}
@@ -69,6 +62,200 @@ func exampleSchema(spec string) (*jsonschema.Resolved, error) {
 		return nil, fmt.Errorf("resolve schema: %w", err)
 	}
 	return resolved, nil
+}
+
+// yamlStep is one YAML node waiting on the explicit decode stack to store its Go value.
+type yamlStep struct {
+	node *yaml.Node
+	put  func(any)
+}
+
+// decodeSpec parses spec into a yaml.Node and converts the document mapping with decodeYAMLNode.
+func decodeSpec(spec string) (map[string]any, error) {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(spec), &doc); err != nil {
+		return nil, fmt.Errorf("decode spec: %w", err)
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, errNoSchema
+	}
+	root, err := decodeYAMLNode(doc.Content[0])
+	if err != nil {
+		return nil, err
+	}
+	mapping, ok := root.(map[string]any)
+	if !ok {
+		return nil, errNoSchema
+	}
+	return mapping, nil
+}
+
+// decodeYAMLNode converts a YAML subtree without recursion, visiting at most maxOracleNodes nodes.
+func decodeYAMLNode(root *yaml.Node) (any, error) {
+	var out any
+	visited := 0
+	stack := []yamlStep{{node: root, put: func(v any) { out = v }}}
+	for len(stack) > 0 {
+		if visited >= maxOracleNodes {
+			return nil, errOutsideOracle
+		}
+		visited++
+		step := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		next, err := expandYAMLStep(step, &visited)
+		if err != nil {
+			return nil, err
+		}
+		stack = append(stack, next...)
+	}
+	return out, nil
+}
+
+// expandYAMLStep converts one YAML node and returns the child steps to push onto the stack.
+func expandYAMLStep(step yamlStep, visited *int) ([]yamlStep, error) {
+	n := step.node
+	switch n.Kind {
+	case yaml.DocumentNode:
+		if len(n.Content) != 1 {
+			return nil, errOutsideOracle
+		}
+		return []yamlStep{{node: n.Content[0], put: step.put}}, nil
+	case yaml.AliasNode:
+		if n.Alias == nil {
+			return nil, errOutsideOracle
+		}
+		return []yamlStep{{node: n.Alias, put: step.put}}, nil
+	case yaml.ScalarNode:
+		return nil, decodeYAMLScalar(n, step.put)
+	case yaml.SequenceNode:
+		return expandYAMLSequence(n, step.put)
+	case yaml.MappingNode:
+		return expandYAMLMapping(n, step.put, visited)
+	default:
+		return nil, errOutsideOracle
+	}
+}
+
+// decodeYAMLScalar decodes a YAML scalar node into any and rejects non-finite YAML floats.
+func decodeYAMLScalar(n *yaml.Node, put func(any)) error {
+	var val any
+	if err := n.Decode(&val); err != nil {
+		return fmt.Errorf("decode scalar: %w", err)
+	}
+	if f, isFloat := val.(float64); isFloat && (math.IsNaN(f) || math.IsInf(f, 0)) {
+		return errOutsideOracle
+	}
+	put(val)
+	return nil
+}
+
+// expandYAMLSequence allocates a slice for n and schedules its elements in forward order.
+func expandYAMLSequence(n *yaml.Node, put func(any)) ([]yamlStep, error) {
+	if len(n.Content) > maxOracleNodes {
+		return nil, errOutsideOracle
+	}
+	seq := make([]any, len(n.Content))
+	put(seq)
+	steps := make([]yamlStep, 0, len(n.Content))
+	for i, child := range slices.Backward(n.Content) {
+		idx := i
+		steps = append(steps, yamlStep{
+			node: child,
+			put:  func(v any) { seq[idx] = v },
+		})
+	}
+	return steps, nil
+}
+
+// expandYAMLMapping decodes scalar keys via yaml.Node.Decode and rejects merge or non-scalar keys.
+func expandYAMLMapping(n *yaml.Node, put func(any), visited *int) ([]yamlStep, error) {
+	pairs := len(n.Content) / 2
+	if pairs > maxOracleNodes {
+		return nil, errOutsideOracle
+	}
+	type entry struct {
+		key string
+		val *yaml.Node
+	}
+	entries := make([]entry, 0, pairs)
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if *visited >= maxOracleNodes {
+			return nil, errOutsideOracle
+		}
+		*visited++
+		keyNode, valNode := n.Content[i], n.Content[i+1]
+		if keyNode.Kind != yaml.ScalarNode || isMergeKey(keyNode) {
+			return nil, errOutsideOracle
+		}
+		if keyNode.ShortTag() == "!!null" {
+			// yaml.v3 decode.go (null + mapping) drops !!null keys when decoding into map[string]T.
+			continue
+		}
+		var key string
+		if err := keyNode.Decode(&key); err != nil {
+			return nil, fmt.Errorf("decode key: %w", err)
+		}
+		entries = append(entries, entry{key: key, val: valNode})
+	}
+	out := make(map[string]any, len(entries))
+	put(out)
+	steps := make([]yamlStep, 0, len(entries))
+	for _, e := range slices.Backward(entries) {
+		steps = append(steps, yamlStep{
+			node: e.val,
+			put:  func(v any) { out[e.key] = v },
+		})
+	}
+	return steps, nil
+}
+
+// isMergeKey reports whether n is a YAML merge key (<<), matching gopkg.in/yaml.v3 isMerge.
+func isMergeKey(n *yaml.Node) bool {
+	return n.Value == "<<" && (n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
+}
+
+// selectResponse picks the schema of the lowest 2xx status code on GET /x, preferring
+// application/json over text/json when its schema is a mapping.
+func selectResponse(doc map[string]any) (map[string]any, error) {
+	responses, ok := mappingAt(doc, []string{"paths", "/x", "get", "responses"})
+	if !ok {
+		return nil, errNoSchema
+	}
+	codes := make([]string, 0, len(responses))
+	for code := range responses {
+		if strings.HasPrefix(code, "2") {
+			codes = append(codes, code)
+		}
+	}
+	if len(codes) == 0 {
+		return nil, errNoSchema
+	}
+	sort.Strings(codes)
+	content, ok := mappingAt(responses, []string{codes[0], "content"})
+	if !ok {
+		return nil, errNoSchema
+	}
+	for _, mediaType := range []string{"application/json", "text/json"} {
+		if s, found := mappingAt(content, []string{mediaType, "schema"}); found {
+			return s, nil
+		}
+	}
+	return nil, errNoSchema
+}
+
+// componentSchemas extracts the mapping entries of components.schemas from doc.
+func componentSchemas(doc map[string]any) map[string]map[string]any {
+	raw, ok := mappingAt(doc, []string{"components", "schemas"})
+	if !ok {
+		return map[string]map[string]any{}
+	}
+	out := make(map[string]map[string]any, len(raw))
+	for name, val := range raw {
+		if m, isMapping := val.(map[string]any); isMapping {
+			out[name] = m
+		}
+	}
+	return out
 }
 
 // mappingAt returns the mapping that keys select in doc, and whether every step is a mapping.
@@ -84,63 +271,232 @@ func mappingAt(doc map[string]any, keys []string) (map[string]any, bool) {
 	return current, true
 }
 
-// toJSONSchema rewrites OpenAPI schema mappings in place into JSON Schema 2020-12: a reference
-// "#/components/schemas/Name" becomes "#/$defs/Name", and the mapping that holds it becomes
-// anyOf [the reference with its siblings, null]. That null option is the one place the oracle is
-// weaker than the schema: the builder cuts a named schema that contains itself with null at the
-// inner reference, and that null would otherwise fail every cycle. A reference that does not start
-// with schemaPrefix is left as it is, so a "#/$defs/" reference is never wrapped twice. It walks
-// an explicit queue, with no recursion, and visits at most maxOracleNodes mappings.
-func toJSONSchema(roots []map[string]any) error {
-	queue := append([]map[string]any(nil), roots...)
-	for visited := 0; len(queue) > 0; visited++ {
-		if visited == maxOracleNodes {
-			return fmt.Errorf("schema has more than %d mappings", maxOracleNodes)
-		}
-		m := queue[0]
-		queue = queue[1:]
-		ref, isString := m["$ref"].(string)
-		if isString && strings.HasPrefix(ref, schemaPrefix) {
-			inner := make(map[string]any, len(m))
-			for key, value := range m {
-				inner[key] = value
-				delete(m, key)
-			}
-			inner["$ref"] = "#/$defs/" + strings.TrimPrefix(ref, schemaPrefix)
-			m["anyOf"] = []any{inner, map[string]any{"type": "null"}}
-			m = inner
-		}
-		queue = append(queue, schemaChildren(m)...)
+// schemaCompiler rewrites OpenAPI schema mappings into JSON Schema 2020-12 with synthetic $defs.
+type schemaCompiler struct {
+	components map[string]map[string]any
+	defs       map[string]any
+	exact      map[string]string
+	variants   map[string]string
+	queue      []compileJob
+	converted  int
+}
+
+// compileJob is one schema mapping conversion task on the explicit compiler queue.
+type compileJob struct {
+	src       map[string]any
+	dst       map[string]any
+	open      []string
+	unguarded []string
+	exactMode bool
+}
+
+// compileSchema converts response and reachable components into a JSON Schema 2020-12 root mapping
+// whose $defs use pointer-safe synthetic keys (e0, e1, ... for exact copies; v0, v1, ... for path
+// variants). Null is accepted only at a $ref whose target name is already in the open set along the
+// path from the response root, matching where openapi.go resolve cuts a recursive cycle with nil;
+// every other reference points to variant (Name, open + Name) and keeps target constraints intact.
+func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
+	c := &schemaCompiler{
+		components: components,
+		defs:       make(map[string]any, len(components)*2),
+		exact:      make(map[string]string, len(components)),
+		variants:   make(map[string]string, len(components)),
 	}
+	root := make(map[string]any, len(response)+2)
+	c.queue = append(c.queue, compileJob{src: response, dst: root})
+	for len(c.queue) > 0 {
+		if c.converted >= maxOracleNodes {
+			return nil, errOutsideOracle
+		}
+		c.converted++
+		job := c.queue[0]
+		c.queue = c.queue[1:]
+		if err := c.convertOne(job); err != nil {
+			return nil, err
+		}
+	}
+	root["$schema"] = draft202012
+	root["$defs"] = c.defs
+	return root, nil
+}
+
+// convertOne rewrites one schema mapping and enqueues its child schema mappings.
+func (c *schemaCompiler) convertOne(job compileJob) error {
+	target := job.dst
+	ref, isString := job.src["$ref"].(string)
+	name, hasPrefix := strings.CutPrefix(ref, schemaPrefix)
+	_, known := c.components[name]
+	switch {
+	case !isString || !hasPrefix || !known:
+		maps.Copy(target, job.src)
+	case slices.Contains(job.unguarded, name):
+		return errOutsideOracle
+	case job.exactMode:
+		maps.Copy(target, job.src)
+		target["$ref"] = "#/$defs/" + c.exactKey(name, insertSorted(job.unguarded, name))
+	case slices.Contains(job.open, name):
+		c.exactKey(name, []string{name})
+		inner := make(map[string]any, len(job.src))
+		maps.Copy(inner, job.src)
+		inner["$ref"] = "#/$defs/" + c.variantKey(name, []string{name}, []string{name})
+		target["anyOf"] = []any{inner, map[string]any{"type": "null"}}
+		target = inner
+	default:
+		c.exactKey(name, []string{name})
+		nextOpen := insertSorted(job.open, name)
+		nextUnguarded := insertSorted(job.unguarded, name)
+		maps.Copy(target, job.src)
+		target["$ref"] = "#/$defs/" + c.variantKey(name, nextOpen, nextUnguarded)
+	}
+	c.enqueueChildren(job.src, target, job.open, job.unguarded, job.exactMode)
 	return nil
 }
 
-// schemaChildren returns the schema mappings directly below m: the values of properties, items,
-// additionalProperties and not when they are mappings, and the mapping entries of allOf, anyOf and
-// oneOf. enum, const, default and example values are data, never schemas, and are not visited.
-func schemaChildren(m map[string]any) []map[string]any {
-	var children []map[string]any
-	if properties, ok := m["properties"].(map[string]any); ok {
-		for _, value := range properties {
-			if child, isMapping := value.(map[string]any); isMapping {
-				children = append(children, child)
-			}
-		}
+// exactKey returns the synthetic $defs key for the exact copy of name, enqueuing its build once.
+func (c *schemaCompiler) exactKey(name string, unguarded []string) string {
+	if key, exists := c.exact[name]; exists {
+		return key
 	}
-	for _, key := range []string{"items", "additionalProperties", "not"} {
-		if child, ok := m[key].(map[string]any); ok {
-			children = append(children, child)
-		}
+	key := "e" + strconv.Itoa(len(c.exact))
+	c.exact[name] = key
+	dst := make(map[string]any, len(c.components[name]))
+	c.defs[key] = dst
+	c.queue = append(c.queue, compileJob{
+		src:       c.components[name],
+		dst:       dst,
+		unguarded: unguarded,
+		exactMode: true,
+	})
+	return key
+}
+
+// variantKey returns the synthetic $defs key for (name, open), enqueuing its build once.
+func (c *schemaCompiler) variantKey(name string, open, unguarded []string) string {
+	id := variantID(name, open)
+	if key, exists := c.variants[id]; exists {
+		return key
 	}
+	key := "v" + strconv.Itoa(len(c.variants))
+	c.variants[id] = key
+	dst := make(map[string]any, len(c.components[name]))
+	c.defs[key] = dst
+	c.queue = append(c.queue, compileJob{
+		src:       c.components[name],
+		dst:       dst,
+		open:      open,
+		unguarded: unguarded,
+	})
+	return key
+}
+
+// variantID builds a collision-free lookup key from name and sorted open component names.
+func variantID(name string, open []string) string {
+	var b strings.Builder
+	b.WriteString(strconv.Itoa(len(name)))
+	b.WriteByte(':')
+	b.WriteString(name)
+	b.WriteByte('|')
+	for _, item := range open {
+		b.WriteString(strconv.Itoa(len(item)))
+		b.WriteByte(':')
+		b.WriteString(item)
+		b.WriteByte(',')
+	}
+	return b.String()
+}
+
+// insertSorted returns a new sorted slice containing open plus name.
+func insertSorted(open []string, name string) []string {
+	pos, found := slices.BinarySearch(open, name)
+	if found {
+		return open
+	}
+	next := make([]string, 0, len(open)+1)
+	next = append(next, open[:pos]...)
+	next = append(next, name)
+	next = append(next, open[pos:]...)
+	return next
+}
+
+// enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings.
+// enum, const, default and example values are data, never schemas, and stay untouched.
+func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
+	for _, key := range []string{"properties", "patternProperties"} {
+		c.enqueueMap(src, dst, key, open, nil, exact)
+	}
+	for _, key := range []string{"dependentSchemas", "dependencies", "definitions", "$defs"} {
+		c.enqueueMap(src, dst, key, open, unguarded, exact)
+	}
+	for _, key := range []string{"items", "additionalProperties", "additionalItems", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
+		c.enqueueSingle(src, dst, key, open, nil, exact)
+	}
+	for _, key := range []string{"if", "then", "else", "contentSchema"} {
+		c.enqueueSingle(src, dst, key, open, unguarded, exact)
+	}
+	c.enqueueSingle(src, dst, "not", nil, unguarded, true)
 	for _, key := range []string{"allOf", "anyOf", "oneOf"} {
-		entries, _ := m[key].([]any)
-		for _, entry := range entries {
-			if child, ok := entry.(map[string]any); ok {
-				children = append(children, child)
-			}
-		}
+		c.enqueueSlice(src, dst, key, open, unguarded, exact)
 	}
-	return children
+	for _, key := range []string{"prefixItems", "items"} {
+		c.enqueueSlice(src, dst, key, open, nil, exact)
+	}
+}
+
+// enqueueMap clones a map of subschemas under key and enqueues each mapping value.
+func (c *schemaCompiler) enqueueMap(src, dst map[string]any, key string, open, unguarded []string, exact bool) {
+	sub, ok := src[key].(map[string]any)
+	if !ok {
+		return
+	}
+	copied := make(map[string]any, len(sub))
+	for prop, val := range sub {
+		childSrc, isMap := val.(map[string]any)
+		if !isMap {
+			copied[prop] = val
+			continue
+		}
+		childDst := make(map[string]any, len(childSrc))
+		copied[prop] = childDst
+		c.queue = append(c.queue, compileJob{
+			src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
+		})
+	}
+	dst[key] = copied
+}
+
+// enqueueSingle clones a single subschema mapping under key and enqueues it.
+func (c *schemaCompiler) enqueueSingle(src, dst map[string]any, key string, open, unguarded []string, exact bool) {
+	childSrc, ok := src[key].(map[string]any)
+	if !ok {
+		return
+	}
+	childDst := make(map[string]any, len(childSrc))
+	dst[key] = childDst
+	c.queue = append(c.queue, compileJob{
+		src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
+	})
+}
+
+// enqueueSlice clones a slice of subschemas under key and enqueues each mapping element.
+func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open, unguarded []string, exact bool) {
+	entries, ok := src[key].([]any)
+	if !ok {
+		return
+	}
+	copied := make([]any, len(entries))
+	for i, entry := range entries {
+		childSrc, isMap := entry.(map[string]any)
+		if !isMap {
+			copied[i] = entry
+			continue
+		}
+		childDst := make(map[string]any, len(childSrc))
+		copied[i] = childDst
+		c.queue = append(c.queue, compileJob{
+			src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
+		})
+	}
+	dst[key] = copied
 }
 
 // validateExample decodes example as json.Unmarshal does into an any, numbers as float64: jsonschema-go
@@ -169,31 +525,15 @@ func checkExampleValid(t *testing.T, spec string, example []byte) {
 	}
 }
 
-func TestExampleOracle(t *testing.T) {
-	t.Parallel()
-	required := "{type: object, properties: {a: {type: string}}, required: [a]}"
-	tests := []struct {
-		name, response, schemas, example string
-		valid                            bool
-	}{
-		{"positive required property present", required, "{}", `{"a":"x"}`, true},
-		{"negative required property missing", required, "{}", `{}`, false},
-		{"negative duplicate items", "{type: array, uniqueItems: true}", "{}", `[1,1]`, false},
-		{
-			"negative reference and allOf both apply",
-			"{$ref: '#/components/schemas/A', allOf: [{$ref: '#/components/schemas/B'}]}",
-			"{A: {type: object, properties: {a: {type: string}}}, " +
-				"B: {type: object, properties: {b: {type: string}}, required: [b]}}",
-			`{"a":"string"}`, false,
-		},
-		{
-			"boundary null at a reference",
-			"{type: object, properties: {self: {$ref: '#/components/schemas/A'}}}",
-			"{A: {type: integer}}", `{"self":null}`, true,
-		},
-		{"boundary null where no reference is", "{type: object, properties: {n: {type: integer}}}", "{}", `{"n":null}`, false},
-		{"boundary nullable is ignored", "{type: string, nullable: true}", "{}", `null`, false},
-	}
+// oracleCase is one schemaDocument validation check for TestExampleOracle.
+type oracleCase struct {
+	name, response, schemas, example string
+	valid                            bool
+}
+
+// runOracleCases checks each oracleCase against exampleSchema and validateExample.
+func runOracleCases(t *testing.T, tests []oracleCase) {
+	t.Helper()
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -207,21 +547,247 @@ func TestExampleOracle(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExampleOracle checks core constraints, non-cyclic and cyclic oneOf, and path-dependent cuts.
+func TestExampleOracle(t *testing.T) {
+	t.Parallel()
+	required := "{type: object, properties: {a: {type: string}}, required: [a]}"
+	oneOfNonCyclic := "{oneOf: [{enum: [~]}, {$ref: '#/components/schemas/A'}]}"
+	recOneOf := "{A: {type: object, properties: {next: {oneOf: [{$ref: '#/components/schemas/A'}, {type: string}]}}}}"
+	mutual := "{A: {type: object, properties: {b: {$ref: '#/components/schemas/B'}}}, " +
+		"B: {type: object, properties: {a: {$ref: '#/components/schemas/A'}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive required property present", required, "{}", `{"a":"x"}`, true},
+		{"negative required property missing", required, "{}", `{}`, false},
+		{"negative duplicate items", "{type: array, uniqueItems: true}", "{}", `[1,1]`, false},
+		{
+			"negative reference and allOf both apply",
+			"{$ref: '#/components/schemas/A', allOf: [{$ref: '#/components/schemas/B'}]}",
+			"{A: {type: object, properties: {a: {type: string}}}, " +
+				"B: {type: object, properties: {b: {type: string}}, required: [b]}}",
+			`{"a":"string"}`, false,
+		},
+		// T3: plain reference is not nullable.
+		{
+			"negative null at a noncyclic reference",
+			"{type: object, properties: {self: {$ref: '#/components/schemas/A'}}}",
+			"{A: {type: integer}}", `{"self":null}`, false,
+		},
+		{"boundary null where no reference is", "{type: object, properties: {n: {type: integer}}}", "{}", `{"n":null}`, false},
+		{"boundary nullable is ignored", "{type: string, nullable: true}", "{}", `null`, false},
+		// T1: non-cyclic oneOf with null enum and integer reference.
+		{"positive noncyclic oneOf null", oneOfNonCyclic, "{A: {type: integer}}", `null`, true},
+		{"positive noncyclic oneOf integer", oneOfNonCyclic, "{A: {type: integer}}", `1`, true},
+		{"negative noncyclic oneOf string", oneOfNonCyclic, "{A: {type: integer}}", `"x"`, false},
+		// T2: recursive oneOf cutting A at any depth.
+		{"positive recursive oneOf cut", "{$ref: '#/components/schemas/A'}", recOneOf, `{"next":null}`, true},
+		{"positive recursive oneOf string", "{$ref: '#/components/schemas/A'}", recOneOf, `{"next":"s"}`, true},
+		{"positive recursive oneOf nested cut", "{$ref: '#/components/schemas/A'}", recOneOf, `{"next":{"next":null}}`, true},
+		{"negative recursive oneOf integer", "{$ref: '#/components/schemas/A'}", recOneOf, `{"next":1}`, false},
+		// T4: path-dependent cycle cut across A and B.
+		{"positive path cut A then B", "{$ref: '#/components/schemas/A'}", mutual, `{"b":{"a":null}}`, true},
+		{"negative path cut A rejects null B", "{$ref: '#/components/schemas/A'}", mutual, `{"b":null}`, false},
+		{"positive path cut B then A", "{$ref: '#/components/schemas/B'}", mutual, `{"a":{"b":null}}`, true},
+		{"negative path cut B rejects null A", "{$ref: '#/components/schemas/B'}", mutual, `{"a":null}`, false},
+		// T7: component name holding JSON Pointer special characters.
+		{"positive pointer unsafe component name", "{$ref: '#/components/schemas/a/b~c d'}", "{'a/b~c d': {type: integer}}", `1`, true},
+		{"negative pointer unsafe component name wrong type", "{$ref: '#/components/schemas/a/b~c d'}", "{'a/b~c d': {type: integer}}", `"x"`, false},
+	})
+}
+
+// responseSelectionCase is one response block table row for TestExampleOracleResponseSelection.
+type responseSelectionCase struct {
+	name, responses, example string
+	wantErr                  error
+	valid                    bool
+}
+
+// runResponseSelectionCases executes response selection table cases against exampleSchema.
+func runResponseSelectionCases(t *testing.T, tests []responseSelectionCase) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			spec := "paths:\n  /x:\n    get:\n      responses:\n" + test.responses
+			resolved, err := exampleSchema(spec)
+			if test.wantErr != nil {
+				if !errors.Is(err, test.wantErr) {
+					t.Fatalf("exampleSchema error = %v, want %v", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("exampleSchema: %v", err)
+			}
+			if got := validateExample(resolved, []byte(test.example)) == nil; got != test.valid {
+				t.Errorf("valid = %t, want %t", got, test.valid)
+			}
+		})
+	}
+}
+
+// TestExampleOracleResponseSelection covers F1 status-code sorting and media-type precedence.
+func TestExampleOracleResponseSelection(t *testing.T) {
+	t.Parallel()
+	twoCodes := "        '201': {content: {application/json: {schema: {type: integer}}}}\n" +
+		"        '200': {content: {application/json: {schema: {type: string}}}}\n"
+	bothMedia := "        '200': {content: {text/json: {schema: {type: integer}}, application/json: {schema: {type: string}}}}\n"
+	wildcard := "        '2XX': {content: {application/json: {schema: {type: string}}}}\n" +
+		"        '201': {content: {application/json: {schema: {type: integer}}}}\n"
+	runResponseSelectionCases(t, []responseSelectionCase{
+		{"positive only 201", "        '201': {content: {application/json: {schema: {type: integer}}}}\n", `1`, nil, true},
+		{"positive 200 chosen over 201", twoCodes, `"s"`, nil, true},
+		{"negative 201 example rejected when 200 present", twoCodes, `1`, nil, false},
+		{"positive text/json only", "        '200': {content: {text/json: {schema: {type: boolean}}}}\n", `true`, nil, true},
+		{"positive application/json chosen over text/json", bothMedia, `"s"`, nil, true},
+		{"negative text/json example rejected when application/json present", bothMedia, `1`, nil, false},
+		{"boundary application/json without schema falls back to text/json", "        '200': {content: {application/json: {}, text/json: {schema: {type: integer}}}}\n", `1`, nil, true},
+		{"boundary 201 sorts before 2XX", wildcard, `1`, nil, true},
+		{"negative 2XX example rejected when 201 sorts first", wildcard, `"s"`, nil, false},
+		{"negative first 2xx lacks JSON schema", "        '200': {content: {text/plain: {schema: {type: string}}}}\n        '201': {content: {application/json: {schema: {type: integer}}}}\n", ``, errNoSchema, false},
+		{"negative no 2xx status code", "        '404': {content: {application/json: {schema: {type: integer}}}}\n", ``, errNoSchema, false},
+	})
+}
+
+// buildGETXExample parses spec and builds the GET /x response example via contractOf.
+func buildGETXExample(t *testing.T, spec string) []byte {
+	t.Helper()
+	file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
+	if err != nil {
+		t.Fatalf("contractOf: %v", err)
+	}
+	return file.Operations["GET /x"].Response
+}
+
+// TestExampleOracleKeyReading checks unquoted numeric keys, tilde null keys, and schema aliases.
+func TestExampleOracleKeyReading(t *testing.T) {
+	t.Parallel()
+	t.Run("positive unquoted 200 and numeric property", func(t *testing.T) {
+		t.Parallel()
+		spec := "paths:\n  /x:\n    get:\n      responses:\n        200:\n          content:\n" +
+			"            application/json:\n              schema:\n                type: object\n" +
+			"                required: ['1']\n                properties:\n                  1: {type: integer}\n"
+		checkExampleValid(t, spec, buildGETXExample(t, spec))
+		resolved, err := exampleSchema(spec)
+		if err != nil || validateExample(resolved, []byte(`{"1":"bad"}`)) == nil {
+			t.Errorf("expected string property 1 to fail integer schema (err=%v)", err)
+		}
+	})
+	t.Run("boundary tilde property key", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument(
+			"{type: object, required: [''], additionalProperties: false, properties: {'': {type: string}, ~: {type: integer}}}", "{}"), "")
+		got := buildGETXExample(t, spec)
+		if string(got) != `{"":"string"}` {
+			t.Fatalf("response = %s, want {\"\":\"string\"}", got)
+		}
+		checkExampleValid(t, spec, got)
+	})
+	t.Run("positive alias to schema", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument(
+			"{type: object, x-int: &int {type: integer}, required: [n], properties: {n: *int}}", "{}"), "")
+		checkExampleValid(t, spec, buildGETXExample(t, spec))
+		resolved, err := exampleSchema(spec)
+		if err != nil || validateExample(resolved, []byte(`{"n":"bad"}`)) == nil {
+			t.Errorf("expected string property n to fail aliased integer schema (err=%v)", err)
+		}
+	})
+}
+
+// TestExampleOracleKeyReadingOutsideDomain checks merge keys, non-scalar keys, and non-JSON floats.
+func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name, spec string
+	}{
+		{"negative merge key", "x-base: &base {type: integer}\n" + fmt.Sprintf(schemaDocument("{<<: *base}", "{}"), "")},
+		{"negative sequence key", "x-bad: {[a]: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := exampleSchema(tc.spec); !errors.Is(err, errOutsideOracle) {
+				t.Errorf("exampleSchema error = %v, want %v", err, errOutsideOracle)
+			}
+		})
+	}
+}
+
+// chainSchemasPastBound builds a component reference chain exceeding maxOracleNodes.
+func chainSchemasPastBound() string {
+	var b strings.Builder
+	b.WriteByte('{')
+	for i := range maxOracleNodes {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString("C" + strconv.Itoa(i) + ": {$ref: '#/components/schemas/C" + strconv.Itoa(i+1) + "'}")
+	}
+	b.WriteString(", C" + strconv.Itoa(maxOracleNodes) + ": {type: integer}}")
+	return b.String()
+}
+
+// dagSchemasPastBound builds a small schema DAG whose path variants exceed maxOracleNodes.
+func dagSchemasPastBound() string {
+	const depth = 22
+	parts := make([]string, 0, depth+1)
+	for i := range depth {
+		next1 := "D" + strconv.Itoa(i+1)
+		next2 := "D" + strconv.Itoa(min(i+2, depth))
+		parts = append(parts, fmt.Sprintf(
+			"D%d: {type: object, properties: {l: {$ref: '#/components/schemas/%s'}, r: {$ref: '#/components/schemas/%s'}}}",
+			i, next1, next2))
+	}
+	parts = append(parts, fmt.Sprintf("D%d: {type: integer}", depth))
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// TestExampleOracleBounds checks errNoSchema and errOutsideOracle on node, variant, and cycle bounds.
+func TestExampleOracleBounds(t *testing.T) {
+	t.Parallel()
 	t.Run("negative spec without a response schema", func(t *testing.T) {
 		t.Parallel()
 		if _, err := exampleSchema("paths: {}"); !errors.Is(err, errNoSchema) {
 			t.Errorf("exampleSchema error = %v, want %v", err, errNoSchema)
 		}
 	})
+	t.Run("boundary chain past maxOracleNodes", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/C0'}", chainSchemasPastBound()), "")
+		if _, err := exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("chain past maxOracleNodes error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("boundary variant explosion past maxOracleNodes", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/D0'}", dagSchemasPastBound()), "")
+		if _, err := exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("variant bound error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("negative unguarded reference cycle", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument(
+			"{$ref: '#/components/schemas/A'}",
+			"{A: {oneOf: [{type: string}, {$ref: '#/components/schemas/A'}]}}"), "")
+		if _, err := exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("unguarded cycle error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("boundary unused broken component ignored", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument("{type: integer}", "{Unused: {$ref: '#/components/schemas/Absent'}}"), "")
+		checkExampleValid(t, spec, []byte(`1`))
+	})
 }
 
-// FuzzExampleValid holds every example the builder emits to the oracle. Seeds S1-S3 are the three
-// review cases of PR 1379 (threads r4739351913, r4741441951, r4741441964): S1 a reference beside
-// allOf, S2 uniqueItems with an enumeration of a repeated array, S3 required beside anyOf. The
-// builder refuses all three today, so the oracle runs on them only once a builder change stops
-// refusing them; the other seeds are shapes it builds: a nullable owner, a cycle, a null enum value.
-func FuzzExampleValid(f *testing.F) {
-	seeds := [][2]string{
+// fuzzSeeds returns the seed corpus documents for FuzzExampleValid, including PR 1379 review
+// shapes and PR 1416 F1/F2 shapes (201, text/json, non-cyclic oneOf, and recursive oneOf).
+func fuzzSeeds() []string {
+	pairs := [][2]string{
 		{
 			"{$ref: '#/components/schemas/A', allOf: [{$ref: '#/components/schemas/B'}]}",
 			"{A: {type: object, properties: {a: {type: string}}}, " +
@@ -238,9 +804,50 @@ func FuzzExampleValid(f *testing.F) {
 			"{A: {type: object, properties: {self: {allOf: [{$ref: '#/components/schemas/A'}]}, n: {type: integer}}}}",
 		},
 		{"{enum: [~, x]}", "{}"},
+		{"{oneOf: [{enum: [~]}, {$ref: '#/components/schemas/A'}]}", "{A: {type: integer}}"},
+		{
+			"{$ref: '#/components/schemas/A'}",
+			"{A: {type: object, properties: {next: {oneOf: [{$ref: '#/components/schemas/A'}, {type: string}]}}}}",
+		},
 	}
-	for _, seed := range seeds {
-		f.Add(fmt.Sprintf(schemaDocument(seed[0], seed[1]), ""))
+	docs := make([]string, 0, len(pairs)+2)
+	for _, pair := range pairs {
+		docs = append(docs, fmt.Sprintf(schemaDocument(pair[0], pair[1]), ""))
+	}
+	docs = append(docs,
+		"paths:\n  /x:\n    get:\n      responses:\n        '201':\n          content:\n            application/json:\n              schema: {type: integer}\n",
+		"paths:\n  /x:\n    get:\n      responses:\n        '200':\n          content:\n            text/json:\n              schema: {type: string}\n",
+	)
+	return docs
+}
+
+// TestExampleOracleFuzzSeeds verifies that every buildable FuzzExampleValid seed builds and validates.
+func TestExampleOracleFuzzSeeds(t *testing.T) {
+	t.Parallel()
+	op := pin{Name: "sample", Operations: []string{"GET /x"}}
+	for i, seed := range fuzzSeeds() {
+		t.Run(strconv.Itoa(i), func(t *testing.T) {
+			t.Parallel()
+			file, err := parse(t, seed).contractOf(op)
+			if i < 3 {
+				if err == nil {
+					t.Fatalf("seed %d unexpectedly built %s", i, file.Operations["GET /x"].Response)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("seed %d contractOf: %v", i, err)
+			}
+			checkExampleValid(t, seed, file.Operations["GET /x"].Response)
+		})
+	}
+}
+
+// FuzzExampleValid holds every example the builder emits to the oracle, skipping only documents
+// outside the domain of the oracle (errOutsideOracle).
+func FuzzExampleValid(f *testing.F) {
+	for _, seed := range fuzzSeeds() {
+		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, spec string) {
 		doc, err := parseDocument([]byte(spec))
@@ -251,6 +858,15 @@ func FuzzExampleValid(f *testing.F) {
 		if err != nil {
 			return // a refused schema is the builder's correct answer
 		}
-		checkExampleValid(t, spec, file.Operations["GET /x"].Response)
+		resolved, err := exampleSchema(spec)
+		if errors.Is(err, errOutsideOracle) {
+			t.Skip(err.Error())
+		}
+		if err != nil {
+			t.Fatalf("oracle cannot read the schema: %v", err)
+		}
+		if err := validateExample(resolved, file.Operations["GET /x"].Response); err != nil {
+			t.Errorf("example %s does not satisfy its schema: %v", file.Operations["GET /x"].Response, err)
+		}
 	})
 }
