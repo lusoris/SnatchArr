@@ -205,11 +205,20 @@ make_root "$WORK/empty"
 edit_json "$WORK/empty/$BASELINE" drop-all
 expect 1 "empty baseline: every main finding new, no crash" "FAIL main baseline" python3 -I "$WORK/empty/tools/ci/codacy_opengrep_scan.py" --self-test --today "$DAY"
 
-expect 0 "category A entry holds on its expires day" "ok   main baseline" python3 -I "$SCAN" --self-test --today 2026-11-30
-expect 1 "category A entry refused the day after" "expired 2026-11-30" python3 -I "$SCAN" --self-test --today 2026-12-01
+# plant_a DIR: make the first baseline entry of root DIR category A, expiring 2026-11-30, so the
+# expiry cases keep a subject once the checked-in baseline holds no category A entry.
+plant_a() {
+  edit_json "$1/$BASELINE" set-first category A
+  edit_json "$1/$BASELINE" set-first expires 2026-11-30
+}
+make_root "$WORK/cat-a"
+plant_a "$WORK/cat-a"
+expect 0 "category A entry holds on its expires day" "ok   main baseline" python3 -I "$WORK/cat-a/tools/ci/codacy_opengrep_scan.py" --self-test --today 2026-11-30
+expect 1 "category A entry refused the day after" "expired 2026-11-30" python3 -I "$WORK/cat-a/tools/ci/codacy_opengrep_scan.py" --self-test --today 2026-12-01
 expect 1 "category D entry refused the day after" "expired 2027-03-12" python3 -I "$SCAN" --base-ref HEAD --today 2027-03-13
 
 make_root "$WORK/repo"
+plant_a "$WORK/repo"
 new_repo "$WORK/repo"
 git -C "$WORK/repo" add tools/ci/codacy_opengrep_scan.py tools/ci/tool-versions.env "$CONFIG"
 git -C "$WORK/repo" commit -q -m "scanner without a baseline"
