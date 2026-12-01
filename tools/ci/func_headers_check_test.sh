@@ -86,9 +86,9 @@ edit_3() {
 
 # edit_4: deleting a committed body line leaves a valid bare function and is refused.
 edit_4() {
-    sed -i '/echo bare/a\    :' lib.sh
+    awk '{ print } /echo bare/ { print "    :" }' lib.sh >lib.sh.tmp && mv lib.sh.tmp lib.sh
     git add lib.sh && git commit -q -m extra-body
-    sed -i "/echo bare/d" lib.sh
+    sed_edit "/echo bare/d" lib.sh
 }
 
 # edit_5: shellcheck directive is no header.
@@ -256,7 +256,7 @@ edit_33() {
 edit_34() {
     printf '%s\n' '' 'undoc_string() {' '    python3 -c "' '}' '"' '    echo changed' '}' >>lib.sh
     git add lib.sh && git commit -q -m string
-    sed -i 's/echo changed/echo touched/' lib.sh
+    sed_edit 's/echo changed/echo touched/' lib.sh
 }
 
 # edit_35: ANSI-C escaped apostrophe closes only at the final quote.
@@ -335,7 +335,7 @@ edit_48() {
     printf '%s\n' '' 'undoc_tail() {' '    printf '\''%s\n'\'' "prefix' \
         'suffix"; cat <<EOF' '}' 'EOF' '    echo a' '}' >>lib.sh
     git add lib.sh && git commit -q -m tail
-    sed -i 's/echo a$/echo touched/' lib.sh
+    sed_edit 's/echo a$/echo touched/' lib.sh
 }
 
 # edit_49: shfmt refuses the unclosed nested substitutions and reports their location.
@@ -608,7 +608,7 @@ edit_81() {
 
 # edit_82: a Python-only change does not resolve shfmt when go is absent.
 edit_82() {
-    sed -i 's/return 1/return 4/' lib.py
+    sed_edit 's/return 1/return 4/' lib.py
 }
 
 # edit_83: a bare hash line above a header comment omits Text in shfmt JSON and still passes.
@@ -659,7 +659,7 @@ edit_91() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_and() { :; } &&' \
         '    printf '\''%s\n'\'' old' >chain-and.sh
     git add chain-and.sh && git commit -q -m chain-and
-    sed -i 's/old/new/' chain-and.sh
+    sed_edit 's/old/new/' chain-and.sh
 }
 
 # edit_92: editing the command after || does not touch the chained function.
@@ -667,14 +667,14 @@ edit_92() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_or() { :; } ||' \
         '    printf '\''%s\n'\'' old' >chain-or.sh
     git add chain-or.sh && git commit -q -m chain-or
-    sed -i 's/old/new/' chain-or.sh
+    sed_edit 's/old/new/' chain-or.sh
 }
 
 # edit_93: editing the command after a pipe does not touch the chained function.
 edit_93() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_pipe() { :; } |' '    tr a b' >chain-pipe.sh
     git add chain-pipe.sh && git commit -q -m chain-pipe
-    sed -i 's/tr a b/tr a c/' chain-pipe.sh
+    sed_edit 's/tr a b/tr a c/' chain-pipe.sh
 }
 
 # edit_94: editing the body of a chained bare function is refused.
@@ -682,7 +682,7 @@ edit_94() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_body() {' '    echo old' '} &&' \
         '    printf '\''%s\n'\'' done' >chain-body.sh
     git add chain-body.sh && git commit -q -m chain-body
-    sed -i 's/echo old/echo new/' chain-body.sh
+    sed_edit 's/echo old/echo new/' chain-body.sh
 }
 
 # edit_95: deleting a chained line after the closing brace does not touch the function.
@@ -690,7 +690,7 @@ edit_95() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_gap() {' '    :' '} &&' \
         '    printf '\''%s\n'\'' a &&' '    printf '\''%s\n'\'' b' >chain-gap.sh
     git add chain-gap.sh && git commit -q -m chain-gap
-    sed -i '/ a &&$/d' chain-gap.sh
+    sed_edit '/ a &&$/d' chain-gap.sh
 }
 
 # edit_96: a function in the right operand of a chain is still checked.
@@ -704,7 +704,7 @@ edit_97() {
     printf '%s\n' '#!/usr/bin/env bash' '' "f() { cat; } <<'EOF' >/dev/null" \
         'payload' 'EOF' >heredoc.sh
     git add heredoc.sh && git commit -q -m heredoc
-    sed -i 's/payload/changed/' heredoc.sh
+    sed_edit 's/payload/changed/' heredoc.sh
 }
 
 # edit_98: a header permits an edit to a trailing quoted heredoc payload.
@@ -712,7 +712,7 @@ edit_98() {
     printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' \
         "f() { cat; } <<'EOF' >/dev/null" 'payload' 'EOF' >heredoc.sh
     git add heredoc.sh && git commit -q -m heredoc
-    sed -i 's/payload/changed/' heredoc.sh
+    sed_edit 's/payload/changed/' heredoc.sh
 }
 
 # edit_99: a payload-only edit touches a heredoc inside a one-line block.
@@ -720,7 +720,7 @@ edit_99() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'f() { cat <<A; }' \
         'payload' 'A' >heredoc.sh
     git add heredoc.sh && git commit -q -m heredoc
-    sed -i 's/payload/changed/' heredoc.sh
+    sed_edit 's/payload/changed/' heredoc.sh
 }
 
 # edit_100: the right operand's heredoc payload does not touch the left function.
@@ -728,7 +728,7 @@ edit_100() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'g() { :; } <<A && h <<B' \
         'left payload' 'A' 'right payload' 'B' >chain-heredoc.sh
     git add chain-heredoc.sh && git commit -q -m chain-heredoc
-    sed -i 's/right payload/right changed/' chain-heredoc.sh
+    sed_edit 's/right payload/right changed/' chain-heredoc.sh
 }
 
 # edit_101: the left operand's heredoc payload touches its bare function.
@@ -736,7 +736,7 @@ edit_101() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'g() { :; } <<A && h <<B' \
         'left payload' 'A' 'right payload' 'B' >chain-heredoc.sh
     git add chain-heredoc.sh && git commit -q -m chain-heredoc
-    sed -i 's/left payload/left changed/' chain-heredoc.sh
+    sed_edit 's/left payload/left changed/' chain-heredoc.sh
 }
 
 # edit_102: an inline block comment cannot document the nested function.
@@ -745,7 +745,7 @@ edit_102() {
         'outer() { # This comment describes the outer block.' \
         '    inner() { :; }' '}' >nested-comment.sh
     git add nested-comment.sh && git commit -q -m nested-comment
-    sed -i 's/inner() { :; }/inner() { true; }/' nested-comment.sh
+    sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
 # edit_103: a standalone space-indented header documents the inner function.
@@ -754,7 +754,7 @@ edit_103() {
         'outer() {' '    # inner is documented.' '    inner() { :; }' \
         '}' >nested-comment.sh
     git add nested-comment.sh && git commit -q -m nested-comment
-    sed -i 's/inner() { :; }/inner() { true; }/' nested-comment.sh
+    sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
 # edit_104: a standalone tab-indented header documents the inner function.
@@ -763,7 +763,7 @@ edit_104() {
         'outer() {' $'\t# inner is documented.' $'\tinner() { :; }' \
         '}' >nested-comment.sh
     git add nested-comment.sh && git commit -q -m nested-comment
-    sed -i 's/inner() { :; }/inner() { true; }/' nested-comment.sh
+    sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
 # edit_105: boundary case where the assignment owns its trailing comment.
@@ -771,7 +771,7 @@ edit_105() {
     printf '%s\n' '#!/usr/bin/env bash' 'x=1 # note' \
         'f() { :; }' >inline-comment.sh
     git add inline-comment.sh && git commit -q -m inline-comment
-    sed -i 's/f() { :; }/f() { true; }/' inline-comment.sh
+    sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
 # edit_106: boundary case where the preceding command owns its trailing comment.
@@ -779,7 +779,7 @@ edit_106() {
     printf '%s\n' '#!/usr/bin/env bash' ': "ä" # note' \
         'f() { :; }' >inline-comment.sh
     git add inline-comment.sh && git commit -q -m inline-comment
-    sed -i 's/f() { :; }/f() { true; }/' inline-comment.sh
+    sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
 # edit_107: an inherited Go workspace permits a documented shell edit.
@@ -799,7 +799,7 @@ edit_109() {
     printf '%s\n' '#!/usr/bin/env bash' 'if true; then # note' \
         '    f() { :; }' 'fi' >inline-comment.sh
     git add inline-comment.sh && git commit -q -m inline-comment
-    sed -i 's/f() { :; }/f() { true; }/' inline-comment.sh
+    sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
 # edit_110: a multibyte if-condition comment cannot document its nested function.
@@ -807,7 +807,7 @@ edit_110() {
     printf '%s\n' '#!/usr/bin/env bash' 'if [ "ä" ]; then # note' \
         '    f() { :; }' 'fi' >inline-comment.sh
     git add inline-comment.sh && git commit -q -m inline-comment
-    sed -i 's/f() { :; }/f() { true; }/' inline-comment.sh
+    sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
 # edit_111: a case-pattern comment cannot document its nested function.
@@ -815,7 +815,7 @@ edit_111() {
     printf '%s\n' '#!/usr/bin/env bash' 'case x in' 'a) # note' \
         '    f() { :; } ;;' 'esac' >inline-comment.sh
     git add inline-comment.sh && git commit -q -m inline-comment
-    sed -i 's/f() { :; }/f() { true; }/' inline-comment.sh
+    sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
 # edit_112: a form feed inside a quoted value does not change shfmt line coordinates.
@@ -823,7 +823,7 @@ edit_112() {
     printf '%s\n' '#!/usr/bin/env bash' "x='$(printf '\f')'" \
         '# f is documented.' 'f() { :; }' >line-coordinate.sh
     git add line-coordinate.sh && git commit -q -m line-coordinate
-    sed -i 's/f() { :; }/f() { true; }/' line-coordinate.sh
+    sed_edit 's/f() { :; }/f() { true; }/' line-coordinate.sh
 }
 
 # edit_113: a Unicode line separator does not change shfmt line coordinates.
@@ -831,7 +831,7 @@ edit_113() {
     printf '%s\n' '#!/usr/bin/env bash' "x='$(printf '\342\200\250')'" \
         '# f is documented.' 'f() { :; }' >line-coordinate.sh
     git add line-coordinate.sh && git commit -q -m line-coordinate
-    sed -i 's/f() { :; }/f() { true; }/' line-coordinate.sh
+    sed_edit 's/f() { :; }/f() { true; }/' line-coordinate.sh
 }
 
 # edit_114: a non-ASCII value in a documented shell file parses under the C locale.
@@ -839,7 +839,7 @@ edit_114() {
     printf '%s\n' '#!/usr/bin/env bash' "x=\"$(printf '\303\244')\"" \
         '# f is documented.' 'f() {' '    :' '}' >locale-source.sh
     git add locale-source.sh && git commit -q -m locale-source
-    sed -i 's/    :/    echo changed/' locale-source.sh
+    sed_edit 's/    :/    echo changed/' locale-source.sh
 }
 
 # edit_115: a non-ASCII shell diff decodes under the C locale.
@@ -857,7 +857,7 @@ edit_116() {
     path=$(printf '\303\244.sh')
     printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
     git add "$path" && git commit -q -m locale-path
-    sed -i 's/    :/    echo changed/' "$path"
+    sed_edit 's/    :/    echo changed/' "$path"
 }
 
 # edit_117: a committed non-ASCII path remains checkable in UTF-8 mode.
@@ -866,14 +866,14 @@ edit_117() {
     path=$(printf '\303\244.sh')
     printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
     git add "$path" && git commit -q -m locale-path
-    sed -i 's/    :/    echo changed/' "$path"
+    sed_edit 's/    :/    echo changed/' "$path"
 }
 
 # edit_118: the non-ASCII Python finding prints under the C locale.
 edit_118() {
     printf 'def \303\251():\n    return 1\n' >lib.py
     git add lib.py && git commit -q -m locale-python
-    sed -i 's/return 1/return 2/' lib.py
+    sed_edit 's/return 1/return 2/' lib.py
 }
 
 # edit_119: an unencodable untracked path fails closed under the C locale.
@@ -896,7 +896,7 @@ edit_121() {
     path=$(printf '\155\303\244.py')
     printf '%s\n' 'def f():' '    return 1' >"$path"
     git add "$path" && git commit -q -m locale-python-path
-    sed -i 's/return 1/return 2/' "$path"
+    sed_edit 's/return 1/return 2/' "$path"
 }
 
 # edit_122: a committed non-ASCII Python path remains checkable in UTF-8 mode.
@@ -905,7 +905,7 @@ edit_122() {
     path=$(printf '\155\303\244.py')
     printf '%s\n' 'def f():' '    return 1' >"$path"
     git add "$path" && git commit -q -m locale-python-path
-    sed -i 's/return 1/return 2/' "$path"
+    sed_edit 's/return 1/return 2/' "$path"
 }
 
 # edit_123: a changed symlink whose target is missing is skipped.
@@ -928,6 +928,45 @@ edit_125() {
     printf '%s\n' '' '@functools.cache' 'def deco_doc():' '    """Return three."""' '    return 3' >>lib.py
     git add lib.py && git commit -q -m deco-doc
     sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
+}
+
+# edit_126: an untracked shell file with a bare function at shfmt's 18-bit line limit (262143) is refused.
+edit_126() {
+    printf '\n%.0s' {1..262142} >line-max-bare.sh
+    printf '%s\n' 'line_max_bare() { :; }' >>line-max-bare.sh
+}
+
+# edit_127: an untracked Python file with a bare function at line 20001 is refused.
+edit_127() {
+    printf '\n%.0s' {1..20000} >past-cap.py
+    printf '%s\n' 'def past_cap_bare():' '    return 1' >>past-cap.py
+}
+
+# edit_128: a documented timed shell function passes.
+edit_128() {
+    printf '%s\n' '# Describe timed_doc.' 'time timed_doc() { :; }' >timed-doc.sh
+}
+
+# edit_129: a documented POSIX-formatted timed shell function passes.
+edit_129() {
+    printf '%s\n' '# Describe timed_posix.' 'time -p timed_posix() { :; }' >timed-posix.sh
+}
+
+# edit_130: a timed shell function without a header is refused.
+edit_130() {
+    printf '%s\n' 'time timed_bare() { :; }' >timed-bare.sh
+}
+
+# edit_131: an outer timed function header does not document a nested function.
+edit_131() {
+    printf '%s\n' '# Describe timed_outer.' 'time timed_outer() {' \
+        '    timed_inner() { :; }' '}' >timed-nested-bare.sh
+}
+
+# edit_132: a nested function with its own header inside a documented timed function passes.
+edit_132() {
+    printf '%s\n' '# Describe timed_outer2.' 'time timed_outer2() {' \
+        '    # Describe timed_inner2.' '    timed_inner2() { :; }' '}' >timed-nested-doc.sh
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -1062,6 +1101,13 @@ expect "non-ASCII committed Python path works in UTF-8 mode" 1 "has no docstring
 expect "changed symlink to a missing file is skipped" 0 "ok (" edit_123
 expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_124
 expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_125
+expect "untracked shell function at shfmt line limit without header refused" 1 "shell function line_max_bare has no header comment" edit_126
+expect "untracked Python function at line 20001 without docstring refused" 1 "Python function past_cap_bare has no docstring" edit_127
+expect "documented timed shell function passes" 0 "ok (" edit_128
+expect "documented POSIX timed shell function passes" 0 "ok (" edit_129
+expect "timed shell function without header refused" 1 "shell function timed_bare has no header comment" edit_130
+expect "outer timed header does not document nested function" 1 "shell function timed_inner has no header comment" edit_131
+expect "documented nested function inside documented timed function passes" 0 "ok (" edit_132
 
 if [ "$failed" -ne 0 ]; then
     exit 1

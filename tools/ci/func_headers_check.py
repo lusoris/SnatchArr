@@ -27,7 +27,6 @@ from pathlib import Path
 GIT_TIMEOUT_SECONDS = 30
 SHFMT_RESOLVE_TIMEOUT_SECONDS = 300
 SHELL_PARSE_TIMEOUT_SECONDS = 60
-MAX_FILE_LINES = 20000
 MAX_SHELL_NODES = 500000
 SHELL_SUFFIXES = (".sh", ".bash")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -229,10 +228,24 @@ def shell_func_end(cmd: dict, start: int, path: str) -> int:
     raise CheckError(f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes")
 
 
+def timed_func_decl(cmd: dict) -> tuple[dict, dict] | None:
+    """Return (stmt, func) when TimeClause wraps an uncommented FuncDecl."""
+    if cmd.get("Type") != "TimeClause":
+        return None
+    inner = cmd.get("Stmt")
+    if not isinstance(inner, dict) or inner.get("Comments"):
+        return None
+    inner_cmd = inner.get("Cmd")
+    if not isinstance(inner_cmd, dict) or inner_cmd.get("Type") != "FuncDecl":
+        return None
+    return inner, inner_cmd
+
+
 def shell_func_entry(
     node: dict, cmd: dict, path: str
-) -> tuple[str, int, int, list[dict]]:
-    """Read one FuncDecl statement node and fail closed on anonymous or overflowed nodes."""
+) -> tuple[str, int, int, int, list[dict]]:
+    """Read one FuncDecl and its comment statement, failing closed on bad nodes."""
+    first = shell_line(node, "Pos", path)
     start = shell_line(cmd, "Pos", path)
     end = shell_func_end(cmd, start, path)
     name = cmd.get("Name")
@@ -241,12 +254,31 @@ def shell_func_entry(
     comments = node.get("Comments", [])
     for comment in comments:
         shell_line(comment, "Hash", path)
-    return name["Value"], start, end, comments
+    return name["Value"], first, start, end, comments
 
 
-def shell_functions(tree: dict, path: str) -> list[tuple[str, int, int, list[dict]]]:
-    """Find every shell FuncDecl, including nested declarations, with statement comments."""
+def stmt_func_entry(
+    node: dict, timed_stmts: set[int], path: str
+) -> tuple[str, int, int, int, list[dict]] | None:
+    """Read a FuncDecl from a statement or TimeClause, skipping seen inner ones."""
+    cmd = node.get("Cmd")
+    if not isinstance(cmd, dict):
+        return None
+    timed = timed_func_decl(cmd)
+    if timed is not None:
+        timed_stmts.add(id(timed[0]))
+        return shell_func_entry(node, timed[1], path)
+    if cmd.get("Type") == "FuncDecl" and id(node) not in timed_stmts:
+        return shell_func_entry(node, cmd, path)
+    return None
+
+
+def shell_functions(
+    tree: dict, path: str
+) -> list[tuple[str, int, int, int, list[dict]]]:
+    """Find every shell FuncDecl, including timed and nested ones, with comments."""
     found = []
+    timed_stmts: set[int] = set()
     stack = [tree]
     visited = 0
     while stack:
@@ -259,9 +291,9 @@ def shell_functions(tree: dict, path: str) -> list[tuple[str, int, int, list[dic
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            cmd = node.get("Cmd")
-            if isinstance(cmd, dict) and cmd.get("Type") == "FuncDecl":
-                found.append(shell_func_entry(node, cmd, path))
+            entry = stmt_func_entry(node, timed_stmts, path)
+            if entry is not None:
+                found.append(entry)
             stack.extend(node.values())
     return found
 
@@ -310,11 +342,13 @@ def shell_findings(
     """List touched shell functions in path that lack an attached header comment."""
     found = []
     lines = source.split("\n")  # shfmt increments line positions on newline bytes only.
-    for name, start, end, comments in shell_functions(parse_shell(path, source), path):
-        is_touched = bool(touched.intersection(range(start, end + 1))) or any(
-            start <= s < end for s in gaps
+    for name, first, start, end, comments in shell_functions(
+        parse_shell(path, source), path
+    ):
+        is_touched = bool(touched.intersection(range(first, end + 1))) or any(
+            first <= s < end for s in gaps
         )
-        if is_touched and not shell_header_ok(comments, start, lines, path):
+        if is_touched and not shell_header_ok(comments, first, lines, path):
             found.append(f"{path}:{start}: shell function {name} has no header comment")
     return found
 
@@ -363,7 +397,7 @@ def regular_file(full: Path, path: str) -> bool:
     """Check regularity without Path.is_file hiding an unencodable path and skipping it."""
     try:
         info = full.stat()
-    except FileNotFoundError, NotADirectoryError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     except (OSError, ValueError) as exc:
         raise CheckError(f"{path}: cannot inspect file: {exc}") from exc
@@ -392,9 +426,7 @@ def add_untracked(
         if not regular_file(full, path):
             continue
         try:
-            line_count = len(
-                full.read_text(encoding="utf-8").splitlines()[:MAX_FILE_LINES]
-            )
+            line_count = len(full.read_text(encoding="utf-8").splitlines())
         except (OSError, UnicodeDecodeError) as exc:
             raise CheckError(f"{path}: {exc}") from exc
         touched_by_file.setdefault(path, set()).update(range(1, line_count + 1))
