@@ -267,6 +267,7 @@ func checkExamples(t *testing.T, tests []example) {
 			if got := string(file.Operations["GET /x"].Response); got != test.want {
 				t.Errorf("response = %s, want %s", got, test.want)
 			}
+			checkExampleValid(t, spec, file.Operations["GET /x"].Response)
 		})
 	}
 }
