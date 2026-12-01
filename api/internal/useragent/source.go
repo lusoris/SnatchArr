@@ -57,7 +57,7 @@ type Reader interface {
 // Provider supplies an effective identity at the point of use.
 type Provider interface{ Current(context.Context) string }
 
-// Source caches one settings read for 30 seconds and coalesces concurrent reloads.
+// Source caches one settings read (or, after a failed read, the fallback) for 30 seconds and coalesces concurrent reloads.
 type Source struct {
 	mu       sync.Mutex
 	reader   Reader
@@ -135,16 +135,22 @@ func (s *Source) load(ctx context.Context) (string, error) {
 	if err != nil {
 		wrapped := fmt.Errorf("useragent: read settings: %w", err)
 		s.logger.ErrorContext(readCtx, "useragent: settings read failed", slog.Any("error", wrapped))
+		s.store(gen, s.fallback)
 		return "", wrapped
 	}
 	resolved := effective(cfg.UserAgent, s.fallback)
+	s.store(gen, resolved)
+	return resolved, nil
+}
+
+// store caches value for cacheTTL unless Invalidate ran after the read began.
+func (s *Source) store(gen uint64, value string) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.gen == gen {
-		s.value = resolved
+		s.value = value
 		s.expires = s.clk.Now().Add(cacheTTL)
 	}
-	s.mu.Unlock()
-	return resolved, nil
 }
 
 // Invalidate forces the next request to reload after a successful settings write.

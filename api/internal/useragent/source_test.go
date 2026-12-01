@@ -185,24 +185,37 @@ func TestSourceCancelledCallerDoesNotPoisonCache(t *testing.T) {
 func TestSourceReaderError(t *testing.T) {
 	t.Parallel()
 	info := buildinfo.Info{Version: "2"}
+	readErr := errors.New("read unavailable")
 	var logs bytes.Buffer
-	r := &reader{value: "custom/override", err: errors.New("read unavailable")}
-	s := New(r, info, clock.NewFake(), slog.New(slog.NewTextHandler(&logs, nil)))
-	if got := s.Current(t.Context()); got != Default(info) {
-		t.Errorf("first Current = %q, want %q", got, Default(info))
+	clk := clock.NewFake()
+	r := &reader{}
+	s := New(r, info, clk, slog.New(slog.NewTextHandler(&logs, nil)))
+	for _, tc := range []struct {
+		name, value string
+		err         error
+		advance     time.Duration
+		invalidate  bool
+		want        string
+		reads       int
+	}{
+		{"first error", "custom/override", readErr, 0, false, Default(info), 1},
+		{"cached fallback", "custom/override", readErr, 29 * time.Second, false, Default(info), 1},
+		{"expired retries", "custom/override", readErr, time.Second, false, Default(info), 2},
+		{"invalidate recovers", "custom/override", nil, 0, true, "custom/override", 3},
+		{"recovered cached", "other/override", nil, 29 * time.Second, false, "custom/override", 3},
+		{"expiry recovers", "other/override", nil, time.Second, false, "other/override", 4},
+	} {
+		r.set(tc.value, tc.err)
+		clk.Advance(tc.advance)
+		if tc.invalidate {
+			s.Invalidate()
+		}
+		if got := s.Current(t.Context()); got != tc.want || r.count() != tc.reads {
+			t.Errorf("%s: Current = %q, reads=%d; want %q, %d", tc.name, got, r.count(), tc.want, tc.reads)
+		}
 	}
 	if !strings.Contains(logs.String(), "useragent: read settings: read unavailable") {
 		t.Errorf("missing wrapped error: %s", logs.String())
-	}
-	if got := s.Current(t.Context()); got != Default(info) {
-		t.Errorf("second Current on error = %q, want %q", got, Default(info))
-	}
-	if r.count() != 2 {
-		t.Errorf("reader calls after second error = %d, want 2", r.count())
-	}
-	r.set("custom/override", nil)
-	if got := s.Current(t.Context()); got != "custom/override" {
-		t.Errorf("Current after recovery = %q, want %q", got, "custom/override")
 	}
 }
 
