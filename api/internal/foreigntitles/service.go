@@ -23,11 +23,13 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
+	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/config"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/foreigntitle"
 	"github.com/lusoris/SnatchArr/api/internal/instances"
 	tvdbprovider "github.com/lusoris/SnatchArr/api/internal/metadata/tvdb"
+	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
 
 // MaxTitles bounds the titles one resolution returns.
@@ -164,9 +166,22 @@ func tag(merged, own []string) []Title {
 // fold normalises case and whitespace so a title both sources hold counts as *arr's.
 func fold(s string) string { return strings.ToLower(strings.Join(strings.Fields(s), " ")) }
 
-func newProvider(cfg config.Options, l1 *memory.Cache, clk clock.Clock, logger *slog.Logger) (*tvdbprovider.Provider, error) {
-	ua := tvdbprovider.WithUserAgent(arrclient.DefaultOptions().UserAgent)
-	p, err := tvdbprovider.New(cfg.Metadata.TVDB.APIKey, cfg.Metadata.TVDB.PIN, l1, clk, logger, ua)
+// providerDeps are the fx inputs of newProvider.
+type providerDeps struct {
+	fx.In
+	Cfg       config.Options
+	L1        *memory.Cache
+	Clock     clock.Clock
+	Logger    *slog.Logger
+	Info      buildinfo.Info
+	UserAgent useragent.Provider
+}
+
+// newProvider builds the TVDB provider with the build identity as its fixed User-Agent and the
+// shared resolver for the editable setting (issue #1143: TVDB sends what the *arr clients send).
+func newProvider(d providerDeps) (*tvdbprovider.Provider, error) {
+	p, err := tvdbprovider.New(d.Cfg.Metadata.TVDB.APIKey, d.Cfg.Metadata.TVDB.PIN, d.L1, d.Clock, d.Logger,
+		tvdbprovider.WithUserAgent(useragent.Default(d.Info)), tvdbprovider.WithUserAgentSource(d.UserAgent))
 	if err != nil {
 		return nil, fmt.Errorf("foreigntitles: tvdb provider: %w", err)
 	}
