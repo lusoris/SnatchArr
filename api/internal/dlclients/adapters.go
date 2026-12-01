@@ -689,9 +689,16 @@ func NewGoenvoyWithSource(clk clock.Clock, info buildinfo.Info, ua useragent.Pro
 	}
 }
 
+// userAgentWait caps how long one download-client operation waits for a cold settings read, so
+// the read cannot use up the operation timeout. The read keeps running under its own deadline
+// and fills the cache for the next operation; a cached value is returned at once.
+const userAgentWait = time.Second
+
 func (g *Goenvoy) currentUserAgent(ctx context.Context) string {
-	if g.source != nil {
-		return g.source.Current(ctx)
+	if g.source == nil {
+		return g.userAgent
 	}
-	return g.userAgent
+	waitCtx, cancel := context.WithTimeout(ctx, userAgentWait)
+	defer cancel()
+	return g.source.Current(waitCtx)
 }
