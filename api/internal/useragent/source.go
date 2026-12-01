@@ -82,32 +82,17 @@ func New(reader Reader, info buildinfo.Info, clk clock.Clock, logger *slog.Logge
 }
 
 // Current returns the cached identity, logging read failures and using the default.
+// A caller whose ctx ends before the shared read returns gets the default and leaves no goroutine behind.
 func (s *Source) Current(ctx context.Context) string {
 	if val, ok := s.cached(); ok {
 		return val
 	}
-	if ctx.Err() != nil {
+	// Each caller stops waiting at its own deadline; the shared read keeps its own timeout.
+	val, _, err := s.flight.DoCancelable(ctx, struct{}{}, s.load)
+	if err != nil {
 		return s.fallback
 	}
-	type result struct {
-		value string
-		err   error
-	}
-	resultCh := make(chan result, 1)
-	// One waiter per caller; the shared read timeout bounds each waiter goroutine.
-	go func() {
-		val, _, err := s.flight.Do(ctx, struct{}{}, s.load)
-		resultCh <- result{value: val, err: err}
-	}()
-	select {
-	case res := <-resultCh:
-		if res.err != nil {
-			return s.fallback
-		}
-		return res.value
-	case <-ctx.Done():
-		return s.fallback
-	}
+	return val
 }
 
 func (s *Source) cached() (string, bool) {

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -402,6 +403,51 @@ func TestSourceFirstCallerCancelDoesNotCancelSharedRead(t *testing.T) {
 	}
 	if r.ctxCanceled.Load() {
 		t.Error("shared reader context was cancelled by first caller")
+	}
+	if calls := r.calls.Load(); calls != 1 {
+		t.Errorf("reader calls = %d, want 1", calls)
+	}
+}
+
+//nolint:paralleltest // counts process goroutines; a parallel test would change the count
+func TestSourceCanceledWaitersLeaveNoGoroutine(t *testing.T) {
+	r := &blockingReader{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		first:   "shared/override",
+	}
+	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	firstDone := make(chan string, 1)
+	go func() { firstDone <- s.Current(ctx) }()
+	select {
+	case <-r.entered:
+	case <-ctx.Done():
+		close(r.release)
+		t.Fatalf("timed out waiting for reader entry: %v", ctx.Err())
+	}
+	const waiters = 32
+	base := runtime.NumGoroutine()
+	for i := range waiters {
+		waitCtx, cancelWait := context.WithTimeout(ctx, time.Millisecond)
+		if got := s.Current(waitCtx); got != s.fallback {
+			t.Errorf("waiter %d Current = %q, want fallback %q", i, got, s.fallback)
+		}
+		cancelWait()
+	}
+	extra := runtime.NumGoroutine() - base
+	close(r.release)
+	if extra > waiters/4 {
+		t.Errorf("goroutines left by %d canceled waiters = %d, want at most %d", waiters, extra, waiters/4)
+	}
+	select {
+	case got := <-firstDone:
+		if got != "shared/override" {
+			t.Errorf("first Current = %q, want %q", got, "shared/override")
+		}
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for first caller: %v", ctx.Err())
 	}
 	if calls := r.calls.Load(); calls != 1 {
 		t.Errorf("reader calls = %d, want 1", calls)
