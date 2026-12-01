@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/golusoris/goenvoy/mediaserver/jellyfin/v3"
 	"github.com/google/uuid"
@@ -149,11 +150,13 @@ func TestNewServiceWithSource_UserAgent(t *testing.T) {
 	info := buildinfo.Info{Version: "2.3.4"}
 
 	staticSvc := newServiceWithSource(nil, enc, clk, id.New(), logger, nil, nil, nil, nil, nil, info, nil)
-	named := staticSvc.buildNamedSources(t.Context(), rows)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	named := staticSvc.buildNamedSources(ctx, rows)
 	if len(named) != 1 {
 		t.Fatalf("len(named) = %d, want 1", len(named))
 	}
-	if _, err := named[0].Source.Watches(t.Context()); err != nil {
+	if _, err := named[0].Source.Watches(ctx); err != nil {
 		t.Fatalf("Watches(static): %v", err)
 	}
 	if got, want := <-received, useragent.Default(info); got != want {
@@ -166,11 +169,11 @@ func TestNewServiceWithSource_UserAgent(t *testing.T) {
 	for _, want := range []string{"WatchAwareUA/1.0", "WatchAwareUA/2.0"} {
 		reader.ua = want
 		uaSource.Invalidate()
-		dynNamed := dynSvc.buildNamedSources(t.Context(), rows)
+		dynNamed := dynSvc.buildNamedSources(ctx, rows)
 		if len(dynNamed) != 1 {
 			t.Fatalf("len(dynNamed) = %d, want 1", len(dynNamed))
 		}
-		if _, err := dynNamed[0].Source.Watches(t.Context()); err != nil {
+		if _, err := dynNamed[0].Source.Watches(ctx); err != nil {
 			t.Fatalf("Watches(%s): %v", want, err)
 		}
 		if got := <-received; got != want {
