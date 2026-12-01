@@ -190,7 +190,7 @@ fetch_deadline_case() {
   local bin="$WORK/slow-git"
   mkdir -p "$bin"
   {
-    printf '#!/usr/bin/env bash\nreal=%q\n' "$(command -v git)"
+    printf '#!/usr/bin/env bash\nreal=%q\n' "$(abs_command git)"
     cat << 'WRAP'
 for arg in "$@"; do
   if [ "$arg" = fetch ]; then exec sleep 30; fi

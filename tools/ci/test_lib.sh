@@ -8,10 +8,11 @@
 #   . "$HERE/test_lib.sh"
 #
 # Provides check_case for exit code and needle assertions, run_bounded for a
-# deadline on one command, new_repo for initializing throwaway test git
-# repositories, track and run_repo_case for staged-fixture checker cases,
-# assert_wired for holding CI and the Makefile to both readers of a checker, and
-# ensure_pyyaml_python for the PyYAML-capable interpreter the workflow checks need.
+# deadline on one command, abs_command for a command path that stays valid
+# after cd, new_repo for initializing throwaway test git repositories, track
+# and run_repo_case for staged-fixture checker cases, assert_wired for holding
+# CI and the Makefile to both readers of a checker, and ensure_pyyaml_python
+# for the PyYAML-capable interpreter the workflow checks need.
 #
 # Callers run under set -eu already; the lib states it for its own lines.
 set -eu
@@ -46,6 +47,26 @@ check_case() {
 # before sourcing this lib; set -u fails a caller that does not.
 run_bounded() {
   python3 -I "$HERE/run_bounded.py" "$@"
+}
+
+# abs_command NAME: prints the absolute path of the file `command -v NAME`
+# finds, so a caller that later runs cd still reaches it. `command -v` prints
+# a PATH entry as given: bash prints ./tool for an empty entry and b/tool for
+# the entry b, zsh prints a bare tool for an empty entry; each resolves
+# against PWD here. Returns 127 when NAME is not found and 1 when the result
+# is no executable file (a builtin, function or alias).
+abs_command() {
+  abs_command_found="$(command -v "$1")" || return 127
+  case "$abs_command_found" in
+    /*) ;;
+    ./*) abs_command_found="$PWD/${abs_command_found#./}" ;;
+    *) abs_command_found="$PWD/$abs_command_found" ;;
+  esac
+  if [ -f "$abs_command_found" ] && [ -x "$abs_command_found" ]; then
+    printf '%s\n' "$abs_command_found"
+    return 0
+  fi
+  return 1
 }
 
 # ensure_pyyaml_python: export PYTHON_BIN as a PyYAML-capable python. An

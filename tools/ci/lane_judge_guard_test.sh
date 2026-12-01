@@ -512,7 +512,7 @@ run_floor_python() {
             return
         fi
     else
-        if ! floor_raw=$(command -v python3.10); then
+        if ! floor_raw=$(abs_command python3.10); then
             echo 'skip floor python: no python3.10 on PATH and LANE_JUDGE_FLOOR_PYTHON unset'
             return
         fi

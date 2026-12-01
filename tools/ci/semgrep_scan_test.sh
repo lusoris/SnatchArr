@@ -19,9 +19,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
 SCAN="$HERE/semgrep_scan.py"
-PYTHON="$(command -v python3)"
-# A relative PATH entry gives a relative match, which breaks once a case runs from CALLER_DIR.
-case "$PYTHON" in /*) ;; *) PYTHON="$PWD/$PYTHON" ;; esac
+PYTHON="$(abs_command python3)"
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -233,8 +231,7 @@ DOCKER_OVERRIDE=docker PATH_OVERRIDE="$WORK/via/link/../bin:$PATH" \
 # the caller's directory. The caller's bin/git links to the real git, so the PATH match is the
 # relative bin/git, and only the absolute path the scan makes of it reaches the real git once
 # git runs in --root.
-GIT="$(command -v git)"
-case "$GIT" in /*) ;; *) GIT="$PWD/$GIT" ;; esac
+GIT="$(abs_command git)"
 mkdir -p "$WORK/bin"
 ln -s "$GIT" "$WORK/bin/git"
 CALLER_DIR="$WORK" PATH_OVERRIDE="bin:$PATH" \
