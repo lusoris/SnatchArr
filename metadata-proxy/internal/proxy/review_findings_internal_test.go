@@ -604,9 +604,12 @@ func TestForwardPumpBytesRefreshesActivityOnWrite(t *testing.T) {
 			t0 := clk.Now()
 			act := newTunnelActivity(t0)
 			dst := &fakeClockWriteConn{clk: clk, advance: tc.advance, wrote: tc.wrote, err: tc.writeErr}
-			gotWrote, gotOK := forwardPumpBytes(dst, []byte("payload"), idle, t0.Add(tc.maxLifetime), clk, act)
-			if gotWrote != tc.wantWrote || gotOK != tc.wantOK {
-				t.Fatalf("forwardPumpBytes = (%d, %v), want (%d, %v)", gotWrote, gotOK, tc.wantWrote, tc.wantOK)
+			gotWrote, gotErr := forwardPumpBytes(dst, []byte("payload"), idle, t0.Add(tc.maxLifetime), clk, act)
+			if gotWrote != tc.wantWrote || (gotErr == nil) != tc.wantOK {
+				t.Fatalf("forwardPumpBytes = (%d, %v), want (%d, ok=%v)", gotWrote, gotErr, tc.wantWrote, tc.wantOK)
+			}
+			if tc.writeErr != nil && !errors.Is(gotErr, tc.writeErr) {
+				t.Fatalf("forwardPumpBytes error = %v, want it to wrap %v", gotErr, tc.writeErr)
 			}
 			wantDeadline := t0.Add(tc.wantOffset)
 			if got := act.deadline(idle, t0.Add(tc.maxLifetime)); !got.Equal(wantDeadline) {
@@ -702,8 +705,8 @@ func runStalledDirectionCase(t *testing.T, tc stalledDirectionSpec) {
 	copyDone := make(chan [2]int64, 1)
 	go func() {
 		defer close(done)
-		up, down := svc.copyBothWays(clientConn, upstreamConn, 0, svc.clock.Now().Add(tc.maxTunnel), maxTimerStart)
-		copyDone <- [2]int64{up, down}
+		res := svc.copyBothWays(clientConn, upstreamConn, 0, svc.clock.Now().Add(tc.maxTunnel), maxTimerStart)
+		copyDone <- [2]int64{res.up, res.down}
 	}()
 
 	go func() {

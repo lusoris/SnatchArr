@@ -144,8 +144,7 @@ func (s *Service) bridgeTunnel(w http.ResponseWriter, upstream net.Conn) bridgeR
 		closeConn(s.logger, sideUpstream, upstream)
 		return bridgeResult{up: initialUp, state: bridgeTransferError}
 	}
-	up, down := s.copyBothWays(clientConn, upstream, initialUp, tunnelDeadline, maxTimerStart)
-	return bridgeResult{up: up, down: down, state: bridgeOK}
+	return s.copyBothWays(clientConn, upstream, initialUp, tunnelDeadline, maxTimerStart)
 }
 
 func writeEstablished(clientConn net.Conn, clk clock.Clock, idleTimeout time.Duration, tunnelDeadline time.Time) error {
@@ -184,29 +183,87 @@ func flushBufferedClientBytes(
 	return int64(wroteN), err == nil && writeErr == nil && wroteN == readN
 }
 
+// copyBothWays moves bytes in both directions until each one ends. A clean EOF from one side is
+// passed on as a half-close (CloseWrite), so the other direction keeps running until it ends or
+// the idle, lifetime or shutdown bound closes both connections; any other stop closes both at
+// once. The state is bridgeTransferError when a direction stopped on an unexpected read or write
+// error (see unexpectedStop).
 func (s *Service) copyBothWays(
 	clientConn, upstream net.Conn,
 	initialUp int64,
 	tunnelDeadline time.Time,
 	maxTimerStart chan<- struct{},
-) (int64, int64) {
+) bridgeResult {
 	opts := s.compiled.Options
 	close(maxTimerStart)
 	activity := newTunnelActivity(s.clock.Now())
 
-	upCh := make(chan int64, 1)
+	upCh := make(chan pumpOutcome, 1)
 	go func() {
-		n := initialUp + pump(upstream, clientConn, opts.IdleTimeout, tunnelDeadline, s.clock, activity)
-		closeConn(s.logger, sideUpstream, upstream)
-		closeConn(s.logger, sideClient, clientConn)
-		upCh <- n
+		n, stop := pump(upstream, clientConn, opts.IdleTimeout, tunnelDeadline, s.clock, activity)
+		s.endDirection(stop, upstream, clientConn, upstream)
+		upCh <- pumpOutcome{n: initialUp + n, stop: stop}
 	}()
 
-	down := pump(clientConn, upstream, opts.IdleTimeout, tunnelDeadline, s.clock, activity)
+	down, downStop := pump(clientConn, upstream, opts.IdleTimeout, tunnelDeadline, s.clock, activity)
+	s.endDirection(downStop, clientConn, clientConn, upstream)
+	up := <-upCh
 	closeConn(s.logger, sideClient, clientConn)
 	closeConn(s.logger, sideUpstream, upstream)
-	up := <-upCh
-	return up, down
+	state := bridgeOK
+	if unexpectedStop(up.stop, isEOF(downStop.err)) || unexpectedStop(downStop, isEOF(up.stop.err)) {
+		state = bridgeTransferError
+	}
+	return bridgeResult{up: up.n, down: down, state: state}
+}
+
+// pumpStop says why one tunnel direction stopped: err is io.EOF for a clean end of the source,
+// nil when the read cap was reached, else the read or write error; write marks a write error.
+type pumpStop struct {
+	err   error
+	write bool
+}
+
+// pumpOutcome carries the byte count and stop reason of the upstream-bound direction.
+type pumpOutcome struct {
+	n    int64
+	stop pumpStop
+}
+
+// closeWriter is a connection that can half-close its write side (*net.TCPConn, *tls.Conn).
+type closeWriter interface {
+	CloseWrite() error
+}
+
+// endDirection ends one direction after its pump stopped. On a clean EOF it half-closes dst, so
+// the peer sees EOF while the other direction keeps running; otherwise, or when dst cannot
+// half-close, it closes both connections.
+func (s *Service) endDirection(stop pumpStop, dst, clientConn, upstream net.Conn) {
+	if isEOF(stop.err) {
+		if cw, ok := dst.(closeWriter); ok && cw.CloseWrite() == nil {
+			return
+		}
+	}
+	closeConn(s.logger, sideClient, clientConn)
+	closeConn(s.logger, sideUpstream, upstream)
+}
+
+func isEOF(err error) bool { return errors.Is(err, io.EOF) }
+
+// unexpectedStop reports whether a direction stopped on a transfer failure rather than a clean
+// EOF, the read cap, an idle or lifetime deadline, or a connection the proxy closed itself. A
+// write error is expected when the destination peer already sent EOF (peerEOF).
+func unexpectedStop(stop pumpStop, peerEOF bool) bool {
+	switch {
+	case stop.err == nil, isEOF(stop.err):
+		return false
+	case errors.Is(stop.err, os.ErrDeadlineExceeded),
+		errors.Is(stop.err, net.ErrClosed),
+		errors.Is(stop.err, io.ErrClosedPipe):
+		return false
+	default:
+		return !stop.write || !peerEOF
+	}
 }
 
 func watchTunnel(
@@ -245,30 +302,30 @@ func pump(
 	tunnelDeadline time.Time,
 	clk clock.Clock,
 	activity *tunnelActivity,
-) int64 {
+) (int64, pumpStop) {
 	buf := make([]byte, tunnelBufSize)
 	var total int64
 	for range maxPumpReads {
 		if err := src.SetReadDeadline(activity.deadline(idleTimeout, tunnelDeadline)); err != nil {
-			return total
+			return total, pumpStop{err: err}
 		}
 		n, readErr := src.Read(buf)
 		if n > 0 {
 			activity.touch(clk.Now())
 		}
-		wrote, writeOK := forwardPumpBytes(dst, buf[:n], idleTimeout, tunnelDeadline, clk, activity)
+		wrote, writeErr := forwardPumpBytes(dst, buf[:n], idleTimeout, tunnelDeadline, clk, activity)
 		total += int64(wrote)
-		if !writeOK {
-			return total
+		if writeErr != nil {
+			return total, pumpStop{err: writeErr, write: true}
 		}
 		if readErr != nil {
 			if retrySharedIdleTimeout(readErr, clk.Now(), activity, idleTimeout, tunnelDeadline) {
 				continue
 			}
-			return total
+			return total, pumpStop{err: readErr}
 		}
 	}
-	return total
+	return total, pumpStop{}
 }
 
 func forwardPumpBytes(
@@ -278,15 +335,15 @@ func forwardPumpBytes(
 	tunnelDeadline time.Time,
 	clk clock.Clock,
 	activity *tunnelActivity,
-) (int, bool) {
+) (int, error) {
 	totalWrote := 0
 	pending := buf
 	for range maxPumpReads {
 		if len(pending) == 0 {
-			return totalWrote, true
+			return totalWrote, nil
 		}
 		if err := dst.SetWriteDeadline(activity.deadline(idleTimeout, tunnelDeadline)); err != nil {
-			return totalWrote, false
+			return totalWrote, fmt.Errorf("proxy: set tunnel write deadline: %w", err)
 		}
 		wrote, err := dst.Write(pending)
 		if wrote > 0 {
@@ -295,10 +352,19 @@ func forwardPumpBytes(
 			activity.touch(clk.Now())
 		}
 		if !canContinueWrite(wrote, err, clk.Now(), activity, idleTimeout, tunnelDeadline) {
-			return totalWrote, false
+			return totalWrote, writeStopErr(err)
 		}
 	}
-	return totalWrote, false
+	return totalWrote, io.ErrShortWrite
+}
+
+// writeStopErr is the error of a write that cannot continue: a zero-byte write without an error
+// is a short write.
+func writeStopErr(err error) error {
+	if err == nil {
+		return io.ErrShortWrite
+	}
+	return fmt.Errorf("proxy: tunnel write: %w", err)
 }
 
 func canContinueWrite(

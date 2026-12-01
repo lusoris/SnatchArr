@@ -65,7 +65,7 @@ Readiness (`/readyz`) checks that configuration is loaded, every configured `CON
 
 | `result` | HTTP status | Meaning |
 | :--- | :--- | :--- |
-| `ok` | `200` | `CONNECT` tunnel established and closed cleanly or after idle/lifetime expiry. |
+| `ok` | `200` | `CONNECT` tunnel established and closed cleanly or after idle/lifetime expiry. A clean end of one side is passed on as a half-close, so the other direction keeps running until it ends or the idle, lifetime or shutdown bound closes the tunnel. |
 | `refused_method` | `405` | Non-`CONNECT` HTTP method refused (`Allow: CONNECT` returned; target/query/headers never logged). |
 | `refused_target` | `400` | Malformed `CONNECT` authority (`host:port` missing or invalid). |
 | `refused_host` | `403` | Target host matched `refuse_hosts`, or fell outside `allow_hosts` in `enforce` mode. |
@@ -74,7 +74,7 @@ Readiness (`/readyz`) checks that configuration is loaded, every configured `CON
 | `refused_limit` | `503` | Listener reached `metadata_proxy.max_tunnels` concurrent open tunnels. |
 | `dial_timeout` | `504` | Outbound TCP dial exceeded `metadata_proxy.dial_timeout`. |
 | `dial_error` | `502` (or none after hijack) | Outbound TCP dial failed for another network error (for example, connection refused or DNS lookup failure), or post-dial tunnel setup failed (`Hijack`, clearing connection deadlines, or writing the `200 Connection established` response; no HTTP status can be sent once hijacked). |
-| `transfer_error` | `200` | `CONNECT` tunnel established, then the client bytes buffered before the `200` could not be written upstream; bytes already written are counted in `metadata_proxy_tunnel_bytes_total{direction="up"}`. |
+| `transfer_error` | `200` | `CONNECT` tunnel established, then a transfer was cut short: the client bytes buffered before the `200` could not be written upstream, or a read or write in either direction failed with an unexpected error (for example a connection reset, or a broken pipe while the other side was still sending). Bytes moved before the failure are counted in `metadata_proxy_tunnel_bytes_total`. |
 
 All pre-tunnel refusals (`400`, `403`, `405`, `503`) also increment `metadata_proxy_refused_tunnels_total{app}`. Hosts matching `allow_hosts` record their normalized `allow_hosts` entry on `host`; unlisted hosts fold into `other`.
 
