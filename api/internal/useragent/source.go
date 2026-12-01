@@ -139,11 +139,14 @@ func (s *Source) store(gen uint64, value string) {
 }
 
 // Invalidate forces the next request to reload after a successful settings write.
+// It evicts the flight before releasing s.mu, so a reload that starts after the write
+// cannot register in between and be evicted. Lock order: s.mu, then the group mutex;
+// load takes s.mu only after the group has released its mutex.
 func (s *Source) Invalidate() {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.gen++
 	s.expires = time.Time{}
-	s.mu.Unlock()
 	s.flight.Forget(struct{}{})
 }
 

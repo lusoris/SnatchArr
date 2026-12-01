@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"runtime"
 	"strings"
 	"sync"
@@ -74,6 +75,38 @@ func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
 		return domain.Settings{UserAgent: r.first}, nil
 	}
 	return domain.Settings{UserAgent: r.later}, nil
+}
+
+var errBaseDown = errors.New("base down")
+
+// sequenceProvider returns its values in order, one per call, wrapping around.
+type sequenceProvider struct {
+	values []string
+	next   atomic.Int32
+}
+
+func (p *sequenceProvider) Current(context.Context) string {
+	i := int(p.next.Add(1)) - 1
+	return p.values[i%len(p.values)]
+}
+
+// recordingTripper records the headers each dispatched request carries.
+type recordingTripper struct {
+	mu     sync.Mutex
+	agents []string
+	traces []string
+	err    error
+}
+
+func (r *recordingTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.agents = append(r.agents, req.Header.Get("User-Agent"))
+	r.traces = append(r.traces, req.Header.Get("X-Trace"))
+	if r.err != nil {
+		return nil, r.err
+	}
+	return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Request: req}, nil
 }
 
 func TestDefault(t *testing.T) {
@@ -528,5 +561,143 @@ func TestSourceInvalidateDuringInFlightRead(t *testing.T) {
 	}
 	if calls := r.calls.Load(); calls != 2 {
 		t.Errorf("reader calls = %d, want 2", calls)
+	}
+}
+
+// Invalidate now calls Forget with s.mu held; concurrent readers and writers must still finish.
+func TestSourceInvalidateConcurrentWithCurrent(t *testing.T) {
+	t.Parallel()
+	r := &reader{value: "concurrent/override"}
+	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	const workers, rounds = 8, 200
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for range rounds {
+				if got := s.Current(ctx); got != "concurrent/override" {
+					t.Errorf("Current = %q, want %q", got, "concurrent/override")
+					return
+				}
+			}
+		})
+	}
+	wg.Go(func() {
+		for range rounds {
+			s.Invalidate()
+		}
+	})
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatalf("Current and Invalidate did not finish: %v", ctx.Err())
+	}
+}
+
+func TestTransportRoundTrip(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name     string
+		values   []string
+		baseErr  error
+		requests int
+		wantSent []string
+	}{
+		{name: "each request resolves its own identity", values: []string{"first/1", "second/2"}, requests: 2, wantSent: []string{"first/1", "second/2"}},
+		{name: "base error is wrapped", values: []string{"first/1"}, baseErr: errBaseDown, requests: 1, wantSent: []string{"first/1"}},
+		{name: "empty identity is sent as given", values: []string{""}, requests: 1, wantSent: []string{""}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := &recordingTripper{err: tc.baseErr}
+			tr := Transport{Base: base, Source: &sequenceProvider{values: tc.values}}
+			for i := range tc.requests {
+				roundTripOnce(t, tr, i, tc.baseErr)
+			}
+			if strings.Join(base.agents, ",") != strings.Join(tc.wantSent, ",") || len(base.agents) != len(tc.wantSent) {
+				t.Errorf("sent User-Agent values = %q, want %q", base.agents, tc.wantSent)
+			}
+			for i, trace := range base.traces {
+				if trace != "trace-1" {
+					t.Errorf("request %d: sent X-Trace = %q, want the caller's %q", i, trace, "trace-1")
+				}
+			}
+		})
+	}
+}
+
+// roundTripOnce sends one request whose caller headers must survive unchanged.
+func roundTripOnce(t *testing.T, tr Transport, i int, wantErr error) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.invalid/", http.NoBody)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext: %v", err)
+	}
+	req.Header.Set("User-Agent", "caller/0")
+	req.Header.Set("X-Trace", "trace-1")
+	resp, err := tr.RoundTrip(req)
+	if resp != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Errorf("request %d: close body: %v", i, cerr)
+		}
+	}
+	switch {
+	case wantErr == nil && err != nil:
+		t.Errorf("request %d: RoundTrip: %v", i, err)
+	case wantErr != nil && (!errors.Is(err, wantErr) || !strings.HasPrefix(err.Error(), "useragent: transport: ")):
+		t.Errorf("request %d: RoundTrip error = %v, want %v wrapped with the useragent: transport: prefix", i, err, wantErr)
+	case wantErr != nil && resp != nil:
+		t.Errorf("request %d: RoundTrip response = %v, want nil on error", i, resp)
+	}
+	if got := req.Header.Get("User-Agent"); got != "caller/0" {
+		t.Errorf("request %d: caller User-Agent = %q, want unchanged %q", i, got, "caller/0")
+	}
+}
+
+func TestHTTPClient(t *testing.T) {
+	t.Parallel()
+	src := &sequenceProvider{values: []string{"client/1"}}
+	tests := []struct {
+		name          string
+		timeout       time.Duration
+		source        Provider
+		wantTransport bool
+	}{
+		{name: "source wraps the default transport", timeout: 7 * time.Second, source: src, wantTransport: true},
+		{name: "nil source keeps the standard transport", timeout: 7 * time.Second},
+		{name: "zero timeout stays zero", source: src, wantTransport: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := HTTPClient(tc.timeout, tc.source)
+			if client.Timeout != tc.timeout {
+				t.Errorf("Timeout = %v, want %v", client.Timeout, tc.timeout)
+			}
+			tr, ok := client.Transport.(Transport)
+			if ok != tc.wantTransport {
+				t.Fatalf("Transport is useragent.Transport = %t, want %t (got %T)", ok, tc.wantTransport, client.Transport)
+			}
+			if !tc.wantTransport {
+				if client.Transport != nil {
+					t.Errorf("Transport = %T, want nil", client.Transport)
+				}
+				return
+			}
+			if tr.Base != http.DefaultTransport {
+				t.Errorf("Base = %T, want http.DefaultTransport", tr.Base)
+			}
+			if tr.Source != tc.source {
+				t.Errorf("Source = %v, want the given provider", tr.Source)
+			}
+		})
 	}
 }
