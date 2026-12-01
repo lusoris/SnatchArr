@@ -19,12 +19,15 @@ from __future__ import annotations
 import argparse
 import io
 import re
-import shutil
 import subprocess  # nosec B404  # runs only git with a fixed argument list, never a shell
 import sys
 import tokenize
 from collections.abc import Iterator
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from exe_lookup import which_absolute
 
 GIT_TIMEOUT_SECONDS = 60
 
@@ -46,7 +49,7 @@ GO_SECOND_SLASH_RE = re.compile(rf"//\s*#{NO_SEC}(?:[ \t,]+G\d{{3}})+[ \t]+//")
 
 def git_tracked_files(root: Path) -> list[str]:
     """Return tracked Python and Go files in root using git ls-files."""
-    git = shutil.which("git")
+    git = which_absolute("git")
     if git is None:
         raise RuntimeError("git ls-files failed: git executable not found")
     try:

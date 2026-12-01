@@ -59,7 +59,6 @@ import os
 import platform
 import re
 import shlex
-import shutil
 import subprocess  # nosec B404  # fixed argument lists built in this file, never a shell
 import sys
 import tempfile
@@ -74,6 +73,10 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Self
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from exe_lookup import which_absolute
 
 BASELINE = "tools/ci/codacy_opengrep/baseline.json"
 CONFIG = "tools/ci/codacy_opengrep/opengrep-python.config.json"
@@ -179,7 +182,7 @@ def git_env(environ: dict[str, str]) -> dict[str, str]:
 
 def git(root: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git, resolved on PATH, on the repository at ROOT; STDIN feeds batch input."""
-    exe = shutil.which("git")
+    exe = which_absolute("git")
     if exe is None:
         raise ScanError("git not found on PATH")
     return run_capture([exe, *args], root, GIT_TIMEOUT_SECONDS, git_env(dict(os.environ)), stdin=stdin)
@@ -1472,7 +1475,7 @@ def adapter_registry_cases(scratch: Path) -> list[tuple[str, bool]]:
             "2 Semgrep entries, want 1" in duplicate,
         ),
     ]
-    if shutil.which("node") is None:
+    if which_absolute("node") is None:
         return [(f"{name} (node is missing from PATH)", False) for name, _ in cases]
     return cases
 

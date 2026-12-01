@@ -1,16 +1,19 @@
 """Run the repository's Semgrep rules in a digest-pinned image, fixtures first.
 
-Each rule in .semgrep.yml needs a fixture in tools/ci/semgrep/testdata/ with at
-least one `// ruleid:` line it must report and one `// ok:` line it must not.
-Every fixture starts with the `//go:build semgrep_fixture` constraint, so no Go
-build, vet or gosec run ever loads the code the rules are meant to report.
-Semgrep's test mode replays every fixture; only when all pass is the scan of
-the tracked Go files trusted. The scan fails on any finding, on any Semgrep
-error, and when the report does not list exactly the files that were passed.
+Each rule in .semgrep.yml needs a Go or Python fixture in
+tools/ci/semgrep/testdata/ with at least one `ruleid:` line it must report and
+one `ok:` line it must not. Every Go fixture starts with the
+`//go:build semgrep_fixture` constraint and every Python fixture with
+`# semgrep_fixture: parsed by Semgrep only, never imported or run`, so no Go
+build, vet or gosec run loads a Go fixture and nothing imports or runs a Python
+fixture. Semgrep's test mode replays every fixture; only when all pass is the
+scan of the tracked Go and Python files trusted. The scan fails on any finding,
+on any Semgrep error, and when the report does not list exactly the files that
+were passed.
 
 Copied from tekmora/discord-bot tools/ci/semgrep_scan.py (EUPL-1.2, same author)
-at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph and
-the --docker and --root checks.
+at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph,
+the --docker and --root checks, Python fixtures and targets, and exe_lookup.
 
 `--docker` must be the name docker, found on PATH, or an absolute path to an executable file
 named docker; `--root` must resolve to an existing directory. Anything else is refused before
@@ -26,19 +29,29 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from exe_lookup import which_absolute
 
 RULES = ".semgrep.yml"
 FIXTURES = "tools/ci/semgrep/testdata"
-FIXTURE_CONSTRAINT = "//go:build semgrep_fixture\n"
+FIXTURE_HEADERS = {
+    ".go": "//go:build semgrep_fixture\n",
+    ".py": "# semgrep_fixture: parsed by Semgrep only, never imported or run\n",
+}
 MAX_FIXTURES = 64
 MAX_TARGETS = 4096
 TIMEOUT_SECONDS = 600
 IMAGE_RE = re.compile(r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 RULE_ID_RE = re.compile(r"^  - id: ([a-z0-9-]+)$", re.MULTILINE)
-ANNOTATION_RE = re.compile(r"//\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE)
+ANNOTATION_RES = {
+    ".go": re.compile(r"//\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE),
+    ".py": re.compile(r"#\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE),
+}
 SEMGREP_FLAGS = ["--metrics=off", "--disable-version-check", "--oss-only", "--jobs", "1"]
 ALLOWED_DOCKER = ("docker",)
 
@@ -50,10 +63,10 @@ class ScanError(Exception):
 def resolve_docker(value):
     """Return the executable for --docker: docker on PATH, or an absolute executable docker file."""
     if value in ALLOWED_DOCKER:
-        found = shutil.which(value)
+        found = which_absolute(value)
         if not found:
             raise ScanError(f"--docker '{value}' not found on PATH")
-        return str(pathlib.Path(found).absolute())
+        return found
     path = pathlib.Path(value)
     try:
         usable = (path.is_absolute() and path.name in ALLOWED_DOCKER
@@ -68,10 +81,10 @@ def resolve_docker(value):
 
 def resolve_git():
     """Return the absolute path of git on PATH, looked up from the caller's directory."""
-    found = shutil.which("git")
+    found = which_absolute("git")
     if not found:
         raise ScanError("git not found on PATH")
-    return str(pathlib.Path(found).absolute())
+    return found
 
 
 def checked_root(value):
@@ -122,15 +135,18 @@ def rule_ids(root):
 
 
 def fixtures(root, ids):
-    files = sorted((root / FIXTURES).glob("*.go"))
+    """Verify Go and Python rule fixtures under ROOT and return their repo-relative paths."""
+    fixture_dir = root / FIXTURES
+    files = sorted([*fixture_dir.glob("*.go"), *fixture_dir.glob("*.py")])
     if not files or len(files) > MAX_FIXTURES:
         raise ScanError(f"{FIXTURES}: {len(files)} fixtures, expected 1 to {MAX_FIXTURES}")
     seen = {"ruleid": set(), "ok": set()}
     for path in files:
         text = path.read_text(encoding="utf-8")
-        if not text.startswith(FIXTURE_CONSTRAINT):
-            raise ScanError(f"{path.name}: does not start with {FIXTURE_CONSTRAINT.strip()!r}")
-        for kind, rule in ANNOTATION_RE.findall(text):
+        header = FIXTURE_HEADERS[path.suffix]
+        if not text.startswith(header):
+            raise ScanError(f"{path.name}: does not start with {header.strip()!r}")
+        for kind, rule in ANNOTATION_RES[path.suffix].findall(text):
             if rule not in ids:
                 raise ScanError(f"{path.name}: annotation names unknown rule '{rule}'")
             seen[kind].add(rule)
@@ -152,18 +168,18 @@ def self_test(docker, image, root, ids):
 
 
 def targets(git, root):
-    """Return the tracked Go files under ROOT, fixtures excluded, refusing none or too many."""
-    listed = run_git(git, ["ls-files", "-z", "--", "*.go"], root)
+    """Return tracked Go and Python files under ROOT, fixtures excluded, refusing none or too many."""
+    listed = run_git(git, ["ls-files", "-z", "--", "*.go", "*.py"], root)
     if listed.returncode != 0:
         raise ScanError(f"git ls-files failed: {listed.stderr.strip()}")
     names = [n for n in listed.stdout.split("\0") if n and not n.startswith(FIXTURES + "/")]
     if not names or len(names) > MAX_TARGETS:
-        raise ScanError(f"{len(names)} Go files to scan, expected 1 to {MAX_TARGETS}")
+        raise ScanError(f"{len(names)} files to scan, expected 1 to {MAX_TARGETS}")
     return names
 
 
 def scan(docker, git, image, root):
-    """Scan the tracked Go files under ROOT in IMAGE; raise ScanError unless every file is clean."""
+    """Scan tracked Go and Python files under ROOT in IMAGE; raise ScanError unless clean."""
     names = targets(git, root)
     result = semgrep(docker, image, root,
                      ["scan", "--config", RULES, "--error", "--strict", "--json", *SEMGREP_FLAGS, "--", *names])

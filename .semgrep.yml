@@ -4,9 +4,10 @@
 # Copied from tekmora/discord-bot .semgrep.yml (EUPL-1.2, same author) at commit
 # 70642249adc9d99375b707cebe0eb756970905cc, which adapted them from golusoris
 # .semgrep.yml at commit 0a7d41a29c1865e883e2c7d4e97038cd9ae98ed4. Each rule has a
-# fixture under tools/ci/semgrep/testdata/ named after it: lines marked `ruleid:`
-# must be reported and lines marked `ok:` must not. The scan script replays every
-# fixture before it scans the tree, so a rule that stops firing fails the job.
+# Go or Python fixture under tools/ci/semgrep/testdata/ named after it: lines
+# marked `ruleid:` must be reported and lines marked `ok:` must not. The scan
+# script replays every fixture before it scans the tree, so a rule that stops
+# firing fails the job.
 #
 # Every rule gives zero findings on the tree; a finding is a regression.
 rules:
@@ -765,3 +766,21 @@ rules:
         - "*_test.go"
         - "api/internal/build/**"
     pattern: io.ReadAll($X.Body)
+
+  # ── PATH lookup · no bare shutil.which ─────────────────────────────────────
+  # A relative or empty entry in PATH makes shutil.which return a relative
+  # path or bare name, which names a different file once a caller or child
+  # process changes working directory. Anchor it at lookup time with
+  # exe_lookup.which_absolute without collapsing symlinks or `..`.
+  - id: no-bare-shutil-which
+    languages: [python]
+    severity: ERROR
+    message: >-
+      shutil.which returns a relative path when PATH holds a relative or empty
+      entry, which names a different file after a working-directory change. Use
+      exe_lookup.which_absolute instead.
+    patterns:
+      - pattern: shutil.which(...)
+      - pattern-not-inside: |
+          def which_absolute(...):
+              ...
