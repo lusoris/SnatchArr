@@ -26,6 +26,12 @@ seed_repo() {
     git -C "$dir" commit -q -m base
 }
 
+# sed_edit EXPR FILE: apply the sed expression EXPR to FILE through a temporary file. BSD sed takes the word after -i
+# as the backup suffix, so `sed -i EXPR FILE` works with GNU sed only.
+sed_edit() {
+    sed "$1" "$2" >"$2.tmp" && mv "$2.tmp" "$2"
+}
+
 # expect NAME WANT_STATUS WANT_TEXT EDIT [BASE]: the function EDIT changes the repository in $repo, then the check runs.
 expect() {
     local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} out status
@@ -56,12 +62,12 @@ edit_2() {
 
 # edit_3: edit inside a bare shell function refused.
 edit_3() {
-    sed -i "s/echo bare/echo changed/" lib.sh
+    sed_edit "s/echo bare/echo changed/" lib.sh
 }
 
 # edit_4: deletion inside a bare shell function refused.
 edit_4() {
-    sed -i "/echo bare/d" lib.sh
+    sed_edit "/echo bare/d" lib.sh
 }
 
 # edit_5: shellcheck directive is no header.
@@ -81,17 +87,17 @@ edit_7() {
 
 # edit_8: edit inside a documented shell function passes.
 edit_8() {
-    sed -i "s/echo hi/echo hello/" lib.sh
+    sed_edit "s/echo hi/echo hello/" lib.sh
 }
 
 # edit_9: python function without docstring refused.
 edit_9() {
-    sed -i "s/return 2/return 3/" lib.py
+    sed_edit "s/return 2/return 3/" lib.py
 }
 
 # edit_10: python function with docstring passes.
 edit_10() {
-    sed -i "s/return 1/return 4/" lib.py
+    sed_edit "s/return 1/return 4/" lib.py
 }
 
 # edit_11: unknown base cannot run.
@@ -111,7 +117,7 @@ edit_13() {
 
 # edit_14: deleting blank line before bare function passes.
 edit_14() {
-    sed -i "6{/^$/d}" lib.sh
+    sed_edit "6{/^$/d;}" lib.sh
 }
 
 # edit_15: untracked shell file with bare function refused.
@@ -128,7 +134,7 @@ edit_16() {
 edit_17() {
     printf "%s\n" "" "undoc() {" "    :" "};" "" "# doc_fn is documented." "doc_fn() {" "    echo doc_hi" "}" >>lib.sh
     git add -A && git commit -q -m base2
-    sed -i "s/echo doc_hi/echo doc_hello/" lib.sh
+    sed_edit "s/echo doc_hi/echo doc_hello/" lib.sh
 }
 
 # edit_18: option-like base ref refused.
@@ -145,7 +151,7 @@ edit_19() {
 edit_20() {
     printf '%s\n' '#!/usr/bin/env bash' 'bare_naive() {' '    echo naive' '}' >"naïve.sh"
     git add "naïve.sh" && git commit -q -m naive
-    sed -i "s/echo naive/echo changed/" "naïve.sh"
+    sed_edit "s/echo naive/echo changed/" "naïve.sh"
 }
 
 # edit_21: untracked file with quoted non-ASCII name checked.
@@ -157,7 +163,7 @@ edit_21() {
 edit_22() {
     printf '%s\n' '' 'undoc() {' "    cat <<'EOF'" '}' 'EOF' '    echo changed' '}' >>lib.sh
     git add lib.sh && git commit -q -m undoc
-    sed -i "s/echo changed/echo touched/" lib.sh
+    sed_edit "s/echo changed/echo touched/" lib.sh
 }
 
 # edit_23: arithmetic left shift is no heredoc, so the function end is still found.
@@ -165,7 +171,7 @@ edit_22() {
 edit_23() {
     printf '%s\n' '' 'undoc_shift() {' '    echo $((1 << 2))' '    echo a' '}' >>lib.sh
     git add lib.sh && git commit -q -m shift
-    sed -i "s/echo a$/echo b/" lib.sh
+    sed_edit "s/echo a$/echo b/" lib.sh
 }
 
 # edit_24: untracked file whose name starts with a space keeps its name.
@@ -179,7 +185,21 @@ edit_25() {
         '# doc_fn is documented.' 'doc_fn() {' '    echo doc' '}' \
         '' 'bare_fn() {' '    echo bare' '}' >"my script.sh"
     git add "my script.sh" && git commit -q -m "space"
-    sed -i "s/echo bare/echo changed/" "my script.sh"
+    sed_edit "s/echo bare/echo changed/" "my script.sh"
+}
+
+# edit_26: an edit to the decorator line alone of a bare Python function is refused (decorators open the function span).
+edit_26() {
+    printf '%s\n' '' '@functools.cache' 'def deco():' '    return 3' >>lib.py
+    git add lib.py && git commit -q -m deco
+    sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
+}
+
+# edit_27: the same decorator-only edit of a documented Python function passes.
+edit_27() {
+    printf '%s\n' '' '@functools.cache' 'def deco_doc():' '    """Return three."""' '    return 3' >>lib.py
+    git add lib.py && git commit -q -m deco-doc
+    sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -207,6 +227,8 @@ expect "closing brace inside heredoc body does not end function early" 1 "shell 
 expect "arithmetic shift is not a heredoc" 1 "shell function undoc_shift has no header comment" edit_23
 expect "untracked name with leading space checked" 1 "shell function bare_space has no header comment" edit_24
 expect "committed file with space in name in diff checked" 1 "my script.sh" edit_25
+expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_26
+expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_27
 
 if [ "$failed" -ne 0 ]; then
     exit 1
