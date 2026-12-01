@@ -3,45 +3,45 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Refuse a pull request description that leaves out a section or checklist item of the template.
 
-The local form of CodeRabbit's pre-merge Description check (PRs 1331, 1356): the template is read
-at run time, so it stays the single source of the headings and checklist items. Text from the
-first bot section on (a line starting `## Summary by ` or `<!-- This is an auto-generated
-comment`) is ignored, and so are HTML comments, so the template's own hints never fill a
-section. A comment opener inside a code span is literal text, and a comment that opens a line
-hides its whole closing line, as GitHub ends an HTML block there, so text after `-->` on that
-line is never a heading. Fenced code blocks are ignored too, so an example never fills a
-section; a bot marker, a comment opener or a heading inside a code block is literal text and
-cuts nothing, as on GitHub.
-Lines end only at a newline: GitHub does not break a line at U+2028 or other separators. Each
-checklist item counts only under the heading it stands under in the template. An
-unchecked item passes only with a reason written after it. CI passes the template of the pull
-request's base commit, so a pull request cannot weaken the check it is judged by. Exit 0 = no
-finding, 1 = findings, 2 = the check could not run.
+The description and the template are parsed with markdown-it-py (CommonMark, the version
+tools/ci/markdown-requirements.txt pins, installed by tools/ci/markdown_venv.sh), the base of the
+GitHub Flavored Markdown that GitHub renders, so headings, lists, code spans, code blocks and
+HTML comments follow the CommonMark rules instead of a hand scanner. The local form of
+CodeRabbit's pre-merge Description check (PRs 1331, 1356): the template is read at run time, so
+it stays the single source of the headings and checklist items. Text from the first bot section
+on (an h2 starting `Summary by ` or an HTML block starting `<!-- This is an auto-generated
+comment`) is ignored, and HTML comments and code blocks never fill a section, so the template's
+own hints and examples count for nothing. Lines end only at a newline: GitHub does not break a
+line at U+2028 or other separators. Each checklist item counts only under the heading it stands
+under in the template. An unchecked item passes only with a reason written after it. CI passes
+the template of the pull request's base commit, so a pull request cannot weaken the check it is
+judged by. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
 """
 
 from __future__ import annotations
 
 import argparse
+import importlib.metadata
 import re
 import sys
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from func_headers_check import CheckError
 
+if TYPE_CHECKING:
+    from markdown_it import MarkdownIt
+    from markdown_it.token import Token
+
 TEMPLATE = ".github/pull_request_template.md"
-BOT_MARKERS = ("## Summary by ", "<!-- This is an auto-generated comment")
 # GitHub refuses a description over 65536 characters; the workflow adds one newline.
 MAX_LINES = 65537
-FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
-# A line whose first non-space text (up to three spaces in) is <!-- opens an HTML block.
-BLOCK_COMMENT = re.compile(r" {0,3}<!--")
-BACKTICKS = re.compile(r"`+")
-TOKEN = re.compile(r"`+|<!--")
-BLOCK = "block"
-INLINE = "inline"
-CHECKED = ("- [x] ", "- [X] ")
-UNCHECKED = "- [ ] "
+REQUIREMENTS = Path(__file__).resolve().parent / "markdown-requirements.txt"
+BOT_HEADING = "Summary by "
+BOT_COMMENT = "<!-- This is an auto-generated comment"
+COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+BULLETS = ("-", "*", "+")
 
 
 def read_lines(path: Path) -> list[str]:
@@ -58,164 +58,146 @@ def read_lines(path: Path) -> list[str]:
     return lines
 
 
-def template_parts(lines: list[str]) -> list[tuple[str, list[str]]]:
-    """Return each `## ` heading of the template with the `- [ ] ` items under it, in order."""
-    parts: list[tuple[str, list[str]]] = []
-    for line in lines:
-        if line.startswith("## "):
-            parts.append((line[3:].strip(), []))
-        elif line.startswith(UNCHECKED):
-            if not parts:
-                raise CheckError(
-                    "template has a checklist item before its first ## heading"
-                )
-            parts[-1][1].append(line[len(UNCHECKED) :].strip())
+def load_parser() -> MarkdownIt:
+    """Load the CommonMark parser after checking that markdown-it-py matches REQUIREMENTS."""
+    try:
+        from markdown_it import MarkdownIt
+
+        got = importlib.metadata.version("markdown-it-py")
+    except ImportError as exc:
+        raise CheckError(
+            "markdown-it-py is not installed; build its venv with "
+            "tools/ci/markdown_venv.sh DIR and run this script with DIR/bin/python"
+        ) from exc
+    try:
+        req_text = REQUIREMENTS.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CheckError(f"cannot read {REQUIREMENTS}: {exc}") from exc
+    match = re.search(r"^markdown-it-py==(\S+)", req_text, re.MULTILINE)
+    if not match:
+        raise CheckError(f"{REQUIREMENTS} pins no markdown-it-py version")
+    want = match.group(1)
+    if got != want:
+        raise CheckError(
+            f"markdown-it-py {got} is installed, {REQUIREMENTS.name} pins {want}"
+        )
+    return MarkdownIt("commonmark")
+
+
+def visible_text(inline: Token) -> str:
+    """Return the stripped visible text of INLINE, without HTML comments."""
+    parts: list[str] = []
+    for child in inline.children or ():
+        if child.type == "html_inline" and child.content.startswith("<!--"):
+            continue
+        parts.append(
+            "\n" if child.type in ("softbreak", "hardbreak") else child.content
+        )
+    return "".join(parts).strip()
+
+
+def _bot_stop(tokens: list[Token], idx: int) -> bool:
+    """Report whether TOKENS[IDX] opens a trailing bot section or bot HTML comment."""
+    tok = tokens[idx]
+    if (tok.level, tok.type, tok.tag) == (0, "heading_open", "h2"):
+        return visible_text(tokens[idx + 1]).startswith(BOT_HEADING)
+    if (tok.level, tok.type) == (0, "html_block"):
+        return tok.content.lstrip(" ").startswith(BOT_COMMENT)
+    return False
+
+
+def _is_bullet_item(tokens: list[Token], idx: int) -> bool:
+    """Report whether TOKENS[IDX] is the first paragraph inline of a top-level bullet item."""
+    if idx < 2 or (tokens[idx].type, tokens[idx].level) != ("inline", 3):
+        return False
+    prev = tokens[idx - 2]
+    return (prev.type, prev.level) == ("list_item_open", 1) and prev.markup in BULLETS
+
+
+def sections(
+    parser: MarkdownIt, lines: list[str]
+) -> list[tuple[str | None, list[tuple[str, str]], bool]]:
+    """Parse LINES into (heading, items, has_content) entries up to the first bot section."""
+    tokens = parser.parse("\n".join(lines) + "\n")
+    out: list[tuple[str | None, list[tuple[str, str]], bool]] = [(None, [], False)]
+    idx = 0
+    for _ in range(len(tokens)):
+        if idx >= len(tokens) or _bot_stop(tokens, idx):
+            break
+        tok = tokens[idx]
+        if (tok.level, tok.type, tok.tag) == (0, "heading_open", "h2"):
+            out.append((visible_text(tokens[idx + 1]), [], False))
+            idx += 3
+            continue
+        text = ""
+        if (tok.level, tok.type) == (0, "html_block"):
+            text = COMMENT.sub("", tok.content).strip()
+        elif tok.type == "inline":
+            text = visible_text(tok)
+        if text:
+            out[-1] = (out[-1][0], out[-1][1], True)
+        if _is_bullet_item(tokens, idx):
+            out[-1][1].append((text, COMMENT.sub("", tok.content).strip()))
+        idx += 1
+    return out
+
+
+def template_parts(
+    parser: MarkdownIt, lines: list[str]
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Return each `## ` heading of the template with its `[ ] ` items as (text, raw), in order."""
+    parsed = sections(parser, lines)
+    if any(text.startswith("[ ] ") for text, _ in parsed[0][1]):
+        raise CheckError("template has a checklist item before its first ## heading")
+    parts: list[tuple[str, list[tuple[str, str]]]] = [
+        (
+            heading,
+            [
+                (text[4:].strip(), raw[4:].strip())
+                for text, raw in items
+                if text.startswith("[ ] ")
+            ],
+        )
+        for heading, items, _ in parsed[1:]
+        if heading is not None
+    ]
     if not parts:
         raise CheckError("template has no ## heading")
     return parts
 
 
-def span_end(line: str, run: re.Match[str]) -> int:
-    """Return where the code span opened by backtick RUN ends in LINE: after the next run of
-    the same length, or right after RUN when none follows, so the run stays literal."""
-    for later in BACKTICKS.finditer(line, run.end()):
-        if len(later.group()) == len(run.group()):
-            return later.end()
-    return run.end()
-
-
-def uncomment(line: str) -> tuple[str, bool]:
-    """Return LINE without its <!-- ... --> spans, and whether a <!-- left open runs past it.
-
-    Read left to right as GitHub reads inline text: a code span is literal, a <!-- inside one
-    included, and a backtick run that no later run of its length closes is literal backticks.
-    """
-    kept: list[str] = []
-    pos = 0
-    for _ in range(len(line) + 1):  # every pass moves POS forward, so this bound is never reached
-        token = TOKEN.search(line, pos)
-        if not token:
-            break
-        if token.group() != "<!--":
-            end = span_end(line, token)
-            kept.append(line[pos:end])
-            pos = end
-            continue
-        kept.append(line[pos : token.start()])
-        close = line.find("-->", token.end())
-        if close < 0:
-            return "".join(kept), True
-        pos = close + 3
-    return "".join(kept) + line[pos:], False
-
-
-def keep(line: str, out: list[str]) -> str:
-    """Append LINE without its comments to OUT; return INLINE when a comment stays open past it."""
-    text, still = uncomment(line)
-    out.append(text)
-    return INLINE if still else ""
-
-
-def after_comment(line: str, kind: str, out: list[str]) -> str:
-    """Read LINE inside an open comment of KIND and return the comment state after it.
-
-    A BLOCK comment (one that opened a line) ends with its whole closing line, as GitHub ends an
-    HTML block; an INLINE comment hands the text after --> back to the line it opened on, so that
-    text never starts a line, and a heading cannot hide there.
-    """
-    end = line.find("-->")
-    if end < 0:
-        return kind
-    if kind == BLOCK:
-        return ""
-    text, still = uncomment(line[end + 3 :])
-    out[-1] += text
-    return INLINE if still else ""
-
-
-def opens(line: str) -> str:
-    """Return the fence LINE opens (three or more ` or ~, indented up to three spaces), or ""
-    when it opens none: after a backtick fence, GitHub reads a backtick as inline code."""
-    match = FENCE.match(line)
-    if not match or (match.group(1)[0] == "`" and "`" in line[match.end() :]):
-        return ""
-    return match.group(1)
-
-
-def closes(line: str, fence: str) -> bool:
-    """Report whether LINE closes the code block opened by FENCE: the same character, at least
-    as many of it, indented up to three spaces, and only spaces or tabs after it."""
-    match = FENCE.match(line)
-    if not match or line[match.end() :].strip(" \t"):
-        return False
-    return match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
-
-
-def visible(lines: list[str]) -> list[str]:
-    """Return LINES up to the first bot section without HTML comments and fenced code blocks.
-
-    One pass in reading order: inside a code block a bot marker or <!-- is literal text, inside
-    a comment a fence is; a comment or code block left open runs to the end, as GitHub renders it.
-    A comment that opens a line is an HTML block and hides its closing line whole.
-    """
-    out: list[str] = []
-    fence = ""
-    comment = ""
-    for line in lines:
-        if comment:
-            comment = after_comment(line, comment, out)
-        elif fence:
-            fence = "" if closes(line, fence) else fence
-        elif line.startswith(BOT_MARKERS):
-            return out
-        elif fence := opens(line):
-            continue
-        elif BLOCK_COMMENT.match(line):
-            comment = "" if "-->" in line else BLOCK
-        else:
-            comment = keep(line, out)
-    return out
-
-
-def section(lines: list[str], heading: str) -> list[str]:
-    """Return the non-blank lines under the line `## HEADING`, up to the next `## ` line."""
-    stripped = [line.rstrip() for line in lines]
-    target = f"## {heading}"
-    if target not in stripped:
-        return []
-    start = stripped.index(target) + 1
-    end = next(
-        (i for i in range(start, len(stripped)) if stripped[i].startswith("## ")),
-        len(stripped),
-    )
-    return [line for line in stripped[start:end] if line.strip()]
-
-
-def item_finding(lines: list[str], item: str) -> str | None:
-    """Return why ITEM is not satisfied in LINES, or None when it is checked or unchecked with a reason."""
-    for line in lines:
-        if line.startswith(tuple(mark + item for mark in CHECKED)):
+def item_finding(items: list[tuple[str, str]], item: tuple[str, str]) -> str | None:
+    """Return why ITEM is not satisfied in ITEMS, or None when it is checked or has a reason."""
+    text, raw = item
+    checked = (f"[x] {text}", f"[X] {text}")
+    unchecked = f"[ ] {text}"
+    for body_text, _ in items:
+        if body_text.startswith(checked):
             return None
-        if line.startswith(UNCHECKED + item):
-            reason = line[len(UNCHECKED + item) :].strip(" \t-:—")
-            return None if reason else f"unchecked without a reason: {item}"
-    return f"missing checklist item: {item}"
+        if body_text.startswith(unchecked):
+            reason = body_text[len(unchecked) :].strip(" \t-:—")
+            return None if reason else f"unchecked without a reason: {raw}"
+    return f"missing checklist item: {raw}"
 
 
 def findings(body_lines: list[str], template_lines: list[str]) -> list[str]:
     """Return every finding of the description BODY_LINES against the template TEMPLATE_LINES."""
-    parts = template_parts(visible(template_lines))
-    body = visible(body_lines)
-    present = {line.rstrip() for line in body}
-    out = []
-    for heading, items in parts:
-        if f"## {heading}" not in present:
+    parser = load_parser()
+    parts = template_parts(parser, template_lines)
+    body: dict[str, tuple[list[tuple[str, str]], bool]] = {}
+    for heading, items, has_content in sections(parser, body_lines):
+        if heading is not None:
+            body.setdefault(heading, (items, has_content))
+    out: list[str] = []
+    for heading, tmpl_items in parts:
+        entry = body.get(heading)
+        if entry is None:
             out.append(f"missing section: ## {heading}")
             continue
-        lines = section(body, heading)
-        if not items and not lines:
+        body_items, has_content = entry
+        if not tmpl_items and not has_content:
             out.append(f"empty section: ## {heading}")
-        out.extend(f for f in (item_finding(lines, item) for item in items) if f)
+        out.extend(f for item in tmpl_items if (f := item_finding(body_items, item)))
     return out
 
 

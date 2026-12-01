@@ -13,6 +13,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
 
+# Use MARKDOWN_PYTHON_BIN when set, else the cached venv under .cache/markdown-venv, building or
+# refreshing it with tools/ci/markdown_venv.sh when missing or at another markdown-it-py version.
+venv_dir="$(cd "$HERE/../.." && pwd)/.cache/markdown-venv"
+md_python="${MARKDOWN_PYTHON_BIN:-$venv_dir/bin/python}"
+pin=$(sed -n 's/^markdown-it-py==\([^ ]*\).*/\1/p' "$HERE/markdown-requirements.txt")
+if [ -z "${MARKDOWN_PYTHON_BIN:-}" ] && {
+    [ ! -x "$md_python" ] ||
+        ! "$md_python" -I -c 'import importlib.metadata as m, sys; sys.exit(m.version("markdown-it-py") != sys.argv[1])' "$pin" >/dev/null 2>&1
+}; then
+    if ! bash "$HERE/markdown_venv.sh" "$venv_dir"; then
+        echo "error: failed to install markdown-it-py via tools/ci/markdown_venv.sh" >&2
+        exit 1
+    fi
+fi
+
 # items: every checklist item of the template, one per line, read from the template itself.
 items() {
     sed -n 's/^- \[ \] //p' "$template"
@@ -26,11 +41,12 @@ good_body() {
     } >"$1"
 }
 
-# expect NAME WANT_STATUS WANT_TEXT BODYFILE [TEMPLATE]: run the check and compare status and output.
-expect() {
-    local name=$1 want=$2 text=$3 body=$4 tmpl=${5:-$template} out status
+# expect_run NAME WANT_STATUS WANT_TEXT CMD...: run CMD and compare its exit status and output.
+expect_run() {
+    local name=$1 want=$2 text=$3 out status
+    shift 3
     set +e
-    out=$(python3 -I "$check" --template "$tmpl" --body-file "$body" 2>&1)
+    out=$("$@" 2>&1)
     status=$?
     set -e
     if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
@@ -39,6 +55,11 @@ expect() {
     else
         echo "ok   $name"
     fi
+}
+
+# expect NAME WANT_STATUS WANT_TEXT BODYFILE [TEMPLATE]: run the check and compare status and output.
+expect() {
+    expect_run "$1" "$2" "$3" "$md_python" -I "$check" --template "${5:-$template}" --body-file "$4"
 }
 
 first_item=$(items | head -n 1)
@@ -50,6 +71,12 @@ printf '%s\n' 'A plain summary paragraph.' '' '## Summary by Sourcery' '' '## De
     '## Pre-Merge Verification Checklist' >"$work/bot-headings.md"
 items | sed 's/^/- [x] /' >>"$work/bot-headings.md"
 expect "headings only inside a bot section" 1 "missing section: ## Description" "$work/bot-headings.md"
+
+printf '%s\n' 'A plain summary paragraph.' '' \
+    '<!-- This is an auto-generated comment: release notes by coderabbit.ai -->' '' \
+    '## Description' 'x' '## Pre-Merge Verification Checklist' >"$work/bot-comment.md"
+items | sed 's/^/- [x] /' >>"$work/bot-comment.md"
+expect "headings only after a bot comment" 1 "missing section: ## Description" "$work/bot-comment.md"
 
 sed -n '/^## Description$/,/^## Pre-Merge/p' "$template" | sed '$d' >"$work/comment-only.md"
 sed -n '/^## Pre-Merge/,$p' "$work/good.md" >>"$work/comment-only.md"
@@ -222,6 +249,45 @@ expect "heading on the line after an indented comment block" 0 "ok (" "$work/blo
 } >"$work/inlinesuffix.md"
 expect "heading after an inline comment closer on its line" 1 "missing section: ## Description" "$work/inlinesuffix.md"
 
+# Multi-line code spans and escaped backticks follow CommonMark inline rules.
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+{
+    {
+        printf '%s\n' '## Description' '' 'Use `first' 'then <!--` as literal text.' ''
+        sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+    } >"$work/multiline-span.md"
+    expect 'code span across a line break holds the comment opener (CodeRabbit 4743728896)' 0 "ok (" "$work/multiline-span.md"
+    {
+        printf '%s\n' '## Description' '' 'Use \` then `<!--`.' ''
+        sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+    } >"$work/escaped-tick.md"
+    expect 'escaped backtick before a code span (CodeRabbit 4743728910)' 0 "ok (" "$work/escaped-tick.md"
+}
+{
+    printf '%s\n' '## Description' '' 'Text <!-- a'
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+    printf '%s\n' '' '-->'
+} >"$work/unclosed-inline-comment.md"
+expect 'a heading ends a paragraph with an unclosed comment opener' 0 "ok (" "$work/unclosed-inline-comment.md"
+
+expect_run 'no markdown-it-py' 2 "cannot run: markdown-it-py is not installed" \
+    python3 -I -S "$check" --template "$template" --body-file "$work/good.md"
+
+mkdir "$work/pin"
+cp "$check" "$HERE/func_headers_check.py" "$work/pin/"
+printf '%s\n' 'markdown-it-py==0.0.1' >"$work/pin/markdown-requirements.txt"
+expect_run 'installed markdown-it-py differs from the pin' 2 "pins 0.0.1" \
+    "$md_python" -I "$work/pin/pr_body_check.py" --template "$template" --body-file "$work/good.md"
+
+mkdir "$work/nopin"
+cp "$check" "$HERE/func_headers_check.py" "$work/nopin/"
+printf '%s\n' 'mdurl==0.1.2' >"$work/nopin/markdown-requirements.txt"
+expect_run 'requirements without a markdown-it-py pin' 2 "pins no markdown-it-py version" \
+    "$md_python" -I "$work/nopin/pr_body_check.py" --template "$template" --body-file "$work/good.md"
+
+expect_run 'markdown_venv.sh without a DIR' 2 "usage: markdown_venv.sh DIR" \
+    bash "$HERE/markdown_venv.sh"
+
 policy=$HERE/../../.github/workflows/commit-policy.yml
 # The Pull request description job: from its key line to the next job key or the end of the file.
 job=$(awk '/^  description:$/ { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "$policy")
@@ -232,11 +298,14 @@ if grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile" &&
     grep -qxF "    if: \${{ !$direct }}" "$policy" &&
     printf '%s\n' "$job" | grep -qxF '    name: Pull request description' &&
     printf '%s\n' "$job" | grep -qxF "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}" &&
+    printf '%s\n' "$job" | grep -qxF '        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"' &&
     printf '%s\n' "$job" | grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' &&
-    printf '%s\n' "$job" | grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"'; then
-    echo "ok   wired into hooks-verify and the Pull request description job of commit-policy.yml (own trigger, base template)"
+    printf '%s\n' "$job" | grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' &&
+    [ "$(grep -cF '"$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' "$policy")" -eq 2 ] &&
+    ! grep -qF 'python3 -I tools/ci/pr_body_check.py' "$policy"; then
+    echo "ok   wired into hooks-verify and the Pull request description job of commit-policy.yml (own trigger, base template, pinned parser)"
 else
-    echo "FAIL wiring: hooks-verify, the trigger types, a job condition or the base template check of the Pull request description job in commit-policy.yml is missing"
+    echo "FAIL wiring: hooks-verify, the trigger types, a job condition, the pinned markdown-it-py venv step or the base template check of the Pull request description job in commit-policy.yml is missing"
     failed=1
 fi
 

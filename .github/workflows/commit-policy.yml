@@ -44,6 +44,9 @@ jobs:
       # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
       # through a file, never the shell line. The template comes from the base commit, so a pull
       # request that edits it is still judged by the one it would change.
+      - name: markdown-it-py for the description parser (pinned by hash)
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the pull request description against the template
         if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
         env:
@@ -52,7 +55,7 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
-          python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
@@ -83,6 +86,8 @@ jobs:
           persist-credentials: false
       # The same check as the commits job step above, with the body in a file and the template
       # from the base commit.
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the pull request description against the template
         env:
           BODY: ${{ github.event.pull_request.body }}
@@ -90,4 +95,4 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
-          python3 -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
