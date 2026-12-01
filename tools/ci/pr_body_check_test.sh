@@ -263,6 +263,39 @@ expect "heading after an inline comment closer on its line" 1 "missing section: 
     } >"$work/escaped-tick.md"
     expect 'escaped backtick before a code span (CodeRabbit 4743728910)' 0 "ok (" "$work/escaped-tick.md"
 }
+# with_first_item NAME LINE...: write good_body with its first checklist item replaced by LINE... to $work/NAME.md.
+with_first_item() {
+    local name=$1
+    shift
+    good_body "$work/$name.md"
+    {
+        sed '/^- \[x\] /,$d' "$work/$name.md"
+        printf '%s\n' "$@"
+        items | tail -n +2 | sed 's/^/- [x] /'
+    } >"$work/$name.tmp"
+    mv "$work/$name.tmp" "$work/$name.md"
+}
+describe html-br '<br>'
+expect 'tag-only <br> description (CodeRabbit 4758046661)' 1 "empty section: ## Description" "$work/html-br.md"
+describe html-inline-br '<br> <br>'
+expect 'inline tags only <br> <br> (CodeRabbit 4758046661)' 1 "empty section: ## Description" "$work/html-inline-br.md"
+describe html-p '<p>Explains the change.</p>'
+expect '<p>Explains the change.</p> fills the section (CodeRabbit 4758046661)' 0 "ok (" "$work/html-p.md"
+describe html-mid-br 'Explains<br>the change.'
+expect 'text with <br> inside fills the section (CodeRabbit 4758046661)' 0 "ok (" "$work/html-mid-br.md"
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+{
+    with_first_item span-marker '- `[x] '"$first_item"'`'
+    expect 'task marker inside a code span (CodeRabbit 4758046668)' 1 "missing checklist item: $first_item" "$work/span-marker.md"
+    with_first_item escaped-marker '- \[x] '"$first_item"
+    expect 'escaped task marker \[x] (CodeRabbit 4758046668)' 1 "missing checklist item: $first_item" "$work/escaped-marker.md"
+    with_first_item bold-label "- [x] **$first_item**"
+    expect 'checked item with bold label (CodeRabbit 4758046668)' 0 "ok (" "$work/bold-label.md"
+}
+with_first_item continuation-reason "- [ ] $first_item" '  Not applicable'
+expect 'reason on a continuation line only (CodeRabbit 4758046676, Copilot 4757968930)' 1 "unchecked without a reason: $first_item" "$work/continuation-reason.md"
+with_first_item same-line-and-continuation "- [ ] $first_item — not applicable: docs only" '  more detail'
+expect 'same-line reason with a continuation line (CodeRabbit 4758046676, Copilot 4757968930)' 0 "ok (" "$work/same-line-and-continuation.md"
 {
     printf '%s\n' '## Description' '' 'Text <!-- a'
     sed -n '/^## Pre-Merge/,$p' "$work/good.md"

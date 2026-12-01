@@ -13,7 +13,9 @@ on (an h2 starting `Summary by ` or an HTML block starting `<!-- This is an auto
 comment`) is ignored, and HTML comments and code blocks never fill a section, so the template's
 own hints and examples count for nothing. Lines end only at a newline: GitHub does not break a
 line at U+2028 or other separators. Each checklist item counts only under the heading it stands
-under in the template. An unchecked item passes only with a reason written after it. CI passes
+under in the template. An unchecked item passes only with a reason written after it on the
+item's own line, a task marker counts only at the start of the item's source (never inside a
+code span or after a backslash), and HTML tags without text do not fill a section. CI passes
 the template of the pull request's base commit, so a pull request cannot weaken the check it is
 judged by. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
 """
@@ -41,6 +43,7 @@ REQUIREMENTS = Path(__file__).resolve().parent / "markdown-requirements.txt"
 BOT_HEADING = "Summary by "
 BOT_COMMENT = "<!-- This is an auto-generated comment"
 COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
+TAG = re.compile(r"<[^>]*>")
 BULLETS = ("-", "*", "+")
 
 
@@ -85,10 +88,10 @@ def load_parser() -> MarkdownIt:
 
 
 def visible_text(inline: Token) -> str:
-    """Return the stripped visible text of INLINE, without HTML comments."""
+    """Return the stripped visible text of INLINE, without inline HTML."""
     parts: list[str] = []
     for child in inline.children or ():
-        if child.type == "html_inline" and child.content.startswith("<!--"):
+        if child.type == "html_inline":
             continue
         parts.append(
             "\n" if child.type in ("softbreak", "hardbreak") else child.content
@@ -131,7 +134,7 @@ def sections(
             continue
         text = ""
         if (tok.level, tok.type) == (0, "html_block"):
-            text = COMMENT.sub("", tok.content).strip()
+            text = TAG.sub("", COMMENT.sub("", tok.content)).strip()
         elif tok.type == "inline":
             text = visible_text(tok)
         if text:
@@ -147,7 +150,7 @@ def template_parts(
 ) -> list[tuple[str, list[tuple[str, str]]]]:
     """Return each `## ` heading of the template with its `[ ] ` items as (text, raw), in order."""
     parsed = sections(parser, lines)
-    if any(text.startswith("[ ] ") for text, _ in parsed[0][1]):
+    if any(raw.startswith("[ ] ") for _, raw in parsed[0][1]):
         raise CheckError("template has a checklist item before its first ## heading")
     parts: list[tuple[str, list[tuple[str, str]]]] = [
         (
@@ -155,7 +158,7 @@ def template_parts(
             [
                 (text[4:].strip(), raw[4:].strip())
                 for text, raw in items
-                if text.startswith("[ ] ")
+                if raw.startswith("[ ] ")
             ],
         )
         for heading, items, _ in parsed[1:]
@@ -171,11 +174,11 @@ def item_finding(items: list[tuple[str, str]], item: tuple[str, str]) -> str | N
     text, raw = item
     checked = (f"[x] {text}", f"[X] {text}")
     unchecked = f"[ ] {text}"
-    for body_text, _ in items:
-        if body_text.startswith(checked):
+    for body_text, body_raw in items:
+        if body_raw.startswith(("[x] ", "[X] ")) and body_text.startswith(checked):
             return None
-        if body_text.startswith(unchecked):
-            reason = body_text[len(unchecked) :].strip(" \t-:—")
+        if body_raw.startswith("[ ] ") and body_text.startswith(unchecked):
+            reason = body_text[len(unchecked) :].partition("\n")[0].strip(" \t-:—")
             return None if reason else f"unchecked without a reason: {raw}"
     return f"missing checklist item: {raw}"
 
