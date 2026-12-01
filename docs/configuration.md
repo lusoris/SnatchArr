@@ -287,7 +287,7 @@ the grace period are never evaluated.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `history_retention_days` | 90 | 1 to 3650; how long events and finished runs are kept. The elected replica deletes older ones once an hour |
-| `user_agent` | `SnatchArr/1.0 (...)` | Sent to every *arr and download client |
+| `user_agent` | empty | Sent to every *arr, Stash, TVDB, download client and watch source, and handed to workers with each lease. Empty sends the build identity `SnatchArr/<version> (+https://github.com/lusoris/SnatchArr)`. A saved change applies on the saving replica at once and on the others within 30 s: *arr, Stash and TVDB clients read it per request, download clients per operation, watch sources per sync pass |
 | `global_hourly_cap` | 0 | Stamina shared by every instance (0 = off) |
 
 The same hourly pass also forgets afterglow entries 90 days after they expired, spent

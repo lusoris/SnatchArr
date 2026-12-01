@@ -179,9 +179,15 @@ type providerDeps struct {
 
 // newProvider builds the TVDB provider with the build identity as its fixed User-Agent and the
 // shared resolver for the editable setting (issue #1143: TVDB sends what the *arr clients send).
-func newProvider(d providerDeps) (*tvdbprovider.Provider, error) {
-	p, err := tvdbprovider.New(d.Cfg.Metadata.TVDB.APIKey, d.Cfg.Metadata.TVDB.PIN, d.L1, d.Clock, d.Logger,
-		tvdbprovider.WithUserAgent(useragent.Default(d.Info)), tvdbprovider.WithUserAgentSource(d.UserAgent))
+func newProvider(d providerDeps) (*tvdbprovider.Provider, error) { return buildProvider(d) }
+
+// buildProvider is newProvider with extra options after the identity ones; the wiring test
+// passes a stub base URL and an unlimited rate.
+func buildProvider(d providerDeps, extra ...tvdbprovider.Option) (*tvdbprovider.Provider, error) {
+	opts := append([]tvdbprovider.Option{
+		tvdbprovider.WithUserAgent(useragent.Default(d.Info)), tvdbprovider.WithUserAgentSource(d.UserAgent),
+	}, extra...)
+	p, err := tvdbprovider.New(d.Cfg.Metadata.TVDB.APIKey, d.Cfg.Metadata.TVDB.PIN, d.L1, d.Clock, d.Logger, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("foreigntitles: tvdb provider: %w", err)
 	}
