@@ -165,11 +165,36 @@ func dialTCP(ctx context.Context, dst string, d *net.Dialer, _ *tls.Config) (net
 	return conn, nil
 }
 
+// dialBound bounds ctx by the dialer's Timeout and Deadline, as crypto/tls does for tls.Dialer,
+// so one bound covers the TCP dial and the TLS handshake. rueidis starts its connections with
+// context.Background (mux.Dial), so without the bound a peer that accepts TCP but never answers
+// TLS would hang the dial. An earlier caller deadline still wins.
+func dialBound(ctx context.Context, dialer *net.Dialer) (context.Context, context.CancelFunc) {
+	if dialer == nil {
+		return ctx, func() {}
+	}
+	cancelTimeout := context.CancelFunc(func() {})
+	if dialer.Timeout != 0 {
+		ctx, cancelTimeout = context.WithTimeout(ctx, dialer.Timeout)
+	}
+	if dialer.Deadline.IsZero() {
+		return ctx, cancelTimeout
+	}
+	ctx, cancelDeadline := context.WithDeadline(ctx, dialer.Deadline)
+	return ctx, func() {
+		cancelDeadline()
+		cancelTimeout()
+	}
+}
+
 // dialTracked dials dst through next without TLS, tracks the connection, and runs the TLS
 // handshake over it when tlsConfig is set (ServerName from dst when unset, as tls.Dialer does).
+// The dialer's Timeout and Deadline bound the dial and the handshake together (dialBound).
 func (s *redisConns) dialTracked(
 	ctx context.Context, next dialCtxFn, dst string, dialer *net.Dialer, tlsConfig *tls.Config,
 ) (net.Conn, error) {
+	ctx, cancel := dialBound(ctx, dialer)
+	defer cancel()
 	raw, err := next(ctx, dst, dialer, nil)
 	if err != nil {
 		return nil, fmt.Errorf("dial redis %s: %w", dst, err)

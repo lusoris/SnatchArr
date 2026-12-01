@@ -212,22 +212,31 @@ func TestRedisConnsDialTLS(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
 	for _, tc := range []struct {
-		name string
-		cfg  *tls.Config
-		live int
+		name   string
+		cfg    *tls.Config
+		dialer *net.Dialer
+		live   int
 	}{
 		{
-			name: "positive trusted server", live: 1,
+			name: "positive trusted server", live: 1, dialer: &net.Dialer{},
 			cfg: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
 		},
-		{name: "negative untrusted server", cfg: &tls.Config{MinVersion: tls.VersionTLS12}},
+		{
+			name: "positive trusted server within the dialer timeout and deadline", live: 1,
+			dialer: &net.Dialer{Timeout: redisTestBackstop, Deadline: time.Now().Add(redisTestBackstop)},
+			cfg:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+		},
+		{
+			name: "negative untrusted server", dialer: &net.Dialer{},
+			cfg: &tls.Config{MinVersion: tls.VersionTLS12},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), redisTestBackstop)
 			defer cancel()
 			set := newRedisConns(nil)
-			c, err := set.dial(nil)(ctx, srv.Listener.Addr().String(), &net.Dialer{}, tc.cfg)
+			c, err := set.dial(nil)(ctx, srv.Listener.Addr().String(), tc.dialer, tc.cfg)
 			if (err == nil) != (tc.live == 1) {
 				t.Fatalf("dial: err = %v, want success %t", err, tc.live == 1)
 			}
@@ -239,6 +248,73 @@ func TestRedisConnsDialTLS(t *testing.T) {
 			}
 			if got := set.liveCount(); got != tc.live {
 				t.Fatalf("liveCount = %d, want %d", got, tc.live)
+			}
+		})
+	}
+}
+
+// silentPeer listens on loopback and accepts one connection that never writes, as a Redis host
+// that accepts TCP but never answers TLS; the listener and the connection close at test end.
+func silentPeer(t *testing.T) string {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	held := make(chan net.Conn, 1)
+	go func() {
+		defer close(held)
+		if c, acceptErr := ln.Accept(); acceptErr == nil {
+			held <- c
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		if c, ok := <-held; ok {
+			_ = c.Close()
+		}
+	})
+	return ln.Addr().String()
+}
+
+func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
+	t.Parallel()
+	const bound = 200 * time.Millisecond
+	for _, tc := range []struct {
+		name          string
+		dialer        *net.Dialer
+		callerTimeout time.Duration
+	}{
+		{name: "negative dialer timeout bounds the handshake", dialer: &net.Dialer{Timeout: bound}},
+		{name: "negative dialer deadline bounds the handshake", dialer: &net.Dialer{Deadline: time.Now().Add(bound)}},
+		{
+			name:   "boundary earlier caller deadline wins over a long dialer timeout",
+			dialer: &net.Dialer{Timeout: time.Hour}, callerTimeout: bound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			if tc.callerTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
+				defer cancel()
+			}
+			set := newRedisConns(nil)
+			addr := silentPeer(t)
+			done := make(chan error, 1)
+			go func() {
+				c, err := set.dial(nil)(ctx, addr, tc.dialer, &tls.Config{MinVersion: tls.VersionTLS12})
+				if c != nil {
+					_ = c.Close()
+				}
+				done <- err
+			}()
+			if err := waitDone(t, done); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("dial: err = %v, want context.DeadlineExceeded", err)
+			}
+			if got := set.liveCount(); got != 0 {
+				t.Fatalf("liveCount after the failed handshake = %d, want 0", got)
 			}
 		})
 	}
