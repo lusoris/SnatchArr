@@ -1865,8 +1865,8 @@ func TestUserAgentDefaultMigration(t *testing.T) {
 			t.Parallel()
 			st := storetest.New(t)
 			m := storetest.Migrator(t, st)
-			// Step to the version before 000060 by number, so a later migration cannot move the start point.
-			stepDownToVersion(t, m, 59)
+			// Step to the version before 000062 by number, so a later migration cannot move the start point.
+			stepDownToVersion(t, m, 61)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			if _, err := st.Q().EnsureSettings(ctx, clock.NewFake().Now()); err != nil {
