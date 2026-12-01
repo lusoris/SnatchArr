@@ -29,6 +29,7 @@ import (
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/foreigntitle"
+	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
 
 const (
@@ -800,16 +801,29 @@ func TestNewWithoutPool(t *testing.T) {
 	}
 }
 
+// stubAgent is a useragent.Provider that always answers its own value.
+type stubAgent string
+
+func (s stubAgent) Current(context.Context) string { return string(s) }
+
 func TestUserAgentHeader(t *testing.T) {
 	t.Parallel()
-	for _, tc := range []struct{ name, ua string }{
-		{"configured", "SnatchArr/test (+probe)"},
-		{"unset keeps the client default", ""},
+	for _, tc := range []struct {
+		name, ua, want string
+		source         useragent.Provider
+	}{
+		{name: "configured", ua: "SnatchArr/test (+probe)", want: "SnatchArr/test (+probe)"},
+		{
+			name: "source overrides the fixed value", ua: "SnatchArr/test (+probe)",
+			want: "SnatchArr/setting (+edited)", source: stubAgent("SnatchArr/setting (+edited)"),
+		},
+		{name: "unset keeps the client default"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := newStub(t)
-			p, err := New(plantedKey, "", testPool(t), clock.NewFake(), nil, WithBaseURL(s.srv.URL), WithRate(rate.Inf, 1), WithUserAgent(tc.ua))
+			p, err := New(plantedKey, "", testPool(t), clock.NewFake(), nil, WithBaseURL(s.srv.URL),
+				WithRate(rate.Inf, 1), WithUserAgent(tc.ua), WithUserAgentSource(tc.source))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -817,8 +831,8 @@ func TestUserAgentHeader(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _ := s.agent.Load().(string)
-			if tc.ua != "" && got != tc.ua {
-				t.Fatalf("User-Agent = %q, want %q", got, tc.ua)
+			if tc.want != "" && got != tc.want {
+				t.Fatalf("User-Agent = %q, want %q", got, tc.want)
 			}
 			if got == "" {
 				t.Fatal("User-Agent empty")

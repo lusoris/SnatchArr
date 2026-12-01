@@ -34,6 +34,7 @@ import (
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/foreigntitle"
+	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
 
 // Source names TVDB as the origin of a LanguageTitle.
@@ -101,6 +102,7 @@ type config struct {
 	burst     int
 	retryWait time.Duration
 	userAgent string
+	uaSource  useragent.Provider
 	tlsConfig *tls.Config
 }
 
@@ -117,6 +119,11 @@ func WithRetryWait(d time.Duration) Option { return func(c *config) { c.retryWai
 
 // WithUserAgent sets the User-Agent header of every TVDB request.
 func WithUserAgent(ua string) Option { return func(c *config) { c.userAgent = ua } }
+
+// WithUserAgentSource resolves the User-Agent of every TVDB request through p, the same
+// resolver the *arr clients use, so the editable user_agent setting applies to TVDB too.
+// It overrides WithUserAgent; a nil p keeps the fixed value.
+func WithUserAgentSource(p useragent.Provider) Option { return func(c *config) { c.uaSource = p } }
 
 func withTLSConfig(tlsConfig *tls.Config) Option {
 	return func(c *config) { c.tlsConfig = tlsConfig }
@@ -173,10 +180,10 @@ func New(apiKey, pin string, l1 *memory.Cache, clk clock.Clock, logger *slog.Log
 		Timeout: callTimeout,
 		Retry:   httpclient.RetryOptions{Max: retryMax, Wait: cfg.retryWait, MaxWait: 8 * time.Second},
 		Logger:  logger,
-		Transport: &limitTransport{
+		Transport: identityTransport(&limitTransport{
 			next:    &capTransport{next: ownTransport(cfg.tlsConfig), max: maxBodyBytes},
 			limiter: rate.NewLimiter(cfg.limit, cfg.burst),
-		},
+		}, cfg.uaSource),
 	})
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return errRedirect }
 	mopts := []metadata.Option{metadata.WithHTTPClient(hc)}
@@ -198,6 +205,14 @@ func New(apiKey, pin string, l1 *memory.Cache, clk clock.Clock, logger *slog.Log
 		lookup:    lookupTimeout,
 		refreshes: singleflight.New[string, entry](),
 	}, nil
+}
+
+// identityTransport sets the resolved User-Agent on every request when a source is configured.
+func identityTransport(next http.RoundTripper, source useragent.Provider) http.RoundTripper {
+	if source == nil {
+		return next
+	}
+	return useragent.Transport{Base: next, Source: source}
 }
 
 // Enabled reports whether the provider holds credentials. A provider TVDB locked out stays
