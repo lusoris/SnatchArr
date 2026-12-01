@@ -77,6 +77,36 @@ func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
 	return domain.Settings{UserAgent: r.later}, nil
 }
 
+// pauseCtx parks the first Err call. golusoris v0.22.3 DoCancelable calls ctx.Err before it
+// registers the flight, so a parked caller has passed the cache check and joined no flight yet.
+type pauseCtx struct {
+	context.Context
+	once    sync.Once
+	arrived chan struct{}
+	resume  chan struct{}
+}
+
+func (c *pauseCtx) Err() error {
+	c.once.Do(func() {
+		close(c.arrived)
+		select {
+		case <-c.resume:
+		case <-c.Done():
+		}
+	})
+	return c.Context.Err()
+}
+
+// await fails the test when ch is not ready before done closes.
+func await(t *testing.T, done, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-done:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
 var errBaseDown = errors.New("base down")
 
 // sequenceProvider returns its values in order, one per call, wrapping around.
@@ -564,7 +594,99 @@ func TestSourceInvalidateDuringInFlightRead(t *testing.T) {
 	}
 }
 
-// Invalidate now calls Forget with s.mu held; concurrent readers and writers must still finish.
+// A caller that arrives after Invalidate starts its own read instead of joining the older read in flight.
+func TestSourceCallerAfterInvalidateSkipsOlderFlight(t *testing.T) {
+	t.Parallel()
+	r := &blockingReader{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		first:   "stale/override",
+		later:   "fresh/override",
+	}
+	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var release sync.Once
+	defer release.Do(func() { close(r.release) })
+
+	var wg sync.WaitGroup
+	var staleGot string
+	wg.Go(func() { staleGot = s.Current(ctx) })
+	await(t, ctx.Done(), r.entered, "the first read")
+
+	s.Invalidate()
+	// The older read is still blocked, so a caller that joined it would not return here.
+	if got := s.Current(ctx); got != "fresh/override" {
+		t.Errorf("post-invalidate Current = %q, want %q", got, "fresh/override")
+	}
+	release.Do(func() { close(r.release) })
+	wg.Wait()
+
+	if staleGot != "stale/override" {
+		t.Errorf("in-flight Current = %q, want %q", staleGot, "stale/override")
+	}
+	if got := s.Current(ctx); got != "fresh/override" {
+		t.Errorf("Current after both reads = %q, want the newer read %q", got, "fresh/override")
+	}
+	if calls := r.calls.Load(); calls != 2 {
+		t.Errorf("reader calls = %d, want 2", calls)
+	}
+}
+
+// The interleaving from the review: a caller passes the cache check, pauses, and registers its
+// flight only after Invalidate. Its read answers it but never fills the cache; the read started
+// after Invalidate does.
+func TestSourcePausedCallerAcrossInvalidateIsNotCached(t *testing.T) {
+	t.Parallel()
+	r := &blockingReader{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		first:   "fresh/override",
+		later:   "straggler/override",
+	}
+	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var release sync.Once
+	defer release.Do(func() { close(r.release) })
+	paused := &pauseCtx{Context: ctx, arrived: make(chan struct{}), resume: make(chan struct{})}
+
+	var wg sync.WaitGroup
+	pausedGot := make(chan string, 1)
+	var freshGot string
+	wg.Go(func() { pausedGot <- s.Current(paused) })
+	await(t, ctx.Done(), paused.arrived, "the paused caller to pass the cache check")
+	s.Invalidate()
+	wg.Go(func() { freshGot = s.Current(ctx) })
+	await(t, ctx.Done(), r.entered, "the post-invalidate read")
+
+	close(paused.resume)
+	select {
+	case got := <-pausedGot:
+		if got != "straggler/override" {
+			t.Errorf("paused Current = %q, want its own read %q", got, "straggler/override")
+		}
+	case <-ctx.Done():
+		t.Fatalf("paused caller did not return while the post-invalidate read was blocked: %v", ctx.Err())
+	}
+	if _, _, ok := s.cached(); ok {
+		t.Error("the paused caller's read filled the cache; only the post-invalidate read may")
+	}
+	release.Do(func() { close(r.release) })
+	wg.Wait()
+
+	if freshGot != "fresh/override" {
+		t.Errorf("post-invalidate Current = %q, want %q", freshGot, "fresh/override")
+	}
+	if got := s.Current(ctx); got != "fresh/override" {
+		t.Errorf("Current after both reads = %q, want %q", got, "fresh/override")
+	}
+	if calls := r.calls.Load(); calls != 2 {
+		t.Errorf("reader calls = %d, want 2", calls)
+	}
+}
+
+// Generation bumps race with reloads; concurrent readers and writers must still finish with the configured identity.
 func TestSourceInvalidateConcurrentWithCurrent(t *testing.T) {
 	t.Parallel()
 	r := &reader{value: "concurrent/override"}

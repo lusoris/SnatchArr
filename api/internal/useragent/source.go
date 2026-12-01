@@ -63,7 +63,7 @@ type Source struct {
 	reader   Reader
 	clk      clock.Clock
 	logger   *slog.Logger
-	flight   *singleflight.Group[struct{}, string]
+	flight   *singleflight.Group[uint64, string]
 	fallback string
 	value    string
 	expires  time.Time
@@ -76,43 +76,44 @@ func New(reader Reader, info buildinfo.Info, clk clock.Clock, logger *slog.Logge
 		reader:   reader,
 		clk:      clk,
 		logger:   logger,
-		flight:   singleflight.New[struct{}, string](),
+		flight:   singleflight.New[uint64, string](),
 		fallback: Default(info),
 	}
 }
 
 // Current returns the cached identity, logging read failures and using the default.
 // A caller whose ctx ends before the shared read returns gets the default and leaves no goroutine behind.
+// Reads are shared per generation: a caller that arrives after Invalidate never joins an older read.
 func (s *Source) Current(ctx context.Context) string {
-	if val, ok := s.cached(); ok {
+	val, gen, ok := s.cached()
+	if ok {
 		return val
 	}
 	// Each caller stops waiting at its own deadline; the shared read keeps its own timeout.
-	val, _, err := s.flight.DoCancelable(ctx, struct{}{}, s.load)
+	val, _, err := s.flight.DoCancelable(ctx, gen, func(flightCtx context.Context) (string, error) {
+		return s.load(flightCtx, gen)
+	})
 	if err != nil {
 		return s.fallback
 	}
 	return val
 }
 
-func (s *Source) cached() (string, bool) {
+// cached returns the cached identity, if unexpired, and the generation it was read under.
+func (s *Source) cached() (string, uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.clk.Now().Before(s.expires) {
-		return s.value, true
+		return s.value, s.gen, true
 	}
-	return "", false
+	return "", s.gen, false
 }
 
-func (s *Source) load(ctx context.Context) (string, error) {
-	s.mu.Lock()
-	if s.clk.Now().Before(s.expires) {
-		val := s.value
-		s.mu.Unlock()
+// load reads settings for the flight of generation gen; store drops the result if Invalidate ran since.
+func (s *Source) load(ctx context.Context, gen uint64) (string, error) {
+	if val, _, ok := s.cached(); ok {
 		return val, nil
 	}
-	gen := s.gen
-	s.mu.Unlock()
 
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 	defer cancel()
@@ -139,15 +140,13 @@ func (s *Source) store(gen uint64, value string) {
 }
 
 // Invalidate forces the next request to reload after a successful settings write.
-// It evicts the flight before releasing s.mu, so a reload that starts after the write
-// cannot register in between and be evicted. Lock order: s.mu, then the group mutex;
-// load takes s.mu only after the group has released its mutex.
+// Bumping the generation gives later callers a new flight key, and store drops the result
+// of any read that began under an older generation, so no flight is evicted.
 func (s *Source) Invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.gen++
 	s.expires = time.Time{}
-	s.flight.Forget(struct{}{})
 }
 
 // Transport applies the current identity without mutating the caller's request.
