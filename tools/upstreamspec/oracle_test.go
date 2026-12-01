@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -34,7 +33,9 @@ var errOutsideOracle = errors.New("spec uses YAML features or exceeds the bound 
 
 // exampleSchema reads the response schema of GET /x as a resolved JSON Schema 2020-12 document.
 // It decodes the YAML tree itself and builds path-sensitive $defs variants so the builder and the
-// oracle never share a parser or accept null where openapi.go resolve does not cut a cycle.
+// oracle never share a parser or accept null where openapi.go resolve does not cut a cycle;
+// keywords pass through keywordRules, dropping annotations, converting OpenAPI 3.0 boolean bounds,
+// and rejecting anything else as outside the oracle's domain.
 func exampleSchema(spec string) (*jsonschema.Resolved, error) {
 	doc, err := decodeSpec(spec)
 	if err != nil {
@@ -292,9 +293,11 @@ type compileJob struct {
 
 // compileSchema converts response and reachable components into a JSON Schema 2020-12 root mapping
 // whose $defs use pointer-safe synthetic keys (e0, e1, ... for exact copies; v0, v1, ... for path
-// variants). Null is accepted only at a $ref whose target name is already in the open set along the
-// path from the response root, matching where openapi.go resolve cuts a recursive cycle with nil;
-// every other reference points to variant (Name, open + Name) and keeps target constraints intact.
+// variants), passing keywords through keywordRules so annotations are dropped, OpenAPI 3.0 boolean
+// bounds are converted, and anything else is outside the oracle's domain. Null is accepted only at
+// a $ref whose target name is already in the open set along the path from the response root,
+// matching where openapi.go resolve cuts a recursive cycle with nil; every other reference points
+// to variant (Name, open + Name) and keeps target constraints intact.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	c := &schemaCompiler{
 		components: components,
@@ -316,40 +319,92 @@ func compileSchema(response map[string]any, components map[string]map[string]any
 		}
 	}
 	root["$schema"] = draft202012
-	root["$defs"] = c.defs
+	if err := attachRootDefs(root, c.defs); err != nil {
+		return nil, err
+	}
 	return root, nil
+}
+
+// attachRootDefs merges synthetic component $defs onto root without colliding with definitions.
+func attachRootDefs(root, defs map[string]any) error {
+	if len(defs) == 0 {
+		if _, hasDefs := root["$defs"]; !hasDefs {
+			if _, hasLegacy := root["definitions"]; !hasLegacy {
+				root["$defs"] = defs
+			}
+		}
+		return nil
+	}
+	if _, hasLegacy := root["definitions"]; hasLegacy {
+		return errOutsideOracle
+	}
+	existing, hasDefs := root["$defs"].(map[string]any)
+	if !hasDefs {
+		root["$defs"] = defs
+		return nil
+	}
+	for k, v := range defs {
+		if _, collision := existing[k]; collision {
+			return errOutsideOracle
+		}
+		existing[k] = v
+	}
+	return nil
 }
 
 // convertOne rewrites one schema mapping and enqueues its child schema mappings.
 func (c *schemaCompiler) convertOne(job compileJob) error {
 	target := job.dst
-	ref, isString := job.src["$ref"].(string)
+	rawRef, hasRef := job.src["$ref"]
+	if !hasRef {
+		if err := copyKeywords(target, job.src); err != nil {
+			return err
+		}
+		c.enqueueChildren(job.src, target, job.open, job.unguarded, job.exactMode)
+		return nil
+	}
+	ref, isString := rawRef.(string)
 	name, hasPrefix := strings.CutPrefix(ref, schemaPrefix)
 	_, known := c.components[name]
-	switch {
-	case !isString || !hasPrefix || !known:
-		maps.Copy(target, job.src)
-	case slices.Contains(job.unguarded, name):
+	if !isString || !hasPrefix || !known || slices.Contains(job.unguarded, name) {
 		return errOutsideOracle
-	case job.exactMode:
-		maps.Copy(target, job.src)
-		target["$ref"] = "#/$defs/" + c.exactKey(name, insertSorted(job.unguarded, name))
-	case slices.Contains(job.open, name):
-		c.exactKey(name, []string{name})
-		inner := make(map[string]any, len(job.src))
-		maps.Copy(inner, job.src)
-		inner["$ref"] = "#/$defs/" + c.variantKey(name, []string{name}, []string{name})
-		target["anyOf"] = []any{inner, map[string]any{"type": "null"}}
-		target = inner
-	default:
-		c.exactKey(name, []string{name})
-		nextOpen := insertSorted(job.open, name)
-		nextUnguarded := insertSorted(job.unguarded, name)
-		maps.Copy(target, job.src)
-		target["$ref"] = "#/$defs/" + c.variantKey(name, nextOpen, nextUnguarded)
+	}
+	var err error
+	target, err = c.convertComponentRef(job, name)
+	if err != nil {
+		return err
 	}
 	c.enqueueChildren(job.src, target, job.open, job.unguarded, job.exactMode)
 	return nil
+}
+
+// convertComponentRef copies keywords and rewrites $ref for a known component schema reference.
+func (c *schemaCompiler) convertComponentRef(job compileJob, name string) (map[string]any, error) {
+	if job.exactMode {
+		if err := copyKeywords(job.dst, job.src); err != nil {
+			return nil, err
+		}
+		job.dst["$ref"] = "#/$defs/" + c.exactKey(name, insertSorted(job.unguarded, name))
+		return job.dst, nil
+	}
+	if slices.Contains(job.open, name) {
+		inner := make(map[string]any, len(job.src))
+		if err := copyKeywords(inner, job.src); err != nil {
+			return nil, err
+		}
+		c.exactKey(name, []string{name})
+		inner["$ref"] = "#/$defs/" + c.variantKey(name, []string{name}, []string{name})
+		job.dst["anyOf"] = []any{inner, map[string]any{"type": "null"}}
+		return inner, nil
+	}
+	if err := copyKeywords(job.dst, job.src); err != nil {
+		return nil, err
+	}
+	c.exactKey(name, []string{name})
+	nextOpen := insertSorted(job.open, name)
+	nextUnguarded := insertSorted(job.unguarded, name)
+	job.dst["$ref"] = "#/$defs/" + c.variantKey(name, nextOpen, nextUnguarded)
+	return job.dst, nil
 }
 
 // exactKey returns the synthetic $defs key for the exact copy of name, enqueuing its build once.
@@ -696,7 +751,8 @@ func TestExampleOracleKeyReading(t *testing.T) {
 	})
 }
 
-// TestExampleOracleKeyReadingOutsideDomain checks merge keys, non-scalar keys, and non-JSON floats.
+// TestExampleOracleKeyReadingOutsideDomain checks YAML keys, floats, unknown keywords, invalid
+// $ref targets, and synthetic $defs collisions that fall outside the oracle's domain.
 func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 	t.Parallel()
 	cases := []struct {
@@ -705,6 +761,13 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 		{"negative merge key", "x-base: &base {type: integer}\n" + fmt.Sprintf(schemaDocument("{<<: *base}", "{}"), "")},
 		{"negative sequence key", "x-bad: {[a]: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative unknown keyword", fmt.Sprintf(schemaDocument("{type: string, foo: 1}", "{}"), "")},
+		{"negative nested unknown keyword", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: string, foo: 1}}}", "{}"), "")},
+		{"negative unknown component ref", fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/Missing'}", "{A: {type: integer}}"), "")},
+		{"negative nested unknown component ref", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {$ref: '#/components/schemas/Missing'}}}", "{A: {type: integer}}"), "")},
+		{"negative non-component ref", fmt.Sprintf(schemaDocument("{$ref: '#/definitions/A'}", "{A: {type: integer}}"), "")},
+		{"negative root defs collide with e0", fmt.Sprintf(schemaDocument("{type: object, $defs: {e0: {type: string}}, properties: {a: {$ref: '#/components/schemas/A'}}}", "{A: {type: integer}}"), "")},
+		{"negative root defs collide with v0", fmt.Sprintf(schemaDocument("{type: object, $defs: {v0: {type: string}}, properties: {a: {$ref: '#/components/schemas/A'}}}", "{A: {type: integer}}"), "")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -810,18 +873,22 @@ func fuzzSeeds() []string {
 			"{A: {type: object, properties: {next: {oneOf: [{$ref: '#/components/schemas/A'}, {type: string}]}}}}",
 		},
 	}
-	docs := make([]string, 0, len(pairs)+2)
+	docs := make([]string, 0, len(pairs)+5)
 	for _, pair := range pairs {
 		docs = append(docs, fmt.Sprintf(schemaDocument(pair[0], pair[1]), ""))
 	}
 	docs = append(docs,
 		"paths:\n  /x:\n    get:\n      responses:\n        '201':\n          content:\n            application/json:\n              schema: {type: integer}\n",
 		"paths:\n  /x:\n    get:\n      responses:\n        '200':\n          content:\n            text/json:\n              schema: {type: string}\n",
+		fmt.Sprintf(schemaDocument("{anyOf: [{type: string}, {type: number, minimum: 0, exclusiveMinimum: true}]}", "{}"), ""),
+		fmt.Sprintf(schemaDocument("{type: integer, description: 7}", "{}"), ""),
+		fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: integer, title: 7, deprecated: x, readOnly: x, examples: x, format: 7}}, required: [a]}", "{}"), ""),
 	)
 	return docs
 }
 
-// TestExampleOracleFuzzSeeds verifies that every buildable FuzzExampleValid seed builds and validates.
+// TestExampleOracleFuzzSeeds verifies that every buildable FuzzExampleValid seed builds, stays
+// inside the oracle's domain (errOutsideOracle fails rather than skips), and validates.
 func TestExampleOracleFuzzSeeds(t *testing.T) {
 	t.Parallel()
 	op := pin{Name: "sample", Operations: []string{"GET /x"}}
