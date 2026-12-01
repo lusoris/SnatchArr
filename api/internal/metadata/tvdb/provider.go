@@ -223,7 +223,7 @@ func New(apiKey, pin string, l1 *memory.Cache, clk clock.Clock, logger *slog.Log
 		loginGate: make(chan struct{}, 1), detached: make(chan struct{}, maxDetached),
 		lookup: lookupTimeout, lifetimeDone: lifetime.Done(), cancel: cancel,
 	}
-	bounds := redisBounds{lifetime: func() context.Context { return lifetime }}
+	bounds := redisBounds{lifetime: func() context.Context { return lifetime }, conns: newRedisConns(logger)}
 	cache, redisClient, err := newHTTPCache(l1, logger, host, cfg, bounds)
 	if err != nil {
 		cancel()
@@ -322,7 +322,7 @@ func newCacheStore(l1 *memory.Cache, logger *slog.Logger, cfg config, bounds red
 		ttl = PositiveTTL
 	} else {
 		var err error
-		client, err = redisForCache(cfg, logger)
+		client, err = redisForCache(cfg, logger, bounds.conns)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -341,7 +341,9 @@ func newCacheStore(l1 *memory.Cache, logger *slog.Logger, cfg config, bounds red
 	return store, client, nil
 }
 
-func redisForCache(cfg config, logger *slog.Logger) (rueidis.Client, error) {
+// redisForCache builds the L2 Redis client; every connection it dials is tracked in conns so
+// boundRedis.Close can expire them before rueidis tears them down.
+func redisForCache(cfg config, logger *slog.Logger, conns *redisConns) (rueidis.Client, error) {
 	clientOpts, err := redisClientOptionForCache(cfg, logger)
 	if err != nil {
 		return nil, fmt.Errorf("tvdb: Redis options: %w", err)
@@ -349,6 +351,7 @@ func redisForCache(cfg config, logger *slog.Logger) (rueidis.Client, error) {
 	if cfg.redisClient != nil {
 		return cfg.redisClient, nil
 	}
+	clientOpts.DialCtxFn = conns.dial(clientOpts.DialCtxFn)
 	client, err := rueidis.NewClient(clientOpts)
 	if err != nil {
 		return nil, fmt.Errorf("tvdb: Redis client: %w", err)
@@ -451,8 +454,11 @@ func isLoopbackPeer(addr net.Addr) bool {
 	return ok && peer.IP.IsLoopback()
 }
 
+// redisBounds carries the provider lifetime and the tracked Redis connections; tests may leave
+// conns nil.
 type redisBounds struct {
 	lifetime func() context.Context
+	conns    *redisConns
 }
 
 // boundRedis preserves the store driver's background context, bounded by storeTimeout and the
@@ -464,6 +470,13 @@ type boundRedis struct {
 
 func newBoundRedis(client rueidis.Client, bounds redisBounds) rueidis.Client {
 	return &boundRedis{Client: client, bounds: bounds}
+}
+
+// Close expires every tracked connection, then closes the client. Expiring first makes the
+// teardown PING and the TLS close_notify write fail at once instead of waiting on a silent peer.
+func (r *boundRedis) Close() {
+	r.bounds.conns.expire()
+	r.Client.Close()
 }
 
 func (r *boundRedis) Do(ctx context.Context, cmd rueidis.Completed) rueidis.RedisResult {
@@ -496,7 +509,8 @@ func (r *boundRedis) bound(ctx context.Context) (context.Context, context.Cancel
 // connections and Redis client. An admitted lookup includes its origin fetch: the golusoris
 // singleflight joins a running fetch before a canceled caller returns. The lookup wait and the
 // Redis teardown each stop after closeWaitTimeout, and Close reports either overrun, so
-// shutdown remains bounded.
+// shutdown remains bounded. Redis teardown I/O has its own deadline: boundRedis.Close expires the
+// connections first, so closeWaitTimeout is a backstop.
 func (p *Provider) Close() error {
 	if p == nil {
 		return nil
@@ -525,6 +539,8 @@ func (p *Provider) Close() error {
 // closeRedis closes the Redis client and waits at most closeWaitTimeout for it. rueidis v1.0.80
 // Client.Close takes no context and can block on connection teardown (singleClient.Close in
 // client.go), so Close reports a teardown that overruns instead of blocking shutdown on it.
+// boundRedis.Close expires every connection first, so the teardown I/O fails at once; this wait
+// is the backstop.
 func (p *Provider) closeRedis() error {
 	closed := make(chan struct{})
 	go func() {
