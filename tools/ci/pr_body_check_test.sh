@@ -296,6 +296,25 @@ with_first_item continuation-reason "- [ ] $first_item" '  Not applicable'
 expect 'reason on a continuation line only (CodeRabbit 4758046676, Copilot 4757968930)' 1 "unchecked without a reason: $first_item" "$work/continuation-reason.md"
 with_first_item same-line-and-continuation "- [ ] $first_item — not applicable: docs only" '  more detail'
 expect 'same-line reason with a continuation line (CodeRabbit 4758046676, Copilot 4757968930)' 0 "ok (" "$work/same-line-and-continuation.md"
+describe html-quoted-gt '<div title=">"></div>'
+expect 'quoted > in HTML block tag <div title=">"></div> (CodeRabbit 4759472827)' 1 "empty section: ## Description" "$work/html-quoted-gt.md"
+describe html-inline-quoted-gt '<span title=">"></span>'
+expect 'quoted > in inline HTML tag <span title=">"></span> (CodeRabbit 4759472827)' 1 "empty section: ## Description" "$work/html-inline-quoted-gt.md"
+describe html-quoted-gt-text '<div title=">">Explains the change.</div>'
+expect '<div title=">">Explains the change.</div> fills the section (CodeRabbit 4759472827)' 0 "ok (" "$work/html-quoted-gt-text.md"
+with_first_item comment-in-marker '- [<!-- note -->x] '"$first_item"
+expect 'comment inside task-marker brackets (CodeRabbit 4759472836)' 1 "missing checklist item: $first_item" "$work/comment-in-marker.md"
+with_first_item comment-after-item "- [x] $first_item"' <!-- note -->'
+expect 'checked item with trailing HTML comment (CodeRabbit 4759472836)' 0 "ok (" "$work/comment-after-item.md"
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+{
+    with_first_item span-continuation-reason "- [ ] $first_item "'`' '  Not applicable`'
+    expect 'code span across line break carries no same-line reason (CodeRabbit 4759472853)' 1 "unchecked without a reason: $first_item" "$work/span-continuation-reason.md"
+    with_first_item span-same-line-reason "- [ ] $first_item "'`not applicable`'
+    expect 'same-line code span reason (CodeRabbit 4759472853)' 0 "ok (" "$work/span-same-line-reason.md"
+    with_first_item punctuation-reason "- [ ] $first_item ..."
+    expect 'punctuation-only reason refused (CodeRabbit 4759472853)' 1 "unchecked without a reason: $first_item" "$work/punctuation-reason.md"
+}
 {
     printf '%s\n' '## Description' '' 'Text <!-- a'
     sed -n '/^## Pre-Merge/,$p' "$work/good.md"

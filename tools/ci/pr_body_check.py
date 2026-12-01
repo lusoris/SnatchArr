@@ -13,11 +13,13 @@ on (an h2 starting `Summary by ` or an HTML block starting `<!-- This is an auto
 comment`) is ignored, and HTML comments and code blocks never fill a section, so the template's
 own hints and examples count for nothing. Lines end only at a newline: GitHub does not break a
 line at U+2028 or other separators. Each checklist item counts only under the heading it stands
-under in the template. An unchecked item passes only with a reason written after it on the
-item's own line, a task marker counts only at the start of the item's source (never inside a
-code span or after a backslash), and HTML tags without text do not fill a section. CI passes
-the template of the pull request's base commit, so a pull request cannot weaken the check it is
-judged by. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
+under in the template. An unchecked item passes only with a reason read from the item's first
+source line on its own that holds a letter or digit, the task marker is read from the start of
+the item's unmodified source (never inside a code span or after a backslash, and a comment inside
+the brackets is no marker), and text inside an HTML block is read with the standard library HTML
+tokenizer so HTML tags without text do not fill a section. CI passes the template of the pull
+request's base commit, so a pull request cannot weaken the check it is judged by. Exit 0 = no
+finding, 1 = findings, 2 = the check could not run.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ import argparse
 import importlib.metadata
 import re
 import sys
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -43,8 +46,20 @@ REQUIREMENTS = Path(__file__).resolve().parent / "markdown-requirements.txt"
 BOT_HEADING = "Summary by "
 BOT_COMMENT = "<!-- This is an auto-generated comment"
 COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
-TAG = re.compile(r"<[^>]*>")
 BULLETS = ("-", "*", "+")
+
+
+class _HTMLText(HTMLParser):
+    """Collect character data outside tags from an HTML fragment."""
+
+    def __init__(self) -> None:
+        """Initialise the HTML tokenizer and an empty text buffer."""
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        """Record character data emitted by the tokenizer."""
+        self.parts.append(data)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -117,12 +132,29 @@ def _is_bullet_item(tokens: list[Token], idx: int) -> bool:
     return (prev.type, prev.level) == ("list_item_open", 1) and prev.markup in BULLETS
 
 
+def _html_block_text(raw: str) -> str:
+    """Return the stripped text of an HTML block after removing HTML comments."""
+    reader = _HTMLText()
+    reader.feed(COMMENT.sub("", raw))
+    reader.close()
+    return "".join(reader.parts).strip()
+
+
+def _token_text(tok: Token) -> str:
+    """Return the visible text of a top-level HTML block or an inline token."""
+    if (tok.level, tok.type) == (0, "html_block"):
+        return _html_block_text(tok.content)
+    if tok.type == "inline":
+        return visible_text(tok)
+    return ""
+
+
 def sections(
     parser: MarkdownIt, lines: list[str]
-) -> list[tuple[str | None, list[tuple[str, str]], bool]]:
+) -> list[tuple[str | None, list[tuple[str, str, str]], bool]]:
     """Parse LINES into (heading, items, has_content) entries up to the first bot section."""
     tokens = parser.parse("\n".join(lines) + "\n")
-    out: list[tuple[str | None, list[tuple[str, str]], bool]] = [(None, [], False)]
+    out: list[tuple[str | None, list[tuple[str, str, str]], bool]] = [(None, [], False)]
     idx = 0
     for _ in range(len(tokens)):
         if idx >= len(tokens) or _bot_stop(tokens, idx):
@@ -132,15 +164,13 @@ def sections(
             out.append((visible_text(tokens[idx + 1]), [], False))
             idx += 3
             continue
-        text = ""
-        if (tok.level, tok.type) == (0, "html_block"):
-            text = TAG.sub("", COMMENT.sub("", tok.content)).strip()
-        elif tok.type == "inline":
-            text = visible_text(tok)
+        text = _token_text(tok)
         if text:
             out[-1] = (out[-1][0], out[-1][1], True)
         if _is_bullet_item(tokens, idx):
-            out[-1][1].append((text, COMMENT.sub("", tok.content).strip()))
+            first_line = tok.content.partition("\n")[0]
+            first_text = visible_text(parser.parseInline(first_line)[0])
+            out[-1][1].append((text, tok.content.strip(), first_text))
         idx += 1
     return out
 
@@ -150,14 +180,14 @@ def template_parts(
 ) -> list[tuple[str, list[tuple[str, str]]]]:
     """Return each `## ` heading of the template with its `[ ] ` items as (text, raw), in order."""
     parsed = sections(parser, lines)
-    if any(raw.startswith("[ ] ") for _, raw in parsed[0][1]):
+    if any(raw.startswith("[ ] ") for _, raw, _ in parsed[0][1]):
         raise CheckError("template has a checklist item before its first ## heading")
     parts: list[tuple[str, list[tuple[str, str]]]] = [
         (
             heading,
             [
                 (text[4:].strip(), raw[4:].strip())
-                for text, raw in items
+                for text, raw, _ in items
                 if raw.startswith("[ ] ")
             ],
         )
@@ -169,17 +199,28 @@ def template_parts(
     return parts
 
 
-def item_finding(items: list[tuple[str, str]], item: tuple[str, str]) -> str | None:
+def _has_reason(first_line_text: str, prefix: str) -> bool:
+    """Report whether FIRST_LINE_TEXT carries an alphanumeric reason after PREFIX."""
+    if not first_line_text.startswith(prefix):
+        return False
+    reason = first_line_text[len(prefix) :].strip(" \t-:—")
+    return any(ch.isalnum() for ch in reason)
+
+
+def item_finding(
+    items: list[tuple[str, str, str]], item: tuple[str, str]
+) -> str | None:
     """Return why ITEM is not satisfied in ITEMS, or None when it is checked or has a reason."""
     text, raw = item
     checked = (f"[x] {text}", f"[X] {text}")
     unchecked = f"[ ] {text}"
-    for body_text, body_raw in items:
+    for body_text, body_raw, body_first in items:
         if body_raw.startswith(("[x] ", "[X] ")) and body_text.startswith(checked):
             return None
         if body_raw.startswith("[ ] ") and body_text.startswith(unchecked):
-            reason = body_text[len(unchecked) :].partition("\n")[0].strip(" \t-:—")
-            return None if reason else f"unchecked without a reason: {raw}"
+            if _has_reason(body_first, unchecked):
+                return None
+            return f"unchecked without a reason: {raw}"
     return f"missing checklist item: {raw}"
 
 
@@ -187,7 +228,7 @@ def findings(body_lines: list[str], template_lines: list[str]) -> list[str]:
     """Return every finding of the description BODY_LINES against the template TEMPLATE_LINES."""
     parser = load_parser()
     parts = template_parts(parser, template_lines)
-    body: dict[str, tuple[list[tuple[str, str]], bool]] = {}
+    body: dict[str, tuple[list[tuple[str, str, str]], bool]] = {}
     for heading, items, has_content in sections(parser, body_lines):
         if heading is not None:
             body.setdefault(heading, (items, has_content))
