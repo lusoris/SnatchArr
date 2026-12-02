@@ -33,10 +33,10 @@ sed_edit() {
     sed "$1" "$2" >"$2.tmp" && mv "$2.tmp" "$2"
 }
 
-# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE] [LOCALE]:
-# EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file; LOCALE=c disables UTF-8 mode.
+# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE] [LOCALE] [COUNT]:
+# EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file; LOCALE=c or utf8 selects Python's filesystem mode.
 expect() {
-    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} out status
+    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} count=${11:-1} out status
     local -a environment=() command=(python3 -I)
     repo="$work/$(printf '%s' "$name" | tr -c 'a-z0-9' '-')"
     seed_repo "$repo"
@@ -44,6 +44,8 @@ expect() {
     if [ "$locale" = c ]; then
         environment+=(LC_ALL=C)
         command+=(-X utf8=0)
+    elif [ "$locale" = utf8 ]; then
+        command+=(-X utf8=1)
     fi
     if [ -n "$tool_path" ]; then
         environment+=("PATH=$tool_path")
@@ -61,7 +63,9 @@ expect() {
     status=$?
     set -e
     if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text" ||
-        { [ -n "$more_text" ] && ! printf '%s' "$out" | grep -qF -- "$more_text"; }; then
+        { [ -n "$more_text" ] && ! printf '%s' "$out" | grep -qF -- "$more_text"; } ||
+        { [ "$want" -eq 1 ] &&
+            ! printf '%s' "$out" | grep -qF -- "func_headers_check: $count touched function(s) without a header"; }; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -87,7 +91,8 @@ edit_3() {
 # edit_4: deleting a committed body line leaves a valid bare function and is refused.
 edit_4() {
     awk '{ print } /echo bare/ { print "    :" }' lib.sh >lib.sh.tmp && mv lib.sh.tmp lib.sh
-    git add lib.sh && git commit -q -m extra-body
+    git add lib.sh
+    git commit -q -m extra-body
     sed_edit "/echo bare/d" lib.sh
 }
 
@@ -154,7 +159,8 @@ edit_16() {
 # edit_17: shell function closed with semicolon does not run on into next function.
 edit_17() {
     printf "%s\n" "" "undoc() {" "    :" "};" "" "# doc_fn is documented." "doc_fn() {" "    echo doc_hi" "}" >>lib.sh
-    git add -A && git commit -q -m base2
+    git add -A
+    git commit -q -m base2
     sed_edit "s/echo doc_hi/echo doc_hello/" lib.sh
 }
 
@@ -171,7 +177,8 @@ edit_19() {
 # edit_20: committed file with quoted non-ASCII name in diff checked.
 edit_20() {
     printf '%s\n' '#!/usr/bin/env bash' 'bare_naive() {' '    echo naive' '}' >"naïve.sh"
-    git add "naïve.sh" && git commit -q -m naive
+    git add "naïve.sh"
+    git commit -q -m naive
     sed_edit "s/echo naive/echo changed/" "naïve.sh"
 }
 
@@ -183,7 +190,8 @@ edit_21() {
 # edit_22: closing brace inside heredoc body does not end function early.
 edit_22() {
     printf '%s\n' '' 'undoc() {' "    cat <<'EOF'" '}' 'EOF' '    echo changed' '}' >>lib.sh
-    git add lib.sh && git commit -q -m undoc
+    git add lib.sh
+    git commit -q -m undoc
     sed_edit "s/echo changed/echo touched/" lib.sh
 }
 
@@ -191,7 +199,8 @@ edit_22() {
 # shellcheck disable=SC2016 # literal $((...)) is the fixture text
 edit_23() {
     printf '%s\n' '' 'undoc_shift() {' '    echo $((1 << 2))' '    echo a' '}' >>lib.sh
-    git add lib.sh && git commit -q -m shift
+    git add lib.sh
+    git commit -q -m shift
     sed_edit "s/echo a$/echo b/" lib.sh
 }
 
@@ -205,7 +214,8 @@ edit_25() {
     printf '%s\n' '#!/usr/bin/env bash' \
         '# doc_fn is documented.' 'doc_fn() {' '    echo doc' '}' \
         '' 'bare_fn() {' '    echo bare' '}' >"my script.sh"
-    git add "my script.sh" && git commit -q -m "space"
+    git add "my script.sh"
+    git commit -q -m "space"
     sed_edit "s/echo bare/echo changed/" "my script.sh"
 }
 
@@ -255,7 +265,8 @@ edit_33() {
 # edit_34: a brace inside a multiline string does not end the real function early.
 edit_34() {
     printf '%s\n' '' 'undoc_string() {' '    python3 -c "' '}' '"' '    echo changed' '}' >>lib.sh
-    git add lib.sh && git commit -q -m string
+    git add lib.sh
+    git commit -q -m string
     sed_edit 's/echo changed/echo touched/' lib.sh
 }
 
@@ -334,7 +345,8 @@ edit_47() {
 edit_48() {
     printf '%s\n' '' 'undoc_tail() {' '    printf '\''%s\n'\'' "prefix' \
         'suffix"; cat <<EOF' '}' 'EOF' '    echo a' '}' >>lib.sh
-    git add lib.sh && git commit -q -m tail
+    git add lib.sh
+    git commit -q -m tail
     sed_edit 's/echo a$/echo touched/' lib.sh
 }
 
@@ -658,7 +670,8 @@ edit_90() {
 edit_91() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_and() { :; } &&' \
         '    printf '\''%s\n'\'' old' >chain-and.sh
-    git add chain-and.sh && git commit -q -m chain-and
+    git add chain-and.sh
+    git commit -q -m chain-and
     sed_edit 's/old/new/' chain-and.sh
 }
 
@@ -666,14 +679,16 @@ edit_91() {
 edit_92() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_or() { :; } ||' \
         '    printf '\''%s\n'\'' old' >chain-or.sh
-    git add chain-or.sh && git commit -q -m chain-or
+    git add chain-or.sh
+    git commit -q -m chain-or
     sed_edit 's/old/new/' chain-or.sh
 }
 
 # edit_93: editing the command after a pipe does not touch the chained function.
 edit_93() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_pipe() { :; } |' '    tr a b' >chain-pipe.sh
-    git add chain-pipe.sh && git commit -q -m chain-pipe
+    git add chain-pipe.sh
+    git commit -q -m chain-pipe
     sed_edit 's/tr a b/tr a c/' chain-pipe.sh
 }
 
@@ -681,7 +696,8 @@ edit_93() {
 edit_94() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_body() {' '    echo old' '} &&' \
         '    printf '\''%s\n'\'' done' >chain-body.sh
-    git add chain-body.sh && git commit -q -m chain-body
+    git add chain-body.sh
+    git commit -q -m chain-body
     sed_edit 's/echo old/echo new/' chain-body.sh
 }
 
@@ -689,7 +705,8 @@ edit_94() {
 edit_95() {
     printf '%s\n' '#!/usr/bin/env bash' 'chain_gap() {' '    :' '} &&' \
         '    printf '\''%s\n'\'' a &&' '    printf '\''%s\n'\'' b' >chain-gap.sh
-    git add chain-gap.sh && git commit -q -m chain-gap
+    git add chain-gap.sh
+    git commit -q -m chain-gap
     sed_edit '/ a &&$/d' chain-gap.sh
 }
 
@@ -703,7 +720,8 @@ edit_96() {
 edit_97() {
     printf '%s\n' '#!/usr/bin/env bash' '' "f() { cat; } <<'EOF' >/dev/null" \
         'payload' 'EOF' >heredoc.sh
-    git add heredoc.sh && git commit -q -m heredoc
+    git add heredoc.sh
+    git commit -q -m heredoc
     sed_edit 's/payload/changed/' heredoc.sh
 }
 
@@ -711,7 +729,8 @@ edit_97() {
 edit_98() {
     printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' \
         "f() { cat; } <<'EOF' >/dev/null" 'payload' 'EOF' >heredoc.sh
-    git add heredoc.sh && git commit -q -m heredoc
+    git add heredoc.sh
+    git commit -q -m heredoc
     sed_edit 's/payload/changed/' heredoc.sh
 }
 
@@ -719,7 +738,8 @@ edit_98() {
 edit_99() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'f() { cat <<A; }' \
         'payload' 'A' >heredoc.sh
-    git add heredoc.sh && git commit -q -m heredoc
+    git add heredoc.sh
+    git commit -q -m heredoc
     sed_edit 's/payload/changed/' heredoc.sh
 }
 
@@ -727,7 +747,8 @@ edit_99() {
 edit_100() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'g() { :; } <<A && h <<B' \
         'left payload' 'A' 'right payload' 'B' >chain-heredoc.sh
-    git add chain-heredoc.sh && git commit -q -m chain-heredoc
+    git add chain-heredoc.sh
+    git commit -q -m chain-heredoc
     sed_edit 's/right payload/right changed/' chain-heredoc.sh
 }
 
@@ -735,7 +756,8 @@ edit_100() {
 edit_101() {
     printf '%s\n' '#!/usr/bin/env bash' '' 'g() { :; } <<A && h <<B' \
         'left payload' 'A' 'right payload' 'B' >chain-heredoc.sh
-    git add chain-heredoc.sh && git commit -q -m chain-heredoc
+    git add chain-heredoc.sh
+    git commit -q -m chain-heredoc
     sed_edit 's/left payload/left changed/' chain-heredoc.sh
 }
 
@@ -744,7 +766,8 @@ edit_102() {
     printf '%s\n' '#!/usr/bin/env bash' '# Set up the environment.' \
         'outer() { # This comment describes the outer block.' \
         '    inner() { :; }' '}' >nested-comment.sh
-    git add nested-comment.sh && git commit -q -m nested-comment
+    git add nested-comment.sh
+    git commit -q -m nested-comment
     sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
@@ -753,7 +776,8 @@ edit_103() {
     printf '%s\n' '#!/usr/bin/env bash' '# outer is documented.' \
         'outer() {' '    # inner is documented.' '    inner() { :; }' \
         '}' >nested-comment.sh
-    git add nested-comment.sh && git commit -q -m nested-comment
+    git add nested-comment.sh
+    git commit -q -m nested-comment
     sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
@@ -762,7 +786,8 @@ edit_104() {
     printf '%s\n' '#!/usr/bin/env bash' '# outer is documented.' \
         'outer() {' $'\t# inner is documented.' $'\tinner() { :; }' \
         '}' >nested-comment.sh
-    git add nested-comment.sh && git commit -q -m nested-comment
+    git add nested-comment.sh
+    git commit -q -m nested-comment
     sed_edit 's/inner() { :; }/inner() { true; }/' nested-comment.sh
 }
 
@@ -770,7 +795,8 @@ edit_104() {
 edit_105() {
     printf '%s\n' '#!/usr/bin/env bash' 'x=1 # note' \
         'f() { :; }' >inline-comment.sh
-    git add inline-comment.sh && git commit -q -m inline-comment
+    git add inline-comment.sh
+    git commit -q -m inline-comment
     sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
@@ -778,7 +804,8 @@ edit_105() {
 edit_106() {
     printf '%s\n' '#!/usr/bin/env bash' ': "ä" # note' \
         'f() { :; }' >inline-comment.sh
-    git add inline-comment.sh && git commit -q -m inline-comment
+    git add inline-comment.sh
+    git commit -q -m inline-comment
     sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
@@ -798,7 +825,8 @@ edit_108() {
 edit_109() {
     printf '%s\n' '#!/usr/bin/env bash' 'if true; then # note' \
         '    f() { :; }' 'fi' >inline-comment.sh
-    git add inline-comment.sh && git commit -q -m inline-comment
+    git add inline-comment.sh
+    git commit -q -m inline-comment
     sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
@@ -806,7 +834,8 @@ edit_109() {
 edit_110() {
     printf '%s\n' '#!/usr/bin/env bash' 'if [ "ä" ]; then # note' \
         '    f() { :; }' 'fi' >inline-comment.sh
-    git add inline-comment.sh && git commit -q -m inline-comment
+    git add inline-comment.sh
+    git commit -q -m inline-comment
     sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
@@ -814,7 +843,8 @@ edit_110() {
 edit_111() {
     printf '%s\n' '#!/usr/bin/env bash' 'case x in' 'a) # note' \
         '    f() { :; } ;;' 'esac' >inline-comment.sh
-    git add inline-comment.sh && git commit -q -m inline-comment
+    git add inline-comment.sh
+    git commit -q -m inline-comment
     sed_edit 's/f() { :; }/f() { true; }/' inline-comment.sh
 }
 
@@ -822,7 +852,8 @@ edit_111() {
 edit_112() {
     printf '%s\n' '#!/usr/bin/env bash' "x='$(printf '\f')'" \
         '# f is documented.' 'f() { :; }' >line-coordinate.sh
-    git add line-coordinate.sh && git commit -q -m line-coordinate
+    git add line-coordinate.sh
+    git commit -q -m line-coordinate
     sed_edit 's/f() { :; }/f() { true; }/' line-coordinate.sh
 }
 
@@ -830,7 +861,8 @@ edit_112() {
 edit_113() {
     printf '%s\n' '#!/usr/bin/env bash' "x='$(printf '\342\200\250')'" \
         '# f is documented.' 'f() { :; }' >line-coordinate.sh
-    git add line-coordinate.sh && git commit -q -m line-coordinate
+    git add line-coordinate.sh
+    git commit -q -m line-coordinate
     sed_edit 's/f() { :; }/f() { true; }/' line-coordinate.sh
 }
 
@@ -838,7 +870,8 @@ edit_113() {
 edit_114() {
     printf '%s\n' '#!/usr/bin/env bash' "x=\"$(printf '\303\244')\"" \
         '# f is documented.' 'f() {' '    :' '}' >locale-source.sh
-    git add locale-source.sh && git commit -q -m locale-source
+    git add locale-source.sh
+    git commit -q -m locale-source
     sed_edit 's/    :/    echo changed/' locale-source.sh
 }
 
@@ -846,7 +879,8 @@ edit_114() {
 edit_115() {
     printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' '    :' '}' \
         >locale-diff.sh
-    git add locale-diff.sh && git commit -q -m locale-diff
+    git add locale-diff.sh
+    git commit -q -m locale-diff
     printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' \
         "    echo \"$(printf '\303\244')\"" '}' >locale-diff.sh
 }
@@ -856,7 +890,8 @@ edit_116() {
     local path
     path=$(printf '\303\244.sh')
     printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
-    git add "$path" && git commit -q -m locale-path
+    git add "$path"
+    git commit -q -m locale-path
     sed_edit 's/    :/    echo changed/' "$path"
 }
 
@@ -865,14 +900,16 @@ edit_117() {
     local path
     path=$(printf '\303\244.sh')
     printf '%s\n' '#!/usr/bin/env bash' 'f() {' '    :' '}' >"$path"
-    git add "$path" && git commit -q -m locale-path
+    git add "$path"
+    git commit -q -m locale-path
     sed_edit 's/    :/    echo changed/' "$path"
 }
 
 # edit_118: the non-ASCII Python finding prints under the C locale.
 edit_118() {
     printf 'def \303\251():\n    return 1\n' >lib.py
-    git add lib.py && git commit -q -m locale-python
+    git add lib.py
+    git commit -q -m locale-python
     sed_edit 's/return 1/return 2/' lib.py
 }
 
@@ -895,7 +932,8 @@ edit_121() {
     local path
     path=$(printf '\155\303\244.py')
     printf '%s\n' 'def f():' '    return 1' >"$path"
-    git add "$path" && git commit -q -m locale-python-path
+    git add "$path"
+    git commit -q -m locale-python-path
     sed_edit 's/return 1/return 2/' "$path"
 }
 
@@ -904,14 +942,16 @@ edit_122() {
     local path
     path=$(printf '\155\303\244.py')
     printf '%s\n' 'def f():' '    return 1' >"$path"
-    git add "$path" && git commit -q -m locale-python-path
+    git add "$path"
+    git commit -q -m locale-python-path
     sed_edit 's/return 1/return 2/' "$path"
 }
 
 # edit_123: a changed symlink whose target is missing is skipped.
 edit_123() {
     ln -s lib.sh link.sh
-    git add link.sh && git commit -q -m symlink
+    git add link.sh
+    git commit -q -m symlink
     rm link.sh
     ln -s missing.sh link.sh
 }
@@ -919,14 +959,16 @@ edit_123() {
 # edit_124: an edit to the decorator line alone of a bare Python function is refused (decorators open the function span).
 edit_124() {
     printf '%s\n' '' '@functools.cache' 'def deco():' '    return 3' >>lib.py
-    git add lib.py && git commit -q -m deco
+    git add lib.py
+    git commit -q -m deco
     sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
 }
 
 # edit_125: the same decorator-only edit of a documented Python function passes.
 edit_125() {
     printf '%s\n' '' '@functools.cache' 'def deco_doc():' '    """Return three."""' '    return 3' >>lib.py
-    git add lib.py && git commit -q -m deco-doc
+    git add lib.py
+    git commit -q -m deco-doc
     sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
 }
 
@@ -967,6 +1009,50 @@ edit_131() {
 edit_132() {
     printf '%s\n' '# Describe timed_outer2.' 'time timed_outer2() {' \
         '    # Describe timed_inner2.' '    timed_inner2() { :; }' '}' >timed-nested-doc.sh
+}
+
+# edit_133: a doubly timed function takes the outer header.
+edit_133() {
+    printf '%s\n' '# Describe f.' 'time time f() { :; }' >timed-double.sh
+}
+
+# edit_134: a doubly timed function without a header is refused.
+edit_134() {
+    printf '%s\n' 'time time g() { :; }' >timed-double-bare.sh
+}
+
+# edit_135: a documented POSIX doubly timed function takes the outer header.
+edit_135() {
+    printf '%s\n' '# Describe tp.' 'time -p time tp() { :; }' >timed-posix-double.sh
+}
+
+# edit_136: invalid UTF-8 in a changed committed shell line fails closed.
+edit_136() {
+    printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' '    :' '}' >latin1.sh
+    git add latin1.sh
+    git commit -q -m latin1
+    printf '%s\n' '#!/usr/bin/env bash' '# f is documented.' 'f() {' >latin1.sh
+    printf '    printf \047\351\047\n' >>latin1.sh
+    printf '%s\n' '}' >>latin1.sh
+}
+
+# edit_137: an untracked shell source over the byte limit fails closed.
+edit_137() {
+    printf '%1048577s' '' | tr ' ' '#' >source-limit.sh
+}
+
+# edit_138: cumulative nested shell walks exceed the file-wide node budget.
+edit_138() {
+    {
+        printf '%s\n' '#!/usr/bin/env bash' '# outer is documented.'
+        for i in $(seq 1 320); do
+            printf 'f_%s() {\n' "$i"
+        done
+        printf '%s\n' '    :'
+        for i in $(seq 1 320); do
+            printf '%s\n' '}'
+        done
+    } >nested-budget.sh
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -1091,13 +1177,25 @@ expect "form feed keeps shfmt line coordinates" 0 "ok (" edit_112
 expect "Unicode line separator keeps shfmt line coordinates" 0 "ok (" edit_113
 expect "non-ASCII shell source parses in C locale" 0 "ok (" edit_114 main "" "" "" "" c
 expect "non-ASCII shell diff decodes in C locale" 0 "ok (" edit_115 main "" "" "" "" c
-expect "unencodable committed path fails closed in C locale" 2 "cannot run" edit_116 main "" "" "" "" c
-expect "non-ASCII committed path works in UTF-8 mode" 1 "shell function f has no header comment" edit_117
+if [ "$(uname -s)" = Darwin ]; then
+    echo "skip unencodable committed path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
+else
+    expect "unencodable committed path fails closed in C locale" 2 "cannot run" edit_116 main "" "" "" "" c
+fi
+expect "non-ASCII committed path works in UTF-8 mode" 1 "shell function f has no header comment" edit_117 main "" "" "" "" utf8
 expect "non-ASCII Python finding prints in C locale" 1 "has no docstring" edit_118 main "" "" "" "" c
-expect "unencodable untracked path fails closed in C locale" 2 "cannot run" edit_119 main "" "" "" "" c
-expect "non-ASCII untracked path works in UTF-8 mode" 1 "shell function f has no header comment" edit_120
-expect "unencodable committed Python path fails closed in C locale" 2 "cannot run" edit_121 main "" "" "" "" c
-expect "non-ASCII committed Python path works in UTF-8 mode" 1 "has no docstring" edit_122
+if [ "$(uname -s)" = Darwin ]; then
+    echo "skip unencodable untracked path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
+else
+    expect "unencodable untracked path fails closed in C locale" 2 "cannot run" edit_119 main "" "" "" "" c
+fi
+expect "non-ASCII untracked path works in UTF-8 mode" 1 "shell function f has no header comment" edit_120 main "" "" "" "" utf8
+if [ "$(uname -s)" = Darwin ]; then
+    echo "skip unencodable committed Python path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
+else
+    expect "unencodable committed Python path fails closed in C locale" 2 "cannot run" edit_121 main "" "" "" "" c
+fi
+expect "non-ASCII committed Python path works in UTF-8 mode" 1 "has no docstring" edit_122 main "" "" "" "" utf8
 expect "changed symlink to a missing file is skipped" 0 "ok (" edit_123
 expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_124
 expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_125
@@ -1108,6 +1206,12 @@ expect "documented POSIX timed shell function passes" 0 "ok (" edit_129
 expect "timed shell function without header refused" 1 "shell function timed_bare has no header comment" edit_130
 expect "outer timed header does not document nested function" 1 "shell function timed_inner has no header comment" edit_131
 expect "documented nested function inside documented timed function passes" 0 "ok (" edit_132
+expect "doubly timed documented function passes" 0 "ok (" edit_133
+expect "doubly timed function without header refused" 1 "shell function g has no header comment" edit_134
+expect "documented POSIX doubly timed function passes" 0 "ok (" edit_135
+expect "invalid UTF-8 shell diff fails closed" 2 "cannot run" edit_136 "" "" "not UTF-8"
+expect "oversized untracked shell source fails closed" 2 "cannot run" edit_137 "" "" "exceeds 1048576"
+expect "cumulative nested shell walks fail closed" 2 "cannot run" edit_138 "" "" "walks exceed"
 
 if [ "$failed" -ne 0 ]; then
     exit 1

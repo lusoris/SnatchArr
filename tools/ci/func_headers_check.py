@@ -22,12 +22,16 @@ import re
 import stat
 import subprocess  # nosec B404  # fixed argv lists, never a shell
 import sys
+import tempfile
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
 SHFMT_RESOLVE_TIMEOUT_SECONDS = 300
 SHELL_PARSE_TIMEOUT_SECONDS = 60
 MAX_SHELL_NODES = 500000
+MAX_SOURCE_BYTES = 1048576
+MAX_SHFMT_JSON_BYTES = 67108864
+MAX_CHANGED_PATHS = 5000
 SHELL_SUFFIXES = (".sh", ".bash")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
@@ -60,7 +64,11 @@ def git(root: Path, *args: str) -> str:
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        if isinstance(exc, UnicodeDecodeError):
+            raise CheckError(
+                f"git {' '.join(args)}: output is not UTF-8: {exc}"
+            ) from exc
         raise CheckError(f"git {' '.join(args)}: {exc}") from exc
     if res.returncode != 0:
         raise CheckError(f"git {' '.join(args)}: {res.stderr.strip()}")
@@ -145,40 +153,46 @@ def build_shfmt() -> None:
 
 
 def parse_shell(path: str, source: str) -> dict:
-    """Parse full Bash source with shfmt and fail closed on parser errors."""
+    """Parse Bash source through a size-limited temporary shfmt JSON file."""
     root = Path(__file__).resolve().parents[2]
-    try:
-        res = subprocess.run(
-            [
-                "go",
-                "tool",
-                f"-modfile={root / 'tools/go/go.mod'}",
-                "shfmt",
-                "--to-json",
-                "--language-dialect",
-                "bash",
-                "--filename",
-                path,
-            ],
-            cwd=root,
-            env=shfmt_env(),
-            input=source,
-            capture_output=True,
-            text=True,  # nosec B603  # pinned go tool argv, no shell
-            encoding="utf-8",
-            timeout=SHELL_PARSE_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise CheckError(f"{path}: go tool shfmt: {exc}") from exc
-    if res.returncode != 0:
-        raise CheckError(
-            f"{path}: go tool shfmt: {res.stderr.strip() or f'exit {res.returncode}'}"
-        )
-    try:
-        tree = json.loads(res.stdout)
-    except (ValueError, RecursionError) as exc:
-        raise CheckError(f"{path}: shfmt JSON: {exc}") from exc
+    with tempfile.TemporaryFile() as output:
+        try:
+            res = subprocess.run(
+                [
+                    "go",
+                    "tool",
+                    f"-modfile={root / 'tools/go/go.mod'}",
+                    "shfmt",
+                    "--to-json",
+                    "--language-dialect",
+                    "bash",
+                    "--filename",
+                    path,
+                ],
+                cwd=root,
+                env=shfmt_env(),
+                input=source,
+                stdout=output,
+                stderr=subprocess.PIPE,
+                text=True,  # nosec B603  # pinned go tool argv, no shell
+                encoding="utf-8",
+                timeout=SHELL_PARSE_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise CheckError(f"{path}: go tool shfmt: {exc}") from exc
+        if res.returncode != 0:
+            raise CheckError(
+                f"{path}: go tool shfmt: {res.stderr.strip() or f'exit {res.returncode}'}"
+            )
+        size = os.fstat(output.fileno()).st_size
+        if size > MAX_SHFMT_JSON_BYTES:
+            raise CheckError(f"{path}: shfmt JSON exceeds {MAX_SHFMT_JSON_BYTES} bytes")
+        output.seek(0)
+        try:
+            tree = json.load(output)
+        except (ValueError, RecursionError) as exc:
+            raise CheckError(f"{path}: shfmt JSON: {exc}") from exc
     if not isinstance(tree, dict) or tree.get("Type") != "File":
         raise CheckError(f"{path}: shfmt JSON: expected File node")
     return tree
@@ -193,16 +207,15 @@ def shell_line(node: dict, key: str, path: str) -> int:
     return line
 
 
-def shell_heredoc_end(stmt: dict, path: str) -> int:
-    """Include heredoc delimiters in a statement's span with a bounded syntax walk."""
+def shell_heredoc_end(stmt: dict, path: str, budget: list[int]) -> int:
+    """Include heredoc delimiters while enforcing one file-wide walk budget."""
     end = shell_line(stmt, "End", path)
     stack = [stmt]
-    visited = 0
     while stack:
-        visited += 1
-        if visited > MAX_SHELL_NODES:
+        budget[0] += 1
+        if budget[0] > MAX_SHELL_NODES:
             raise CheckError(
-                f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes"
+                f"{path}: shfmt syntax tree walks exceed {MAX_SHELL_NODES} nodes"
             )
         node = stack.pop()
         if isinstance(node, list):
@@ -215,7 +228,7 @@ def shell_heredoc_end(stmt: dict, path: str) -> int:
     return end
 
 
-def shell_func_end(cmd: dict, start: int, path: str) -> int:
+def shell_func_end(cmd: dict, start: int, path: str, budget: list[int]) -> int:
     """Return the body and heredoc end before any chained BinaryCmd right operand."""
     stmt = cmd.get("Body")
     for _ in range(MAX_SHELL_NODES):
@@ -223,53 +236,69 @@ def shell_func_end(cmd: dict, start: int, path: str) -> int:
             raise CheckError(f"{path}:{start}: shfmt FuncDecl Body missing")
         inner = stmt.get("Cmd")
         if not isinstance(inner, dict) or inner.get("Type") != "BinaryCmd":
-            return shell_heredoc_end(stmt, path)
+            return shell_heredoc_end(stmt, path, budget)
         stmt = inner.get("X")
     raise CheckError(f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes")
 
 
-def timed_func_decl(cmd: dict) -> tuple[dict, dict] | None:
-    """Return (stmt, func) when TimeClause wraps an uncommented FuncDecl."""
-    if cmd.get("Type") != "TimeClause":
+def timed_func_decl(node: dict, path: str) -> tuple[dict, dict, list[dict]] | None:
+    """Unwrap directly nested timed statements and return their seen statements."""
+    stmt = node
+    seen = []
+    for _ in range(MAX_SHELL_NODES):
+        cmd = stmt.get("Cmd")
+        if not isinstance(cmd, dict) or cmd.get("Type") != "TimeClause":
+            break
+        inner = cmd.get("Stmt")
+        if not isinstance(inner, dict) or inner.get("Comments"):
+            return None
+        seen.append(inner)
+        stmt = inner
+    else:
+        raise CheckError(
+            f"{path}: shfmt timed function nesting exceeds {MAX_SHELL_NODES} nodes"
+        )
+    cmd = stmt.get("Cmd")
+    if not seen or not isinstance(cmd, dict) or cmd.get("Type") != "FuncDecl":
         return None
-    inner = cmd.get("Stmt")
-    if not isinstance(inner, dict) or inner.get("Comments"):
-        return None
-    inner_cmd = inner.get("Cmd")
-    if not isinstance(inner_cmd, dict) or inner_cmd.get("Type") != "FuncDecl":
-        return None
-    return inner, inner_cmd
+    seen.append(stmt)
+    return node, cmd, seen
 
 
 def shell_func_entry(
-    node: dict, cmd: dict, path: str
+    node: dict, cmd: dict, path: str, budget: list[int]
 ) -> tuple[str, int, int, int, list[dict]]:
     """Read one FuncDecl and its comment statement, failing closed on bad nodes."""
     first = shell_line(node, "Pos", path)
     start = shell_line(cmd, "Pos", path)
-    end = shell_func_end(cmd, start, path)
+    end = shell_func_end(cmd, start, path, budget)
     name = cmd.get("Name")
     if not isinstance(name, dict) or not name.get("Value"):
         raise CheckError(f"{path}:{start}: anonymous functions are a zsh feature")
     comments = node.get("Comments", [])
+    if len(comments) > MAX_SHELL_NODES:
+        raise CheckError(f"{path}:{start}: more than {MAX_SHELL_NODES} comments")
     for comment in comments:
         shell_line(comment, "Hash", path)
     return name["Value"], first, start, end, comments
 
 
 def stmt_func_entry(
-    node: dict, timed_stmts: set[int], path: str
+    node: dict, timed_stmts: set[int], path: str, budget: list[int]
 ) -> tuple[str, int, int, int, list[dict]] | None:
     """Read a FuncDecl from a statement or TimeClause, skipping seen inner ones."""
     cmd = node.get("Cmd")
     if not isinstance(cmd, dict):
         return None
-    timed = timed_func_decl(cmd)
+    if id(node) in timed_stmts:
+        return None
+    timed = timed_func_decl(node, path)
     if timed is not None:
-        timed_stmts.add(id(timed[0]))
-        return shell_func_entry(node, timed[1], path)
-    if cmd.get("Type") == "FuncDecl" and id(node) not in timed_stmts:
-        return shell_func_entry(node, cmd, path)
+        outer, func, seen = timed
+        timed_stmts.update(id(stmt) for stmt in seen)
+        return shell_func_entry(outer, func, path, budget)
+    if cmd.get("Type") == "FuncDecl":
+        return shell_func_entry(node, cmd, path, budget)
     return None
 
 
@@ -279,6 +308,7 @@ def shell_functions(
     """Find every shell FuncDecl, including timed and nested ones, with comments."""
     found = []
     timed_stmts: set[int] = set()
+    budget = [0]
     stack = [tree]
     visited = 0
     while stack:
@@ -291,7 +321,7 @@ def shell_functions(
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            entry = stmt_func_entry(node, timed_stmts, path)
+            entry = stmt_func_entry(node, timed_stmts, path, budget)
             if entry is not None:
                 found.append(entry)
             stack.extend(node.values())
@@ -384,6 +414,7 @@ def file_findings(
     full = root / path
     if not regular_file(full, path) or not path.endswith((*SHELL_SUFFIXES, ".py")):
         return []
+    source_size(full, path)
     try:
         source = full.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -404,6 +435,17 @@ def regular_file(full: Path, path: str) -> bool:
     return stat.S_ISREG(info.st_mode)
 
 
+def source_size(full: Path, path: str) -> int:
+    """Reject oversized regular files before reading their source into memory."""
+    try:
+        size = full.stat().st_size
+    except (OSError, ValueError) as exc:
+        raise CheckError(f"{path}: cannot inspect file: {exc}") from exc
+    if size > MAX_SOURCE_BYTES:
+        raise CheckError(f"{path}: {size} bytes exceeds {MAX_SOURCE_BYTES}")
+    return size
+
+
 def add_untracked(
     root: Path, touched_by_file: dict[str, set[int]], gaps_by_file: dict[str, set[int]]
 ) -> None:
@@ -419,12 +461,14 @@ def add_untracked(
         "*.bash",
         "*.py",
     )
-    for path in untracked.split("\0"):
-        if not path:
-            continue
+    paths = [path for path in untracked.split("\0") if path]
+    if len(paths) > MAX_CHANGED_PATHS:
+        raise CheckError(f"untracked paths exceed {MAX_CHANGED_PATHS}")
+    for path in paths:
         full = root / path
         if not regular_file(full, path):
             continue
+        source_size(full, path)
         try:
             line_count = len(full.read_text(encoding="utf-8").splitlines())
         except (OSError, UnicodeDecodeError) as exc:
@@ -454,6 +498,8 @@ def run(root: Path, base: str) -> list[str]:
     add_untracked(root, touched_by_file, gaps_by_file)
     findings = []
     paths = sorted(touched_by_file.keys() | gaps_by_file.keys())
+    if len(paths) > MAX_CHANGED_PATHS:
+        raise CheckError(f"changed paths exceed {MAX_CHANGED_PATHS}")
     shell_paths = [
         path
         for path in paths
