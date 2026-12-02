@@ -297,7 +297,9 @@ type compileJob struct {
 // bounds are converted, and anything else is outside the oracle's domain. Null is accepted only at
 // a $ref whose target name is already in the open set along the path from the response root,
 // matching where openapi.go resolve cuts a recursive cycle with nil; every other reference points
-// to variant (Name, open + Name) and keeps target constraints intact.
+// to variant (Name, open + Name) and keeps target constraints intact. Entries after the first of
+// anyOf and oneOf compile exactly because openapi.go builds only from the first alternative, so no
+// cut null reaches them.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	c := &schemaCompiler{
 		components: components,
@@ -473,8 +475,10 @@ func insertSorted(open []string, name string) []string {
 	return next
 }
 
-// enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings.
-// enum, const, default and example values are data, never schemas, and stay untouched.
+// enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings,
+// forcing exact mode on not and on entries after the first of anyOf and oneOf; entry 0 of anyOf and
+// oneOf and every entry of allOf, prefixItems and items keep the caller's mode. enum, const, default
+// and example values are data, never schemas, and stay untouched.
 func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
 	for _, key := range []string{"properties", "patternProperties"} {
 		c.enqueueMap(src, dst, key, open, nil, exact)
@@ -489,11 +493,12 @@ func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarde
 		c.enqueueSingle(src, dst, key, open, unguarded, exact)
 	}
 	c.enqueueSingle(src, dst, "not", nil, unguarded, true)
-	for _, key := range []string{"allOf", "anyOf", "oneOf"} {
-		c.enqueueSlice(src, dst, key, open, unguarded, exact)
+	c.enqueueSlice(src, dst, "allOf", open, unguarded, exact, false)
+	for _, key := range []string{"anyOf", "oneOf"} {
+		c.enqueueSlice(src, dst, key, open, unguarded, exact, true)
 	}
 	for _, key := range []string{"prefixItems", "items"} {
-		c.enqueueSlice(src, dst, key, open, nil, exact)
+		c.enqueueSlice(src, dst, key, open, nil, exact, false)
 	}
 }
 
@@ -532,8 +537,9 @@ func (c *schemaCompiler) enqueueSingle(src, dst map[string]any, key string, open
 	})
 }
 
-// enqueueSlice clones a slice of subschemas under key and enqueues each mapping element.
-func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open, unguarded []string, exact bool) {
+// enqueueSlice clones a slice of subschemas under key and enqueues each mapping element, forcing
+// exact mode on entries after index 0 when laterExact is true.
+func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open, unguarded []string, exact, laterExact bool) {
 	entries, ok := src[key].([]any)
 	if !ok {
 		return
@@ -548,7 +554,11 @@ func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open,
 		childDst := make(map[string]any, len(childSrc))
 		copied[i] = childDst
 		c.queue = append(c.queue, compileJob{
-			src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
+			src:       childSrc,
+			dst:       childDst,
+			open:      open,
+			unguarded: unguarded,
+			exactMode: exact || (laterExact && i > 0),
 		})
 	}
 	dst[key] = copied
@@ -713,6 +723,103 @@ func buildGETXExample(t *testing.T, spec string) []byte {
 		t.Fatalf("contractOf: %v", err)
 	}
 	return file.Operations["GET /x"].Response
+}
+
+// refASchema is a component $ref to schema A used by unselected-branch oracle tests.
+const refASchema = "{$ref: '#/components/schemas/A'}"
+
+// oneOfCutSchemas is component A with null in oneOf[0] and a self-reference in oneOf[1].
+const oneOfCutSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, " + refASchema + "]}}}}"
+
+// oneOfThreeSchemas is component A with null in oneOf[0], string in oneOf[1], and a self-reference in oneOf[2].
+const oneOfThreeSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, {type: string}, " + refASchema + "]}}}}"
+
+// oneOfDeepLaterSchemas is component A with null in oneOf[0] and a nested required self-reference in oneOf[1].
+const oneOfDeepLaterSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, {type: object, properties: {a: " + refASchema + "}, required: [a]}]}}}}"
+
+// laterAnyOfNestedSchemas is component A with null in oneOf[0] and anyOf[0] referencing A in oneOf[1].
+const laterAnyOfNestedSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, {anyOf: [" + refASchema + "]}]}}}}"
+
+// laterAllOfNestedSchemas is component A with null in oneOf[0] and allOf[0] referencing A in oneOf[1].
+const laterAllOfNestedSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, {allOf: [" + refASchema + "]}]}}}}"
+
+// laterOneOfNestedSchemas is component A with null in oneOf[0] and oneOf with A then string in oneOf[1].
+const laterOneOfNestedSchemas = "{A: {type: object, properties: {next: {oneOf: [{enum: [~]}, {oneOf: [" + refASchema + ", {type: string}]}]}}}}"
+
+// TestExampleOracleUnselectedBranches checks that entries after the first of anyOf and oneOf keep
+// component references exact while entry 0 and single-entry allOf still accept recursive cycle cuts.
+func TestExampleOracleUnselectedBranches(t *testing.T) {
+	t.Parallel()
+	anyOfLater := "{A: {type: object, properties: {next: {anyOf: [{type: string}, " + refASchema + "]}}}}"
+	oneOfLater := "{A: {type: object, properties: {next: {oneOf: [{type: string}, " + refASchema + "]}}}}"
+	anyOfFirst := "{A: {type: object, properties: {next: {anyOf: [" + refASchema + ", {type: string}]}}}}"
+	allOfSingle := "{A: {type: object, properties: {next: {allOf: [" + refASchema + "]}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive oneOf later entry keeps its reference exact", refASchema, oneOfCutSchemas, `{"next":null}`, true},
+		{"positive oneOf later entry nested cut", refASchema, oneOfCutSchemas, `{"next":{"next":null}}`, true},
+		{"negative oneOf later entry integer", refASchema, oneOfCutSchemas, `{"next":1}`, false},
+		{"positive oneOf third entry keeps its reference exact", refASchema, oneOfThreeSchemas, `{"next":null}`, true},
+		{"negative anyOf later entry rejects null", refASchema, anyOfLater, `{"next":null}`, false},
+		{"negative anyOf later entry rejects nested null", refASchema, anyOfLater, `{"next":{"next":null}}`, false},
+		{"positive anyOf later entry nested string", refASchema, anyOfLater, `{"next":{"next":"s"}}`, true},
+		{"negative oneOf later entry rejects null", refASchema, oneOfLater, `{"next":null}`, false},
+		{"negative oneOf later nested reference rejects null", refASchema, oneOfDeepLaterSchemas, `{"next":{"a":null}}`, false},
+		{"boundary oneOf later nested reference empty object", refASchema, oneOfDeepLaterSchemas, `{"next":{"a":{}}}`, true},
+		{"positive anyOf first entry cut", refASchema, anyOfFirst, `{"next":null}`, true},
+		{"positive allOf single entry cut", refASchema, allOfSingle, `{"next":null}`, true},
+	})
+}
+
+// TestExampleOracleUnselectedBranchRoundTrip builds GET /x examples for cyclic oneOf schemas whose
+// unselected branches reference A and checks that the oracle accepts the built {"next":null} value.
+func TestExampleOracleUnselectedBranchRoundTrip(t *testing.T) {
+	t.Parallel()
+	want := []byte(`{"next":null}`)
+	cases := []struct {
+		name, schemas string
+	}{
+		{"oneOfCut", oneOfCutSchemas},
+		{"oneOfThree", oneOfThreeSchemas},
+		{"oneOfDeepLater", oneOfDeepLaterSchemas},
+		{"laterAnyOfNested", laterAnyOfNestedSchemas},
+		{"laterAllOfNested", laterAllOfNestedSchemas},
+		{"laterOneOfNested", laterOneOfNestedSchemas},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fmt.Sprintf(schemaDocument(refASchema, tc.schemas), "")
+			got := buildGETXExample(t, spec)
+			if !slices.Equal(got, want) {
+				t.Fatalf("buildGETXExample = %s, want %s", got, want)
+			}
+			checkExampleValid(t, spec, got)
+		})
+	}
+}
+
+// TestExampleOracleEntryModes checks that exact mode propagates into nested anyOf, allOf, and oneOf
+// entries of unselected branches while non-exact allOf and prefixItems entries keep cycle cuts.
+func TestExampleOracleEntryModes(t *testing.T) {
+	t.Parallel()
+	allOfTwo := "{A: {type: object, properties: {next: {allOf: [" + refASchema + ", " + refASchema + "]}}}}"
+	allOfLaterOnly := "{A: {type: object, properties: {next: {allOf: [{}, " + refASchema + "]}}}}"
+	prefixTwo := "{A: {type: object, properties: {next: {type: array, prefixItems: [" + refASchema + ", " + refASchema + "]}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive later oneOf entry keeps nested anyOf entry 0 exact", refASchema, laterAnyOfNestedSchemas, `{"next":null}`, true},
+		{"positive later oneOf entry nested anyOf cut one level down", refASchema, laterAnyOfNestedSchemas, `{"next":{"next":null}}`, true},
+		{"negative later oneOf entry nested anyOf integer", refASchema, laterAnyOfNestedSchemas, `{"next":1}`, false},
+		{"positive later oneOf entry keeps nested allOf entry exact", refASchema, laterAllOfNestedSchemas, `{"next":null}`, true},
+		{"positive later oneOf entry keeps nested oneOf entry 0 exact", refASchema, laterOneOfNestedSchemas, `{"next":null}`, true},
+		{"boundary later oneOf entry nested oneOf string", refASchema, laterOneOfNestedSchemas, `{"next":"s"}`, true},
+		{"positive allOf later entry keeps the cut", refASchema, allOfTwo, `{"next":null}`, true},
+		{"positive allOf reference only in a later entry keeps the cut", refASchema, allOfLaterOnly, `{"next":null}`, true},
+		{"negative allOf later entry integer", refASchema, allOfTwo, `{"next":1}`, false},
+		{"positive prefixItems later entry keeps the cut", refASchema, prefixTwo, `{"next":[null,null]}`, true},
+		{"positive prefixItems later entry cut after an object", refASchema, prefixTwo, `{"next":[{},null]}`, true},
+		{"boundary prefixItems shorter array", refASchema, prefixTwo, `{"next":[null]}`, true},
+		{"negative prefixItems first entry integer", refASchema, prefixTwo, `{"next":[1]}`, false},
+	})
 }
 
 // TestExampleOracleKeyReading checks unquoted numeric keys, tilde null keys, and schema aliases.
