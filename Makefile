@@ -708,6 +708,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	sh tools/ci/security_issue_test.sh
 	sh tools/ci/squash_merge_test.sh
 	sh tools/ci/semgrep_scan_test.sh
+	python3 -I tools/ci/exe_lookup_test.py
 	sh tools/ci/codacy_opengrep_scan_test.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py --self-test
 	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref origin/main

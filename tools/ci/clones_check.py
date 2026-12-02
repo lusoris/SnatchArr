@@ -12,10 +12,14 @@ import argparse
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
 import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
 
 TIMEOUT_SECONDS = 60
 LOOKUP_TIMEOUT_SECONDS = 5
@@ -90,23 +94,22 @@ def fetch_report_from_file(report_file: str) -> str:
 def _find_praetorctl(value: str) -> str:
     """Filesystem-only lookup of VALUE; may block, so run it on a worker thread."""
     if value in ALLOWED_NAMES:
-        resolved = shutil.which(value)
+        try:
+            resolved = exe_lookup.which_absolute(value)
+        except OSError as err:
+            try:
+                os.getcwd()
+            except OSError:
+                raise CheckError(
+                    f"clones_check: cannot make {value!r} absolute: {err}",
+                    exit_code=2,
+                ) from err
+            raise
         if not resolved:
             raise CheckError(
                 f"clones_check: praetorctl binary not found on PATH: {value}",
                 exit_code=2,
             )
-        if not os.path.isabs(resolved):
-            # A relative PATH entry yields a relative result; anchor it to the
-            # caller's cwd now, before the scan changes directory. Do not
-            # normalize or resolve symlinks, so the invoked name is preserved.
-            try:
-                resolved = os.path.join(os.getcwd(), resolved)
-            except OSError as err:
-                raise CheckError(
-                    f"clones_check: cannot make {resolved!r} absolute: {err}",
-                    exit_code=2,
-                ) from err
         return resolved
     candidate = pathlib.Path(value)
     if (

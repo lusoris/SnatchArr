@@ -89,10 +89,10 @@ expect() {
   echo "ok   $name"
 }
 
-# make_root DIR: copy the scanner, its config, baseline and fixtures into DIR.
+# make_root DIR: copy the scanner, its sibling module exe_lookup.py, its config, baseline and fixtures into DIR.
 make_root() {
   mkdir -p "$1/tools/ci/codacy_opengrep/testdata"
-  cp "$SCAN" "$HERE/tool-versions.env" "$1/tools/ci/"
+  cp "$SCAN" "$HERE/exe_lookup.py" "$HERE/tool-versions.env" "$1/tools/ci/"
   cp "$HERE/codacy_opengrep/baseline.json" "$HERE/codacy_opengrep/opengrep-python.config.json" "$1/tools/ci/codacy_opengrep/"
   cp "$FIXTURES/main-report.json" "$FIXTURES/planted-report.json" "$FIXTURES/codacy-api-paths.txt" "$FIXTURES/cli-info.json" "$1/tools/ci/codacy_opengrep/testdata/"
 }
@@ -218,7 +218,7 @@ expect 1 "category D entry refused the day after" "expired 2027-03-12" python3 -
 make_root "$WORK/repo"
 plant_a "$WORK/repo"
 new_repo "$WORK/repo"
-git -C "$WORK/repo" add tools/ci/codacy_opengrep_scan.py tools/ci/tool-versions.env "$CONFIG"
+git -C "$WORK/repo" add tools/ci/codacy_opengrep_scan.py tools/ci/exe_lookup.py tools/ci/tool-versions.env "$CONFIG"
 git -C "$WORK/repo" commit -q -m "scanner without a baseline"
 REPO_SCAN="$WORK/repo/tools/ci/codacy_opengrep_scan.py"
 expect 0 "first baseline accepted" "first baseline" python3 -I "$REPO_SCAN" --base-ref HEAD --today "$DAY"
