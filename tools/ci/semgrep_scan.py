@@ -63,7 +63,10 @@ class ScanError(Exception):
 def resolve_docker(value):
     """Return the executable for --docker: docker on PATH, or an absolute executable docker file."""
     if value in ALLOWED_DOCKER:
-        found = which_absolute(value)
+        try:
+            found = which_absolute(value)
+        except OSError as err:
+            raise ScanError(f"--docker '{value}' lookup failed: {err}") from err
         if not found:
             raise ScanError(f"--docker '{value}' not found on PATH")
         return found
@@ -81,7 +84,10 @@ def resolve_docker(value):
 
 def resolve_git():
     """Return the absolute path of git on PATH, looked up from the caller's directory."""
-    found = which_absolute("git")
+    try:
+        found = which_absolute("git")
+    except OSError as err:
+        raise ScanError(f"git lookup failed: {err}") from err
     if not found:
         raise ScanError("git not found on PATH")
     return found

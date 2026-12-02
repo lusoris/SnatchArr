@@ -1,9 +1,12 @@
 # semgrep_fixture: parsed by Semgrep only, never imported or run
 """Fixture for no-bare-shutil-which."""
 
-import pathlib
 import shutil
+import shutil as sh
 from shutil import which
+from shutil import which as which_alias
+
+import exe_lookup
 
 
 def bad_qualified() -> str | None:
@@ -26,8 +29,26 @@ def good_caller() -> str | None:
     return which_absolute("git")
 
 
-def which_absolute(name: str) -> str | None:
-    """Allow shutil.which inside which_absolute itself."""
-    # ok: no-bare-shutil-which
-    found = shutil.which(name)
-    return None if found is None else str(pathlib.Path(found).absolute())
+def bad_module_alias() -> str | None:
+    """Call shutil.which through a module alias."""
+    # ruleid: no-bare-shutil-which
+    return sh.which("git")
+
+
+def bad_import_alias() -> str | None:
+    """Call shutil.which through an imported alias."""
+    # ruleid: no-bare-shutil-which
+    return which_alias("git")
+
+
+def bad_stored_reference() -> str | None:
+    """Store shutil.which before calling the reference."""
+    # ruleid: no-bare-shutil-which
+    lookup = shutil.which
+    return lookup("git")
+
+
+def bad_namespace() -> str | None:
+    """Call shutil.which through another module's namespace."""
+    # ruleid: no-bare-shutil-which
+    return exe_lookup.shutil.which("git")

@@ -776,11 +776,26 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      shutil.which returns a relative path when PATH holds a relative or empty
-      entry, which names a different file after a working-directory change. Use
-      exe_lookup.which_absolute instead.
+      Calls, aliases, stored references, and references through another module's
+      namespace to shutil.which are not allowed. Use exe_lookup.which_absolute.
+      The one allowed use is inside which_absolute in tools/ci/exe_lookup.py,
+      kept there by rule which-absolute-defined-once.
     patterns:
-      - pattern: shutil.which(...)
+      - pattern-either:
+          - pattern: shutil.which
+          - pattern: $MOD.shutil.which
       - pattern-not-inside: |
           def which_absolute(...):
               ...
+  - id: which-absolute-defined-once
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Define which_absolute only in tools/ci/exe_lookup.py and import it from
+      there, because no-bare-shutil-which exempts a function of that name.
+    paths:
+      exclude:
+        - "tools/ci/exe_lookup.py"
+    pattern: |
+      def which_absolute(...):
+          ...

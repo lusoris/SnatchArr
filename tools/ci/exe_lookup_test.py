@@ -18,14 +18,20 @@ _MODULE_PATH = pathlib.Path(__file__).resolve().with_name("exe_lookup.py")
 _TOOL = "tool.cmd" if os.name == "nt" else "tool"
 
 
-def _load_exe_lookup():
-    """Load exe_lookup.py by path; -I leaves the script dir off sys.path."""
-    spec = importlib.util.spec_from_file_location("exe_lookup", _MODULE_PATH)
+def _load_module(file_name: str):
+    """Load one tools/ci module by path; -I leaves the script dir off sys.path."""
+    module_path = _MODULE_PATH.with_name(file_name)
+    spec = importlib.util.spec_from_file_location(module_path.stem, module_path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {_MODULE_PATH}")
+        raise ImportError(f"cannot load {module_path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_exe_lookup():
+    """Load exe_lookup.py by path; -I leaves the script dir off sys.path."""
+    return _load_module("exe_lookup.py")
 
 
 def _write_executable(path: pathlib.Path) -> None:
@@ -60,9 +66,11 @@ class WhichAbsoluteTest(unittest.TestCase):
         self._tmp_dir.cleanup()
 
     def test_relative_path_entry_anchored_to_cwd(self) -> None:
-        """PATH 'bin' gives <tmp>/bin/tool while shutil.which alone gives bin/tool."""
+        """Anchor an executable found through relative PATH entry 'bin' to cwd."""
         os.environ["PATH"] = "bin"
-        self.assertEqual(exe_lookup.shutil.which(_TOOL), os.path.join("bin", _TOOL))
+        relative_tool = os.path.join("bin", _TOOL)
+        self.assertFalse(os.path.isabs(relative_tool))
+        self.assertTrue(os.access(relative_tool, os.X_OK))
         self.assertEqual(
             exe_lookup.which_absolute(_TOOL), str(self.cwd / "bin" / _TOOL)
         )
@@ -120,6 +128,144 @@ class WhichAbsoluteTest(unittest.TestCase):
             self.assertRaises(OSError),
         ):
             exe_lookup.which_absolute(_TOOL)
+
+
+class CallerLookupErrorTest(unittest.TestCase):
+    """Verify callers turn lookup failures into their own contextual errors."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Load each caller directly so tests work with isolated Python imports."""
+        cls.codacy = _load_module("codacy_opengrep_scan.py")
+        cls.nosec = _load_module("nosec_check.py")
+        cls.renovate = _load_module("renovate_presets.py")
+        cls.semgrep = _load_module("semgrep_scan.py")
+
+    def test_codacy_git_translates_lookup_oserror(self) -> None:
+        """git reports an unreadable cwd as a ScanError."""
+        with (
+            mock.patch.object(
+                self.codacy, "which_absolute", side_effect=OSError("unreadable cwd")
+            ),
+            self.assertRaisesRegex(
+                self.codacy.ScanError, "git lookup failed: unreadable cwd"
+            ),
+        ):
+            self.codacy.git(pathlib.Path("."))
+
+    def test_codacy_adapter_registry_translates_lookup_oserror(self) -> None:
+        """adapter registry checks report an unreadable cwd as a ScanError."""
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(
+                self.codacy, "which_absolute", side_effect=OSError("unreadable cwd")
+            ),
+            self.assertRaisesRegex(
+                self.codacy.ScanError, "node lookup failed: unreadable cwd"
+            ),
+        ):
+            self.codacy.adapter_registry_cases(pathlib.Path(temporary))
+
+    def test_nosec_git_tracked_files_translates_lookup_oserror(self) -> None:
+        """git file discovery reports an unreadable cwd as a RuntimeError."""
+        with (
+            mock.patch.object(
+                self.nosec, "which_absolute", side_effect=OSError("unreadable cwd")
+            ),
+            self.assertRaisesRegex(
+                RuntimeError, "git ls-files failed: git lookup failed: unreadable cwd"
+            ),
+        ):
+            self.nosec.git_tracked_files(pathlib.Path("."))
+
+    def test_renovate_dump_translates_lookup_oserror(self) -> None:
+        """Renovate dump lookup reports an unreadable cwd as a ConfigError."""
+        with tempfile.TemporaryDirectory() as temporary:
+            dump_script = pathlib.Path(temporary) / "dump.mjs"
+            dump_script.touch()
+            with (
+                mock.patch.object(
+                    self.renovate,
+                    "which_absolute",
+                    side_effect=OSError("unreadable cwd"),
+                ),
+                self.assertRaisesRegex(
+                    self.renovate.ConfigError, "docker lookup failed: unreadable cwd"
+                ),
+            ):
+                self.renovate.run_docker_dump("image", dump_script)
+
+    def test_semgrep_docker_translates_lookup_oserror(self) -> None:
+        """Semgrep docker lookup reports an unreadable cwd as a ScanError."""
+        with (
+            mock.patch.object(
+                self.semgrep, "which_absolute", side_effect=OSError("unreadable cwd")
+            ),
+            self.assertRaisesRegex(
+                self.semgrep.ScanError,
+                "--docker 'docker' lookup failed: unreadable cwd",
+            ),
+        ):
+            self.semgrep.resolve_docker("docker")
+
+    def test_semgrep_git_translates_lookup_oserror(self) -> None:
+        """Semgrep git lookup reports an unreadable cwd as a ScanError."""
+        with (
+            mock.patch.object(
+                self.semgrep, "which_absolute", side_effect=OSError("unreadable cwd")
+            ),
+            self.assertRaisesRegex(
+                self.semgrep.ScanError, "git lookup failed: unreadable cwd"
+            ),
+        ):
+            self.semgrep.resolve_git()
+
+    def test_codacy_git_preserves_not_found_error(self) -> None:
+        """git preserves its existing not-found error when lookup returns None."""
+        with (
+            mock.patch.object(self.codacy, "which_absolute", return_value=None),
+            self.assertRaisesRegex(self.codacy.ScanError, "git not found on PATH"),
+        ):
+            self.codacy.git(pathlib.Path("."))
+
+    def test_nosec_git_tracked_files_preserves_not_found_error(self) -> None:
+        """git file discovery preserves its existing not-found error."""
+        with (
+            mock.patch.object(self.nosec, "which_absolute", return_value=None),
+            self.assertRaisesRegex(
+                RuntimeError, "git ls-files failed: git executable not found"
+            ),
+        ):
+            self.nosec.git_tracked_files(pathlib.Path("."))
+
+    def test_renovate_dump_preserves_not_found_error(self) -> None:
+        """Renovate dump preserves its existing missing executable error."""
+        with tempfile.TemporaryDirectory() as temporary:
+            dump_script = pathlib.Path(temporary) / "dump.mjs"
+            dump_script.touch()
+            with (
+                mock.patch.object(self.renovate, "which_absolute", return_value=None),
+                self.assertRaisesRegex(
+                    self.renovate.ConfigError,
+                    "missing docker executable or dump script",
+                ),
+            ):
+                self.renovate.run_docker_dump("image", dump_script)
+
+    def test_semgrep_git_preserves_not_found_error(self) -> None:
+        """Semgrep git lookup preserves its existing not-found error."""
+        with (
+            mock.patch.object(self.semgrep, "which_absolute", return_value=None),
+            self.assertRaisesRegex(self.semgrep.ScanError, "git not found on PATH"),
+        ):
+            self.semgrep.resolve_git()
+
+    def test_semgrep_git_returns_absolute_lookup(self) -> None:
+        """Semgrep git lookup returns a successful absolute path unchanged."""
+        with mock.patch.object(
+            self.semgrep, "which_absolute", return_value="/usr/bin/git"
+        ):
+            self.assertEqual(self.semgrep.resolve_git(), "/usr/bin/git")
 
 
 if __name__ == "__main__":

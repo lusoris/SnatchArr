@@ -49,7 +49,10 @@ GO_SECOND_SLASH_RE = re.compile(rf"//\s*#{NO_SEC}(?:[ \t,]+G\d{{3}})+[ \t]+//")
 
 def git_tracked_files(root: Path) -> list[str]:
     """Return tracked Python and Go files in root using git ls-files."""
-    git = which_absolute("git")
+    try:
+        git = which_absolute("git")
+    except OSError as err:
+        raise RuntimeError(f"git ls-files failed: git lookup failed: {err}") from err
     if git is None:
         raise RuntimeError("git ls-files failed: git executable not found")
     try:

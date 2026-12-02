@@ -182,7 +182,10 @@ def git_env(environ: dict[str, str]) -> dict[str, str]:
 
 def git(root: Path, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run git, resolved on PATH, on the repository at ROOT; STDIN feeds batch input."""
-    exe = which_absolute("git")
+    try:
+        exe = which_absolute("git")
+    except OSError as err:
+        raise ScanError(f"git lookup failed: {err}") from err
     if exe is None:
         raise ScanError("git not found on PATH")
     return run_capture([exe, *args], root, GIT_TIMEOUT_SECONDS, git_env(dict(os.environ)), stdin=stdin)
@@ -1475,7 +1478,11 @@ def adapter_registry_cases(scratch: Path) -> list[tuple[str, bool]]:
             "2 Semgrep entries, want 1" in duplicate,
         ),
     ]
-    if which_absolute("node") is None:
+    try:
+        node = which_absolute("node")
+    except OSError as err:
+        raise ScanError(f"node lookup failed: {err}") from err
+    if node is None:
         return [(f"{name} (node is missing from PATH)", False) for name, _ in cases]
     return cases
 

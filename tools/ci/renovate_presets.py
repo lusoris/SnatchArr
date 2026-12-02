@@ -139,7 +139,10 @@ def drain_process_stderr(
 
 def run_docker_dump(image: str, dump_script: Path) -> bytes:
     """Run `renovate_presets_dump.mjs` offline inside IMAGE with a 120 s / 32 MiB bound."""
-    docker = which_absolute("docker")
+    try:
+        docker = which_absolute("docker")
+    except OSError as err:
+        raise ConfigError(f"docker lookup failed: {err}") from err
     if docker is None or not dump_script.is_file():
         raise ConfigError(f"missing docker executable or dump script ({dump_script})")
     cmd = [
