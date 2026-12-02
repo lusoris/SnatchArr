@@ -5,10 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"io"
+	"math/big"
 	"slices"
 	"sort"
 	"strconv"
@@ -91,19 +93,39 @@ func decodeSpec(spec string) (map[string]any, error) {
 	return mapping, nil
 }
 
-// decodeYAMLNode converts a YAML subtree without recursion, visiting at most maxOracleNodes nodes.
+// yamlDecoder converts a yaml.Node tree without recursion. scheduled counts every node reserved
+// before it is pushed or allocated, so the explicit stack and every slice and map it builds stay
+// within maxOracleNodes, even for a cyclic alias such as &loop [*loop, *loop].
+type yamlDecoder struct {
+	scheduled int
+}
+
+// reserve claims n more nodes against maxOracleNodes before they are pushed or allocated.
+func (d *yamlDecoder) reserve(n int) error {
+	if n > maxOracleNodes-d.scheduled {
+		return errOutsideOracle
+	}
+	d.scheduled += n
+	return nil
+}
+
+// decodeYAMLNode converts a YAML subtree without recursion within the yamlDecoder budget.
 func decodeYAMLNode(root *yaml.Node) (any, error) {
+	return new(yamlDecoder).decode(root)
+}
+
+// decode reserves root and runs the explicit stack loop; every pushed step was reserved, so the
+// loop pops at most maxOracleNodes steps.
+func (d *yamlDecoder) decode(root *yaml.Node) (any, error) {
+	if err := d.reserve(1); err != nil {
+		return nil, err
+	}
 	var out any
-	visited := 0
 	stack := []yamlStep{{node: root, put: func(v any) { out = v }}}
 	for len(stack) > 0 {
-		if visited >= maxOracleNodes {
-			return nil, errOutsideOracle
-		}
-		visited++
 		step := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
-		next, err := expandYAMLStep(step, &visited)
+		next, err := d.expand(step)
 		if err != nil {
 			return nil, err
 		}
@@ -112,48 +134,83 @@ func decodeYAMLNode(root *yaml.Node) (any, error) {
 	return out, nil
 }
 
-// expandYAMLStep converts one YAML node and returns the child steps to push onto the stack.
-func expandYAMLStep(step yamlStep, visited *int) ([]yamlStep, error) {
+// expand converts one YAML node and returns the child steps to push onto the stack.
+func (d *yamlDecoder) expand(step yamlStep) ([]yamlStep, error) {
 	n := step.node
 	switch n.Kind {
 	case yaml.DocumentNode:
 		if len(n.Content) != 1 {
 			return nil, errOutsideOracle
 		}
-		return []yamlStep{{node: n.Content[0], put: step.put}}, nil
+		return d.expandSingle(n.Content[0], step.put)
 	case yaml.AliasNode:
 		if n.Alias == nil {
 			return nil, errOutsideOracle
 		}
-		return []yamlStep{{node: n.Alias, put: step.put}}, nil
+		return d.expandSingle(n.Alias, step.put)
 	case yaml.ScalarNode:
 		return nil, decodeYAMLScalar(n, step.put)
 	case yaml.SequenceNode:
-		return expandYAMLSequence(n, step.put)
+		return d.expandSequence(n, step.put)
 	case yaml.MappingNode:
-		return expandYAMLMapping(n, step.put, visited)
+		return d.expandMapping(n, step.put)
 	default:
 		return nil, errOutsideOracle
 	}
 }
 
-// decodeYAMLScalar decodes a YAML scalar node into any and rejects non-finite YAML floats.
+// expandSingle reserves one target node and returns it as the sole child step.
+func (d *yamlDecoder) expandSingle(target *yaml.Node, put func(any)) ([]yamlStep, error) {
+	if err := d.reserve(1); err != nil {
+		return nil, err
+	}
+	return []yamlStep{{node: target, put: put}}, nil
+}
+
+// decodeYAMLScalar decodes a YAML scalar node into any and rejects numbers float64 cannot hold
+// at their exact value, returning errOutsideOracle on decode or precision failure.
 func decodeYAMLScalar(n *yaml.Node, put func(any)) error {
 	var val any
 	if err := n.Decode(&val); err != nil {
-		return fmt.Errorf("decode scalar: %w", err)
+		return fmt.Errorf("decode scalar: %w: %w", errOutsideOracle, err)
 	}
-	if f, isFloat := val.(float64); isFloat && (math.IsNaN(f) || math.IsInf(f, 0)) {
+	if !exactYAMLNumber(n, val) {
 		return errOutsideOracle
 	}
 	put(val)
 	return nil
 }
 
-// expandYAMLSequence allocates a slice for n and schedules its elements in forward order.
-func expandYAMLSequence(n *yaml.Node, put func(any)) ([]yamlStep, error) {
-	if len(n.Content) > maxOracleNodes {
-		return nil, errOutsideOracle
+// exactYAMLNumber reports whether a YAML number passes: only when float64, the form jsonschema-go
+// decodes enum, const and bound values into, holds its exact value, so two distinct numbers never
+// compare equal inside the oracle.
+func exactYAMLNumber(n *yaml.Node, val any) bool {
+	var r *big.Rat
+	switch v := val.(type) {
+	case int:
+		r = new(big.Rat).SetInt64(int64(v))
+	case int64:
+		r = new(big.Rat).SetInt64(v)
+	case uint64:
+		r = new(big.Rat).SetInt(new(big.Int).SetUint64(v))
+	case float64:
+		parsed, ok := new(big.Rat).SetString(strings.ReplaceAll(n.Value, "_", ""))
+		if !ok {
+			return false
+		}
+		f, exact := parsed.Float64()
+		return exact && f == v
+	default:
+		return true
+	}
+	_, exact := r.Float64()
+	return exact
+}
+
+// expandSequence reserves n's elements, allocates its slice, and schedules elements in forward order.
+func (d *yamlDecoder) expandSequence(n *yaml.Node, put func(any)) ([]yamlStep, error) {
+	if err := d.reserve(len(n.Content)); err != nil {
+		return nil, err
 	}
 	seq := make([]any, len(n.Content))
 	put(seq)
@@ -168,22 +225,19 @@ func expandYAMLSequence(n *yaml.Node, put func(any)) ([]yamlStep, error) {
 	return steps, nil
 }
 
-// expandYAMLMapping decodes scalar keys via yaml.Node.Decode and rejects merge or non-scalar keys.
-func expandYAMLMapping(n *yaml.Node, put func(any), visited *int) ([]yamlStep, error) {
-	pairs := len(n.Content) / 2
-	if pairs > maxOracleNodes {
-		return nil, errOutsideOracle
+// expandMapping reserves keys and values, decodes scalar keys via yaml.Node.Decode, and rejects
+// merge or non-scalar keys.
+func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, error) {
+	if err := d.reserve(len(n.Content)); err != nil {
+		return nil, err
 	}
+	pairs := len(n.Content) / 2
 	type entry struct {
 		key string
 		val *yaml.Node
 	}
 	entries := make([]entry, 0, pairs)
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		if *visited >= maxOracleNodes {
-			return nil, errOutsideOracle
-		}
-		*visited++
 		keyNode, valNode := n.Content[i], n.Content[i+1]
 		if keyNode.Kind != yaml.ScalarNode || isMergeKey(keyNode) {
 			return nil, errOutsideOracle
@@ -194,7 +248,7 @@ func expandYAMLMapping(n *yaml.Node, put func(any), visited *int) ([]yamlStep, e
 		}
 		var key string
 		if err := keyNode.Decode(&key); err != nil {
-			return nil, fmt.Errorf("decode key: %w", err)
+			return nil, fmt.Errorf("decode key: %w: %w", errOutsideOracle, err)
 		}
 		entries = append(entries, entry{key: key, val: valNode})
 	}
@@ -297,20 +351,30 @@ type compileJob struct {
 // bounds are converted, and anything else is outside the oracle's domain. Null is accepted only at
 // a $ref whose target name is already in the open set along the path from the response root,
 // matching where openapi.go resolve cuts a recursive cycle with nil; every other reference points
-// to variant (Name, open + Name) and keeps target constraints intact. Entries after the first of
-// anyOf and oneOf compile exactly because openapi.go builds only from the first alternative, so no
-// cut null reaches them.
+// to variant (Name, open + Name, unguarded + Name) and keeps target constraints intact. Entries
+// after the first of anyOf and oneOf compile exactly because openapi.go builds only from the first
+// alternative, so no cut null reaches them. Queued jobs count against maxOracleNodes before they
+// are converted.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
-	c := &schemaCompiler{
+	return newSchemaCompiler(components).compile(response)
+}
+
+// newSchemaCompiler initializes a schemaCompiler for the named component schemas of a document.
+func newSchemaCompiler(components map[string]map[string]any) *schemaCompiler {
+	return &schemaCompiler{
 		components: components,
 		defs:       make(map[string]any, len(components)*2),
 		exact:      make(map[string]string, len(components)),
 		variants:   make(map[string]string, len(components)),
 	}
+}
+
+// compile rewrites response and every reachable component schema within the maxOracleNodes budget.
+func (c *schemaCompiler) compile(response map[string]any) (map[string]any, error) {
 	root := make(map[string]any, len(response)+2)
 	c.queue = append(c.queue, compileJob{src: response, dst: root})
 	for len(c.queue) > 0 {
-		if c.converted >= maxOracleNodes {
+		if c.converted+len(c.queue) > maxOracleNodes {
 			return nil, errOutsideOracle
 		}
 		c.converted++
@@ -409,13 +473,15 @@ func (c *schemaCompiler) convertComponentRef(job compileJob, name string) (map[s
 	return job.dst, nil
 }
 
-// exactKey returns the synthetic $defs key for the exact copy of name, enqueuing its build once.
+// exactKey returns the synthetic $defs key for the exact copy of name for one unguarded set,
+// enqueuing its build once.
 func (c *schemaCompiler) exactKey(name string, unguarded []string) string {
-	if key, exists := c.exact[name]; exists {
+	id := variantID(name, nil, unguarded)
+	if key, exists := c.exact[id]; exists {
 		return key
 	}
 	key := "e" + strconv.Itoa(len(c.exact))
-	c.exact[name] = key
+	c.exact[id] = key
 	dst := make(map[string]any, len(c.components[name]))
 	c.defs[key] = dst
 	c.queue = append(c.queue, compileJob{
@@ -427,9 +493,9 @@ func (c *schemaCompiler) exactKey(name string, unguarded []string) string {
 	return key
 }
 
-// variantKey returns the synthetic $defs key for (name, open), enqueuing its build once.
+// variantKey returns the synthetic $defs key for (name, open, unguarded), enqueuing its build once.
 func (c *schemaCompiler) variantKey(name string, open, unguarded []string) string {
-	id := variantID(name, open)
+	id := variantID(name, open, unguarded)
 	if key, exists := c.variants[id]; exists {
 		return key
 	}
@@ -446,14 +512,21 @@ func (c *schemaCompiler) variantKey(name string, open, unguarded []string) strin
 	return key
 }
 
-// variantID builds a collision-free lookup key from name and sorted open component names.
-func variantID(name string, open []string) string {
+// variantID builds a collision-free key from name, sorted open names and sorted unguarded names.
+func variantID(name string, open, unguarded []string) string {
 	var b strings.Builder
 	b.WriteString(strconv.Itoa(len(name)))
 	b.WriteByte(':')
 	b.WriteString(name)
 	b.WriteByte('|')
 	for _, item := range open {
+		b.WriteString(strconv.Itoa(len(item)))
+		b.WriteByte(':')
+		b.WriteString(item)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	for _, item := range unguarded {
 		b.WriteString(strconv.Itoa(len(item)))
 		b.WriteByte(':')
 		b.WriteString(item)
@@ -477,16 +550,16 @@ func insertSorted(open []string, name string) []string {
 
 // enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings,
 // forcing exact mode on not and on entries after the first of anyOf and oneOf; entry 0 of anyOf and
-// oneOf and every entry of allOf, prefixItems and items keep the caller's mode. enum, const, default
+// oneOf and every entry of allOf and prefixItems keep the caller's mode. enum, const, default
 // and example values are data, never schemas, and stay untouched.
 func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
 	for _, key := range []string{"properties", "patternProperties"} {
 		c.enqueueMap(src, dst, key, open, nil, exact)
 	}
-	for _, key := range []string{"dependentSchemas", "dependencies", "definitions", "$defs"} {
+	for _, key := range []string{"dependentSchemas", "definitions", "$defs"} {
 		c.enqueueMap(src, dst, key, open, unguarded, exact)
 	}
-	for _, key := range []string{"items", "additionalProperties", "additionalItems", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
+	for _, key := range []string{"items", "additionalProperties", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
 		c.enqueueSingle(src, dst, key, open, nil, exact)
 	}
 	for _, key := range []string{"if", "then", "else", "contentSchema"} {
@@ -497,9 +570,7 @@ func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarde
 	for _, key := range []string{"anyOf", "oneOf"} {
 		c.enqueueSlice(src, dst, key, open, unguarded, exact, true)
 	}
-	for _, key := range []string{"prefixItems", "items"} {
-		c.enqueueSlice(src, dst, key, open, nil, exact, false)
-	}
+	c.enqueueSlice(src, dst, "prefixItems", open, nil, exact, false)
 }
 
 // enqueueMap clones a map of subschemas under key and enqueues each mapping value.
@@ -564,10 +635,42 @@ func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open,
 	dst[key] = copied
 }
 
-// validateExample decodes example as json.Unmarshal does into an any, numbers as float64: jsonschema-go
-// decodes enum and const values of a schema the same way, so a large integer compares equal on both
-// sides. Its exact digits are held by the example string that checkExamples compares.
+// exactExampleNumbers checks that every JSON number token in example parses as a rational whose
+// exact value fits in float64, returning errOutsideOracle otherwise.
+func exactExampleNumbers(example []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(example))
+	dec.UseNumber()
+	for range len(example) + 1 {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("decode example: %w", err)
+		}
+		num, isNum := tok.(json.Number)
+		if !isNum {
+			continue
+		}
+		var exact bool
+		if r, ok := new(big.Rat).SetString(string(num)); ok {
+			_, exact = r.Float64()
+		}
+		if !exact {
+			return fmt.Errorf("example number %s: %w", num, errOutsideOracle)
+		}
+	}
+	return errOutsideOracle
+}
+
+// validateExample checks example against resolved. exactExampleNumbers first refuses, with
+// errOutsideOracle, an example number float64 cannot hold exactly; decodeSpec refuses such numbers
+// in the schema, so decoding both sides as float64 keeps equal values equal and distinct values
+// distinct.
 func validateExample(resolved *jsonschema.Resolved, example []byte) error {
+	if err := exactExampleNumbers(example); err != nil {
+		return err
+	}
 	var instance any
 	if err := json.Unmarshal(example, &instance); err != nil {
 		return fmt.Errorf("decode example: %w", err)
@@ -875,6 +978,10 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 		{"negative non-component ref", fmt.Sprintf(schemaDocument("{$ref: '#/definitions/A'}", "{A: {type: integer}}"), "")},
 		{"negative root defs collide with e0", fmt.Sprintf(schemaDocument("{type: object, $defs: {e0: {type: string}}, properties: {a: {$ref: '#/components/schemas/A'}}}", "{A: {type: integer}}"), "")},
 		{"negative root defs collide with v0", fmt.Sprintf(schemaDocument("{type: object, $defs: {v0: {type: string}}, properties: {a: {$ref: '#/components/schemas/A'}}}", "{A: {type: integer}}"), "")},
+		{"negative tagged scalar that does not decode", "x-unused: !!int nope\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative tagged key that does not decode", "x-bad: {!!int nope: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative infinite scalar", "x-inf: .inf\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative cyclic alias in an ignored field", "x-unused: &loop [" + strings.Join(slices.Repeat([]string{"*loop"}, 64), ", ") + "]\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -884,6 +991,196 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// decodeRootYAML parses src with yaml.Unmarshal and runs decodeYAMLNode on the document content node.
+func decodeRootYAML(t *testing.T, src string) error {
+	t.Helper()
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(src), &doc); err != nil {
+		t.Fatalf("yaml.Unmarshal: %v", err)
+	}
+	if len(doc.Content) != 1 {
+		t.Fatalf("doc.Content len = %d, want 1", len(doc.Content))
+	}
+	_, err := decodeYAMLNode(doc.Content[0])
+	return err
+}
+
+// yamlMappingOfPairs builds a flow YAML mapping with count scalar key-value pairs k0: 0, k1: 0, ...
+func yamlMappingOfPairs(count int) string {
+	parts := make([]string, 0, count)
+	for i := range count {
+		parts = append(parts, "k"+strconv.Itoa(i)+": 0")
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// TestYAMLDecoderBudget checks exact reservation boundaries and cyclic alias bounds in yamlDecoder.
+func TestYAMLDecoderBudget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		src     string
+		wantErr error
+	}{
+		{"boundary flat sequence at the budget", "[" + strings.Join(slices.Repeat([]string{"0"}, maxOracleNodes-1), ", ") + "]", nil},
+		{"negative flat sequence past the budget", "[" + strings.Join(slices.Repeat([]string{"0"}, maxOracleNodes), ", ") + "]", errOutsideOracle},
+		{"boundary largest mapping inside the budget", yamlMappingOfPairs(8191), nil},
+		{"negative mapping past the budget", yamlMappingOfPairs(8192), errOutsideOracle},
+		{"boundary aliases at the budget", "[&s x" + strings.Repeat(", *s", 8191) + "]", nil},
+		{"negative aliases past the budget", "[&s x" + strings.Repeat(", *s", 8192) + "]", errOutsideOracle},
+		{"negative cyclic alias fan-out", "&loop [" + strings.Join(slices.Repeat([]string{"*loop"}, 4096), ", ") + "]", errOutsideOracle},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if err := decodeRootYAML(t, tc.src); !errors.Is(err, tc.wantErr) {
+				t.Errorf("decodeYAMLNode error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// outsideSpecCase is a named OpenAPI document that exampleSchema must reject with errOutsideOracle.
+type outsideSpecCase struct {
+	name, spec string
+}
+
+// runOutsideOracleCases checks that exampleSchema rejects each spec with errOutsideOracle.
+func runOutsideOracleCases(t *testing.T, cases []outsideSpecCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := exampleSchema(tc.spec); !errors.Is(err, errOutsideOracle) {
+				t.Errorf("exampleSchema error = %v, want %v", err, errOutsideOracle)
+			}
+		})
+	}
+}
+
+// checkNumberExampleExactness checks validateExample on a resolved {type: number} schema for
+// exact and inexact JSON number literals.
+func checkNumberExampleExactness(t *testing.T) {
+	t.Helper()
+	resolved, err := exampleSchema(fmt.Sprintf(schemaDocument("{type: number}", "{}"), ""))
+	if err != nil {
+		t.Fatalf("exampleSchema: %v", err)
+	}
+	cases := []struct {
+		name, example string
+		wantErr       error
+	}{
+		{"negative example decimal fraction 0.1", `0.1`, errOutsideOracle},
+		{"negative example integer above 2^53", `9007199254740993`, errOutsideOracle},
+		{"negative example exponent overflow 1e400", `1e400`, errOutsideOracle},
+		{"positive example exact binary fraction 0.5", `0.5`, nil},
+		{"boundary example integer at 2^53", `9007199254740992`, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if gotErr := validateExample(resolved, []byte(tc.example)); !errors.Is(gotErr, tc.wantErr) {
+				t.Errorf("validateExample(%s) error = %v, want %v", tc.example, gotErr, tc.wantErr)
+			}
+		})
+	}
+}
+
+// TestExampleOracleNumericExactness checks that inexact schema and example numbers return
+// errOutsideOracle while float64-exact integers and fractions validate without collision.
+func TestExampleOracleNumericExactness(t *testing.T) {
+	t.Parallel()
+	intDoc := fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")
+	runOutsideOracleCases(t, []outsideSpecCase{
+		{"negative oneOf with colliding 2^53+1 enum", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [9007199254740992]}, {enum: [9007199254740993]}]}", "{}"), "")},
+		{"negative inexact decimal enum 0.1", fmt.Sprintf(schemaDocument("{enum: [0.1]}", "{}"), "")},
+		{"negative inexact integer const 2^53+1", fmt.Sprintf(schemaDocument("{const: 9007199254740993}", "{}"), "")},
+		{"negative inexact integer in x-unused", "x-unused: 9007199254740993\n" + intDoc},
+	})
+	evenPair := "{oneOf: [{enum: [9007199254740992]}, {enum: [9007199254740994]}]}"
+	runOracleCases(t, []oracleCase{
+		{"positive control oneOf first enum", "{oneOf: [{enum: [1]}, {enum: [2]}]}", "{}", `1`, true},
+		{"positive control oneOf second enum", "{oneOf: [{enum: [1]}, {enum: [2]}]}", "{}", `2`, true},
+		{"negative control oneOf non-matching integer", "{oneOf: [{enum: [1]}, {enum: [2]}]}", "{}", `3`, false},
+		{"boundary exact 2^53 in oneOf", evenPair, "{}", `9007199254740992`, true},
+		{"boundary exact 2^53+2 in oneOf", evenPair, "{}", `9007199254740994`, true},
+		{"boundary exact 2^64 integer enum", "{type: integer, enum: [18446744073709551616]}", "{}", `18446744073709551616`, true},
+		{"boundary underscored float enum", "{enum: [1_000.5]}", "{}", `1000.5`, true},
+		{"positive exact binary fraction enum", "{type: number, enum: [0.5]}", "{}", `0.5`, true},
+	})
+	checkNumberExampleExactness(t)
+}
+
+// objectWithIntProperties builds an object schema mapping in Go with count integer properties.
+func objectWithIntProperties(count int) map[string]any {
+	props := make(map[string]any, count)
+	for i := range count {
+		props["p"+strconv.Itoa(i)] = map[string]any{"type": "integer"}
+	}
+	return map[string]any{"type": "object", "properties": props}
+}
+
+// TestSchemaCompilerQueueBound checks that compile counts queued subschema jobs against
+// maxOracleNodes before converting them.
+func TestSchemaCompilerQueueBound(t *testing.T) {
+	t.Parallel()
+	t.Run("boundary queue at the budget", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(nil)
+		if _, err := c.compile(objectWithIntProperties(maxOracleNodes - 1)); err != nil {
+			t.Errorf("compile error = %v, want nil", err)
+		}
+	})
+	t.Run("negative queue past the budget", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(nil)
+		_, err := c.compile(objectWithIntProperties(maxOracleNodes))
+		if !errors.Is(err, errOutsideOracle) {
+			t.Errorf("compile error = %v, want %v", err, errOutsideOracle)
+		}
+		if c.converted != 1 {
+			t.Errorf("converted = %d, want 1", c.converted)
+		}
+	})
+}
+
+// TestExampleOracleCycleKeys checks that exactKey and variantKey include the unguarded reference
+// set so unguarded cycles behind shared components return errOutsideOracle while guarded cycles pass.
+func TestExampleOracleCycleKeys(t *testing.T) {
+	t.Parallel()
+	exactCycleResp := "{anyOf: [{type: string}, {allOf: [{$ref: '#/components/schemas/X1'}]}, " +
+		"{type: object, properties: {p: {$ref: '#/components/schemas/X2'}}}]}"
+	exactCycleSchemas := "{X1: {allOf: [{$ref: '#/components/schemas/X2'}]}, " +
+		"X2: {allOf: [{$ref: '#/components/schemas/X1'}]}}"
+	runOutsideOracleCases(t, []outsideSpecCase{
+		{
+			"negative variant keyed by its unguarded set",
+			fmt.Sprintf(schemaDocument(refASchema,
+				"{A: {type: object, properties: {x: {$ref: '#/components/schemas/B'}}, allOf: [{$ref: '#/components/schemas/B'}]}, B: {$ref: '#/components/schemas/A'}}"), ""),
+		},
+		{
+			"negative exact copy keyed by its unguarded set",
+			fmt.Sprintf(schemaDocument(exactCycleResp, exactCycleSchemas), ""),
+		},
+		{
+			"negative later anyOf entry re-enters through allOf",
+			fmt.Sprintf(schemaDocument(refASchema,
+				"{A: {anyOf: [{type: object, properties: {x: {$ref: '#/components/schemas/B'}}}, {allOf: [{$ref: '#/components/schemas/B'}]}]}, B: {$ref: '#/components/schemas/A'}}"), ""),
+		},
+	})
+	propCycle := "{A: {type: object, properties: {x: {$ref: '#/components/schemas/B'}}}, B: {$ref: '#/components/schemas/A'}}"
+	laterResp := "{anyOf: [{type: string}, {type: object, properties: {p: {$ref: '#/components/schemas/X1'}}}]}"
+	laterSchemas := "{X1: {type: object, properties: {q: {$ref: '#/components/schemas/X1'}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive property-only cycle keeps its variant cut", refASchema, propCycle, `{"x":null}`, true},
+		{"positive property-only cycle keeps its variant nested cut", refASchema, propCycle, `{"x":{"x":null}}`, true},
+		{"negative property-only cycle keeps its variant type check", refASchema, propCycle, `{"x":1}`, false},
+		{"positive later entry property cycle keeps its exact copy object", laterResp, laterSchemas, `{"p":{"q":{}}}`, true},
+		{"negative later entry property cycle keeps its exact copy type check", laterResp, laterSchemas, `{"p":{"q":1}}`, false},
+		{"positive later entry property cycle keeps its exact copy first branch", laterResp, laterSchemas, `"s"`, true},
+	})
 }
 
 // chainSchemasPastBound builds a component reference chain exceeding maxOracleNodes.
@@ -1040,6 +1337,9 @@ func FuzzExampleValid(f *testing.F) {
 			t.Fatalf("oracle cannot read the schema: %v", err)
 		}
 		if err := validateExample(resolved, file.Operations["GET /x"].Response); err != nil {
+			if errors.Is(err, errOutsideOracle) {
+				t.Skip(err.Error())
+			}
 			t.Errorf("example %s does not satisfy its schema: %v", file.Operations["GET /x"].Response, err)
 		}
 	})

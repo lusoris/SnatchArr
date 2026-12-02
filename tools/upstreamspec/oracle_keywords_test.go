@@ -85,18 +85,16 @@ var keywordRules = map[string]keywordRule{
 	// Schema-holding keywords (copied after a shape check; enqueueChildren rewrites subschemas).
 	"$defs":                 schemaRule(isSchemaMap),
 	"$ref":                  schemaRule(isString),
-	"additionalItems":       schemaRule(isSchemaOrBool),
 	"additionalProperties":  schemaRule(isSchemaOrBool),
 	"allOf":                 schemaRule(isSchemaSlice),
 	"anyOf":                 schemaRule(isSchemaSlice),
 	"contains":              schemaRule(isSchemaOrBool),
 	"contentSchema":         schemaRule(isSchemaOrBool),
 	"definitions":           schemaRule(isSchemaMap),
-	"dependencies":          schemaRule(isDependenciesMap),
 	"dependentSchemas":      schemaRule(isSchemaMap),
 	"else":                  schemaRule(isSchemaOrBool),
 	"if":                    schemaRule(isSchemaOrBool),
-	"items":                 schemaRule(isItemsValue),
+	"items":                 schemaRule(isSchemaOrBool),
 	"not":                   schemaRule(isSchemaOrBool),
 	"oneOf":                 schemaRule(isSchemaSlice),
 	"patternProperties":     schemaRule(isPatternSchemaMap),
@@ -114,6 +112,9 @@ var keywordRules = map[string]keywordRule{
 	"$id":            refusedRule(),
 	"$schema":        refusedRule(),
 	"$vocabulary":    refusedRule(),
+	// Draft-07 forms jsonschema-go v0.4.3 checks only in draft-07 mode.
+	"additionalItems": refusedRule(),
+	"dependencies":    refusedRule(),
 }
 
 // copyKeywords copies or converts supported keywords from src into dst through keywordRules,
@@ -392,11 +393,6 @@ func isSchemaSlice(val any) bool {
 	return true
 }
 
-// isItemsValue reports whether val is a schema mapping, a boolean schema, or a list of schemas.
-func isItemsValue(val any) bool {
-	return isSchemaOrBool(val) || isSchemaSlice(val)
-}
-
 // isSchemaMap reports whether val is a mapping whose values are schema mappings or boolean schemas.
 func isSchemaMap(val any) bool {
 	m, ok := val.(map[string]any)
@@ -422,20 +418,6 @@ func isPatternSchemaMap(val any) bool {
 			return false
 		}
 		if _, err := regexp.Compile(pat); err != nil {
-			return false
-		}
-	}
-	return true
-}
-
-// isDependenciesMap reports whether val is a Draft-07 dependencies map of schemas or string lists.
-func isDependenciesMap(val any) bool {
-	m, ok := val.(map[string]any)
-	if !ok {
-		return false
-	}
-	for _, entry := range m {
-		if !isSchemaOrBool(entry) && !isStringSlice(entry) {
 			return false
 		}
 	}
@@ -719,4 +701,22 @@ func TestExampleOracleConversionInsideDomain(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestOracleDraft07Keywords checks that Draft-07 dependencies, tuple items, and additionalItems
+// are refused while JSON Schema 2020-12 mapping and boolean items keep validating.
+func TestOracleDraft07Keywords(t *testing.T) {
+	t.Parallel()
+	runOutsideOracleCases(t, []outsideSpecCase{
+		{"negative dependencies property list", fmt.Sprintf(schemaDocument("{type: object, dependencies: {a: [b]}}", "{}"), "")},
+		{"negative dependencies subschema", fmt.Sprintf(schemaDocument("{type: object, dependencies: {a: {required: [b]}}}", "{}"), "")},
+		{"negative tuple items list", fmt.Sprintf(schemaDocument("{type: array, items: [{type: string}]}", "{}"), "")},
+		{"negative additionalItems boolean", fmt.Sprintf(schemaDocument("{type: array, items: {type: string}, additionalItems: false}", "{}"), "")},
+	})
+	runOracleCases(t, []oracleCase{
+		{"positive schema items valid element", "{type: array, items: {type: string}}", "{}", `["a"]`, true},
+		{"negative schema items invalid element", "{type: array, items: {type: string}}", "{}", `[1]`, false},
+		{"boundary false items empty array", "{type: array, items: false}", "{}", `[]`, true},
+		{"negative false items non-empty array", "{type: array, items: false}", "{}", `[1]`, false},
+	})
 }
