@@ -223,6 +223,17 @@ def _all_items() -> Iterator[list[str]]:
     yield from _cross_items()
 
 
+def _expected_cases() -> int:
+    """Return the number of generated base and crossing items."""
+    return len(PIECES) ** 2 * len(_second_lines()) + (
+        len(CROSS_OPEN)
+        * len(CROSS_CLOSE)
+        * len(CROSS_END)
+        * len(CROSS_INDENT)
+        * len(CROSS_THIRD)
+    )
+
+
 def _run_corpus(module: ModuleType, renderer: MarkdownIt) -> _Counts:
     """Evaluate all generated checklist items and print up to 10 checker-vs-renderer violations."""
     cases = passes = violations = reverse = 0
@@ -266,6 +277,12 @@ def main() -> int:
     except _OracleSetupError as exc:
         print(f"pr_body_check_oracle_test: cannot run: {exc}", file=sys.stderr)
         return 2
+    expected = _expected_cases()
+    if counts.cases != expected:
+        print(
+            f"pr_body_check_oracle_test: corpus ran {counts.cases} of {expected} cases"
+        )
+        return 1
     if counts.violations:
         print(
             f"pr_body_check_oracle_test: {counts.violations} violation(s) in {counts.cases} cases"

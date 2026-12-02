@@ -305,6 +305,10 @@ describe html-inline-quoted-gt '<span title=">"></span>'
 expect 'quoted > in inline HTML tag <span title=">"></span> (CodeRabbit 4759472827)' 1 "empty section: ## Description" "$work/html-inline-quoted-gt.md"
 describe html-quoted-gt-text '<div title=">">Explains the change.</div>'
 expect '<div title=">">Explains the change.</div> fills the section (CodeRabbit 4759472827)' 0 "ok (" "$work/html-quoted-gt-text.md"
+describe html-attr-comment-opener '<div title="<!--">Explains the change.</div>'
+expect '<div title="<!--">Explains the change.</div> fills the section (Copilot 4768105510)' 0 "ok (" "$work/html-attr-comment-opener.md"
+describe html-unterminated-comment '<div><!-- Explains the change.</div>'
+expect 'unterminated comment in an HTML block is no text (Copilot 4768105510)' 1 "empty section: ## Description" "$work/html-unterminated-comment.md"
 {
     printf '%s\n' '## Description' '' '<div>Explains the change.' '<![example]>' '</div>' ''
     sed -n '/^## Pre-Merge/,$p' "$work/good.md"
@@ -324,6 +328,19 @@ refusing_tokenizer=$(printf '%s\n' \
     'sys.argv = sys.argv[1:]' \
     'runpy.run_path(sys.argv[0], run_name="__main__")')
 expect_run 'HTML block the tokenizer refuses fails closed (CodeRabbit 4760973658)' 2 "cannot run: cannot read an HTML block" "$md_python" -I -c "$refusing_tokenizer" "$check" --template "$template" --body-file "$work/marked-section.md"
+old_close_tokenizer=$(printf '%s\n' \
+    'import html.parser' \
+    'import runpy' \
+    'import sys' \
+    'def old_close(self):' \
+    '    rest = self.rawdata' \
+    '    self.rawdata = ""' \
+    '    if rest:' \
+    '        self.handle_data(rest)' \
+    'html.parser.HTMLParser.close = old_close' \
+    'sys.argv = sys.argv[1:]' \
+    'runpy.run_path(sys.argv[0], run_name="__main__")')
+expect_run 'unterminated comment handed over at close is no text (older tokenizer)' 1 "empty section: ## Description" "$md_python" -I -c "$old_close_tokenizer" "$check" --template "$template" --body-file "$work/html-unterminated-comment.md"
 with_first_item comment-in-marker '- [<!-- note -->x] '"$first_item"
 expect 'comment inside task-marker brackets (CodeRabbit 4759472836)' 1 "missing checklist item: $first_item" "$work/comment-in-marker.md"
 with_first_item comment-after-item "- [x] $first_item"' <!-- note -->'
@@ -349,7 +366,7 @@ with_first_item after-inline-html "- [ ] $first_item <!-- note --> not applicabl
 expect 'reason after inline HTML is not read (rendered-text oracle)' 1 "unchecked without a reason: $first_item" "$work/after-inline-html.md"
 with_first_item before-trailing-comment "- [ ] $first_item not applicable <!-- note -->"
 expect 'reason before a trailing comment (rendered-text oracle)' 0 "ok (" "$work/before-trailing-comment.md"
-expect_run 'rendered-text oracle: every accepted reason is visible' 0 "oracle ok: 11340 cases" "$md_python" -I "$HERE/pr_body_check_oracle_test.py"
+expect_run 'rendered-text oracle: every accepted reason is visible' 0 "oracle ok:" "$md_python" -I "$HERE/pr_body_check_oracle_test.py"
 {
     printf '%s\n' '## Description' '' 'Text <!-- a'
     sed -n '/^## Pre-Merge/,$p' "$work/good.md"

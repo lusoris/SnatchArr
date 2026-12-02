@@ -21,7 +21,8 @@ tools/ci/pr_body_check_oracle_test.py renders generated items, including constru
 first line break, and checks that every reason the check accepts is visible. The task marker is
 read from the start of the item's unmodified source (never inside a code span or after a backslash,
 and a comment inside the brackets is no marker). Text inside an HTML block is read with the
-standard library HTML tokenizer, so HTML tags without text do not fill a section. An HTML block
+standard library HTML tokenizer, which tells comments from quoted attribute values, so HTML tags
+without text and comments, an unterminated one included, do not fill a section. An HTML block
 that the tokenizer refuses (older interpreters raise on an unknown marked section) makes the check
 fail with status 2 instead of passing or reporting a finding. A section of the template that the
 description leaves out is reported once as a missing section, without its checklist items. CI
@@ -52,7 +53,6 @@ MAX_LINES = 65537
 REQUIREMENTS = Path(__file__).resolve().parent / "markdown-requirements.txt"
 BOT_HEADING = "Summary by "
 BOT_COMMENT = "<!-- This is an auto-generated comment"
-COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 BULLETS = ("-", "*", "+")
 
 
@@ -63,10 +63,17 @@ class _HTMLText(HTMLParser):
         """Initialise the HTML tokenizer and an empty text buffer."""
         super().__init__()
         self.parts: list[str] = []
+        self.closing = False
+
+    def close(self) -> None:
+        """Mark finalization before the tokenizer flushes buffered text."""
+        self.closing = True
+        super().close()
 
     def handle_data(self, data: str) -> None:
-        """Record character data emitted by the tokenizer."""
-        self.parts.append(data)
+        """Record text, dropping an unterminated comment handed over by older tokenizers at close."""
+        if not (self.closing and data.startswith("<!--")):
+            self.parts.append(data)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -154,7 +161,7 @@ def _html_block_text(raw: str) -> str:
     """Return HTML block text, turning a tokenizer AssertionError into CheckError."""
     reader = _HTMLText()
     try:
-        reader.feed(COMMENT.sub("", raw))
+        reader.feed(raw)
         reader.close()
     except AssertionError as exc:
         raise CheckError(f"cannot read an HTML block: {exc}") from exc
