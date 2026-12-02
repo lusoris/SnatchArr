@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
+# image-pin-check: record (the frozen 0.8.1 digests that latest resolves to, measured in docs/deployment.md; Renovate ignores tests/ paths, so no updater moves them)
 suite: image tag defaults to appVersion and refuses releases older than the templates need
 templates:
   - configmap.yaml
@@ -111,3 +112,55 @@ tests:
       - equal:
           path: spec.template.spec.containers[0].image
           value: ghcr.io/lusoris/snatcharr-worker:sha-1a2b3c4
+
+  # Migration off `latest` (docs/deployment.md, "Migrate off latest"): `latest` stopped at 0.8.1.
+  # Positive: the version and digest that `latest` resolves to render unchanged, for both images.
+  - it: positive - api pinned to 0.8.1 by digest renders the pin
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-api:0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49
+
+  - it: positive - worker pinned to 0.8.1 by digest renders the pin
+    template: worker-deployment.yaml
+    set:
+      image.worker.tag: 0.8.1@sha256:6f1649ba6f905b1fb6f1895af1ad1d2866987cc0b158fb9fb8cc2d0b9df8226c
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-worker:0.8.1@sha256:6f1649ba6f905b1fb6f1895af1ad1d2866987cc0b158fb9fb8cc2d0b9df8226c
+
+  # Negative: `latest` would pair these templates with 0.8.1 images, so it fails the render.
+  - it: negative - worker tag latest fails the render with the migration
+    template: worker-deployment.yaml
+    chart:
+      appVersion: 9.9.9
+    set:
+      image.worker.tag: latest
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.worker.tag: latest stopped moving at 0.8.1; leave the tag empty for appVersion 9.9.9"
+
+  - it: negative - api tag latest with a digest still fails the render
+    template: api-deployment.yaml
+    set:
+      image.api.tag: latest@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.api.tag: latest stopped moving at 0.8.1"
+
+  # Boundary: only the exact name is refused; a build tag that starts with it is not a release.
+  - it: boundary - a worker tag latest-build is not refused
+    template: worker-deployment.yaml
+    set:
+      image.worker.tag: latest-build
+    asserts:
+      - notFailedTemplate: {}
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-worker:latest-build

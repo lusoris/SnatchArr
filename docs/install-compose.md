@@ -62,7 +62,8 @@ that `/api/v1/auth/setup/status` reports a fresh install. CI runs it on every pu
 
 For installations with Seerr links, follow the [Seerr upgrade and rollback procedure](seerr.md#upgrading-and-rolling-back).
 
-Read the release notes first, then take a backup (below). Replace `compose.yaml` with the one
+Read the release notes first, then take a backup (below). A bundle that pulls `latest` runs
+0.8.1 and gets no later release: pin it first ([Migrate off latest](deployment.md#migrate-off-latest)). Replace `compose.yaml` with the one
 from the new release tag, compare `env.example` for new variables, and restart:
 
 ```sh
