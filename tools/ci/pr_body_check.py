@@ -13,13 +13,20 @@ on (an h2 starting `Summary by ` or an HTML block starting `<!-- This is an auto
 comment`) is ignored, and HTML comments and code blocks never fill a section, so the template's
 own hints and examples count for nothing. Lines end only at a newline: GitHub does not break a
 line at U+2028 or other separators. Each checklist item counts only under the heading it stands
-under in the template. An unchecked item passes only with a reason read from the item's first
-source line on its own that holds a letter or digit, the task marker is read from the start of
-the item's unmodified source (never inside a code span or after a backslash, and a comment inside
-the brackets is no marker), and text inside an HTML block is read with the standard library HTML
-tokenizer so HTML tags without text do not fill a section. CI passes the template of the pull
-request's base commit, so a pull request cannot weaken the check it is judged by. Exit 0 = no
-finding, 1 = findings, 2 = the check could not run.
+under in the template. An unchecked item passes only with a reason that holds a letter or digit,
+read twice from the item's first source line (parsed on its own, and from the whole item), each
+time only up to the first line break or inline HTML and without image alt text, so a comment or
+code span that crosses the line break, text that inline HTML may hide and alt text never count.
+tools/ci/pr_body_check_oracle_test.py renders generated items, including constructs that cross the
+first line break, and checks that every reason the check accepts is visible. The task marker is
+read from the start of the item's unmodified source (never inside a code span or after a backslash,
+and a comment inside the brackets is no marker). Text inside an HTML block is read with the
+standard library HTML tokenizer, so HTML tags without text do not fill a section. An HTML block
+that the tokenizer refuses (older interpreters raise on an unknown marked section) makes the check
+fail with status 2 instead of passing or reporting a finding. A section of the template that the
+description leaves out is reported once as a missing section, without its checklist items. CI
+passes the template of the pull request's base commit, so a pull request cannot weaken the check it
+is judged by. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
 """
 
 from __future__ import annotations
@@ -114,6 +121,17 @@ def visible_text(inline: Token) -> str:
     return "".join(parts).strip()
 
 
+def _line_text(children: list[Token]) -> str:
+    """Return stripped inline text up to the first break or inline HTML, skipping image alt text."""
+    parts: list[str] = []
+    for child in children:
+        if child.type in ("softbreak", "hardbreak", "html_inline"):
+            break
+        if child.type != "image":
+            parts.append(child.content)
+    return "".join(parts).strip()
+
+
 def _bot_stop(tokens: list[Token], idx: int) -> bool:
     """Report whether TOKENS[IDX] opens a trailing bot section or bot HTML comment."""
     tok = tokens[idx]
@@ -133,10 +151,13 @@ def _is_bullet_item(tokens: list[Token], idx: int) -> bool:
 
 
 def _html_block_text(raw: str) -> str:
-    """Return the stripped text of an HTML block after removing HTML comments."""
+    """Return HTML block text, turning a tokenizer AssertionError into CheckError."""
     reader = _HTMLText()
-    reader.feed(COMMENT.sub("", raw))
-    reader.close()
+    try:
+        reader.feed(COMMENT.sub("", raw))
+        reader.close()
+    except AssertionError as exc:
+        raise CheckError(f"cannot read an HTML block: {exc}") from exc
     return "".join(reader.parts).strip()
 
 
@@ -151,10 +172,12 @@ def _token_text(tok: Token) -> str:
 
 def sections(
     parser: MarkdownIt, lines: list[str]
-) -> list[tuple[str | None, list[tuple[str, str, str]], bool]]:
+) -> list[tuple[str | None, list[tuple[str, str, tuple[str, str]]], bool]]:
     """Parse LINES into (heading, items, has_content) entries up to the first bot section."""
     tokens = parser.parse("\n".join(lines) + "\n")
-    out: list[tuple[str | None, list[tuple[str, str, str]], bool]] = [(None, [], False)]
+    out: list[tuple[str | None, list[tuple[str, str, tuple[str, str]]], bool]] = [
+        (None, [], False)
+    ]
     idx = 0
     for _ in range(len(tokens)):
         if idx >= len(tokens) or _bot_stop(tokens, idx):
@@ -169,8 +192,9 @@ def sections(
             out[-1] = (out[-1][0], out[-1][1], True)
         if _is_bullet_item(tokens, idx):
             first_line = tok.content.partition("\n")[0]
-            first_text = visible_text(parser.parseInline(first_line)[0])
-            out[-1][1].append((text, tok.content.strip(), first_text))
+            alone = _line_text(parser.parseInline(first_line)[0].children or [])
+            whole = _line_text(tok.children or [])
+            out[-1][1].append((text, tok.content.strip(), (alone, whole)))
         idx += 1
     return out
 
@@ -208,17 +232,17 @@ def _has_reason(first_line_text: str, prefix: str) -> bool:
 
 
 def item_finding(
-    items: list[tuple[str, str, str]], item: tuple[str, str]
+    items: list[tuple[str, str, tuple[str, str]]], item: tuple[str, str]
 ) -> str | None:
     """Return why ITEM is not satisfied in ITEMS, or None when it is checked or has a reason."""
     text, raw = item
     checked = (f"[x] {text}", f"[X] {text}")
     unchecked = f"[ ] {text}"
-    for body_text, body_raw, body_first in items:
+    for body_text, body_raw, (alone, whole) in items:
         if body_raw.startswith(("[x] ", "[X] ")) and body_text.startswith(checked):
             return None
         if body_raw.startswith("[ ] ") and body_text.startswith(unchecked):
-            if _has_reason(body_first, unchecked):
+            if _has_reason(alone, unchecked) and _has_reason(whole, unchecked):
                 return None
             return f"unchecked without a reason: {raw}"
     return f"missing checklist item: {raw}"
@@ -228,7 +252,7 @@ def findings(body_lines: list[str], template_lines: list[str]) -> list[str]:
     """Return every finding of the description BODY_LINES against the template TEMPLATE_LINES."""
     parser = load_parser()
     parts = template_parts(parser, template_lines)
-    body: dict[str, tuple[list[tuple[str, str, str]], bool]] = {}
+    body: dict[str, tuple[list[tuple[str, str, tuple[str, str]]], bool]] = {}
     for heading, items, has_content in sections(parser, body_lines):
         if heading is not None:
             body.setdefault(heading, (items, has_content))

@@ -67,6 +67,9 @@ first_item=$(items | head -n 1)
 good_body "$work/good.md"
 expect "every section filled and every item checked" 0 "ok (" "$work/good.md"
 
+printf '%s\n' '## Description' '' 'Moves the plugin repository and updates the ADRs that name it.' >"$work/description-only.md"
+expect 'description without the Pre-Merge Verification Checklist section (PR 973)' 1 "missing section: ## Pre-Merge Verification Checklist" "$work/description-only.md"
+
 printf '%s\n' 'A plain summary paragraph.' '' '## Summary by Sourcery' '' '## Description' 'x' \
     '## Pre-Merge Verification Checklist' >"$work/bot-headings.md"
 items | sed 's/^/- [x] /' >>"$work/bot-headings.md"
@@ -302,6 +305,25 @@ describe html-inline-quoted-gt '<span title=">"></span>'
 expect 'quoted > in inline HTML tag <span title=">"></span> (CodeRabbit 4759472827)' 1 "empty section: ## Description" "$work/html-inline-quoted-gt.md"
 describe html-quoted-gt-text '<div title=">">Explains the change.</div>'
 expect '<div title=">">Explains the change.</div> fills the section (CodeRabbit 4759472827)' 0 "ok (" "$work/html-quoted-gt-text.md"
+{
+    printf '%s\n' '## Description' '' '<div>Explains the change.' '<![example]>' '</div>' ''
+    sed -n '/^## Pre-Merge/,$p' "$work/good.md"
+} >"$work/marked-section.md"
+refusing_tokenizer=$(printf '%s\n' \
+    'import _markupbase' \
+    'import html.parser' \
+    'import runpy' \
+    'import sys' \
+    'def refuse(*args, **kwargs):' \
+    '    del args, kwargs' \
+    '    raise AssertionError("unknown status keyword '\''example'\'' in marked section")' \
+    '_markupbase.ParserBase.parse_marked_section = refuse' \
+    'def old_declaration(self, offset):' \
+    '    return self.parse_marked_section(offset)' \
+    'html.parser.HTMLParser.parse_html_declaration = old_declaration' \
+    'sys.argv = sys.argv[1:]' \
+    'runpy.run_path(sys.argv[0], run_name="__main__")')
+expect_run 'HTML block the tokenizer refuses fails closed (CodeRabbit 4760973658)' 2 "cannot run: cannot read an HTML block" "$md_python" -I -c "$refusing_tokenizer" "$check" --template "$template" --body-file "$work/marked-section.md"
 with_first_item comment-in-marker '- [<!-- note -->x] '"$first_item"
 expect 'comment inside task-marker brackets (CodeRabbit 4759472836)' 1 "missing checklist item: $first_item" "$work/comment-in-marker.md"
 with_first_item comment-after-item "- [x] $first_item"' <!-- note -->'
@@ -315,6 +337,19 @@ expect 'checked item with trailing HTML comment (CodeRabbit 4759472836)' 0 "ok (
     with_first_item punctuation-reason "- [ ] $first_item ..."
     expect 'punctuation-only reason refused (CodeRabbit 4759472853)' 1 "unchecked without a reason: $first_item" "$work/punctuation-reason.md"
 }
+with_first_item comment-crosses-line "- [ ] $first_item <!-- not applicable" '  -->'
+expect 'comment across the line break hides the reason (Copilot 4760858636)' 1 "unchecked without a reason: $first_item" "$work/comment-crosses-line.md"
+with_first_item one-line-comment "- [ ] $first_item <!-- not applicable -->"
+expect 'reason inside a one-line comment (Copilot 4760858636)' 1 "unchecked without a reason: $first_item" "$work/one-line-comment.md"
+with_first_item image-alt-reason "- [ ] $first_item ![not applicable](x.png)"
+expect 'image alt text is no reason (rendered-text oracle)' 1 "unchecked without a reason: $first_item" "$work/image-alt-reason.md"
+with_first_item inline-html-reason "- [ ] $first_item <details>not applicable</details>"
+expect 'reason inside inline HTML (rendered-text oracle)' 1 "unchecked without a reason: $first_item" "$work/inline-html-reason.md"
+with_first_item after-inline-html "- [ ] $first_item <!-- note --> not applicable"
+expect 'reason after inline HTML is not read (rendered-text oracle)' 1 "unchecked without a reason: $first_item" "$work/after-inline-html.md"
+with_first_item before-trailing-comment "- [ ] $first_item not applicable <!-- note -->"
+expect 'reason before a trailing comment (rendered-text oracle)' 0 "ok (" "$work/before-trailing-comment.md"
+expect_run 'rendered-text oracle: every accepted reason is visible' 0 "oracle ok: 11340 cases" "$md_python" -I "$HERE/pr_body_check_oracle_test.py"
 {
     printf '%s\n' '## Description' '' 'Text <!-- a'
     sed -n '/^## Pre-Merge/,$p' "$work/good.md"
