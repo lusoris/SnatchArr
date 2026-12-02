@@ -73,6 +73,10 @@ class WhichAbsoluteTest(unittest.TestCase):
         os.environ["PATH"] = os.pathsep
         self.assertEqual(exe_lookup.which_absolute(_TOOL), str(self.cwd / _TOOL))
 
+    @unittest.skipIf(
+        os.name == "nt",
+        "Windows collapses 'link\\..' lexically before following the symlink; this test pins POSIX resolution",
+    )
     def test_symlink_dotdot_path_entry_keeps_segments(self) -> None:
         """PATH 'link/..' through a directory symlink keeps 'link/..' uncollapsed."""
         nested = self.cwd / "real" / "nested"
