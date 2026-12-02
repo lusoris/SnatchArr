@@ -263,7 +263,7 @@ worker-cover: ## cargo-llvm-cov line coverage gate for the Rust workspace
 # ── end-to-end smoke (#19) ────────────────────────────────────────────────────
 E2E_BIN := api/tmp/e2e
 # The Postgres the integration tests pin (storetest), through the Docker Hub mirror.
-E2E_POSTGRES ?= mirror.gcr.io/library/postgres:18-alpine@sha256:b6972e1115a4ff8eba5d7f7d19184926d1e16d7d1136ae1e1a7ebf286da0f015
+E2E_POSTGRES ?= mirror.gcr.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
 E2E_API_IMAGE ?= snatcharr-api:e2e
 E2E_WORKER_IMAGE ?= snatcharr-worker:e2e
 e2e-smoke: ## Postgres + api + two workers + fakearr end to end (needs Docker unless SMOKE_DSN is set)
@@ -337,6 +337,7 @@ e2e-compose-app-upgrade: ## Homelab compose bundle: application upgrade from pre
 	  docker build -t $(E2E_WORKER_IMAGE) -f worker/Dockerfile . ; \
 	fi
 	bash tools/e2e/schema_check_test.sh
+	bash tools/e2e/compose_app_upgrade.sh --selftest-modules
 	SMOKE_API_IMAGE=$(E2E_API_IMAGE) SMOKE_WORKER_IMAGE=$(E2E_WORKER_IMAGE) \
 	  bash tools/e2e/planted.sh UPGRADE_PLANT tools/e2e/compose_app_upgrade.sh \
 	  "drop-row:api read-back differs" \
@@ -658,9 +659,10 @@ governance-verify: ## compile-context --verify, audit, release test levels as a 
 	$(PRAETORCTL) state audit .
 	$(PRAETORCTL) flavor audit --flavor=go-service .
 
-hooks-verify: ## Commit-message policy and pushed-range scan against planted cases
+hooks-verify: ## Commit-message policy, pushed-range scan and hook process allow-lists against planted cases
 	sh .config/hooks/commit-msg_test.sh
 	sh tools/ci/prepush_secret_scan_test.sh
+	python3 -I tools/ci/lefthook_run_allowlist_test.py
 
 semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixtures replayed first
 	. tools/ci/tool-versions.env
@@ -671,8 +673,9 @@ semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixt
 	docker pull --quiet "$$SEMGREP_IMAGE"
 	python3 -I tools/ci/semgrep_scan.py --image "$$SEMGREP_IMAGE"
 
-secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/)
+secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/, parallel-setup planted case)
 	sh tools/ci/gitleaks_scan.sh .cache/gitleaks
+	sh tools/ci/gitleaks_scan_test.sh .cache/gitleaks
 
 py-lint: ## ruff over every tracked Python file, pinned, config shared with Codacy (ruff.toml), with planted cases
 	bash tools/ci/ruff_check_test.sh
@@ -699,12 +702,13 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 	python3 -I tools/ci/roadmap_render.py --check-shape
 	sh tools/ci/roadmap_test.sh
 
-workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, and the release pull request body, against their cases
+workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
 	sh tools/ci/status_test.sh
 	sh tools/ci/security_issue_test.sh
 	sh tools/ci/squash_merge_test.sh
 	sh tools/ci/semgrep_scan_test.sh
+	python3 -I tools/ci/exe_lookup_test.py
 	sh tools/ci/codacy_opengrep_scan_test.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py --self-test
 	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref origin/main
@@ -737,6 +741,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/release/dogfood_pass.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py
+	python3 -I tools/release/image_tags_check.py --self-test
+	python3 -I tools/release/image_tags_check.py
 	python3 -I tools/ci/release_closes_check.py --self-test
 	python3 -I tools/jellyfin/naming_census.py --self-test
 
