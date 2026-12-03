@@ -65,10 +65,10 @@ expect() {
     )
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text" ||
-        { [ -n "$more_text" ] && ! printf '%s' "$out" | grep -qF -- "$more_text"; } ||
+    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -F -- "$text" >/dev/null ||
+        { [ -n "$more_text" ] && ! printf '%s' "$out" | grep -F -- "$more_text" >/dev/null; } ||
         { [ "$want" -eq 1 ] &&
-            ! printf '%s' "$out" | grep -qF -- "func_headers_check: $count touched function(s) without a header"; }; then
+            ! printf '%s' "$out" | grep -F -- "func_headers_check: $count touched function(s) without a header" >/dev/null; }; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -1044,18 +1044,37 @@ edit_137() {
     printf '%1048577s' '' | tr ' ' '#' >source-limit.sh
 }
 
-# edit_138: cumulative nested shell walks exceed the file-wide node budget.
-edit_138() {
+# write_nested_budget COUNT: create nested bare functions under one documented outer function.
+write_nested_budget() {
+    local count=$1
     {
         printf '%s\n' '#!/usr/bin/env bash' '# outer is documented.'
-        for i in $(seq 1 320); do
+        for i in $(seq 1 "$count"); do
             printf 'f_%s() {\n' "$i"
         done
         printf '%s\n' '    :'
-        for i in $(seq 1 320); do
+        for i in $(seq 1 "$count"); do
             printf '%s\n' '}'
         done
     } >nested-budget.sh
+}
+
+# write_siblings FILES COUNT: create files of sibling bare shell functions.
+write_siblings() {
+    local files=$1 count=$2 file i
+    for file in $(seq 1 "$files"); do
+        {
+            printf '%s\n' '#!/usr/bin/env bash'
+            for i in $(seq 1 "$count"); do
+                printf 'f_%s() {\n    :\n}\n' "$i"
+            done
+        } >"siblings-$file.sh"
+    done
+}
+
+# edit_138: cumulative nested shell walks exceed the file-wide node budget.
+edit_138() {
+    write_nested_budget 320
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -1238,6 +1257,134 @@ edit_140() {
 
 expect "deep shfmt JSON exceeds the cap" 2 "cannot run" edit_139 main "" "shfmt JSON exceeds 67108864 bytes" "" "" "" 1 69632
 expect "deep timed command stays within the walk budget" 0 "ok (" edit_140
+
+# edit_141: a joined delimiter that Bash closes before shfmt is refused.
+edit_141() {
+    cat >joined-bash.sh <<'FIXTURE'
+#!/usr/bin/env bash
+# Define the command after the heredoc.
+EOF() { :; }
+cat <<EOF
+EO\
+F
+EOF
+FIXTURE
+    git add joined-bash.sh
+    git commit -q -m joined-base
+    awk '{ if ($0 == "EOF") print "bare() { :; }"; print }' \
+        joined-bash.sh >joined-bash.sh.tmp && mv joined-bash.sh.tmp joined-bash.sh
+}
+
+# edit_142: an even backslash count does not join the delimiter.
+edit_142() {
+    cat >joined-boundary.sh <<'FIXTURE'
+#!/usr/bin/env bash
+# Define the command after the heredoc.
+EOF() { :; }
+cat <<EOF
+EO\\
+F
+bare() { :; }
+EOF
+FIXTURE
+}
+
+# edit_143: tab stripping applies to the first physical line of the joined line.
+edit_143() {
+    printf '%s\n' '#!/usr/bin/env bash' 'cat <<-EOF' $'\tEO\\' 'F' \
+        'bare() { :; }' $'\tEOF' >joined-tab.sh
+}
+
+# edit_144: a foreign heredoc payload edit does not touch function f.
+edit_144() {
+    cat >ownership.sh <<'FIXTURE'
+#!/usr/bin/env bash
+
+cat <<B; f() { cat; } <<A
+other payload
+B
+function payload
+A
+FIXTURE
+    git add ownership.sh
+    git commit -q -m ownership-base
+    sed_edit 's/other payload/other changed/' ownership.sh
+}
+
+# edit_145: the function's own heredoc payload edit touches function f.
+edit_145() {
+    cat >ownership.sh <<'FIXTURE'
+#!/usr/bin/env bash
+
+cat <<B; f() { cat; } <<A
+other payload
+B
+function payload
+A
+FIXTURE
+    git add ownership.sh
+    git commit -q -m ownership-base
+    sed_edit 's/function payload/function changed/' ownership.sh
+}
+
+# edit_146: deleting a foreign heredoc payload does not touch function f.
+edit_146() {
+    cat >ownership.sh <<'FIXTURE'
+#!/usr/bin/env bash
+
+cat <<B; f() { cat; } <<A
+other payload
+B
+function payload
+A
+FIXTURE
+    git add ownership.sh
+    git commit -q -m ownership-base
+    sed_edit '/^other payload$/d' ownership.sh
+}
+
+# edit_147: deleting the function's own heredoc payload touches function f.
+edit_147() {
+    cat >ownership.sh <<'FIXTURE'
+#!/usr/bin/env bash
+
+cat <<B; f() { cat; } <<A
+other payload
+B
+function payload
+A
+FIXTURE
+    git add ownership.sh
+    git commit -q -m ownership-base
+    sed_edit '/^function payload$/d' ownership.sh
+}
+
+expect "joined Bash delimiter fails closed" 2 "joined-bash.sh:5: here-document" edit_141
+expect "two backslashes keep joined boundary inside body" 0 "ok (" edit_142
+expect "tab-stripped Bash delimiter fails closed" 2 "joined-tab.sh:" edit_143 "" "" "here-document"
+expect "foreign heredoc payload edit leaves function untouched" 0 "ok (" edit_144
+expect "owned heredoc payload edit touches function" 1 "shell function f has no header comment" edit_145
+expect "foreign heredoc payload deletion leaves function untouched" 0 "ok (" edit_146
+expect "owned heredoc payload deletion touches function" 1 "shell function f has no header comment" edit_147
+
+# edit_148: combined nested walks cross the shared budget before either walk alone does.
+edit_148() {
+    write_nested_budget 100
+}
+
+# edit_149: nested walks below the shared budget still report the bare function.
+edit_149() {
+    write_nested_budget 60
+}
+
+# edit_150: a large bare-function report exercises every assertion.
+edit_150() {
+    write_siblings 2 1400
+}
+
+expect "combined nested shell walks fail closed" 2 "cannot run" edit_148 "" "" "walks exceed"
+expect "nested shell walks below budget find bare function" 1 "shell function f_2 has no header comment" edit_149 main "" "" "" "" "" 59
+expect "large bare-function report keeps every assertion" 1 "shell function f_1400 has no header comment" edit_150 main "" "" "" "" "" 2800
 
 if [ "$failed" -ne 0 ]; then
     exit 1

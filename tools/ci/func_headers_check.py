@@ -291,6 +291,116 @@ def shell_heredoc_end(stmt: dict, path: str, budget: list[int]) -> int:
     return end
 
 
+def shell_heredoc_redirect(node: dict) -> tuple[str, str] | None:
+    """Return a literal delimiter from a here-document redirect, or None if quoted."""
+    op = node.get("Op")
+    word = node.get("Word")
+    parts = word.get("Parts") if isinstance(word, dict) else None
+    if op not in ("<<", "<<-") or not isinstance(parts, list) or not parts:
+        return None
+    if not all(
+        isinstance(part, dict)
+        and part.get("Type") == "Lit"
+        and isinstance(part.get("Value"), str)
+        and "\\" not in part["Value"]
+        for part in parts
+    ):
+        return None
+    return op, "".join(part["Value"] for part in parts)
+
+
+def shell_heredocs(
+    root: dict, path: str, budget: list[int]
+) -> list[tuple[int, int, str, str | None]]:
+    """Return heredoc spans and literal unquoted delimiters in a bounded subtree walk."""
+    found = []
+    stack = [root]
+    while stack:
+        budget[0] += 1
+        if budget[0] > MAX_SHELL_NODES:
+            raise CheckError(
+                f"{path}: shfmt syntax tree walks exceed {MAX_SHELL_NODES} nodes"
+            )
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            hdoc = node.get("Hdoc")
+            if isinstance(hdoc, dict):
+                start = shell_line(hdoc, "Pos", path)
+                end = shell_line(hdoc, "End", path)
+                op = node.get("Op")
+                redirect = shell_heredoc_redirect(node)
+                delimiter = redirect[1] if redirect is not None else None
+                found.append((start, end, op if isinstance(op, str) else "", delimiter))
+            stack.extend(node.values())
+    return found
+
+
+def shell_empty_heredocs(
+    root: dict, lines: list[str], path: str
+) -> set[tuple[int, int]]:
+    """Find empty literal heredocs by their surviving terminator for deletion ownership."""
+    spans = set()
+    stack = [root]
+    visited = 0
+    while stack:
+        visited += 1
+        if visited > MAX_SHELL_NODES:
+            raise CheckError(
+                f"{path}: shfmt syntax tree walks exceed {MAX_SHELL_NODES} nodes"
+            )
+        node = stack.pop()
+        if isinstance(node, list):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            redirect = shell_heredoc_redirect(node)
+            if redirect is not None and not isinstance(node.get("Hdoc"), dict):
+                op, delimiter = redirect
+                after = shell_line(node, "End", path) + 1
+                for line_no in range(after, min(len(lines) + 1, MAX_SOURCE_BYTES + 1)):
+                    physical = lines[line_no - 1]
+                    if op == "<<-":
+                        physical = physical.lstrip("\t")
+                    if physical == delimiter:
+                        spans.add((line_no, line_no))
+                        break
+            stack.extend(node.values())
+    return spans
+
+
+def shell_check_joined_heredocs(
+    docs: list[tuple[int, int, str, str | None]], lines: list[str], path: str
+) -> None:
+    """Reject unquoted delimiters Bash joins before shfmt's recorded terminator."""
+    for start, end, op, delimiter in docs:
+        if delimiter is None:
+            continue
+        if start > len(lines) or end > len(lines) + 1 or end <= start:
+            raise CheckError(f"{path}:{start}: here-document span exceeds source")
+        joined = ""
+        logical_start = start
+        first_physical = True
+        for line_no in range(start, min(end, len(lines) + 1)):
+            physical = lines[line_no - 1]
+            if first_physical and op == "<<-":
+                physical = physical.lstrip("\t")
+            first_physical = False
+            slashes = len(physical) - len(physical.rstrip("\\"))
+            if slashes % 2:
+                joined += physical[:-1]
+                continue
+            joined += physical
+            if joined == delimiter:
+                raise CheckError(
+                    f"{path}:{logical_start}: here-document delimiter joined "
+                    "by backslash-newline ends before shfmt's terminator"
+                )
+            joined = ""
+            logical_start = line_no + 1
+            first_physical = True
+
+
 def shell_func_end(cmd: dict, start: int, path: str, budget: list[int]) -> int:
     """Return the body and heredoc end before any chained BinaryCmd right operand."""
     stmt = cmd.get("Body")
@@ -340,8 +450,16 @@ def timed_func_decl(
 
 
 def shell_func_entry(
-    node: dict, cmd: dict, path: str, budget: list[int]
-) -> tuple[str, int, int, int, list[dict]]:
+    node: dict, cmd: dict, path: str, budget: list[int], lines: list[str]
+) -> tuple[
+    str,
+    int,
+    int,
+    int,
+    list[dict],
+    list[tuple[int, int, str, str | None]],
+    set[tuple[int, int]],
+]:
     """Read one FuncDecl and its comment statement, failing closed on bad nodes."""
     first = shell_line(node, "Pos", path)
     start = shell_line(cmd, "Pos", path)
@@ -354,12 +472,31 @@ def shell_func_entry(
         raise CheckError(f"{path}:{start}: more than {MAX_SHELL_NODES} comments")
     for comment in comments:
         shell_line(comment, "Hash", path)
-    return name["Value"], first, start, end, comments
+    return (
+        name["Value"],
+        first,
+        start,
+        end,
+        comments,
+        shell_heredocs(node, path, budget),
+        shell_empty_heredocs(node, lines, path),
+    )
 
 
 def stmt_func_entry(
-    node: dict, timed_stmts: set[int], path: str, budget: list[int]
-) -> tuple[str, int, int, int, list[dict]] | None:
+    node: dict, timed_stmts: set[int], path: str, budget: list[int], lines: list[str]
+) -> (
+    tuple[
+        str,
+        int,
+        int,
+        int,
+        list[dict],
+        list[tuple[int, int, str, str | None]],
+        set[tuple[int, int]],
+    ]
+    | None
+):
     """Read a FuncDecl from a statement or TimeClause, skipping seen inner ones."""
     cmd = node.get("Cmd")
     if not isinstance(cmd, dict):
@@ -370,15 +507,25 @@ def stmt_func_entry(
     if timed is not None:
         outer, func, seen = timed
         timed_stmts.update(id(stmt) for stmt in seen)
-        return shell_func_entry(outer, func, path, budget)
+        return shell_func_entry(outer, func, path, budget, lines)
     if cmd.get("Type") == "FuncDecl":
-        return shell_func_entry(node, cmd, path, budget)
+        return shell_func_entry(node, cmd, path, budget, lines)
     return None
 
 
 def shell_functions(
-    tree: dict, path: str
-) -> list[tuple[str, int, int, int, list[dict]]]:
+    tree: dict, path: str, lines: list[str]
+) -> list[
+    tuple[
+        str,
+        int,
+        int,
+        int,
+        list[dict],
+        list[tuple[int, int, str, str | None]],
+        set[tuple[int, int]],
+    ]
+]:
     """Find every shell FuncDecl, including timed and nested ones, with comments."""
     found = []
     timed_stmts: set[int] = set()
@@ -395,7 +542,7 @@ def shell_functions(
         if isinstance(node, list):
             stack.extend(node)
         elif isinstance(node, dict):
-            entry = stmt_func_entry(node, timed_stmts, path, budget)
+            entry = stmt_func_entry(node, timed_stmts, path, budget, lines)
             if entry is not None:
                 found.append(entry)
             stack.extend(node.values())
@@ -446,11 +593,37 @@ def shell_findings(
     """List touched shell functions in path that lack an attached header comment."""
     found = []
     lines = source.split("\n")  # shfmt increments line positions on newline bytes only.
-    for name, first, start, end, comments in shell_functions(
-        parse_shell(path, source), path
+    tree = parse_shell(path, source)
+    all_heredocs = shell_heredocs(tree, path, [0])
+    shell_check_joined_heredocs(all_heredocs, lines, path)
+    all_spans = {(begin, finish) for begin, finish, _, _ in all_heredocs}
+    all_spans.update(shell_empty_heredocs(tree, lines, path))
+    for name, first, start, end, comments, own_heredocs, own_empty in shell_functions(
+        tree, path, lines
     ):
-        is_touched = bool(touched.intersection(range(first, end + 1))) or any(
-            first <= s < end for s in gaps
+        own_spans = {(begin, finish) for begin, finish, _, _ in own_heredocs}
+        own_spans.update(own_empty)
+        foreign = [
+            (begin, finish)
+            for begin, finish in all_spans
+            if (begin, finish) not in own_spans
+        ]
+        own_touched = {
+            line
+            for line in touched
+            if not any(begin <= line < finish for begin, finish in foreign)
+        }
+        own_gaps = {
+            gap
+            for gap in gaps
+            if not any(begin - 1 <= gap < finish for begin, finish in foreign)
+        }
+        is_touched = (
+            bool(own_touched.intersection(range(first, end + 1)))
+            or any(first <= gap < end for gap in own_gaps)
+            or any(
+                begin - 1 <= gap < finish for gap in gaps for begin, finish in own_empty
+            )
         )
         if is_touched and not shell_header_ok(comments, first, lines, path):
             found.append(f"{path}:{start}: shell function {name} has no header comment")
