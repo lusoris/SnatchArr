@@ -9,8 +9,8 @@ import (
 )
 
 // testSubsecondRunDeadline holds the calls the test-subsecond-run-deadline
-// rule must refuse (sub-second deadlines over t.Context()) and the calls it
-// must allow (deadlines of one second or more).
+// rule must refuse sub-second, negative, and zero deadlines over t.Context().
+// It must allow deadlines of one second or more.
 func testSubsecondRunDeadline(t *testing.T) {
 	// ruleid: test-subsecond-run-deadline
 	_, _ = context.WithTimeout(t.Context(), 50*time.Millisecond)
@@ -26,6 +26,24 @@ func testSubsecondRunDeadline(t *testing.T) {
 
 	// ruleid: test-subsecond-run-deadline
 	_, _ = context.WithTimeout(t.Context(), time.Second/2)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), time.Second/-2)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), time.Second/-1)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), time.Second/1000000001)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), -1*time.Second)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), 0*time.Second)
+
+	// ruleid: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), time.Second*-3)
 
 	// ok: test-subsecond-run-deadline
 	_, _ = context.WithTimeout(t.Context(), 10*time.Second)
@@ -44,4 +62,10 @@ func testSubsecondRunDeadline(t *testing.T) {
 
 	// ok: test-subsecond-run-deadline
 	_, _ = context.WithTimeout(t.Context(), 5*time.Second)
+
+	// ok: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), 1*time.Second)
+
+	// ok: test-subsecond-run-deadline
+	_, _ = context.WithTimeout(t.Context(), time.Second*10)
 }
