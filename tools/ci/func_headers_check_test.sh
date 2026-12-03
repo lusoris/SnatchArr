@@ -33,10 +33,10 @@ sed_edit() {
     sed "$1" "$2" >"$2.tmp" && mv "$2.tmp" "$2"
 }
 
-# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE] [LOCALE] [COUNT]:
+# expect NAME WANT_STATUS WANT_TEXT EDIT [BASE] [TOOL_PATH] [MORE_TEXT] [RUN_DIR] [WORKSPACE] [LOCALE] [COUNT] [FILE_BLOCKS]:
 # EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file; LOCALE=c or utf8 selects Python's filesystem mode.
 expect() {
-    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} count=${11:-1} out status
+    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} count=${11:-1} file_blocks=${12:-} out status
     local -a environment=() command=(python3 -I)
     repo="$work/$(printf '%s' "$name" | tr -c 'a-z0-9' '-')"
     seed_repo "$repo"
@@ -57,6 +57,9 @@ expect() {
         fi
         if [ -n "$run_dir" ]; then
             cd "$run_dir" 2>&1 || exit 2
+        fi
+        if [ -n "$file_blocks" ]; then
+            ulimit -f "$file_blocks" || exit 2
         fi
         env "${environment[@]}" "${command[@]}" "$check" --root "$repo" "--base=$base" 2>&1
     )
@@ -1212,6 +1215,29 @@ expect "documented POSIX doubly timed function passes" 0 "ok (" edit_135
 expect "invalid UTF-8 shell diff fails closed" 2 "cannot run" edit_136 "" "" "not UTF-8"
 expect "oversized untracked shell source fails closed" 2 "cannot run" edit_137 "" "" "exceeds 1048576"
 expect "cumulative nested shell walks fail closed" 2 "cannot run" edit_138 "" "" "walks exceed"
+
+# edit_139: oversized nested shfmt JSON is stopped before exceeding its bounded buffer.
+edit_139() {
+    {
+        for i in $(seq 1 2000); do
+            printf 'time '
+        done
+        printf 'true\n'
+    } >deep-json.sh
+}
+
+# edit_140: deeply timed non-function statements stay within one file-wide walk budget.
+edit_140() {
+    {
+        for i in $(seq 1 1200); do
+            printf 'time '
+        done
+        printf 'true\n'
+    } >deep-time.sh
+}
+
+expect "deep shfmt JSON exceeds the cap" 2 "cannot run" edit_139 main "" "shfmt JSON exceeds 67108864 bytes" "" "" "" 1 69632
+expect "deep timed command stays within the walk budget" 0 "ok (" edit_140
 
 if [ "$failed" -ne 0 ]; then
     exit 1

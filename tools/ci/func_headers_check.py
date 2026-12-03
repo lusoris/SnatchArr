@@ -23,6 +23,7 @@ import stat
 import subprocess  # nosec B404  # fixed argv lists, never a shell
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 30
@@ -153,11 +154,13 @@ def build_shfmt() -> None:
 
 
 def parse_shell(path: str, source: str) -> dict:
-    """Parse Bash source through a size-limited temporary shfmt JSON file."""
+    """Parse Bash source while bounding shfmt JSON in memory."""
     root = Path(__file__).resolve().parents[2]
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as stderr:
+        input_file.write(source.encode("utf-8"))
+        input_file.seek(0)
         try:
-            res = subprocess.run(
+            proc = subprocess.Popen(
                 [
                     "go",
                     "tool",
@@ -171,31 +174,91 @@ def parse_shell(path: str, source: str) -> dict:
                 ],
                 cwd=root,
                 env=shfmt_env(),
-                input=source,
-                stdout=output,
-                stderr=subprocess.PIPE,
-                text=True,  # nosec B603  # pinned go tool argv, no shell
-                encoding="utf-8",
-                timeout=SHELL_PARSE_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+                stdin=input_file,
+                stdout=subprocess.PIPE,
+                stderr=stderr,
+                bufsize=0,
+            )  # nosec B603  # pinned go tool argv, no shell
+        except OSError as exc:
             raise CheckError(f"{path}: go tool shfmt: {exc}") from exc
-        if res.returncode != 0:
-            raise CheckError(
-                f"{path}: go tool shfmt: {res.stderr.strip() or f'exit {res.returncode}'}"
-            )
-        size = os.fstat(output.fileno()).st_size
-        if size > MAX_SHFMT_JSON_BYTES:
-            raise CheckError(f"{path}: shfmt JSON exceeds {MAX_SHFMT_JSON_BYTES} bytes")
-        output.seek(0)
+        output = read_shfmt_output(proc, path, stderr)
         try:
-            tree = json.load(output)
-        except (ValueError, RecursionError) as exc:
+            tree = json.loads(output.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise CheckError(f"{path}: shfmt JSON: {exc}") from exc
     if not isinstance(tree, dict) or tree.get("Type") != "File":
         raise CheckError(f"{path}: shfmt JSON: expected File node")
     return tree
+
+
+def kill_shfmt_for_timeout(proc: subprocess.Popen, timed_out: threading.Event) -> None:
+    """Stop shfmt and mark the parse deadline when it has not exited."""
+    if proc.poll() is None:
+        timed_out.set()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def read_bounded_shfmt_output(proc: subprocess.Popen, path: str) -> bytes:
+    """Read shfmt stdout without allowing its JSON output to exceed the cap."""
+    output = bytearray()
+    for _ in range(MAX_SHFMT_JSON_BYTES + 2):
+        remaining = MAX_SHFMT_JSON_BYTES - len(output)
+        chunk = proc.stdout.read(min(65536, remaining) if remaining else 1)
+        if not chunk:
+            return bytes(output)
+        if len(chunk) > remaining:
+            proc.kill()
+            proc.wait(timeout=5)
+            raise CheckError(f"{path}: shfmt JSON exceeds {MAX_SHFMT_JSON_BYTES} bytes")
+        output.extend(chunk)
+    proc.kill()
+    proc.wait(timeout=5)
+    raise CheckError(f"{path}: shfmt JSON exceeds {MAX_SHFMT_JSON_BYTES} bytes")
+
+
+def read_shfmt_output(proc: subprocess.Popen, path: str, stderr) -> bytes:
+    """Read bounded shfmt output, enforcing its deadline and exit status."""
+    timed_out = threading.Event()
+    timer = threading.Timer(
+        SHELL_PARSE_TIMEOUT_SECONDS, kill_shfmt_for_timeout, args=(proc, timed_out)
+    )
+    timer.start()
+    try:
+        output = read_bounded_shfmt_output(proc, path)
+        try:
+            returncode = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.wait()
+            raise CheckError(
+                f"{path}: go tool shfmt: timed out after {SHELL_PARSE_TIMEOUT_SECONDS} s"
+            ) from exc
+        if timed_out.is_set():
+            raise CheckError(
+                f"{path}: go tool shfmt: timed out after {SHELL_PARSE_TIMEOUT_SECONDS} s"
+            )
+        if returncode != 0:
+            stderr.seek(0)
+            message = stderr.read().decode("utf-8", errors="replace").strip()
+            raise CheckError(
+                f"{path}: go tool shfmt: {message or f'exit {returncode}'}"
+            )
+        return bytes(output)
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        raise
+    finally:
+        timer.cancel()
+        proc.stdout.close()
 
 
 def shell_line(node: dict, key: str, path: str) -> int:
@@ -241,25 +304,36 @@ def shell_func_end(cmd: dict, start: int, path: str, budget: list[int]) -> int:
     raise CheckError(f"{path}: shfmt syntax tree exceeds {MAX_SHELL_NODES} nodes")
 
 
-def timed_func_decl(node: dict, path: str) -> tuple[dict, dict, list[dict]] | None:
-    """Unwrap directly nested timed statements and return their seen statements."""
+def timed_func_decl(
+    node: dict, path: str, budget: list[int], timed_stmts: set[int]
+) -> tuple[dict, dict, list[dict]] | None:
+    """Charge timed unwraps and memoize non-function chains while finding functions."""
     stmt = node
     seen = []
-    for _ in range(MAX_SHELL_NODES):
+    passed = [node]
+    for _ in range(MAX_SHELL_NODES + 1):
         cmd = stmt.get("Cmd")
         if not isinstance(cmd, dict) or cmd.get("Type") != "TimeClause":
             break
+        budget[0] += 1
+        if budget[0] > MAX_SHELL_NODES:
+            raise CheckError(
+                f"{path}: shfmt syntax tree walks exceed {MAX_SHELL_NODES} nodes"
+            )
         inner = cmd.get("Stmt")
         if not isinstance(inner, dict) or inner.get("Comments"):
+            timed_stmts.update(id(item) for item in passed)
             return None
         seen.append(inner)
+        passed.append(inner)
         stmt = inner
     else:
         raise CheckError(
-            f"{path}: shfmt timed function nesting exceeds {MAX_SHELL_NODES} nodes"
+            f"{path}: shfmt syntax tree walks exceed {MAX_SHELL_NODES} nodes"
         )
     cmd = stmt.get("Cmd")
     if not seen or not isinstance(cmd, dict) or cmd.get("Type") != "FuncDecl":
+        timed_stmts.update(id(item) for item in passed[:-1])
         return None
     seen.append(stmt)
     return node, cmd, seen
@@ -292,7 +366,7 @@ def stmt_func_entry(
         return None
     if id(node) in timed_stmts:
         return None
-    timed = timed_func_decl(node, path)
+    timed = timed_func_decl(node, path, budget, timed_stmts)
     if timed is not None:
         outer, func, seen = timed
         timed_stmts.update(id(stmt) for stmt in seen)
