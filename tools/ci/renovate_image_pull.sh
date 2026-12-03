@@ -24,13 +24,13 @@
 #   3  signature verification failed (no pull attempted)
 #
 # Worst-case runtime arithmetic against the 18 min (1080 s) Renovate step timeout in the
-# dedicated 30 min renovate-presets CI job (.github/workflows/ci.yml):
+# Workflows CI job (.github/workflows/ci.yml):
 #   - pull timeouts: 2 sources * 3 attempts * 90 s = 540 s
 #   - jittered sleeps: 2 sources * ((6 + 3) s + (12 + 6) s) = 54 s
 #   - cosign verify (run inside this helper before any pull): 300 s
 #   - renovate_presets.py Docker dump deadline (DOCKER_TIMEOUT_SECONDS): 120 s
 #   Total subprocess budget: 540 + 54 + 300 + 120 = 1014 s (ceil(1014 / 60) + 1 = 18 min step;
-#   3 + 3 + 5 + 18 + 1 = 30 min job).
+#   25 min for steps without a step timeout + 3 + 5 + 18 = 51 min job).
 #
 # Platforms: bash with GNU coreutils timeout, cosign and docker on Linux CI and maintainer hosts;
 # macOS and Windows skipped where GNU timeout, cosign or Docker is absent.

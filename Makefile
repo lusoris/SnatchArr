@@ -747,7 +747,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/jellyfin/naming_census.py --self-test
 
 # Not part of verify-all: needs Docker, cosign, the network and a forge token (GH_TOKEN, read access).
-# The CI jobs "workflows" and "renovate-presets" run these checks on every pull request.
+# The CI job "workflows" runs these checks on every pull request.
 workflows-lint: ## actionlint + pinned actions (zizmor) on every workflow file, with planted cases, and live Renovate preset-closure coverage
 	bash tools/ci/workflow-check_test.sh
 	bash tools/ci/workflow-check.sh

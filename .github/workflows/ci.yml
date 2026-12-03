@@ -34,7 +34,8 @@ jobs:
   workflows:
     name: Workflows (actionlint, pinned actions)
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
+    timeout-minutes: 51
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -123,21 +124,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
         run: bash tools/ci/workflow-check.sh
-
-  # Runs on every change, with no filter: Renovate preset and release-age checks gate changes
-  # that touch no component job, with its own job deadline covering only bounded steps.
-  renovate-presets:
-    name: Renovate presets (signed image pull, release-age coverage)
-    runs-on: ubuntu-26.04
-    # Sum of step timeouts (3 + 3 + 5 + 18 = 29 min) + 1 min for setup and post steps = 30.
-    timeout-minutes: 30
-    steps:
-      - *stop-draft
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 3
-        with:
-          persist-credentials: false
-          fetch-depth: 0
       - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
         timeout-minutes: 3
       - name: The Renovate pull helper and preset check refuse their planted cases
@@ -1206,7 +1192,6 @@ jobs:
     needs:
       - commits
       - workflows
-      - renovate-presets
       - secret-scan
       - semgrep
       - trivy

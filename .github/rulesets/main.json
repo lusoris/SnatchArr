@@ -55,9 +55,6 @@
             "context": "Detect changed components"
           },
           {
-            "context": "Renovate presets (signed image pull, release-age coverage)"
-          },
-          {
             "context": "Secrets (gitleaks, full history)"
           },
           {

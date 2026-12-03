@@ -19,7 +19,7 @@ trap 'rm -rf "$WORK"' EXIT
 
 # Every job ran and succeeded; the change filter selected every component.
 ALL="$(jq -n '
-  [ "workflows", "renovate-presets", "secret-scan", "semgrep", "trivy", "changes", "commits", "api-lint", "api-test", "api-security", "api-openapi",
+  [ "workflows", "secret-scan", "semgrep", "trivy", "changes", "commits", "api-lint", "api-test", "api-security", "api-openapi",
     "worker", "e2e", "image-smoke", "dev-compose", "dlclients-live", "arr-forceimport-live", "arr-pushtitle-live", "integrations-live", "web", "web-e2e-api", "web-visual", "proto", "deploy", "contracts", "governance", "docs", "licences", "logos", "release-e2e-map" ]
   | map({key: ., value: {result: "success", outputs: {}}}) | from_entries
   | .changes.outputs = ( [ "api", "worker", "web", "proto", "deploy", "governance", "contracts", "docs", "licences", "logos" ]
@@ -60,8 +60,6 @@ RELEASE_EXPECTED=true expect 1 "release-please pull request, web-e2e-api skipped
 
 expect 1 "workflows failed" true "$ALL" '.workflows.result = "failure"' "job workflows: failure, must succeed"
 expect 1 "workflows skipped" true "$NONE" '.workflows.result = "skipped"' "job workflows: skipped, must succeed"
-expect 1 "renovate-presets failed" true "$ALL" '.["renovate-presets"].result = "failure"' "job renovate-presets: failure, must succeed"
-expect 1 "renovate-presets skipped" true "$NONE" '.["renovate-presets"].result = "skipped"' "job renovate-presets: skipped, must succeed"
 expect 1 "changes failed, the rest skipped" true "$NONE" \
   '.changes = {result: "failure", outputs: {}}' "job changes: failure, must succeed"
 expect 1 "api selected, api-test skipped" true "$ALL" \

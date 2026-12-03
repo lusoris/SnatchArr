@@ -908,9 +908,9 @@ if len(raw) > 524288:
     raise SystemExit(f"{sys.argv[1]}: exceeds 524288 bytes")
 text = raw.decode("utf-8")
 if sys.argv[2] in ("workflow", "workflow-planted"):
-    job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+    job_m = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
     if job_m is None:
-        raise SystemExit("renovate-presets job is missing")
+        raise SystemExit("workflows job is missing")
     marker = (
         "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases\n"
         if sys.argv[2] == "workflow"
@@ -1142,12 +1142,14 @@ test_bash3_builtins_wiring() {
 
 test_bash3_builtins_wiring
 
-# assert_workflow_timeout CI_YML [MODE] [PULL_SH] [PRESETS_PY]: check renovate-presets timeouts or print minimum.
-assert_workflow_timeout() {
-  python3 -I - "$1" "${2:-assert}" "${3:-$HERE/renovate_image_pull.sh}" "${4:-$HERE/renovate_presets.py}" <<'PY'
+# workflow_timeout_source: emit the Python setup for the Workflows timeout check.
+workflow_timeout_source() {
+  cat <<'PY'
 import pathlib
 import re
 import sys
+
+BASE_JOB_MINUTES = 25  # Budget of the steps without a step timeout.
 
 def read_cap(path: str) -> str:
     with pathlib.Path(path).open("rb") as fh:
@@ -1157,27 +1159,40 @@ def read_cap(path: str) -> str:
     return raw.decode("utf-8")
 
 text, mode = read_cap(sys.argv[1]), sys.argv[2]
-job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+job_m = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
 steps_m = re.search(r"^    steps:\n(?P<body>.*)\Z", job_m.group("body"), re.M | re.S) if job_m else None
 if job_m is None or steps_m is None:
-    raise SystemExit("renovate-presets job or steps block is missing")
+    raise SystemExit("workflows job or steps block is missing")
 job_mins = re.findall(r"^    timeout-minutes: ([0-9]+)$", job_m.group("body"), re.M)
 if len(job_mins) != 1:
-    raise SystemExit("renovate-presets job timeout-minutes must appear once")
+    raise SystemExit("workflows job timeout-minutes must appear once")
 blocks = re.findall(r"^      - .*?(?=^      - |\Z)", steps_m.group("body"), re.M | re.S)
-marker = "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases"
-step_sum, presets_step, presets_min = 0, None, 0
-for idx in range(len(blocks)):
-    code = "\n".join(ln for ln in blocks[idx].splitlines() if not ln.lstrip().startswith("#"))
-    if code.strip() == "- *stop-draft":
-        continue
-    t_m = re.findall(r"^        timeout-minutes: ([0-9]+)$", code, re.M)
-    if len(t_m) != 1:
-        raise SystemExit(f"step is missing timeout-minutes: {blocks[idx].splitlines()[0].strip()}")
-    step_sum += int(t_m[0])
-    if blocks[idx].splitlines()[0] == marker:
-        presets_step, presets_min = code, int(t_m[0])
-if presets_step is None:
+PY
+}
+
+# workflow_timeout_checks: emit the Python assertions and minimum calculation.
+workflow_timeout_checks() {
+  cat <<'PY'
+markers = {
+    "      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3": "cosign-installer",
+    "      - name: The Renovate pull helper and preset check refuse their planted cases": "planted-cases",
+    "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases": "presets",
+}
+step_sum, presets_step, presets_min, seen = 0, None, 0, set()
+for block in blocks:
+    code = "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
+    first = code.splitlines()[0]
+    timeouts = re.findall(r"^        timeout-minutes: ([0-9]+)$", code, re.M)
+    if first in markers:
+        if len(timeouts) != 1:
+            raise SystemExit(f"workflows step must carry exactly one timeout-minutes: {first.strip()}")
+        seen.add(markers[first])
+        step_sum += int(timeouts[0])
+        if markers[first] == "presets":
+            presets_step, presets_min = code, int(timeouts[0])
+    elif timeouts:
+        raise SystemExit(f"workflows step has an unexpected timeout-minutes: {first.strip()}")
+if seen != set(markers.values()) or presets_step is None:
     raise SystemExit("presets workflow step is missing")
 cfg = {m.group(1): int(m.group(2)) for m in re.finditer(r"^readonly ([A-Z_]+)=([0-9]+)$", read_cap(sys.argv[3]), re.M)}
 dk_m = re.findall(r"^DOCKER_TIMEOUT_SECONDS\s*=\s*([0-9]+)$", read_cap(sys.argv[4]), re.M)
@@ -1191,13 +1206,22 @@ required = base_req + int(dk_m[0])
 if mode in ("minimum", "minimum-without-dump"):
     print(((required if mode == "minimum" else base_req) + 59) // 60)
 elif presets_min * 60 < required:
-    raise SystemExit(f"renovate-presets step timeout {presets_min * 60}s is below required {required}s")
-elif int(job_mins[0]) < step_sum + 1:
-    raise SystemExit(f"renovate-presets job timeout {job_mins[0]}m is below step sum + 1 ({step_sum + 1}m)")
+    raise SystemExit(f"workflows step timeout {presets_min * 60}s is below required {required}s")
+elif int(job_mins[0]) < BASE_JOB_MINUTES + step_sum:
+    raise SystemExit(
+        f"workflows job timeout {job_mins[0]}m is below base job budget + step sum "
+        f"({BASE_JOB_MINUTES + step_sum}m)"
+    )
 PY
 }
 
-# write_workflow_timeout SOURCE TARGET MINUTES: rewrite exactly one timeout in the Renovate step.
+# assert_workflow_timeout CI_YML [MODE] [PULL_SH] [PRESETS_PY]: check Workflows timeouts or print minimum.
+assert_workflow_timeout() {
+  { workflow_timeout_source; workflow_timeout_checks; } |
+    python3 -I - "$1" "${2:-assert}" "${3:-$HERE/renovate_image_pull.sh}" "${4:-$HERE/renovate_presets.py}"
+}
+
+# write_workflow_timeout SOURCE TARGET MINUTES: rewrite exactly one timeout in the Workflows presets step.
 write_workflow_timeout() {
   python3 -I - "$1" "$2" "$3" <<'PY'
 import pathlib
@@ -1209,9 +1233,9 @@ with pathlib.Path(sys.argv[1]).open("rb") as fh:
 if len(raw) > 524288:
     raise SystemExit(f"{sys.argv[1]}: exceeds 524288 bytes")
 text = raw.decode("utf-8")
-job_m = re.search(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+job_m = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
 if job_m is None:
-    raise SystemExit("renovate-presets job is missing")
+    raise SystemExit("workflows job is missing")
 job = job_m.group("body")
 step_m = re.search(
     r"^      - name: Renovate presets reachable from renovate\.json keep Docker release-age coverage, after their planted cases\n(?P<body>.*?)(?=^      - |\Z)",
@@ -1235,7 +1259,7 @@ pathlib.Path(sys.argv[2]).write_text(
 PY
 }
 
-# seed_workflow_timeout_fixtures CI_YML WORK_DIR MINIMUM: build mutated renovate-presets workflow fixtures.
+# seed_workflow_timeout_fixtures CI_YML WORK_DIR MINIMUM: build mutated Workflows fixtures.
 seed_workflow_timeout_fixtures() {
   python3 -I - "$1" "$2" "$3" <<'PY'
 import pathlib
@@ -1247,7 +1271,7 @@ with pathlib.Path(sys.argv[1]).open("rb") as fh:
 assert len(raw) <= 524288
 text = raw.decode("utf-8")
 out_dir, minimum = pathlib.Path(sys.argv[2]), int(sys.argv[3])
-job_re = re.compile(r"^  renovate-presets:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", re.M | re.S)
+job_re = re.compile(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", re.M | re.S)
 job_m = job_re.search(text)
 assert job_m is not None
 job = job_m.group("body")
@@ -1257,7 +1281,7 @@ step_re = re.compile(
     r"^        timeout-minutes: [0-9]+$",
     re.M | re.S,
 )
-high_job, n = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {step_sum + 30}", job, flags=re.M)
+high_job, n = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {25 + step_sum + 10}", job, flags=re.M)
 assert n == 1
 for name, repl in (
     ("26", "        timeout-minutes: 26"),
@@ -1268,7 +1292,7 @@ for name, repl in (
     mut, c = step_re.subn(lambda m, r=repl: m.group(1) + r, high_job, count=1)
     assert c == 1
     (out_dir / f"ci-{name}.yml").write_text(text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8")
-for tag, mins in (("job-at-step-sum", step_sum), ("job-below-step-sum", step_sum - 1)):
+for tag, mins in (("job-at-bound", 25 + step_sum), ("job-below-bound", 24 + step_sum), ("job-below-that", 23 + step_sum)):
     mut, c = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {mins}", job, flags=re.M)
     assert c == 1
     (out_dir / f"ci-{tag}.yml").write_text(text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8")
@@ -1282,6 +1306,16 @@ assert cp == 1
 (out_dir / "ci-planted-step-no-timeout.yml").write_text(
     text[: job_m.start("body")] + mut_planted + text[job_m.end("body") :], encoding="utf-8"
 )
+cosign_re = re.compile(
+    r"(^      - uses: sigstore/cosign-installer@[^\n]+\n)"
+    r"        timeout-minutes: [0-9]+\n",
+    re.M,
+)
+mut_cosign, cc = cosign_re.subn(r"\1", job, count=1)
+assert cc == 1
+(out_dir / "ci-cosign-step-no-timeout.yml").write_text(
+    text[: job_m.start("body")] + mut_cosign + text[job_m.end("body") :], encoding="utf-8"
+)
 PY
 }
 
@@ -1294,7 +1328,7 @@ test_workflow_timeout() {
 
   write_workflow_timeout "$work/ci-26.yml" "$work/ci-short-timeout.yml" 10
   rc=0; out="$(assert_workflow_timeout "$work/ci-short-timeout.yml" 2>&1)" || rc=$?
-  check_case "workflow-step-short-timeout" 1 "$rc" "renovate-presets step timeout 600s is below required" "$out"
+  check_case "workflow-step-short-timeout" 1 "$rc" "workflows step timeout 600s is below required" "$out"
 
   write_workflow_timeout "$work/ci-boundary-source.yml" "$work/ci-boundary.yml" "$minimum"
   expect_named_pass "workflow-step-boundary" assert_workflow_timeout "$work/ci-boundary.yml"
@@ -1308,17 +1342,22 @@ test_workflow_timeout() {
     rc=0; out="$(write_workflow_timeout "$work/ci-$name.yml" "$work/ci-bad-mutation.yml" 10 2>&1)" || rc=$?
     check_case "workflow-mutation-$name" 1 "$rc" "timeout mutation must change exactly one line" "$out"
     rc=0; out="$(assert_workflow_timeout "$work/ci-$name.yml" 2>&1)" || rc=$?
-    check_case "workflow-assert-$name" 1 "$rc" "step is missing timeout-minutes" "$out"
+    check_case "workflow-assert-$name" 1 "$rc" "workflows step must carry exactly one timeout-minutes" "$out"
   done
 
-  rc=0; out="$(assert_workflow_timeout "$work/ci-job-at-step-sum.yml" 2>&1)" || rc=$?
-  check_case "workflow-job-at-step-sum" 1 "$rc" "renovate-presets job timeout" "$out"
-  rc=0; out="$(assert_workflow_timeout "$work/ci-job-below-step-sum.yml" 2>&1)" || rc=$?
-  check_case "workflow-job-below-step-sum" 1 "$rc" "is below step sum + 1" "$out"
+  expect_named_pass "workflow-job-at-bound" assert_workflow_timeout "$work/ci-job-at-bound.yml"
+  rc=0; out="$(assert_workflow_timeout "$work/ci-job-below-bound.yml" 2>&1)" || rc=$?
+  check_case "workflow-job-below-bound" 1 "$rc" "workflows job timeout" "$out"
+  rc=0; out="$(assert_workflow_timeout "$work/ci-job-below-that.yml" 2>&1)" || rc=$?
+  check_case "workflow-job-below-that" 1 "$rc" "workflows job timeout" "$out"
 
   rc=0; out="$(assert_workflow_timeout "$work/ci-planted-step-no-timeout.yml" 2>&1)" || rc=$?
   check_case "workflow-planted-step-missing-timeout" 1 "$rc" \
-    "step is missing timeout-minutes: - name: The Renovate pull helper and preset check refuse their planted cases" "$out"
+    "workflows step must carry exactly one timeout-minutes: - name: The Renovate pull helper and preset check refuse their planted cases" "$out"
+
+  rc=0; out="$(assert_workflow_timeout "$work/ci-cosign-step-no-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflow-cosign-step-missing-timeout" 1 "$rc" \
+    "workflows step must carry exactly one timeout-minutes: - uses: sigstore/cosign-installer" "$out"
 
   sed '/^readonly COSIGN_TIMEOUT_SECONDS=/d' "$HERE/renovate_image_pull.sh" > "$work/pull-no-cosign-timeout.sh"
   rc=0; out="$(assert_workflow_timeout "$ci" assert "$work/pull-no-cosign-timeout.sh" 2>&1)" || rc=$?
@@ -1335,7 +1374,50 @@ test_workflow_timeout() {
   echo "ok   workflow-timeout-26-and-boundaries (minimum=${minimum}m)"
 }
 
+# assert_workflow_failure_wiring CI_YML: require the Workflows job and Renovate steps to fail closed.
+assert_workflow_failure_wiring() {
+  python3 -I - "$1" <<'PY'
+import pathlib
+import re
+import sys
+
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+job_m = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+if job_m is None:
+    raise SystemExit("workflows job is missing")
+job = job_m.group("body")
+if re.search(r"^    (?:if|continue-on-error):", job, re.M):
+    raise SystemExit("workflows job has conditional or non-failing execution")
+blocks = re.findall(r"^      - .*?(?=^      - |\Z)", job, re.M | re.S)
+markers = (
+    "      - name: The Renovate pull helper and preset check refuse their planted cases",
+    "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases",
+)
+for marker in markers:
+    block = next((candidate for candidate in blocks if candidate.startswith(marker)), None)
+    if block is None:
+        raise SystemExit(f"workflows step is missing: {marker.strip()}")
+    if re.search(r"^        (?:if|continue-on-error):", block, re.M):
+        raise SystemExit(f"workflows step is conditional or non-failing: {marker.strip()}")
+PY
+}
+
 expect_named_pass "real-ci-workflow-timeout" assert_workflow_timeout "$HERE/../../.github/workflows/ci.yml"
+expect_named_pass "real-workflow-failure-wiring" assert_workflow_failure_wiring "$HERE/../../.github/workflows/ci.yml"
+
+presets_step=$'      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases\n        timeout-minutes: 18\n'
+plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-presets-continue.yml" \
+  "$presets_step" "$presets_step        continue-on-error: true\n"
+expect_named_fail "workflow-presets-continue-on-error" "presets continue-on-error passed" \
+  assert_workflow_failure_wiring "$work/ci-presets-continue.yml"
+plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-presets-if.yml" \
+  "$presets_step" "$presets_step        if: true\n"
+expect_named_fail "workflow-presets-if" "presets if passed" \
+  assert_workflow_failure_wiring "$work/ci-presets-if.yml"
+plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-job-continue.yml" \
+  $'    timeout-minutes: 51\n' $'    timeout-minutes: 51\n    continue-on-error: true\n'
+expect_named_fail "workflow-job-continue-on-error" "job continue-on-error passed" \
+  assert_workflow_failure_wiring "$work/ci-job-continue.yml"
 
 sed '/python3 -I tools\/ci\/renovate_presets.py/d' "$HERE/../../.github/workflows/ci.yml" \
   > "$work/ci-no-check.yml"
