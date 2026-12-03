@@ -1,30 +1,19 @@
-"""Run the repository's Semgrep rules in a digest-pinned image, fixtures first.
+"""Run Semgrep fixtures, then scan a snapshot of tracked and untracked Go/Python files.
 
-Each rule in .semgrep.yml needs a fixture in tools/ci/semgrep/testdata/ with at
-least one `// ruleid:` line it must report and one `// ok:` line it must not.
-Every fixture starts with the `//go:build semgrep_fixture` constraint, so no Go
-build, vet or gosec run ever loads the code the rules are meant to report.
-Semgrep's test mode replays every fixture; only when all pass is the scan of
-the Go files trusted: every tracked file still present plus every untracked file
-Git does not ignore, so a new file in a working tree is scanned too. A clean
-result covers the rules and file bytes in the snapshot taken at scan start.
-After the scan, the snapshot contents and target set are re-checked against
-the live tree. Any finding, Semgrep error, or scanned-file mismatch fails.
+Each Go or Python rule in .semgrep.yml needs a matching fixture annotation for
+both `ruleid:` and `ok:`. Go fixtures use a build constraint; Python fixtures
+are parsed by Semgrep only. The scanner snapshots rules, fixtures and targets,
+replays every fixture, and verifies the report and live inputs before success.
 
-`--semgrep PATH` runs a Semgrep binary directly instead of the image, for hosts
-without docker such as a lane sandbox. It prints the binary's version, keeps
-Semgrep's state files in a temporary directory, and applies the same fixture
-replay and scanned-file check; CI keeps the pinned image. A hand-run
-`semgrep scan` on a directory skips `*_test.go` files without saying so (PR 1244
-round r16), so lane briefs name this mode (.config/lane-brief.yaml).
-
-`--docker` is the fixed name `docker` on PATH or an absolute path to an
-executable file named docker, `--root` must be an existing directory, and both
-are checked before any process starts.
+`--image` runs the pinned container; `--semgrep PATH` runs a local binary and
+stores its state in a temporary directory. Both modes use bounded reads, a
+bounded Git listing, and checked executable paths. Git-local environment
+variables are removed from Git children so a different checkout cannot change
+the target list.
 
 Copied from tekmora/discord-bot tools/ci/semgrep_scan.py (EUPL-1.2, same author)
 at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph,
-the `--semgrep` mode and the untracked-file targets.
+the `--docker` and `--root` checks, Python fixtures and targets, and `exe_lookup`.
 
 Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
        python3 -I tools/ci/semgrep_scan.py --semgrep semgrep
@@ -36,7 +25,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -49,10 +37,14 @@ from functools import partial
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import run_bounded
+from exe_lookup import which_absolute
 
 RULES = ".semgrep.yml"
 FIXTURES = "tools/ci/semgrep/testdata"
-FIXTURE_CONSTRAINT = "//go:build semgrep_fixture\n"
+FIXTURE_HEADERS = {
+    ".go": "//go:build semgrep_fixture\n",
+    ".py": "# semgrep_fixture: parsed by Semgrep only, never imported or run\n",
+}
 MAX_FIXTURES = 64
 MAX_TARGETS = 4096
 TIMEOUT_SECONDS = 600
@@ -68,7 +60,11 @@ TRUNCATED_MARKER = "... [truncated]"
 ALLOWED_DOCKER = ("docker",)
 IMAGE_RE = re.compile(r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
 RULE_ID_RE = re.compile(r"^  - id: ([a-z0-9-]+)$", re.MULTILINE)
-ANNOTATION_RE = re.compile(r"//\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE)
+ANNOTATION_RES = {
+    ".go": re.compile(r"//\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE),
+    ".py": re.compile(r"#\s*(ruleid|ok):\s*([a-z0-9-]+)\s*$", re.MULTILINE),
+}
+KILL_SIGNAL = getattr(signal, "SIGKILL", signal.SIGTERM)
 SEMGREP_FLAGS = [
     "--metrics=off",
     "--disable-version-check",
@@ -85,10 +81,13 @@ class ScanError(Exception):
 def resolve_docker(value) -> str:
     """Resolve --docker on PATH when allowed by name, else require an executable '/.../docker' file."""
     if value in ALLOWED_DOCKER:
-        found = shutil.which(value)
+        try:
+            found = which_absolute(value)
+        except OSError as err:
+            raise ScanError(f"--docker {value!r} lookup failed: {err}") from err
         if found is None:
             raise ScanError(f"--docker {value!r} not found on PATH")
-        return os.path.abspath(found)
+        return found
     if (
         os.path.isabs(value)
         and os.path.basename(value) in ALLOWED_DOCKER
@@ -97,8 +96,19 @@ def resolve_docker(value) -> str:
     ):
         return value
     raise ScanError(
-        f"--docker {value!r} must be 'docker' on PATH or an executable '/.../docker' file"
+        f"--docker '{value}' must be the name docker or an absolute path to an executable file named docker"
     )
+
+
+def resolve_git():
+    """Resolve git once against the caller's PATH and working directory."""
+    try:
+        found = which_absolute("git")
+    except OSError as err:
+        raise ScanError(f"git lookup failed: {err}") from err
+    if not found:
+        raise ScanError("git not found on PATH")
+    return found
 
 
 def checked_root(value) -> pathlib.Path:
@@ -116,7 +126,7 @@ def checked_root(value) -> pathlib.Path:
 def run_docker(docker, args, root):
     """Run docker at its resolved path in root with a bound, raising ScanError on failure."""
     try:
-        return subprocess.run(
+        return subprocess.run(  # nosec B603  # fixed docker argv list, no shell; executable is checked
             ["docker", *args],
             executable=docker,
             cwd=root,
@@ -132,7 +142,7 @@ def run_docker(docker, args, root):
 def run_semgrep(binary, args, root):
     """Run semgrep at its resolved path in root with a bound, raising ScanError on failure."""
     try:
-        return subprocess.run(
+        return subprocess.run(  # nosec B603  # fixed semgrep argv list, no shell; executable is checked
             ["semgrep", *args],
             executable=binary,
             cwd=root,
@@ -222,8 +232,8 @@ def rule_ids(root):
 
 
 def fixture_paths(root):
-    """Return sorted root-relative POSIX fixture paths; require 1..MAX_FIXTURES."""
-    files = sorted((root / FIXTURES).glob("*.go"))
+    """Return sorted Go and Python fixtures; require 1..MAX_FIXTURES."""
+    files = sorted([*(root / FIXTURES).glob("*.go"), *(root / FIXTURES).glob("*.py")])
     if not files or len(files) > MAX_FIXTURES:
         raise ScanError(
             f"{FIXTURES}: {len(files)} fixtures, expected 1 to {MAX_FIXTURES}"
@@ -238,11 +248,11 @@ def read_fixture(root, name, ids, seen):
         text = read_bounded_text(path, MAX_CONFIG_BYTES)
     except BoundedReadError as err:
         raise ScanError(f"cannot read fixture {name}: {err}") from err
-    if not text.startswith(FIXTURE_CONSTRAINT):
-        raise ScanError(
-            f"{path.name}: does not start with {FIXTURE_CONSTRAINT.strip()!r}"
-        )
-    for kind, rule in ANNOTATION_RE.findall(text):
+    suffix = pathlib.PurePosixPath(name).suffix
+    header = FIXTURE_HEADERS[suffix]
+    if not text.startswith(header):
+        raise ScanError(f"{path.name}: does not start with {header.strip()!r}")
+    for kind, rule in ANNOTATION_RES[suffix].findall(text):
         if rule not in ids:
             raise ScanError(f"{path.name}: annotation names unknown rule '{rule}'")
         seen[kind].add(rule)
@@ -329,7 +339,12 @@ def read_bounded_bytes(path, limit):
 def read_bounded_text(path, limit):
     """Read regular UTF-8 text file path up to limit bytes, or raise BoundedReadError."""
     try:
-        return read_bounded_bytes(path, limit).decode("utf-8")
+        return (
+            read_bounded_bytes(path, limit)
+            .decode("utf-8")
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+        )
     except UnicodeDecodeError as err:
         raise BoundedReadError(f"{path}: {err}") from err
 
@@ -354,10 +369,33 @@ def collect_nul_names(carry, names):
     return carry[pos:]
 
 
-def start_git_ls_files(root):
-    """Start git ls-files for tracked and non-ignored untracked Go files under root."""
+def git_environment(git, root):
+    """Return the inherited environment without Git's repository-local variables."""
     try:
-        return subprocess.Popen(  # nosec B603, B607  # fixed git ls-files argv, no shell
+        result = subprocess.run(  # nosec B603  # fixed git rev-parse argv, no shell; executable is checked
+            ["git", "rev-parse", "--local-env-vars"],
+            executable=git,
+            cwd=root,
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise ScanError(f"git environment listing did not complete: {err}") from err
+    names = result.stdout.splitlines()
+    if result.returncode != 0 or not names or any(not name for name in names):
+        raise ScanError(
+            "git rev-parse --local-env-vars failed or returned no variables"
+        )
+    return {name: value for name, value in os.environ.items() if name not in set(names)}
+
+
+def start_git_ls_files(git, git_env, root):
+    """Start bounded git ls-files for tracked and untracked Go/Python files."""
+    try:
+        return subprocess.Popen(  # nosec B603  # fixed git ls-files argv, no shell; executable is checked
             [
                 "git",
                 "ls-files",
@@ -367,8 +405,11 @@ def start_git_ls_files(root):
                 "--exclude-standard",
                 "--",
                 "*.go",
+                "*.py",
             ],
+            executable=git,
             cwd=root,
+            env=git_env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -413,13 +454,13 @@ def drain_git_stderr(proc, excerpt, failures):
                 excerpt.extend(chunk[: GIT_STDERR_EXCERPT_BYTES - len(excerpt)])
     except (OSError, ScanError) as err:
         failures.append(err)
-        run_bounded.stop(proc, signal.SIGKILL)
+        run_bounded.stop(proc, KILL_SIGNAL)
 
 
 def finish_git_listing(proc, reader, deadline):
     """Stop Git and join its stderr reader within the original deadline."""
     if proc.returncode is None:
-        run_bounded.stop(proc, signal.SIGKILL)
+        run_bounded.stop(proc, KILL_SIGNAL)
     proc.stdout.close()
     reader.join(max(0.0, deadline - time.monotonic()))
     proc.wait(timeout=max(0.0, deadline - time.monotonic()))
@@ -427,16 +468,20 @@ def finish_git_listing(proc, reader, deadline):
         raise ScanError(f"git ls-files timed out after {TIMEOUT_SECONDS}s")
 
 
-def list_git_targets(root):
+def list_git_targets(root, git=None, git_env=None):
     """Read both Git pipes under one deadline, refusing incomplete discovery."""
+    if git is None:
+        git = resolve_git()
+    if git_env is None:
+        git_env = git_environment(git, root)
     deadline = time.monotonic() + TIMEOUT_SECONDS
     timed_out = threading.Event()
-    proc = start_git_ls_files(root)
+    proc = start_git_ls_files(git, git_env, root)
 
     def on_timeout():
         """Mark timeout and kill Git to unblock the pipe readers."""
         timed_out.set()
-        run_bounded.stop(proc, signal.SIGKILL)
+        run_bounded.stop(proc, KILL_SIGNAL)
 
     timer = threading.Timer(max(0.0, deadline - time.monotonic()), on_timeout)
     excerpt = bytearray()
@@ -512,10 +557,10 @@ def inspect_target(resolved_root, name):
     return "skip"
 
 
-def targets(root, allow_empty=False):
-    """Tracked Go files still on disk plus untracked ones Git does not ignore, fixtures left out."""
+def targets(root, allow_empty=False, git=None, git_env=None):
+    """Tracked and untracked Go/Python files still on disk, with fixtures left out."""
     resolved_root = pathlib.Path(root).resolve()
-    listed = sorted(set(list_git_targets(resolved_root)))
+    listed = sorted(set(list_git_targets(resolved_root, git, git_env)))
     bad = []
     names = []
     for name in listed:
@@ -531,7 +576,7 @@ def targets(root, allow_empty=False):
             f"refused {len(bad)} symlink or outside-root target(s): {bad[:10]}"
         )
     if (not names and not allow_empty) or len(names) > MAX_TARGETS:
-        raise ScanError(f"{len(names)} Go files to scan, expected 1 to {MAX_TARGETS}")
+        raise ScanError(f"{len(names)} files to scan, expected 1 to {MAX_TARGETS}")
     return names
 
 
@@ -635,9 +680,9 @@ def check_scan_report(result, names):
         raise ScanError(f"semgrep exited {result.returncode} with a clean report")
 
 
-def check_target_set(root, names):
+def check_target_set(root, names, git, git_env):
     """Require the live target set to match the set selected for the snapshot."""
-    current = set(targets(root, allow_empty=True))
+    current = set(targets(root, allow_empty=True, git=git, git_env=git_env))
     expected = set(names)
     added = sorted(current - expected)
     removed = sorted(expected - current)
@@ -649,21 +694,36 @@ def check_target_set(root, names):
         )
 
 
-def prepare_snapshot(root, snapshot):
+def check_fixture_set(root, names):
+    """Require the live Go/Python fixture names to match the snapshot fixture names."""
+    current = sorted([*(root / FIXTURES).glob("*.go"), *(root / FIXTURES).glob("*.py")])
+    current_names = [path.relative_to(root).as_posix() for path in current]
+    added = sorted(set(current_names) - set(names))
+    removed = sorted(set(names) - set(current_names))
+    if added or removed:
+        raise ScanError(
+            f"fixture set changed during the scan: {len(added)} added, "
+            f"{len(removed)} removed: {(added + removed)[:10]}"
+        )
+
+
+def prepare_snapshot(root, snapshot, git, git_env):
     """Copy rules, fixtures and targets into snapshot and validate rule coverage."""
     fixture_names = fixture_paths(root)
-    target_names = targets(root)
+    target_names = targets(root, git=git, git_env=git_env)
     before = write_snapshot(root, snapshot, [*fixture_names, *target_names])
     ids = rule_ids(snapshot)
     check_fixtures(snapshot, fixture_names, ids)
     return ids, fixture_names, target_names, before
 
 
-def scan(runner_factory, root, on_ready=None):
-    """Replay fixtures and scan Go targets in one snapshot, then re-check the live tree."""
+def scan(runner_factory, root, git, git_env, on_ready=None):
+    """Replay fixtures and scan Go/Python targets in one snapshot, then re-check inputs."""
     with tempfile.TemporaryDirectory(prefix="semgrep-snapshot-") as directory:
         snapshot = pathlib.Path(directory)
-        ids, fixture_names, target_names, before = prepare_snapshot(root, snapshot)
+        ids, fixture_names, target_names, before = prepare_snapshot(
+            root, snapshot, git, git_env
+        )
         semgrep = runner_factory(snapshot)
         if on_ready is not None:
             on_ready(semgrep)
@@ -688,23 +748,26 @@ def scan(runner_factory, root, on_ready=None):
         raise ScanError(
             f"target contents changed during the scan ({len(changed)}): {changed[:10]}"
         )
-    check_target_set(root, target_names)
+    check_target_set(root, target_names, git, git_env)
+    check_fixture_set(root, fixture_names)
     print(
         f"Semgrep: {len(target_names)} files scanned (snapshot sha256:{fingerprint}), 0 findings"
     )
 
 
-def image_scan(docker, image, root):
+def image_scan(docker, image, root, git, git_env):
     """Check the image pin and docker binary, then replay the fixtures and scan inside the pinned image."""
     if not IMAGE_RE.match(image):
         raise ScanError(f"image '{image}' is not pinned as NAME:TAG@sha256:DIGEST")
     resolved_docker = resolve_docker(docker)
+    git = resolve_git()
+    git_env = git_environment(git, root)
 
     def runner_factory(snapshot):
         """Create the pinned image runner mounting snapshot while running docker in root."""
         return image_runner(resolved_docker, image, root, snapshot)
 
-    scan(runner_factory, root)
+    scan(runner_factory, root, git, git_env)
 
 
 def report_native_version(binary, semgrep, root):
@@ -722,16 +785,20 @@ def report_native_version(binary, semgrep, root):
         )
 
 
-def native_scan(name, root):
+def native_scan(name, root, git, git_env):
     """Resolve the local binary, then replay the fixtures and scan with state in a temporary directory."""
-    binary = shutil.which(name)
+    try:
+        binary = which_absolute(name)
+    except OSError as err:
+        raise ScanError(f"--semgrep '{name}' lookup failed: {err}") from err
     if binary is None:
         raise ScanError(f"--semgrep '{name}' is not an executable file")
-    binary = os.path.abspath(binary)
+    git = resolve_git()
+    git_env = git_environment(git, root)
     with tempfile.TemporaryDirectory(prefix="semgrep-state-") as state:
         runner_factory = partial(native_runner, binary, state=state)
         on_ready = partial(report_native_version, binary, root=root)
-        scan(runner_factory, root, on_ready=on_ready)
+        scan(runner_factory, root, git, git_env, on_ready=on_ready)
 
 
 def ci_pin(root):
@@ -768,9 +835,9 @@ def main():
     try:
         root = checked_root(args.root)
         if args.image is not None:
-            image_scan(args.docker, args.image, root)
+            image_scan(args.docker, args.image, root, None, None)
         else:
-            native_scan(args.semgrep, root)
+            native_scan(args.semgrep, root, None, None)
     except ScanError as err:
         print(f"Semgrep scan failed: {err}", file=sys.stderr)
         return 1

@@ -84,11 +84,16 @@ snatcharr.image renders repository:tag for one component: pass (dict "root" . "c
 An empty tag takes the chart's appVersion. A pinned release tag (0.2.1, v0.2.1, 0.2, with or
 without a pre-release, build or @digest suffix) older than snatcharr.minImageVersion fails the
 render; any other pinned tag (a branch or commit build) is not a release and is not compared.
+`latest`, with or without @digest, fails the render: it stopped moving at 0.8.1, so it would pair
+these templates with 0.8.1 images and hide the version this check compares.
 */}}
 {{- define "snatcharr.image" -}}
 {{- $image := get .root.Values.image .component -}}
 {{- $tag := $image.tag | default "" | toString -}}
 {{- if $tag -}}
+{{- if eq (first (splitList "@" $tag)) "latest" -}}
+{{- fail (printf "image.%s.tag: latest stopped moving at 0.8.1; leave the tag empty for appVersion %s, or pin a release such as 0.8.1@sha256:<digest> (https://lusoris.github.io/SnatchArr/deployment/#migrate-off-latest)" .component .root.Chart.AppVersion) -}}
+{{- end -}}
 {{- $core := regexFind "^v?[0-9]+(\\.[0-9]+){1,2}" (first (splitList "@" $tag)) -}}
 {{- $min := include "snatcharr.minImageVersion" .component -}}
 {{- if and $core (not (semverCompare $min (trimPrefix "v" $core))) -}}

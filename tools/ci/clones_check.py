@@ -4,18 +4,26 @@
 
 Scans the repository with praetorctl dedupe scan --json, verifying that neither
 native Go duplicates nor foreign (jscpd) duplicates overlap with files declared
-in tools/ci/clone-free.txt.
+in tools/ci/clone-free.txt. Resolves PRAETORCTL (default praetorctl) either by
+fixed allowed name on PATH or as an executable absolute path with that basename.
 """
 
 import argparse
 import json
 import os
 import pathlib
-import shutil
 import subprocess
 import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
 
 TIMEOUT_SECONDS = 60
+LOOKUP_TIMEOUT_SECONDS = 5
+ALLOWED_NAMES = ("praetorctl", "standardsctl")
 
 
 class CheckError(Exception):
@@ -83,14 +91,95 @@ def fetch_report_from_file(report_file: str) -> str:
         ) from err
 
 
-def run_scan_report(root: pathlib.Path) -> str:
-    """Execute praetorctl dedupe scan --json and return raw output."""
-    praetorctl_cmd = os.environ.get("PRAETORCTL", "praetorctl")
-    if not shutil.which(praetorctl_cmd) and not pathlib.Path(praetorctl_cmd).is_file():
-        raise CheckError(
-            f"clones_check: praetorctl binary not found: {praetorctl_cmd}",
+def _find_praetorctl(value: str) -> str:
+    """Filesystem-only lookup of VALUE; may block, so run it on a worker thread."""
+    if value in ALLOWED_NAMES:
+        try:
+            resolved = exe_lookup.which_absolute(value)
+        except OSError as err:
+            try:
+                os.getcwd()
+            except OSError:
+                raise CheckError(
+                    f"clones_check: cannot make {value!r} absolute: {err}",
+                    exit_code=2,
+                ) from err
+            raise
+        if not resolved:
+            raise CheckError(
+                f"clones_check: praetorctl binary not found on PATH: {value}",
+                exit_code=2,
+            )
+        return resolved
+    candidate = pathlib.Path(value)
+    if (
+        os.path.isabs(value)
+        and os.path.basename(value) in ALLOWED_NAMES
+        and candidate.is_file()
+        and os.access(candidate, os.X_OK)
+    ):
+        return value
+    raise CheckError(
+        f"clones_check: invalid PRAETORCTL={value!r}: not an allowed executable",
+        exit_code=2,
+    )
+
+
+def _record_lookup(value: str, results: list[str], errors: list[CheckError]) -> None:
+    """Run the lookup, recording one result or one CheckError.
+
+    Expected OS/path failures (OSError, ValueError) are converted to a named
+    CheckError with exit code 2 that includes and chains the cause. An existing
+    CheckError is recorded unchanged.
+    """
+    try:
+        results.append(_find_praetorctl(value))
+    except CheckError as err:
+        errors.append(err)
+    except (OSError, ValueError) as err:
+        wrapped = CheckError(
+            f"clones_check: praetorctl lookup failed: {type(err).__name__}: {err}",
             exit_code=2,
         )
+        wrapped.__cause__ = err
+        errors.append(wrapped)
+
+
+def resolve_praetorctl(timeout: float | None = None) -> str:
+    """Resolve PRAETORCTL to an allowed executable path or raise CheckError.
+
+    The filesystem lookup runs on a daemon worker and is bounded by TIMEOUT
+    (default LOOKUP_TIMEOUT_SECONDS). The worker never starts a process.
+    """
+    limit = LOOKUP_TIMEOUT_SECONDS if timeout is None else timeout
+    value = os.environ.get("PRAETORCTL", "praetorctl")
+    results: list[str] = []
+    errors: list[CheckError] = []
+    worker = threading.Thread(
+        target=_record_lookup,
+        args=(value, results, errors),
+        daemon=True,
+    )
+    worker.start()
+    worker.join(timeout=limit)
+    if worker.is_alive():
+        raise CheckError(
+            f"clones_check: praetorctl lookup timed out after {limit}s",
+            exit_code=2,
+        )
+    if errors:
+        raise errors[0]
+    if not results:
+        raise CheckError(
+            "clones_check: praetorctl lookup ended without a result",
+            exit_code=2,
+        )
+    return results[0]
+
+
+def run_scan_report(root: pathlib.Path) -> str:
+    """Execute praetorctl dedupe scan --json and return raw output."""
+    resolved = resolve_praetorctl()
 
     jscpd_bin = root / "web" / "node_modules" / ".bin" / "jscpd"
     if not jscpd_bin.is_file() or not os.access(jscpd_bin, os.X_OK):
@@ -99,12 +188,12 @@ def run_scan_report(root: pathlib.Path) -> str:
             exit_code=2,
         )
 
-    cmd = [praetorctl_cmd, "dedupe", "scan", "--json", str(root)]
     env = os.environ.copy()
     env["PRAETOR_JSCPD_BIN"] = str(jscpd_bin)
     try:
         proc = subprocess.run(
-            cmd,
+            ["praetorctl", "dedupe", "scan", "--json", str(root)],
+            executable=resolved,
             cwd=str(root),
             env=env,
             capture_output=True,
@@ -175,7 +264,9 @@ def is_clone_free(path: str, clone_free_paths: list[str]) -> bool:
 def check_clones(report: dict, clone_free_paths: list[str]) -> int:
     """Verify that no duplicate group touches any clone-free path."""
     matching_clones: list[dict] = []
-    duplicate_groups = report.get("duplicates", []) + report.get("foreign_duplicates", [])
+    duplicate_groups = report.get("duplicates", []) + report.get(
+        "foreign_duplicates", []
+    )
 
     for group in duplicate_groups:
         locs = group.get("locations", [])

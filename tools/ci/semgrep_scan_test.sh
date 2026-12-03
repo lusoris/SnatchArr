@@ -27,14 +27,47 @@ if [ -z "$PY3" ]; then
   printf 'semgrep_scan_test: python3 not on PATH\n' >&2
   exit 1
 fi
+PY3="$("$PY3" -I -c 'import sys; print(sys.executable)')"
+export PY3
 ensure_pyyaml_python
 SCAN="$HERE/semgrep_scan.py"
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-: > "$WORK/gitconfig"
+# Refuse accidental host Docker execution while cases select their own stubs.
+export WORK
+mkdir -p "$WORK/refuse-docker"
+cat > "$WORK/refuse-docker/docker" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$WORK/refused-docker.log"
+exit 97
+EOF
+chmod +x "$WORK/refuse-docker/docker"
+PATH="$WORK/refuse-docker:$PATH"
+export PATH
 mkdir -p "$WORK/xdg-empty"
-export GIT_CONFIG_GLOBAL="$WORK/gitconfig" GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME="$WORK/xdg-empty"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 XDG_CONFIG_HOME="$WORK/xdg-empty"
+mkdir -p "$WORK/python-bin"
+ln -s "$PY3" "$WORK/python-bin/python3"
+PATH="$WORK/python-bin:$PATH"
+export PATH
+PATH="$WORK/refuse-docker:$PATH"
+export PATH
+REAL_GIT="$(command -v git)"
+export REAL_GIT
+SED_HELPER="$WORK/sed-file"
+cat > "$SED_HELPER" <<'EOF'
+#!/bin/sh
+set -eu
+# Apply a portable sed expression through a same-directory temporary file.
+sed_file() {
+  sed "$1" "$2" > "$2.lane-tmp"
+  mv "$2.lane-tmp" "$2"
+}
+sed_file "$@"
+EOF
+chmod +x "$SED_HELPER"
 
 # read_semgrep_image FILE: print the SEMGREP_IMAGE value from FILE without sourcing shell text.
 read_semgrep_image() {
@@ -126,6 +159,7 @@ for arg in "$@"; do
       fixture-fails) echo "1 test failed"; exit 1 ;;
       edits-rules-in-test) printf '# edited\n' >> "$STUB_LIVE_ROOT/.semgrep.yml" ;;
       edits-fixture-in-test) printf '# edited\n' >> "$STUB_LIVE_ROOT/tools/ci/semgrep/testdata/demo-rule.go" ;;
+      adds-fixture-in-test) printf '%s\n' '//go:build semgrep_fixture' > "$STUB_LIVE_ROOT/tools/ci/semgrep/testdata/late-rule.go" ;;
     esac
     echo "All tests passed"
     exit 0
@@ -135,7 +169,7 @@ done
 while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
 shift
 case "$STUB_MODE" in
-  clean | edits-rules-in-test | edits-fixture-in-test)
+  clean | edits-rules-in-test | edits-fixture-in-test | adds-fixture-in-test)
     jq -n '{results: [], errors: [], paths: {scanned: $ARGS.positional}}' --args "$@"
     ;;
   adds-file)
@@ -192,6 +226,22 @@ func f() {
 }
 '
 
+PY_RULE='  - id: py-rule
+    languages: [python]
+    severity: ERROR
+    message: planted python
+    pattern: eval(...)
+'
+PY_FIXTURE='# semgrep_fixture: parsed by Semgrep only, never imported or run
+"""Fixture for py-rule."""
+
+def sample(code):
+    # ruleid: py-rule
+    eval(code)
+    # ok: py-rule
+    len(code)
+'
+
 # fresh DIR: a clean repository the scan accepts.
 fresh() {
   rm -rf "$1"
@@ -202,6 +252,15 @@ fresh() {
   mkdir -p "$1/tools/ci"
   printf 'SEMGREP_IMAGE=%s\n' "$IMAGE" > "$1/tools/ci/tool-versions.env"
   git -C "$1" init --quiet
+  git -C "$1" add -A
+}
+
+# fresh_go_and_py DIR: add the Python rule, fixture and target to a fresh Go repository.
+fresh_go_and_py() {
+  fresh "$1"
+  printf '%s' "$PY_RULE" >> "$1/.semgrep.yml"
+  printf '%s' "$PY_FIXTURE" > "$1/tools/ci/semgrep/testdata/py-rule.py"
+  printf '"""Tracked Python target."""\n' > "$1/script.py"
   git -C "$1" add -A
 }
 
@@ -242,17 +301,17 @@ expect() {
   image="${IMAGE_OVERRIDE:-$IMAGE}" docker_arg="${DOCKER_OVERRIDE-$STUB}"
   root="$WORK/root"
   scan_root="${ROOT_OVERRIDE:-$root}"
-  fresh "$root"
+  "${FRESH_FN:-fresh}" "$root"
   (cd "$root" && sh -c "$edit")
   : > "$WORK/calls"
   got=0
   if [ -n "${NATIVE:-}" ]; then
-    out="$(cd "${NATIVE_CWD:-$PWD}" && run_bounded 30 env \
+    out="$(cd "${CALLER_DIR:-${NATIVE_CWD:-$PWD}}" && run_bounded 30 env \
       PATH="${EXPECT_PATH:-$PATH}" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
       STUB_MODE="$mode" STUB_LOG="$WORK/calls" STUB_LIVE_ROOT="$root" \
       "$PY3" -I "$SCAN" --root "$scan_root" --semgrep "$NATIVE" 2>&1)" || got=$?
   else
-    out="$(run_bounded 30 env \
+    out="$(cd "${CALLER_DIR:-$PWD}" && run_bounded 30 env \
       PATH="${EXPECT_PATH:-$PATH}" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
       STUB_MODE="$mode" STUB_LOG="$WORK/calls" STUB_LIVE_ROOT="$root" \
       "$PY3" -I "$SCAN" --root "$scan_root" --docker "$docker_arg" --image "$image" 2>&1)" || got=$?
@@ -376,11 +435,13 @@ check_regression "bounded open without O_NONBLOCK and O_NOFOLLOW" 0 "$got" \
 mkdir "$WORK/git-stub"
 cat > "$WORK/git-stub/git" <<'EOF'
 #!/bin/sh
-exec python3 -I - <<'PY'
+exec "$PY3" -I - "$@" <<'PY'
 import os
 import sys
 
 mode = os.environ["GIT_STUB_MODE"]
+if sys.argv[1:] == ["rev-parse", "--local-env-vars"]:
+    os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *sys.argv[1:]])
 if mode == "raw-records":
     sys.stdout.buffer.write(b"main.go\0" * 16641)
 else:
@@ -419,6 +480,7 @@ done
 mkdir "$WORK/git-hang-stub"
 cat > "$WORK/git-hang-stub/git" <<'EOF'
 #!/bin/sh
+if [ "$1" = rev-parse ]; then exec "$REAL_GIT" "$@"; fi
 printf 'main.go\0'
 sleep 25 &
 exit 0
@@ -530,11 +592,16 @@ printf 'package main\n' > "$root/over.go"
 got=0
 out="$(list_target_count "$root" 2>&1)" || got=$?
 check_regression "4097 live Go files refused at the target cap" 1 "$got" \
-  '4097 Go files to scan, expected 1 to 4096' "$out"
+  '4097 files to scan, expected 1 to 4096' "$out"
 [ "$regression_failed" -eq 0 ] || exit 1
 
 expect 0 "clean repository" clean yes "Semgrep: 1 files scanned (snapshot sha256:"
 assert_scanned_set "clean repository" main.go
+FRESH_FN=fresh_go_and_py expect 0 "clean Go plus Python repository" clean yes \
+  "Semgrep: 2 files scanned (snapshot sha256:"
+assert_scanned_set "clean Go plus Python repository" main.go script.py
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 0 "native binary, clean Go plus Python repository" \
+  clean yes "Semgrep: 2 files scanned (snapshot sha256:"
 
 # Defects refused before any docker call.
 IMAGE_OVERRIDE="${IMAGE%@*}" expect 1 "image pinned by tag only" clean no "is not pinned"
@@ -558,8 +625,46 @@ mkdir -p "$WORK/bin"
 cp "$STUB" "$WORK/bin/docker"
 DOCKER_OVERRIDE=docker EXPECT_PATH="$WORK/bin:$PATH" \
   expect 0 "bare docker on PATH" clean yes "Semgrep: 1 files scanned (snapshot sha256:"
+
+BAD_DOCKER="must be the name docker or an absolute path to an executable file named docker"
+DOCKER_OVERRIDE="$WORK/evil" expect 1 "--docker names another executable" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="bin/docker" expect 1 "--docker is a relative path" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="$WORK/dir/docker" expect 1 "--docker is a directory" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="$WORK/noexec/docker" expect 1 "--docker is not executable" clean no "$BAD_DOCKER"
+DOCKER_OVERRIDE="" expect 1 "--docker is empty" clean no "--docker '' $BAD_DOCKER"
+DOCKER_OVERRIDE=docker EXPECT_PATH="$WORK/empty" \
+  expect 1 "--docker docker missing from PATH" clean no "--docker 'docker' not found on PATH"
+DOCKER_OVERRIDE=docker EXPECT_PATH="$WORK/bin:$PATH" \
+  expect 0 "--docker docker found on PATH" clean yes "Semgrep: 1 files scanned (snapshot sha256:"
+mkdir -p "$WORK/sdk/sub" "$WORK/sdk/bin" "$WORK/via"
+cp "$STUB" "$WORK/sdk/bin/docker"
+ln -s "$WORK/sdk/sub" "$WORK/via/link"
+DOCKER_OVERRIDE=docker CALLER_DIR="$WORK" EXPECT_PATH="via/link/../bin:$PATH" \
+  expect 0 "--docker docker found through a relative PATH entry" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:"
+DOCKER_OVERRIDE=docker EXPECT_PATH="$WORK/via/link/../bin:$PATH" \
+  expect 0 "--docker docker found through a symlink and .. PATH entry" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:"
+
+GIT="$(command -v git)"
+case "$GIT" in /*) ;; *) GIT="$PWD/$GIT" ;; esac
+mkdir -p "$WORK/bin"
+ln -s "$GIT" "$WORK/bin/git"
+CALLER_DIR="$WORK" EXPECT_PATH="bin:$PATH" \
+  expect 0 "git found through a relative PATH entry runs from the caller's directory" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:" \
+  'mkdir -p bin && printf "#!/bin/sh\\nexit 9\\n" > bin/git && chmod +x bin/git'
+mkdir -p "$WORK/gsdk/sub" "$WORK/gsdk/bin" "$WORK/gvia"
+ln -s "$GIT" "$WORK/gsdk/bin/git"
+ln -s "$WORK/gsdk/sub" "$WORK/gvia/link"
+EXPECT_PATH="$WORK/gvia/link/../bin:$PATH" \
+  expect 0 "git found through a symlink and .. PATH entry" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:"
+EXPECT_PATH="$WORK/empty" expect 1 "git missing from PATH" clean no "git not found on PATH"
 ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "root is a file" clean no "is not a directory"
 ROOT_OVERRIDE="$WORK/no-such-root" expect 1 "root does not exist" clean no "is not a directory"
+ROOT_OVERRIDE="$WORK/root/main.go" expect 1 "--root is a file" clean no "is not a directory"
+ROOT_OVERRIDE="$WORK/missing" expect 1 "--root is missing" clean no "--root '$WORK/missing' is not a directory"
 NATIVE="$STUB" ROOT_OVERRIDE="$WORK/no-such-root" \
   expect 1 "native binary, root does not exist" clean no "is not a directory"
 expect 1 "no rule declared" clean no "declares no rule" 'printf "rules: []\n" > .semgrep.yml'
@@ -568,22 +673,54 @@ expect 1 "rule id declared twice" clean no "declares a rule id twice" \
 expect 1 "no fixture" clean no "0 fixtures, expected 1 to 64" "rm $FX/demo-rule.go"
 expect 1 "65 fixtures" clean no "65 fixtures, expected 1 to 64" \
   "i=0; while [ \$i -lt 64 ]; do cp $FX/demo-rule.go $FX/copy-\$i.go; i=\$((i + 1)); done"
-expect 1 "fixture without the build constraint" clean no "does not start with '//go:build semgrep_fixture'" \
-  "sed -i 1d $FX/demo-rule.go"
+  expect 1 "fixture without the build constraint" clean no "does not start with '//go:build semgrep_fixture'" \
+  "$SED_HELPER '1d' $FX/demo-rule.go"
 expect 1 "constraint not on the first line" clean no "does not start with" \
-  "sed -i '1i // leading comment' $FX/demo-rule.go"
+  "$SED_HELPER '1i\\
+// leading comment' $FX/demo-rule.go"
 expect 1 "annotation names an unknown rule" clean no "annotation names unknown rule 'other-rule'" \
   "printf '// ok: other-rule\n' >> $FX/demo-rule.go"
 # shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
 expect 1 "rule without a ruleid line" clean no 'no `ruleid:` fixture line for rule(s): demo-rule' \
-  "sed -i '/ruleid:/d' $FX/demo-rule.go"
+  "$SED_HELPER '/ruleid:/d' $FX/demo-rule.go"
 # shellcheck disable=SC2016 # same: literal backticks in semgrep_scan.py's diagnostic
 expect 1 "rule without an ok line" clean no 'no `ok:` fixture line for rule(s): demo-rule' \
-  "sed -i '/ok:/d' $FX/demo-rule.go"
+  "$SED_HELPER '/ok:/d' $FX/demo-rule.go"
 expect 1 "second rule without a fixture" clean no "fixture line for rule(s): second-rule" \
   'printf "  - id: second-rule\n    pattern: x\n" >> .semgrep.yml'
-expect 1 "no Go file to scan" clean no "0 Go files to scan, expected 1 to 4096" \
+FRESH_FN=fresh_go_and_py expect 1 "Python fixture without its first line" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "$SED_HELPER '1d' $FX/py-rule.py"
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
+  "native binary, Python fixture without its first line" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "$SED_HELPER '1d' $FX/py-rule.py"
+FRESH_FN=fresh_go_and_py expect 1 "Python fixture with the Go build constraint" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "$SED_HELPER '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
+  "native binary, Python fixture with the Go build constraint" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "$SED_HELPER '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
+FRESH_FN=fresh_go_and_py expect 1 "# annotation in a Go fixture does not count" clean no \
+  "no \`ruleid:\` fixture line for rule(s): demo-rule" \
+  "$SED_HELPER 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
+  "native binary, # annotation in a Go fixture does not count" clean no \
+  "no \`ruleid:\` fixture line for rule(s): demo-rule" \
+  "$SED_HELPER 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
+FRESH_FN=fresh_go_and_py expect 1 "// annotation in a Python fixture does not count" clean no \
+  "no \`ruleid:\` fixture line for rule(s): py-rule" \
+  "$SED_HELPER 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
+  "native binary, // annotation in a Python fixture does not count" clean no \
+  "no \`ruleid:\` fixture line for rule(s): py-rule" \
+  "$SED_HELPER 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
+expect 1 "no Go file to scan" clean no "0 files to scan, expected 1 to 4096" \
   'git rm --quiet --cached main.go && rm main.go'
+FRESH_FN=fresh_go_and_py expect 1 ".py fixture is not scanned as a target" clean no \
+  "0 files to scan, expected 1 to 4096" \
+  'git rm --quiet --cached main.go script.py && rm main.go script.py'
 printf 'package outside\n' > "$WORK/outside.go"
 expect 1 "untracked symlink outside repository root" clean no \
   "refused 1 symlink or outside-root target(s): ['link.go']" 'ln -s ../outside.go link.go'
@@ -634,6 +771,77 @@ expect 1 "live rules edited during the fixture replay" edits-rules-in-test yes \
   "target contents changed during the scan (1): ['.semgrep.yml']"
 expect 1 "live fixture edited during the fixture replay" edits-fixture-in-test yes \
   "target contents changed during the scan (1): ['tools/ci/semgrep/testdata/demo-rule.go']"
+expect 1 "fixture added during the fixture replay" adds-fixture-in-test yes \
+  "fixture set changed during the scan: 1 added, 0 removed: ['tools/ci/semgrep/testdata/late-rule.go']"
+NATIVE="$STUB" expect 1 "native binary, fixture added during the fixture replay" \
+  adds-fixture-in-test yes \
+  "fixture set changed during the scan: 1 added, 0 removed: ['tools/ci/semgrep/testdata/late-rule.go']"
+
+expect 0 "CRLF rules file" clean yes "Semgrep: 1 files scanned (snapshot sha256:" \
+  'python3 -I -c "from pathlib import Path; p=Path(\".semgrep.yml\"); p.write_bytes(p.read_bytes().replace(bytes([10]), bytes([13, 10])))"'
+NATIVE="$STUB" expect 0 "native binary, CRLF rules file" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:" \
+  'python3 -I -c "from pathlib import Path; p=Path(\".semgrep.yml\"); p.write_bytes(p.read_bytes().replace(bytes([10]), bytes([13, 10])))"'
+expect 0 "CRLF fixture" clean yes "Semgrep: 1 files scanned (snapshot sha256:" \
+  'python3 -I -c "from pathlib import Path; p=Path(\"tools/ci/semgrep/testdata/demo-rule.go\"); p.write_bytes(p.read_bytes().replace(bytes([10]), bytes([13, 10])))"'
+NATIVE="$STUB" expect 0 "native binary, CRLF fixture" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:" \
+  'python3 -I -c "from pathlib import Path; p=Path(\"tools/ci/semgrep/testdata/demo-rule.go\"); p.write_bytes(p.read_bytes().replace(bytes([10]), bytes([13, 10])))"'
+
+FRESH_FN=fresh_go_and_py expect 1 "Python target with a shutil.which call is a finding" \
+  finding yes "1 finding(s), 0 error(s)" \
+  'printf "import shutil\nshutil.which(chr(120))\n" > script.py'
+NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
+  "native binary, Python target with a shutil.which call is a finding" \
+  finding yes "1 finding(s), 0 error(s)" \
+  'printf "import shutil\nshutil.which(chr(120))\n" > script.py'
+
+root="$WORK/git-env-first"
+second="$WORK/git-env-second"
+fresh "$root"
+printf 'ignored.go\n' > "$root/.gitignore"
+printf 'package main\n' > "$root/ignored.go"
+mkdir -p "$second"
+printf 'package main\n' > "$second/other.go"
+printf 'package main\n' > "$second/ignored.go"
+git -C "$second" init --quiet
+git -C "$second" add ignored.go other.go
+: > "$WORK/calls"
+got=0
+out="$(run_bounded 30 env GIT_DIR="$second/.git" GIT_INDEX_FILE="$second/.git/index" \
+  STUB_MODE=clean STUB_LOG="$WORK/calls" STUB_LIVE_ROOT="$root" \
+  "$PY3" -I "$SCAN" --root "$root" --docker "$STUB" --image "$IMAGE" 2>&1)" || got=$?
+check_case "inherited GIT_DIR and GIT_INDEX_FILE from another checkout" 0 "$got" \
+  "Semgrep: 1 files scanned (snapshot sha256:" "$out"
+last_call="$(tail -n 1 "$WORK/calls")"
+case "$last_call" in *" -- main.go")
+  if [ "${last_call#* -- }" = main.go ]; then
+    echo "ok   inherited GIT_DIR and GIT_INDEX_FILE from another checkout"
+  else
+    printf 'FAIL inherited GIT_DIR and GIT_INDEX_FILE: unexpected targets: %s\n' "$last_call" >&2
+    exit 1
+  fi ;;
+  *) printf 'FAIL inherited GIT_DIR and GIT_INDEX_FILE: unexpected targets: %s\n' "$(cat "$WORK/calls")" >&2; exit 1 ;;
+esac
+accepted=$((accepted + 1))
+
+got=0
+out="$(run_bounded 60 python3 -I - "$SCAN" <<'PY'
+import runpy
+import signal
+import sys
+
+scanner = sys.argv[1]
+delattr(signal, "SIGKILL")
+module = runpy.run_path(scanner)
+if module["KILL_SIGNAL"] != signal.SIGTERM:
+    raise AssertionError("kill fallback is not SIGTERM")
+print("kill fallback uses SIGTERM")
+PY
+)" || got=$?
+kill_case="kill constant without signal.SIG""KILL"
+check_regression "$kill_case" 0 "$got" \
+  "kill fallback uses SIGTERM" "$out"
 
 # Native binary (--semgrep): same replay and scanned-file check, state outside the home directory.
 NATIVE="$STUB" expect 0 "native binary, clean repository" clean yes \
@@ -657,7 +865,7 @@ fi
 NATIVE="$STUB" expect 0 "native without CI pin" clean yes "CI pin unknown" \
   'rm tools/ci/tool-versions.env'
 NATIVE="$STUB" expect 0 "native with missing CI tag" clean yes "CI pin unknown" \
-  "sed -i 's/:[^:@]*@/@/' tools/ci/tool-versions.env"
+  "$SED_HELPER 's/:[^:@]*@/@/' tools/ci/tool-versions.env"
 NATIVE="$STUB" expect 0 "native with FIFO tool-versions.env" clean yes "CI pin unknown" \
   'rm tools/ci/tool-versions.env && mkfifo tools/ci/tool-versions.env'
 NATIVE="$STUB" expect 0 "native version differs from a CRLF CI pin" clean yes \
@@ -671,7 +879,7 @@ NATIVE="$STUB" expect 1 "native binary, scan skips a file" skipped yes \
 NATIVE="$STUB" expect 1 "native binary, scan reports a finding" finding yes "1 finding(s), 0 error(s)"
 # shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
 NATIVE="$STUB" expect 1 "native binary, rule without an ok line" clean no 'no `ok:` fixture line for rule(s): demo-rule' \
-  "sed -i '/ok:/d' $FX/demo-rule.go"
+  "$SED_HELPER '/ok:/d' $FX/demo-rule.go"
 NATIVE="$WORK/no-such-semgrep" expect 1 "native binary missing" clean no "is not an executable file"
 
 SEMGREP_JOB="$WORK/ci-semgrep-job.yml"
@@ -777,4 +985,9 @@ check_case "lane brief without PyYAML" 2 "$wiring_rc" "PyYAML not importable" "$
 echo "ok   lane brief without PyYAML"
 echo "ok   Makefile (verify-all, semgrep-scan), lefthook pre-push, CI semgrep job, Renovate and lane briefs wire semgrep_scan.py and SEMGREP_IMAGE"
 
+if [ -s "$WORK/refused-docker.log" ]; then
+  printf 'FAIL host docker reached: %s\n' "$(head -n 1 "$WORK/refused-docker.log")" >&2
+  exit 1
+fi
+[ "$regression_failed" -eq 0 ] || exit 1
 echo "semgrep scan: $accepted accepted, $refused refused"
