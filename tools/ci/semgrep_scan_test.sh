@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Planted cases for semgrep_scan.py: a minimal repository with one rule, one fixture and one
-# Go file, unchanged and with one defect planted at a time. A stub stands in for docker, so no
+# Planted cases for semgrep_scan.py: minimal repositories with Go and Python rules, fixtures
+# and tracked files, unchanged and with one defect planted at a time. A stub stands in for docker, so no
 # image is pulled; it logs every call, and a defect in the rules, the fixtures or the image
 # reference must be refused before the stub runs. So must a --docker value that is not the name
 # docker on PATH or an absolute path to an executable file named docker, and a --root that is
@@ -128,6 +128,23 @@ func f() {
 	println("x")
 }
 '
+PY_RULE='  - id: py-rule
+    languages: [python]
+    severity: ERROR
+    message: planted python
+    pattern: eval(...)
+'
+PY_FIXTURE='# semgrep_fixture: parsed by Semgrep only, never imported or run
+"""Fixture for py-rule."""
+
+
+def sample(code: str) -> None:
+    """Exercise py-rule."""
+    # ruleid: py-rule
+    eval(code)
+    # ok: py-rule
+    len(code)
+'
 
 # fresh DIR: a clean repository the scan accepts.
 fresh() {
@@ -140,17 +157,26 @@ fresh() {
   git -C "$1" add -A
 }
 
+# fresh_go_and_py DIR: a clean Go and Python repository the scan accepts.
+fresh_go_and_py() {
+  fresh "$1"
+  printf '%s' "$PY_RULE" >> "$1/.semgrep.yml"
+  printf '%s' "$PY_FIXTURE" > "$1/tools/ci/semgrep/testdata/py-rule.py"
+  printf '"""Sample tracked Python target."""\n' > "$1/script.py"
+  git -C "$1" add -A
+}
+
 accepted=0
 refused=0
 
 # expect WANT NAME MODE CALLED NEEDLE [SH EDIT]: after EDIT runs in a fresh repository, the scan
 # must exit WANT, print NEEDLE, and call the stub (CALLED yes) or never call it (CALLED no).
-# IMAGE_OVERRIDE, DOCKER_OVERRIDE (may be empty), ROOT_OVERRIDE and PATH_OVERRIDE replace the
-# --image, --docker and --root values and the scan's PATH for one call.
+# FRESH_FN, IMAGE_OVERRIDE, DOCKER_OVERRIDE (may be empty), ROOT_OVERRIDE and PATH_OVERRIDE
+# replace the repository builder, --image, --docker, --root and PATH for one call.
 expect() {
   want="$1" name="$2" mode="$3" called="$4" needle="$5" edit="${6:-:}" image="${IMAGE_OVERRIDE:-$IMAGE}"
   root="$WORK/root"
-  fresh "$root"
+  "${FRESH_FN:-fresh}" "$root"
   (cd "$root" && sh -c "$edit")
   : > "$WORK/calls"
   got=0
@@ -172,6 +198,16 @@ expect() {
 FX=tools/ci/semgrep/testdata
 
 expect 0 "clean repository" clean yes "Semgrep: 1 files scanned, 0 findings"
+FRESH_FN=fresh_go_and_py expect 0 "clean Go plus Python repository" clean yes \
+  "Semgrep: 2 files scanned, 0 findings"
+scan_call="$(grep -v -- '--test' "$WORK/calls")"
+case "$scan_call" in
+  *" -- main.go script.py") ;;
+  *)
+    printf 'FAIL clean Go plus Python repository: unexpected scan targets in stub log: %s\n' "$scan_call" >&2
+    exit 1
+    ;;
+esac
 
 # Defects refused before any docker call.
 IMAGE_OVERRIDE="${IMAGE%@*}" expect 1 "image pinned by tag only" clean no "is not pinned"
@@ -197,6 +233,20 @@ expect 1 "rule without an ok line" clean no 'no `ok:` fixture line for rule(s): 
   "sed -i '/ok:/d' $FX/demo-rule.go"
 expect 1 "second rule without a fixture" clean no "fixture line for rule(s): second-rule" \
   'printf "  - id: second-rule\n    pattern: x\n" >> .semgrep.yml'
+FRESH_FN=fresh_go_and_py expect 1 "Python fixture without its first line" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "sed -i 1d $FX/py-rule.py"
+FRESH_FN=fresh_go_and_py expect 1 "Python fixture with the Go build constraint" clean no \
+  "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
+  "sed -i '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
+# shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
+expect 1 "# annotation in a Go fixture does not count" clean no \
+  'no `ruleid:` fixture line for rule(s): demo-rule' \
+  "sed -i 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
+# shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
+FRESH_FN=fresh_go_and_py expect 1 "// annotation in a Python fixture does not count" clean no \
+  'no `ruleid:` fixture line for rule(s): py-rule' \
+  "sed -i 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
 
 # --docker and --root values refused before any process starts (issue 1100).
 BAD_DOCKER="must be the name docker or an absolute path to an executable file named docker"
@@ -255,7 +305,9 @@ expect 1 "scan reports a finding" finding yes "1 finding(s), 0 error(s)"
 expect 1 "scan skips a file" skipped yes "report scanned 0 of 1 files; not scanned: ['main.go']"
 expect 1 "scan prints no report" no-json yes "no JSON report"
 expect 1 "clean report, failing exit" exit-2 yes "semgrep exited 2 with a clean report"
-expect 1 "no Go file to scan" clean yes "0 Go files to scan, expected 1 to 4096" 'git rm --quiet --cached main.go'
+expect 1 "no Go file to scan" clean yes "0 files to scan, expected 1 to 4096" 'git rm --quiet --cached main.go'
+FRESH_FN=fresh_go_and_py expect 1 ".py fixture is not scanned as a target" clean yes \
+  "0 files to scan, expected 1 to 4096" 'git rm --quiet --cached main.go script.py'
 
 SEMGREP_JOB="$WORK/ci-semgrep-job.yml"
 if [ ! -f "$ROOT/.github/workflows/ci.yml" ]; then
