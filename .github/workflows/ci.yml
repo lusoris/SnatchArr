@@ -34,7 +34,8 @@ jobs:
   workflows:
     name: Workflows (actionlint, pinned actions)
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
+    timeout-minutes: 51
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -103,22 +104,6 @@ jobs:
       # reads as its staged UTF-8 blob.
       - name: Image digest pins use one digest per tag and carry Renovate release-age coverage, after their planted cases
         run: bash tools/ci/image_pin_check_test.sh && python3 -I tools/ci/image_pin_check.py && python3 -I tools/ci/image_pin_check.py --index && bash tools/ci/image_release_age_check_test.sh && python3 -I tools/ci/image_release_age_check.py && python3 -I tools/ci/image_release_age_check.py --index
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # mirror.gcr.io carries no signatures, so the same digest is verified on ghcr.io.
-          RENOVATE_SIGNED_REPO: ghcr.io/renovatebot/renovate
-          RENOVATE_SIGNER_ISSUER: https://token.actions.githubusercontent.com
-          RENOVATE_SIGNER: https://github.com/renovatebot/renovate/.github/workflows/build.yml@refs/heads/main
-        run: |
-          set -euo pipefail
-          bash tools/ci/renovate_presets_test.sh
-          . tools/ci/tool-versions.env
-          digest="${RENOVATE_IMAGE##*@}"
-          timeout 300 cosign verify --certificate-oidc-issuer "$RENOVATE_SIGNER_ISSUER" --certificate-identity "$RENOVATE_SIGNER" "$RENOVATE_SIGNED_REPO@$digest" > /dev/null
-          timeout 600 docker pull --quiet "$RENOVATE_IMAGE"
-          python3 -I tools/ci/renovate_presets.py
       - name: The release dogfood gate and pass recorder refuse their planted cases
         run: make release-dogfood-check
       - name: Python lint (ruff, pinned) and its planted cases
@@ -139,6 +124,27 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
         run: bash tools/ci/workflow-check.sh
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        timeout-minutes: 3
+      - name: The Renovate pull helper and preset check refuse their planted cases
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bash tools/ci/renovate_presets_test.sh
+          bash tools/ci/renovate_image_pull_test.sh
+          BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh
+      # Subprocess budget: 540 s pulls (2 * 3 * 90 s) + 54 s backoff + 300 s cosign + 120 s
+      # Docker dump = 1014 s; ceil(1014 / 60) + 1 = 17 + 1 = 18 min.
+      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
+        timeout-minutes: 18
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . tools/ci/tool-versions.env
+          export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
+          ref="$(bash tools/ci/renovate_image_pull.sh)"
+          python3 -I tools/ci/renovate_presets.py --image "$ref"
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
   # arrive in any path. Each script first scans a case planted at run time and fails unless the
