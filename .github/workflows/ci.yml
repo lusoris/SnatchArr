@@ -181,7 +181,9 @@ jobs:
           sh tools/ci/codacy_opengrep_scan_test.sh
           python3 -I tools/ci/codacy_opengrep_scan.py --self-test
       - name: The scan script refuses its planted cases
-        run: sh tools/ci/semgrep_scan_test.sh
+        run: |
+          sh tools/ci/semgrep_scan_test.sh
+          python3 -I tools/ci/exe_lookup_test.py
       - name: Replay the rule fixtures, then scan the tracked Go files
         # No rule pack is fetched from the registry; the fixtures sit in tools/ci/semgrep/testdata.
         run: |
