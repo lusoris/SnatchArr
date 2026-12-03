@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -151,10 +152,26 @@ LISTING_PAGE_SIZE = 100  # the API maximum
 MAX_LISTING_PAGES = 32
 LISTING_DEADLINE_SECONDS = 120
 ROOT = Path(__file__).resolve().parents[2]
+LOCK_SCRIPT = Path(__file__).with_name("codacy_opengrep_lock.py")
 
 
 class ScanError(Exception):
     """Signal a report, baseline, or scanner result that cannot be trusted."""
+
+
+@contextmanager
+def shared_cache_lock(root: Path) -> Iterator[None]:
+    """Yield while holding the installer cache's shared lock for the live CLI read."""
+    spec = importlib.util.spec_from_file_location("codacy_opengrep_lock", LOCK_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise ScanError(f"cannot load cache lock module {LOCK_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        with module.locked(root, False):
+            yield
+    except module.LockError as err:
+        raise ScanError(str(err)) from err
 
 
 def load_json(path: Path) -> object:
@@ -797,13 +814,14 @@ def scan(root: Path, today: date, report_out: Path | None) -> list[str]:
     """Verify the CLI Opengrep pin, run the canary, then scan every tracked Python file."""
     versions = tool_versions(root)
     version = versions["OPENGREP_VERSION"]
-    check_cli_opengrep(root, version)
-    baseline = baseline_counts(load_baseline(root, today))
-    targets = tracked_files(root)
-    with codacy_home(versions) as home:
-        problems = canary_check(root, home, baseline, version, report_out)
-        report = copy_report(root, home, read_sources(root, targets))
-        save_report(report_out, "tree-report.json", report)
+    with shared_cache_lock(root):
+        check_cli_opengrep(root, version)
+        baseline = baseline_counts(load_baseline(root, today))
+        targets = tracked_files(root)
+        with codacy_home(versions) as home:
+            problems = canary_check(root, home, baseline, version, report_out)
+            report = copy_report(root, home, read_sources(root, targets))
+            save_report(report_out, "tree-report.json", report)
     problems += report_problems(report, targets, baseline, version)
     if not problems:
         print(f"codacy-opengrep: canary: the 58af3cb4 defect and the intrafile taint each one new finding; {len(targets)} files, 0 new, 0 stale")

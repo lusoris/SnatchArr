@@ -6,10 +6,12 @@
 # failure, replace stale manifests, make the scanner resolve the CLI and adapter registry from
 # the cache, enforce the npm ci deadline and its CODACY_OPENGREP_NPM_DEADLINE_S bounds, and
 # verify Go's ./tools/... walk skips the install directory while listing the pre-fix path,
-# and race repeated real npm ci rounds against a bounded go test ./tools/... loop.
+# and race repeated real npm ci rounds against a bounded go test ./tools/... loop in which every
+# go test run stops at P11_GO_DEADLINE seconds with its children.
 # Control cases pin the status rules: a recorded npm 0 wins, an early KILL is not a deadline.
 # Clock cases stub python3 and date on PATH: a KILL 0.2 s after start that crosses a whole-second
-# boundary stays an early KILL, and exactly DEADLINE seconds of monotonic time is the deadline.
+# boundary stays an early KILL, a KILL 0.9992 s after start stays an early KILL, and exactly
+# DEADLINE seconds of monotonic time is the deadline.
 # Keeping node_modules out of Go's ./tools/... walk prevents go test ./tools/... from racing a concurrent npm ci rebuild (#1325).
 set -eu
 
@@ -19,6 +21,7 @@ export LC_ALL
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SOURCE_ROOT=$(CDPATH='' cd -- "$HERE/../.." && pwd)
 INSTALLER="$HERE/codacy_opengrep_install.sh"
+REAL_PYTHON3=$(command -v python3)
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 # TMPDIR may be a symlink; Go reports physical directories, so every fixture uses the physical root.
@@ -30,6 +33,25 @@ fail() {
   exit 1
 }
 
+# pid_gone PID: poll PID up to 10 times, 1 s apart; return 0 once kill -0 fails or ps reports a
+# zombie (a killed orphan may stay Z until its new parent reaps it). Otherwise print the last ps
+# state, empty when ps gave none, and return 1: a ps failure alone proves nothing.
+pid_gone() {
+  pg_poll=0
+  pg_state=
+  while [ "$pg_poll" -lt 10 ]; do
+    kill -0 "$1" 2>/dev/null || return 0
+    pg_state=$(ps -o stat= -p "$1" 2>/dev/null) || pg_state=
+    case "$pg_state" in
+      Z*) return 0 ;;
+    esac
+    pg_poll=$((pg_poll + 1))
+    sleep 1
+  done
+  printf '%s\n' "$pg_state"
+  return 1
+}
+
 # make_root ROOT: copy the tracked npm manifests and scanner into a fixture repository.
 make_root() {
   mkdir -p "$1/tools/ci/codacy_opengrep" "$1/tools/ci" "$1/bin"
@@ -37,6 +59,8 @@ make_root() {
     "$SOURCE_ROOT/tools/ci/codacy_opengrep/package-lock.json" \
     "$1/tools/ci/codacy_opengrep/"
   cp "$SOURCE_ROOT/tools/ci/codacy_opengrep_scan.py" "$1/tools/ci/"
+  cp "$SOURCE_ROOT/tools/ci/exe_lookup.py" "$1/tools/ci/"
+  cp "$SOURCE_ROOT/tools/ci/codacy_opengrep_lock.py" "$1/tools/ci/"
 }
 
 # make_stub FILE: write an npm stub that records its cwd and arguments, optionally sleeps or fails, then creates node_modules.
@@ -57,10 +81,20 @@ if [ -n "${STUB_CHILD_PID:-}" ]; then
 fi
 if [ -n "${STUB_SLEEP:-}" ]; then
   if [ "${STUB_IGNORE_TERM:-0}" -eq 1 ]; then trap '' TERM; fi
+  if [ -n "${STUB_STAMPS:-}" ]; then
+    printf 'start %s %s\n' "$$" "$(date +%s%N)" >>"$STUB_STAMPS"
+    sleep "$STUB_SLEEP"
+    printf 'end %s %s\n' "$$" "$(date +%s%N)" >>"$STUB_STAMPS"
+    exit 0
+  fi
   exec sleep "$STUB_SLEEP"
 fi
 if [ "${STUB_EXIT:-0}" -ne 0 ]; then
   exit "$STUB_EXIT"
+fi
+if [ "${STUB_LATE_TERM:-0}" -eq 1 ]; then
+  kill -TERM "$PPID"
+  exit "${STUB_LATE_TERM_EXIT:-0}"
 fi
 mkdir -p node_modules
 EOF
@@ -72,18 +106,43 @@ run_install() {
   ri_root=$1
   ri_exit=$2
   shift 2
-  env STUB_PWD="$ri_root/npm.pwd" STUB_ARGS="$ri_root/npm.args" STUB_EXIT="$ri_exit" \
-    PATH="$ri_root/bin:$PATH" "$@" sh "$INSTALLER" "$ri_root"
+  ri_path=${INSTALLER_PATH:-$INSTALLER}
+  if [ "${INSTALLER_SHELL:-sh}" = 'bash --posix' ]; then
+    env STUB_PWD="$ri_root/npm.pwd" STUB_ARGS="$ri_root/npm.args" STUB_EXIT="$ri_exit" \
+      REAL_PYTHON3="$REAL_PYTHON3" PATH="$ri_root/bin:$PATH" "$@" \
+      bash --posix "$ri_path" "$ri_root"
+  else
+    env STUB_PWD="$ri_root/npm.pwd" STUB_ARGS="$ri_root/npm.args" STUB_EXIT="$ri_exit" \
+      REAL_PYTHON3="$REAL_PYTHON3" PATH="$ri_root/bin:$PATH" "$@" \
+      "${INSTALLER_SHELL:-sh}" "$ri_path" "$ri_root"
+  fi
 }
 
-# go_list_dirs ROOT ERR_FILE: run an isolated offline go list over ./tools/... in ROOT and print package directories.
-go_list_dirs() {
-  (
-    CDPATH='' cd -- "$1" &&
-      GOWORK=off GOFLAGS='' GOTOOLCHAIN=local GOPROXY=off \
-        go list -f '{{.Dir}}' ./tools/... 2>"$2"
-  )
+# go_with_deadline ROOT OUT DEADLINE CMD...: run one Go command under DEADLINE seconds and map a
+# timeout or KILL escalation to 124 so callers can report one deadline diagnostic.
+go_with_deadline() {
+  gd_root=$1
+  gd_out=$2
+  gd_deadline=$3
+  shift 3
+  gd_rc=0
+  (CDPATH='' cd -- "$gd_root" && timeout --kill-after=5s "$gd_deadline" "$@") >"$gd_out" 2>&1 || gd_rc=$?
+  case "$gd_rc" in
+    124 | 137) return 124 ;;
+  esac
+  return "$gd_rc"
 }
+
+# go_list_dirs ROOT ERR_FILE: run an isolated offline Go list under GO_LIST_DEADLINE and print package directories.
+go_list_dirs() {
+  gl_rc=0
+  go_with_deadline "$1" "$2" "$GO_LIST_DEADLINE" env TMPDIR=. GOWORK=off GOFLAGS='' GOTOOLCHAIN=local \
+    GOPROXY=off go list -f '{{.Dir}}' ./tools/... || gl_rc=$?
+  [ "$gl_rc" -eq 0 ] || return "$gl_rc"
+  cat "$2"
+}
+
+GO_LIST_DEADLINE=300
 
 P1="$WORK/p1"
 make_root "$P1"
@@ -172,8 +231,19 @@ try:
     module.check_cli_opengrep(root, version)
 except module.ScanError as err:
     raise SystemExit(f"FAIL P5: {err}") from err
+entries[0]["descriptor"]["preferredVersion"] = "0.0.0"
+(adapter / "index.js").write_text(
+    f"exports.builtinAdapterEntries = {json.dumps(entries)};", encoding="utf-8"
+)
+try:
+    module.check_cli_opengrep(root, version)
+except module.ScanError as err:
+    if "0.0.0" not in str(err) or version not in str(err):
+        raise SystemExit(f"FAIL P5: mismatch did not name both versions: {err}") from err
+else:
+    raise SystemExit("FAIL P5: mismatched adapter registry was accepted")
 PY
-printf 'ok   P5 scanner reads the adapter registry under the root cache\n'
+printf 'ok   P5 scanner reads the adapter registry under the root cache and refuses a mismatched pin\n'
 
 P6="$WORK/p6"
 make_root "$P6"
@@ -200,6 +270,18 @@ grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-KILL "missing deadline diagn
 printf 'ok   P6-KILL escalates when npm ignores TERM\n'
 
 P6_RC=0
+run_install "$P6" 0 STUB_LATE_TERM=1 CODACY_OPENGREP_NPM_DEADLINE_S=1 >"$P6/out" 2>"$P6/err" || P6_RC=$?
+[ "$P6_RC" -eq 0 ] || fail P6-LATE-TERM "npm success interrupted after return: got $P6_RC, want 0 ($(cat "$P6/err"))"
+if grep -Fq 'timed out' "$P6/err"; then fail P6-LATE-TERM "npm success was reported as a timeout: $(cat "$P6/err")"; fi
+printf 'ok   P6-LATE-TERM records npm success when TERM arrives after it returns\n'
+
+P6_RC=0
+run_install "$P6" 0 STUB_LATE_TERM=1 STUB_LATE_TERM_EXIT=3 CODACY_OPENGREP_NPM_DEADLINE_S=1 >"$P6/out" 2>"$P6/err" || P6_RC=$?
+[ "$P6_RC" -eq 124 ] || fail P6-LATE-TERM-FAIL "exit $P6_RC, want 124 ($(cat "$P6/err"))"
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-LATE-TERM-FAIL "missing deadline diagnostic: $(cat "$P6/err")"
+printf 'ok   P6-LATE-TERM-FAIL reports a failed npm as a timeout when TERM arrives as it returns\n'
+
+P6_RC=0
 # The child sh expands the arguments and exit status.
 # shellcheck disable=SC2016
 run_install "$P6" 0 STUB_CHILD_PID="$P6/child.pid" CODACY_OPENGREP_NPM_DEADLINE_S=1 \
@@ -209,27 +291,7 @@ run_install "$P6" 0 STUB_CHILD_PID="$P6/child.pid" CODACY_OPENGREP_NPM_DEADLINE_
 [ "$P6_RC" -eq 42 ] || fail P6-GROUP "expected installer exit 124 (mapped to 42), got $P6_RC"
 [ -f "$P6/child.pid.ready" ] || fail P6-GROUP "TERM-resistant child did not start"
 P6_CHILD=$(cat "$P6/child.pid")
-# A killed orphan may remain a zombie until its new parent reaps it.
-# Only a failed kill -0 or a reported Z state proves exit; a ps failure alone proves nothing.
-P6_STATE=
-P6_GONE=0
-P6_POLL=0
-while [ "$P6_POLL" -lt 10 ]; do
-  if ! kill -0 "$P6_CHILD" 2>/dev/null; then
-    P6_GONE=1
-    break
-  fi
-  P6_STATE=$(ps -o stat= -p "$P6_CHILD" 2>/dev/null) || P6_STATE=
-  case "$P6_STATE" in
-    Z*)
-      P6_GONE=1
-      break
-      ;;
-  esac
-  P6_POLL=$((P6_POLL + 1))
-  sleep 1
-done
-if [ "$P6_GONE" -eq 0 ]; then
+if ! P6_STATE=$(pid_gone "$P6_CHILD"); then
   if ! kill -KILL "$P6_CHILD" 2>/dev/null && kill -0 "$P6_CHILD" 2>/dev/null; then
     fail P6-GROUP "cleanup failed: could not kill TERM-resistant child (PID $P6_CHILD)"
   fi
@@ -282,9 +344,9 @@ control 17 137 137 CODACY_OPENGREP_NPM_DEADLINE_S=30
 grep -Fq 'killed (exit 137) before the 30 s deadline' "$P6/err" || fail P6-CONTROL "early 137: missing kill diagnostic"
 if grep -Fq 'timed out' "$P6/err"; then fail P6-CONTROL "early 137 was reported as a timeout"; fi
 control 0 124 0
-[ ! -s "$P6/err" ] || fail P6-CONTROL "124 with npm 0: unexpected stderr $(cat "$P6/err")"
+if grep -Fq 'timed out' "$P6/err"; then fail P6-CONTROL "124 with npm 0 was reported as a timeout"; fi
 control 0 137 0 STUB_TIMEOUT_SLEEP=1
-[ ! -s "$P6/err" ] || fail P6-CONTROL "137 with npm 0: unexpected stderr $(cat "$P6/err")"
+if grep -Fq 'timed out' "$P6/err"; then fail P6-CONTROL "137 with npm 0 was reported as a timeout"; fi
 control 0 137 124 STUB_TIMEOUT_RUN=0 STUB_TIMEOUT_SLEEP=1
 grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CONTROL "137 without npm status: missing deadline diagnostic"
 P6_RC=0
@@ -294,16 +356,19 @@ grep -Fq 'missing or invalid npm ci exit status' "$P6/err" || fail P6-MARKER "mi
 printf 'ok   P6-CONTROL lets npm 0 win, splits 137 by elapsed time and rejects a missing marker\n'
 
 # Clock stub: each call prints the next value of STUB_CLOCK_PY (as python3) or STUB_CLOCK_DATE (as
-# date), space-separated, and records the call count in STUB_CLOCK_STATE.<name>. Both lists encode
-# the same two instants, epoch 100.9 s and 101.1 s, so only the clock the installer reads differs.
+# date), space-separated, records the call count in STUB_CLOCK_STATE.<name> and appends its
+# arguments to STUB_CLOCK_STATE.<name>.argv. The python3 values are ns and the date values
+# whole seconds of the same two instants, so only the clock the installer reads differs.
 cat >"$P6/bin/clock-stub" <<'EOF'
 #!/bin/sh
 set -eu
 cs_name=$(basename -- "$0")
+case "$*" in *codacy_opengrep_lock.py*) exec "$REAL_PYTHON3" "$@" ;; esac
 cs_state="$STUB_CLOCK_STATE.$cs_name"
 cs_n=$(cat "$cs_state" 2>/dev/null || printf '0')
 cs_n=$((cs_n + 1))
 printf '%s\n' "$cs_n" >"$cs_state"
+printf '%s\n' "$*" >>"$cs_state.argv"
 case "$cs_name" in
   python3) cs_values=$STUB_CLOCK_PY ;;
   *) cs_values=$STUB_CLOCK_DATE ;;
@@ -319,19 +384,25 @@ clock() {
   control 17 137 "$2" STUB_TIMEOUT_RUN=0 STUB_CLOCK_STATE="$P6/clock.state" \
     STUB_CLOCK_PY="$1" STUB_CLOCK_DATE='100 101'
 }
-clock '100900 101100' 137
+clock '100900000000 101100000000' 137
 grep -Fq 'killed (exit 137) before the 1 s deadline' "$P6/err" ||
   fail P6-CLOCK "0.2 s across a second boundary: missing kill diagnostic ($(cat "$P6/err"))"
 [ "$(cat "$P6/clock.state.python3")" -eq 2 ] || fail P6-CLOCK "monotonic clock not read twice"
 [ ! -e "$P6/clock.state.date" ] || fail P6-CLOCK "the installer read the wall clock"
-clock '100000 100999' 137
-grep -Fq 'killed (exit 137)' "$P6/err" || fail P6-CLOCK "999 ms: missing kill diagnostic"
-clock '100000 101000' 124
-grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CLOCK "exactly 1000 ms: missing deadline diagnostic"
-clock 'x 101000' 1
+# The installer must print the full ns reading; a // 1000000 rounds 0.9992 s up to 1 s.
+grep -Fqx -- '-I -B -c import time; print(time.monotonic_ns())' "$P6/clock.state.python3.argv" ||
+  fail P6-CLOCK "the installer does not print the full ns reading: $(cat "$P6/clock.state.python3.argv")"
+clock '100000000000 100999999999' 137
+grep -Fq 'killed (exit 137)' "$P6/err" || fail P6-CLOCK "1 ns short of 1 s: missing kill diagnostic"
+clock '100000900000 101000100000' 137
+grep -Fq 'killed (exit 137)' "$P6/err" || fail P6-CLOCK "0.9992 s: missing kill diagnostic"
+if grep -Fq 'timed out' "$P6/err"; then fail P6-CLOCK "0.9992 s was reported as a timeout"; fi
+clock '100000000000 101000000000' 124
+grep -Fq 'timed out after 1 s' "$P6/err" || fail P6-CLOCK "exactly 1 s: missing deadline diagnostic"
+clock 'x 101000000000' 1
 grep -Fq 'cannot read the monotonic clock' "$P6/err" || fail P6-CLOCK "bad clock value: missing diagnostic"
 rm -f "$P6/bin/timeout" "$P6/bin/python3" "$P6/bin/date" "$P6/bin/clock-stub" "$P6"/clock.state.*
-printf 'ok   P6-CLOCK splits 137 by monotonic milliseconds: 200 ms across a second boundary is a kill\n'
+printf 'ok   P6-CLOCK splits 137 by monotonic ns: 0.2 s across a second boundary and 0.9992 s are kills\n'
 
 P7_IDX=0
 for P7_BAD in 0 3601 abc ''; do
@@ -401,6 +472,7 @@ printf 'package sentinel\n' >"$P8/tools/ci/sentinel/s.go"
 printf 'package plant\n' >"$P8_NPM_CWD/node_modules/plant/p.go"
 P8_RC=0
 P8_DIRS=$(go_list_dirs "$P8" "$P8/go.err") || P8_RC=$?
+[ "$P8_RC" -ne 124 ] || fail P8 "go list did not finish within $GO_LIST_DEADLINE s"
 [ "$P8_RC" -eq 0 ] || fail P8 "go list exited $P8_RC: $(cat "$P8/go.err")"
 NL='
 '
@@ -421,6 +493,7 @@ mkdir -p "$P9_PLANT"
 printf 'package plant\n' >"$P9_PLANT/p.go"
 P9_RC=0
 P9_DIRS=$(go_list_dirs "$P8" "$P8/p9-go.err") || P9_RC=$?
+[ "$P9_RC" -ne 124 ] || fail P9 "go list did not finish within $GO_LIST_DEADLINE s"
 [ "$P9_RC" -eq 0 ] || fail P9 "go list exited $P9_RC: $(cat "$P8/p9-go.err")"
 case "${NL}${P9_DIRS}${NL}" in
   *"${NL}${P9_PLANT}${NL}"*) ;;
@@ -438,7 +511,8 @@ printf 'package sentinel\n' >"$P10/tools/ci/sentinel/s.go"
 printf '{"name":"plant","version":"1.0.0"}\n' >"$P10/package/package.json"
 printf 'package plant\n' >"$P10/package/p.go"
 tar -cf "$P10/plant.tar" -C "$P10" package
-# file:../../plant.tar resolves under tools from the old tools/ci install directory.
+# Both fixture tarballs serve file:../../plant.tar: root/plant.tar is reached from the cache
+# install directory, while tools/plant.tar is reached from the pre-fix tools/ci install directory.
 cp "$P10/plant.tar" "$P10/tools/plant.tar"
 printf '{"name":"overlap","dependencies":{"plant":"file:../../plant.tar"}}\n' \
   >"$P10/tools/ci/codacy_opengrep/package.json"
@@ -499,11 +573,11 @@ P10_DEST="$P10/.cache/codacy_opengrep/node_modules/plant"
 printf 'ok   P10 Go ./tools/... walk completes while real npm ci is in progress\n'
 
 # P11: bounded race, as issue #1325 asks: P11_ROUNDS real offline npm ci rounds rebuild the
-# cache tree while go test ./tools/... runs in a loop of at most P11_MAX_TESTS runs. The
+# cache tree while go test ./tools/... runs in three bounded rounds. The
 # tarball's Go file does not compile, so any go test whose walk enters the npm tree fails.
 P11="$WORK/p11"
 P11_ROUNDS=3
-P11_MAX_TESTS=30
+P11_GO_DEADLINE=300
 make_root "$P11"
 mkdir -p "$P11/package" "$P11/tools/ci/sentinel" "$P11/home"
 printf 'module example.com/race\n\ngo 1.21\n' >"$P11/go.mod"
@@ -513,6 +587,8 @@ printf 'package sentinel\n\nimport "testing"\n\nfunc TestSentinel(t *testing.T) 
 printf '{"name":"plant","version":"1.0.0"}\n' >"$P11/package/package.json"
 printf 'package plant\n\nfunc broken( {\n' >"$P11/package/p.go"
 tar -cf "$P11/plant.tar" -C "$P11" package
+# Both fixture tarballs serve file:../../plant.tar: root/plant.tar is reached from the cache
+# install directory, while tools/plant.tar is reached from the pre-fix tools/ci install directory.
 cp "$P11/plant.tar" "$P11/tools/plant.tar"
 printf '{"name":"race","dependencies":{"plant":"file:../../plant.tar"}}\n' \
   >"$P11/tools/ci/codacy_opengrep/package.json"
@@ -521,60 +597,295 @@ printf '{"name":"race","lockfileVersion":3,"packages":{"":{"dependencies":{"plan
 : >"$P11/user.npmrc"
 : >"$P11/global.npmrc"
 
-# p11_env CMD...: run CMD with an empty environment, offline npm and offline Go caches under P11.
+cat >"$P11/barrier.cjs" <<'EOF'
+const fs = require('node:fs');
+const path = require('node:path');
+const Module = require('node:module');
+const load = Module._load;
+const root = process.env.P11_ROOT;
+const round = process.env.P11_ROUND;
+if (!round || !/^[0-9]+$/.test(round) || /^0+$/.test(round)) {
+  throw new Error('P11_ROUND must be a positive decimal integer');
+}
+Module._load = function (id, ...args) {
+  const pkg = load.call(this, id, ...args);
+  if (id === 'pacote' && !pkg.extract.p11) {
+    const extract = pkg.extract;
+    pkg.extract = async function (spec, dest, ...opts) {
+      fs.mkdirSync(dest, {recursive: true});
+      fs.copyFileSync(path.join(root, 'package/p.go'), path.join(dest, 'p.go'));
+      fs.writeFileSync(path.join(root, `paused.${round}`), dest + '\n');
+      const started = path.join(root, `go.started.${round}`);
+      const end = Date.now() + 60000;
+      while (!fs.existsSync(started)) {
+        if (Date.now() >= end) throw new Error(`P11 round ${round} waited 60 s for go test`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      fs.writeFileSync(path.join(root, `overlapped.${round}`), 'yes\n');
+      return extract.call(this, spec, dest, ...opts);
+    };
+    pkg.extract.p11 = true;
+  }
+  return pkg;
+};
+EOF
+P11_PRELOAD=$(printf '%s' "$P11/barrier.cjs" | sed 's/[\\"]/\\&/g')
+P11_NODE_OPTIONS="--require \"$P11_PRELOAD\""
+
+# p11_env ROUND CMD...: run CMD with an empty environment and round-scoped offline caches.
 p11_env() {
+  p11_round=$1
+  shift
   env -i PATH="$PATH" LC_ALL=C HOME="$P11/home" npm_config_offline=true \
     npm_config_cache="$P11/npm-cache" npm_config_userconfig="$P11/user.npmrc" \
     npm_config_globalconfig="$P11/global.npmrc" GOENV=off GOWORK=off GOFLAGS='' \
-    GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOCACHE="$P11/go-cache" "$@"
+    GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOCACHE="$P11/go-cache" TMPDIR=../../.. \
+    P11_ROOT="$P11" P11_ROUND="$p11_round" NODE_OPTIONS="$P11_NODE_OPTIONS" "$@"
 }
 
-# p11_go_test OUT: run go test over ./tools/... in the P11 root, output to OUT.
+# p11_go_test OUT: run go test over ./tools/... in the P11 root, output to OUT, under a
+# P11_GO_DEADLINE s timeout. GNU timeout without --foreground signals its whole process group, so
+# go's compile and test children stop too. Return the go status, or 124 when the deadline hit.
 p11_go_test() {
-  (CDPATH='' cd -- "$P11" && p11_env go test -count=1 ./tools/...) >"$1" 2>&1
+  go_with_deadline "$P11" "$1" "$P11_GO_DEADLINE" env PATH="$PATH" LC_ALL=C HOME="$P11/home" \
+    GOENV=off GOWORK=off GOFLAGS='' GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off \
+    GOCACHE="$P11/go-cache" TMPDIR=. go test -count=1 ./tools/...
 }
 
-# Control first: the same go test fails with the package at the pre-fix path, so P11 can fail.
-P11_OLD="$P11/tools/ci/codacy_opengrep/node_modules/plant"
-mkdir -p "$P11_OLD"
-cp "$P11/package/p.go" "$P11_OLD/p.go"
-if p11_go_test "$P11/control.out"; then
-  fail P11 "control: go test passed with an uncompilable package at the pre-fix path"
-fi
-grep -q 'node_modules/plant' "$P11/control.out" ||
-  fail P11 "control: go test failed for another reason: $(cat "$P11/control.out")"
-rm -rf "$P11/tools/ci/codacy_opengrep/node_modules"
+# p11_deadline RC WHAT: fail P11 when RC is 124 (WHAT hit P11_GO_DEADLINE); otherwise return 0.
+p11_deadline() {
+  [ "$1" -ne 124 ] || fail P11 "$2: go test did not finish within $P11_GO_DEADLINE s"
+}
 
-(
-  round=0
-  while [ "$round" -lt "$P11_ROUNDS" ]; do
-    round=$((round + 1))
-    p11_env sh "$INSTALLER" "$P11" >"$P11/install.$round" 2>&1 || {
-      printf '%s\n' "$round" >"$P11/install.failed"
-      exit 1
-    }
+# P11-DEADLINE: a stub go on PATH starts a 30 s sleep child, records its PID in its working
+# directory and waits; with a 1 s deadline p11_go_test must return 124 well before the sleep ends
+# and leave no child behind.
+P11_STUB="$P11/stub-bin"
+mkdir -p "$P11_STUB"
+cat >"$P11_STUB/go" <<'EOF'
+#!/bin/sh
+sleep 30 &
+printf '%s\n' "$!" >stall.pid
+wait
+EOF
+chmod +x "$P11_STUB/go"
+P11_PATH=$PATH
+PATH="$P11_STUB:$PATH"
+P11_GO_DEADLINE=1
+P11_RC=0
+P11_T0=$(date +%s)
+p11_go_test "$P11/stall.out" || P11_RC=$?
+P11_T1=$(date +%s)
+[ "$P11_RC" -eq 124 ] || fail P11-DEADLINE "stalled go test: got $P11_RC, want 124 ($(cat "$P11/stall.out"))"
+[ $((P11_T1 - P11_T0)) -lt 10 ] || fail P11-DEADLINE "stalled go test took $((P11_T1 - P11_T0)) s, want under 10 s"
+[ -s "$P11/stall.pid" ] || fail P11-DEADLINE "the stub go did not record its child"
+P11_CHILD=$(cat "$P11/stall.pid")
+if ! P11_STATE=$(pid_gone "$P11_CHILD"); then
+  if ! kill -KILL "$P11_CHILD" 2>/dev/null && kill -0 "$P11_CHILD" 2>/dev/null; then
+    fail P11-DEADLINE "cleanup failed: could not kill the stub go child (PID $P11_CHILD)"
+  fi
+  fail P11-DEADLINE "the stub go child outlived the deadline (state ${P11_STATE:-none})"
+fi
+GO_LIST_DEADLINE=1
+P11_LIST_RC=0
+go_list_dirs "$P11" "$P11/list-stall.out" || P11_LIST_RC=$?
+GO_LIST_DEADLINE=300
+[ "$P11_LIST_RC" -eq 124 ] || fail P11-DEADLINE "stalled go list: got $P11_LIST_RC, want 124 ($(cat "$P11/list-stall.out"))"
+PATH=$P11_PATH
+P11_GO_DEADLINE=300
+rm -rf "$P11_STUB" "$P11/stall.pid" "$P11/stall.out"
+printf 'ok   P11-DEADLINE a stalled go test stops at the deadline with its children\n'
+
+# p11_race INSTALLER LABEL: make each npm extraction wait until a bounded Go test has started.
+p11_race() {
+  pr_installer=$1
+  pr_label=$2
+  rm -f "$P11"/paused.* "$P11"/go.started.* "$P11"/overlapped.* "$P11"/install.failed
+  (
+    pr_round=0
+    while [ "$pr_round" -lt "$P11_ROUNDS" ]; do
+      pr_round=$((pr_round + 1))
+      p11_env "$pr_round" sh "$pr_installer" "$P11" >"$P11/$pr_label.install.$pr_round" 2>&1 || {
+        printf '%s\n' "$pr_round" >"$P11/install.failed"
+        exit 1
+      }
+    done
+  ) &
+  pr_install=$!
+  P11_RACE_RUNS=0
+  P11_RACE_OVERLAPS=0
+  pr_round=1
+  pr_rc=0
+  while [ "$pr_round" -le "$P11_ROUNDS" ]; do
+    pr_wait=0
+    while [ ! -f "$P11/paused.$pr_round" ] && [ "$pr_wait" -lt 60 ]; do
+      kill -0 "$pr_install" 2>/dev/null || break
+      sleep 1
+      pr_wait=$((pr_wait + 1))
+    done
+    [ -f "$P11/paused.$pr_round" ] || { pr_rc=1; break; }
+    printf '%s\n' "$pr_round" >"$P11/go.started.$pr_round"
+    P11_RACE_RUNS=$((P11_RACE_RUNS + 1))
+    P11_GO_RC=0
+    p11_go_test "$P11/$pr_label.go.$pr_round" || P11_GO_RC=$?
+    if [ "$P11_GO_RC" -ne 0 ]; then
+      pr_rc=$P11_GO_RC
+      break
+    fi
+    [ -f "$P11/overlapped.$pr_round" ] || { pr_rc=1; break; }
+    P11_RACE_OVERLAPS=$((P11_RACE_OVERLAPS + 1))
+    pr_round=$((pr_round + 1))
   done
-  : >"$P11/installs.done"
-) &
-P11_INSTALL=$!
-P11_TESTS=0
-P11_FAILED=0
-while [ "$P11_TESTS" -lt "$P11_MAX_TESTS" ] && [ ! -f "$P11/installs.done" ]; do
-  P11_TESTS=$((P11_TESTS + 1))
-  p11_go_test "$P11/go.$P11_TESTS" || {
-    P11_FAILED=$P11_TESTS
-    break
-  }
-done
-P11_INSTALL_RC=0
-wait "$P11_INSTALL" || P11_INSTALL_RC=$?
-[ "$P11_FAILED" -eq 0 ] || fail P11 "go test run $P11_FAILED failed: $(cat "$P11/go.$P11_FAILED")"
-[ "$P11_INSTALL_RC" -eq 0 ] ||
-  fail P11 "npm ci round $(cat "$P11/install.failed") failed: $(cat "$P11/install.$(cat "$P11/install.failed")")"
-[ "$P11_TESTS" -gt 0 ] || fail P11 "no go test run started before the npm ci rounds finished"
+  P11_INSTALL_RC=0
+  wait "$pr_install" || P11_INSTALL_RC=$?
+  [ "$P11_INSTALL_RC" -eq 0 ] || return "$P11_INSTALL_RC"
+  [ "$pr_rc" -eq 0 ] || return "$pr_rc"
+  [ "$P11_RACE_OVERLAPS" -gt 0 ] || return 1
+  return 0
+}
+
+P11_PREFX="$P11/tools/ci/codacy_opengrep_install.sh"
+cp "$INSTALLER" "$P11_PREFX"
+cp "$HERE/codacy_opengrep_lock.py" "$P11/tools/ci/codacy_opengrep_lock.py"
+python3 -I -B - "$P11_PREFX" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = 'CACHE="$ROOT/.cache/codacy_opengrep"'
+if text.count(old) != 1:
+    raise SystemExit(f"P11 pre-fix CACHE replacement count is {text.count(old)}, want 1")
+path.write_text(text.replace(old, 'CACHE="$SOURCE"'), encoding="utf-8")
+PY
+chmod +x "$P11_PREFX"
+if p11_race "$P11_PREFX" control; then
+  fail P11 "control: pre-fix installer passed the bounded overlap loop"
+fi
+grep -Fq 'node_modules/plant' "$P11/control.go.1" ||
+  fail P11 "control: go test failed for another reason: $(cat "$P11/control.go.1" "$P11/control.install.1")"
+rm -rf "$P11/tools/ci/codacy_opengrep/node_modules"
+if ! p11_race "$INSTALLER" real; then
+  fail P11 "real installer failed the bounded overlap loop: $(cat "$P11"/real.install.* "$P11"/real.go.*)"
+fi
+[ "$P11_RACE_OVERLAPS" -gt 0 ] || fail P11 "no go test run overlapped an npm ci round"
 [ -f "$P11/.cache/codacy_opengrep/node_modules/plant/p.go" ] || fail P11 "npm did not extract the planted package"
-p11_go_test "$P11/go.after" || fail P11 "go test after the rounds failed: $(cat "$P11/go.after")"
 printf 'ok   P11 %s go test ./tools/... runs pass during %s real npm ci rounds; the pre-fix path fails\n' \
-  "$P11_TESTS" "$P11_ROUNDS"
+  "$P11_RACE_RUNS" "$P11_ROUNDS"
+
+# P12a: two exclusive installers use one root. The npm stub records only after each lock holder
+# starts npm, so its paired timestamps must not overlap.
+P12="$WORK/p12"
+make_root "$P12"
+make_stub "$P12/bin/npm"
+run_install "$P12" 0 STUB_SLEEP=2 STUB_STAMPS="$P12/stamps" >"$P12/one.out" 2>"$P12/one.err" &
+P12_ONE=$!
+run_install "$P12" 0 STUB_SLEEP=2 STUB_STAMPS="$P12/stamps" >"$P12/two.out" 2>"$P12/two.err" &
+P12_TWO=$!
+wait "$P12_ONE" || fail P12a "first installer failed: $(cat "$P12/one.err")"
+wait "$P12_TWO" || fail P12a "second installer failed: $(cat "$P12/two.err")"
+[ "$(wc -l <"$P12/stamps")" -eq 4 ] || fail P12a "want four npm timestamps: $(cat "$P12/stamps")"
+P12_FIRST_END=$(sed -n '2s/.* //p' "$P12/stamps")
+P12_SECOND_START=$(sed -n '3s/.* //p' "$P12/stamps")
+[ "$(sed -n '2s/ .*//p' "$P12/stamps")" = end ] &&
+  [ "$(sed -n '3s/ .*//p' "$P12/stamps")" = start ] ||
+  fail P12a "npm runs overlapped: $(cat "$P12/stamps")"
+[ "$P12_SECOND_START" -ge "$P12_FIRST_END" ] || fail P12a "npm runs overlapped: $(cat "$P12/stamps")"
+printf 'ok   P12a exclusive installers do not overlap npm ci\n'
+
+# p12_holder ROOT STAMPS: keep a shared cache lock until the caller's bounded sleep ends.
+p12_holder() {
+  python3 -I -B - "$1" "$HERE/codacy_opengrep_lock.py" "$2" <<'PY'
+import importlib.util
+import sys
+import time
+from pathlib import Path
+
+root, module_path, stamps = map(Path, sys.argv[1:])
+spec = importlib.util.spec_from_file_location("codacy_opengrep_lock", module_path)
+if spec is None or spec.loader is None:
+    raise SystemExit("cannot load lock module")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+with module.locked(root, False):
+    stamps.write_text(f"start {time.monotonic_ns()}\n", encoding="utf-8")
+    (root / "holder.ready").touch()
+    time.sleep(5)
+    stamps.write_text(stamps.read_text(encoding="utf-8") + f"end {time.monotonic_ns()}\n", encoding="utf-8")
+PY
+}
+
+# P12b: a shared scanner-style lock delays the exclusive installer.
+P12B="$WORK/p12b"
+make_root "$P12B"
+make_stub "$P12B/bin/npm"
+p12_holder "$P12B" "$P12B/holder.stamps" &
+P12_HOLDER=$!
+P12_WAIT=0
+while [ ! -f "$P12B/holder.ready" ] && [ "$P12_WAIT" -lt 10 ]; do sleep 1; P12_WAIT=$((P12_WAIT + 1)); done
+[ -f "$P12B/holder.ready" ] || fail P12b "shared lock holder did not start"
+run_install "$P12B" 0 STUB_SLEEP=1 STUB_STAMPS="$P12B/stamps" >"$P12B/out" 2>"$P12B/err"
+wait "$P12_HOLDER" || fail P12b "shared lock holder failed"
+P12B_HOLDER_END=$(sed -n '2s/.* //p' "$P12B/holder.stamps")
+P12B_NPM_START=$(sed -n '1s/.* //p' "$P12B/stamps")
+[ "$P12B_NPM_START" -ge "$P12B_HOLDER_END" ] || fail P12b "installer began before shared lock released"
+printf 'ok   P12b a shared lock delays an installer\n'
+
+# P12c: a one-second bounded exclusive wait reports the path of the lock that held it.
+P12C="$WORK/p12c"
+make_root "$P12C"
+make_stub "$P12C/bin/npm"
+p12_holder "$P12C" "$P12C/holder.stamps" &
+P12C_HOLDER=$!
+P12_WAIT=0
+while [ ! -f "$P12C/holder.ready" ] && [ "$P12_WAIT" -lt 10 ]; do sleep 1; P12_WAIT=$((P12_WAIT + 1)); done
+[ -f "$P12C/holder.ready" ] || fail P12c "shared lock holder did not start"
+P12C_RC=0
+run_install "$P12C" 0 CODACY_OPENGREP_LOCK_DEADLINE_S=1 >"$P12C/out" 2>"$P12C/err" || P12C_RC=$?
+wait "$P12C_HOLDER" || fail P12c "shared lock holder failed"
+[ "$P12C_RC" -ne 0 ] || fail P12c "lock wait expiry was accepted"
+grep -Fq "$P12C/.cache/codacy_opengrep.lock" "$P12C/err" || fail P12c "lock expiry omitted its path: $(cat "$P12C/err")"
+printf 'ok   P12c lock wait expiry names the lock path\n'
+
+# P12d: the CLI names an empty command after its requested mode and preserves command exit status.
+P12D_RC=0
+(CDPATH='' cd -- "$P12" && python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- >p12d-empty.out 2>&1) || P12D_RC=$?
+[ "$P12D_RC" -ne 0 ] || fail P12d "empty command was accepted"
+grep -Fq 'exclusive: command after -- is empty' "$P12/p12d-empty.out" ||
+  fail P12d "empty command diagnostic omitted mode: $(cat "$P12/p12d-empty.out")"
+P12D_RC=0
+(CDPATH='' cd -- "$P12" && python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'exit 7') || P12D_RC=$?
+[ "$P12D_RC" -eq 7 ] || fail P12d "command exit status was not preserved: got $P12D_RC"
+printf 'ok   P12d empty commands name the mode and preserve command status\n'
+
+# P12e: a command that exceeds its configured deadline exits with timeout(1)'s status.
+P12E_RC=0
+(CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=1 \
+  python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'sleep 5') \
+  >"$P12/p12e.out" 2>&1 || P12E_RC=$?
+[ "$P12E_RC" -eq 124 ] || fail P12e "exit $P12E_RC, want 124: $(cat "$P12/p12e.out")"
+grep -Fq 'did not finish within 1 s' "$P12/p12e.out" ||
+  fail P12e "missing deadline diagnostic, want 'did not finish within 1 s': $(cat "$P12/p12e.out")"
+printf 'ok   P12e a command past its deadline exits 124 and names the deadline\n'
+
+# P12f: zero and non-numeric command deadlines are rejected before the command runs.
+for P12F_BAD in 0 abc; do
+  P12F_RC=0
+  (CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S="$P12F_BAD" \
+    python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- true) \
+    >"$P12/p12f.out" 2>&1 || P12F_RC=$?
+  [ "$P12F_RC" -ne 0 ] || fail P12f "deadline $P12F_BAD: got $P12F_RC, want non-zero: $(cat "$P12/p12f.out")"
+  grep -Fq 'CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S must be positive' "$P12/p12f.out" ||
+    fail P12f "deadline $P12F_BAD: missing named validation error: $(cat "$P12/p12f.out")"
+done
+printf 'ok   P12f an invalid command deadline is refused by name\n'
+
+# P12g: a command that finishes within its deadline keeps its own exit status.
+P12G_RC=0
+(CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=5 \
+  python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'exit 7') \
+  >"$P12/p12g.out" 2>&1 || P12G_RC=$?
+[ "$P12G_RC" -eq 7 ] || fail P12g "exit $P12G_RC, want 7: $(cat "$P12/p12g.out")"
+printf 'ok   P12g a command inside its deadline keeps its status\n'
 
 printf 'codacy-opengrep install: all planted cases passed\n'

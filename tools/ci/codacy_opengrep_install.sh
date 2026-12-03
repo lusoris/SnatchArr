@@ -5,7 +5,7 @@
 # Install the pinned Codacy analysis CLI under the repository cache, outside Go's ./tools/... walk,
 # bounded by a 300 s timeout (overridden by CODACY_OPENGREP_NPM_DEADLINE_S, 1..3600).
 # A recorded npm exit 0 wins over a supervisor exit 124 or 137; a supervisor 137 counts as the
-# deadline only once DEADLINE seconds of monotonic time (python3 time.monotonic_ns, milliseconds)
+# deadline only once DEADLINE seconds of monotonic time (python3 time.monotonic_ns)
 # have passed around the supervised npm ci, and earlier it reports the kill and exits 137.
 set -eu
 
@@ -30,12 +30,20 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
-ROOT=${1:-$(CDPATH='' cd -- "$HERE/../.." && pwd)}
+ROOT=$(CDPATH='' cd -- "${1:-$HERE/../..}" && pwd)
 SOURCE="$ROOT/tools/ci/codacy_opengrep"
 CACHE="$ROOT/.cache/codacy_opengrep"
 
+if [ "${CODACY_OPENGREP_LOCK_HELD-}" != 1 ]; then
+  CDPATH='' cd -- "$ROOT"
+  exec python3 -I -B "$HERE/codacy_opengrep_lock.py" exclusive -- \
+    env CODACY_OPENGREP_LOCK_HELD=1 sh "$HERE/codacy_opengrep_install.sh" "$ROOT"
+fi
+
 mkdir -p "$CACHE"
-cp "$SOURCE/package.json" "$SOURCE/package-lock.json" "$CACHE/"
+if [ "$SOURCE" != "$CACHE" ]; then
+  cp "$SOURCE/package.json" "$SOURCE/package-lock.json" "$CACHE/"
+fi
 
 # valid_status VALUE: exit 0 when VALUE is a decimal exit status 0..255 without leading zeros.
 valid_status() {
@@ -45,10 +53,11 @@ valid_status() {
   [ "$1" -le 255 ]
 }
 
-# now_ms: print a monotonic clock reading in whole milliseconds, or exit 1 with a diagnostic. The
-# wall clock can step, and date +%s counts whole seconds, so two readings 0.2 s apart can differ by 1.
-now_ms() {
-  nm_value=$(python3 -I -B -c 'import time; print(time.monotonic_ns() // 1000000)') || nm_value=''
+# now_ns: print a monotonic clock reading in ns, or exit 1 with a diagnostic. The wall
+# clock can step, date +%s counts whole seconds, and readings rounded to milliseconds before the
+# subtraction can count 0.9992 s as 1 s, so the full ns reading is kept.
+now_ns() {
+  nm_value=$(python3 -I -B -c 'import time; print(time.monotonic_ns())') || nm_value=''
   case "$nm_value" in
     '' | *[!0-9]*)
       printf 'codacy-opengrep install: cannot read the monotonic clock\n' >&2
@@ -65,7 +74,7 @@ deadline_exit() {
 }
 
 TIMEOUT_RC=0
-START_MS=$(now_ms)
+START_NS=$(now_ns)
 # Keep the wrapper alive through the KILL grace period, even if npm exits on TERM.
 # Report ordinary exits separately without capturing npm output or giving it fd 3.
 {
@@ -74,18 +83,22 @@ START_MS=$(now_ms)
 NPM_STATUS=$(
   CDPATH='' cd -- "$CACHE" &&
     timeout --kill-after=1s "$DEADLINE" sh -c '
-      # Never return to the normal path after TERM. Ignore repeat deliveries
-      # before starting the bounded wait, so sleep inherits the ignore action.
-      trap "trap \"\" TERM; sleep 2; exit 124" TERM
-      rc=0
-      npm ci --ignore-scripts --no-audit 3>&- || rc=$?
-      printf "%s\n" "$rc" >&3 || exit 1
+      # A timeout signals the group. If only this shell sees TERM after npm returns,
+      # record a successful foreground status before the bounded wait expires.
+      trap "rc=\$?; trap \"\" TERM; if [ \"\$rc\" -eq 0 ]; then printf \"0\\n\" >&3 || exit 1; fi; sleep 2; exit 124" TERM
+      # The trap reads $? from the last finished command: false sets 1 before npm
+      # starts and npm sets its own status, so a TERM records 0 only after npm exit 0.
+      # A TERM after printf adds a second line; the caller keeps the first.
+      false
+      npm ci --ignore-scripts --no-audit 3>&-
+      printf "%s\n" "$?" >&3 || exit 1
       exit 0
     ' 3>&1 >&4 4>&-
 ) || TIMEOUT_RC=$?
+NPM_STATUS=$(printf '%s\n' "$NPM_STATUS" | sed -n '1p')
 } 4>&1
-END_MS=$(now_ms)
-ELAPSED_MS=$((END_MS - START_MS))
+END_NS=$(now_ns)
+ELAPSED_NS=$((END_NS - START_NS))
 # npm ci completed: a late TERM or the group-wide KILL left no npm child behind.
 case "$TIMEOUT_RC" in
   124 | 137)
@@ -97,8 +110,8 @@ case "$TIMEOUT_RC" in
   124) deadline_exit ;;
   137)
     # The wrapper's own deadline path ends in the KILL escalation (137), so only elapsed time
-    # separates it from a KILL that arrived from elsewhere before the deadline.
-    [ "$ELAPSED_MS" -lt "$((DEADLINE * 1000))" ] || deadline_exit
+    # separates it from a KILL that arrived from elsewhere before the deadline (ns).
+    [ "$ELAPSED_NS" -lt "$((DEADLINE * 1000000000))" ] || deadline_exit
     printf 'codacy-opengrep install: npm ci was killed (exit 137) before the %s s deadline\n' "$DEADLINE" >&2
     exit 137
     ;;
