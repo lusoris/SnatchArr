@@ -500,3 +500,114 @@ func aliasedInnerWithOuterParameterName(t *testing.T) {
 		})
 	})
 }
+
+// storedRunCallbackReplaced replaces a stored callback before Run uses it.
+func storedRunCallbackReplaced(t *testing.T) {
+	f := func(st *testing.T) {
+		// ok: test-fatal-helper-in-goroutine
+		t.Fatal("unused")
+	}
+	f = func(st *testing.T) {
+		// ok: test-fatal-helper-in-goroutine
+		st.Fatal("own")
+	}
+	t.Run("c", f)
+}
+
+// storedBenchmarkRunCallbackReplaced replaces a stored callback before Run uses it.
+func storedBenchmarkRunCallbackReplaced(b *testing.B) {
+	f := func(sb *testing.B) {
+		// ok: test-fatal-helper-in-goroutine
+		b.Fatal("unused")
+	}
+	f = func(sb *testing.B) {
+		// ok: test-fatal-helper-in-goroutine
+		sb.Fatal("own")
+	}
+	b.Run("c", f)
+}
+
+// nestedAssignedRunCallback assigns a stored callback before a nested Run uses it.
+func nestedAssignedRunCallback(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			u.Fatal("own")
+		}
+		st.Run("b", g)
+	})
+}
+
+// nestedAssignedBenchmarkRunCallback assigns a stored callback before a nested Run uses it.
+func nestedAssignedBenchmarkRunCallback(b *testing.B) {
+	b.Run("a", func(sb *testing.B) {
+		var g func(*testing.B)
+		g = func(ub *testing.B) {
+			// ok: test-fatal-helper-in-goroutine
+			ub.Fatal("own")
+		}
+		sb.Run("b", g)
+	})
+}
+
+// aliasReassignedInRun reassigns an alias of the callback parameter to the parent.
+func aliasReassignedInRun(t *testing.T) {
+	t.Run("c", func(st *testing.T) {
+		tt := st
+		tt = t
+		// ruleid: test-fatal-helper-in-goroutine
+		tt.Fatal("parent")
+	})
+}
+
+// parameterReassignedToOwnAlias reassigns the callback parameter from its stable alias.
+func parameterReassignedToOwnAlias(t *testing.T) {
+	t.Run("c", func(st *testing.T) {
+		own := st
+		st = own
+		// ok: test-fatal-helper-in-goroutine
+		st.Fatal("own")
+	})
+}
+
+// stableAliasAfterUnrelatedStatement keeps the callback parameter alias unchanged before use.
+func stableAliasAfterUnrelatedStatement(t *testing.T) {
+	t.Run("c", func(st *testing.T) {
+		tt := st
+		message := "own"
+		// ok: test-fatal-helper-in-goroutine
+		tt.Fatal(message)
+	})
+}
+
+// nestedAssignedRunCallbackUnderUnnamedRun assigns nested callbacks inside unnamed Run callbacks.
+func nestedAssignedRunCallbackUnderUnnamedRun(t *testing.T, b *testing.B) {
+	t.Run("a", func(*testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			u.Fatal("own")
+		}
+		t.Run("b", g)
+	})
+	b.Run("a", func(*testing.B) {
+		var g func(*testing.B)
+		g = func(ub *testing.B) {
+			// ok: test-fatal-helper-in-goroutine
+			ub.Fatal("own")
+		}
+		b.Run("b", g)
+	})
+}
+
+// reassignedAliasUsedForParameter binds the callback parameter from an alias that now points to the parent.
+func reassignedAliasUsedForParameter(t *testing.T) {
+	t.Run("c", func(st *testing.T) {
+		own := st
+		own = t
+		st = own
+		// ruleid: test-fatal-helper-in-goroutine
+		st.Fatal("parent")
+	})
+}

@@ -200,6 +200,37 @@ rules:
                     metavariable: $R
                     types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...BODY
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside:
+                    patterns:
+                      - pattern-either:
+                          - pattern: |
+                              $F := func($STALE_ST *testing.T) { $...STALE_BODY }
+                              ...
+                              $F = func($ACTIVE_ST *testing.T) { ... }
+                              ...
+                              <... $R.Run($NAME, $F) ...>
+                          - pattern: |
+                              $F := func($STALE_ST *testing.B) { $...STALE_BODY }
+                              ...
+                              $F = func($ACTIVE_ST *testing.B) { ... }
+                              ...
+                              <... $R.Run($NAME, $F) ...>
+                          - pattern: |
+                              $F = func($STALE_ST *testing.T) { $...STALE_BODY }
+                              ...
+                              $F = func($ACTIVE_ST *testing.T) { ... }
+                              ...
+                              <... $R.Run($NAME, $F) ...>
+                          - pattern: |
+                              $F = func($STALE_ST *testing.B) { $...STALE_BODY }
+                              ...
+                              $F = func($ACTIVE_ST *testing.B) { ... }
+                              ...
+                              <... $R.Run($NAME, $F) ...>
+                      - focus-metavariable: $...STALE_BODY
+                - pattern-either: *fatal_calls
           # A nested *testing.T or *testing.B Run checks its own callback body;
           # its name argument still runs in the enclosing callback.
           - pattern-not-inside: &nested_run_body
@@ -214,6 +245,14 @@ rules:
                         <... $INNER.Run($INNER_NAME, $INNER_F) ...>
                     - pattern: |
                         $INNER_F := func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
                         ...
                         <... $INNER.Run($INNER_NAME, $INNER_F) ...>
                 - metavariable-type:
@@ -238,6 +277,18 @@ rules:
                     - pattern: |
                         $TB = $ST
                         ...
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $TB := $ST
+                          ...
+                          $TB = $RHS
+                          ...
+                      - pattern: |
+                          $TB = $ST
+                          ...
+                          $TB = $RHS
+                          ...
           - metavariable-comparison:
               metavariable: $TB
               comparison: str($TB) != str($ST)
@@ -248,6 +299,36 @@ rules:
           - pattern-inside: *named_run_callback
           - pattern-not-inside: *nested_run_body
           - pattern-not-inside: *own_cleanup_body
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $ALIAS := $ST
+                        ...
+                        $TB = $ALIAS
+                        ...
+                    - pattern: |
+                        $ALIAS = $ST
+                        ...
+                        $TB = $ALIAS
+                        ...
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $ALIAS := $ST
+                          ...
+                          $ALIAS = $OTHER
+                          ...
+                          $TB = $ALIAS
+                          ...
+                      - pattern: |
+                          $ALIAS = $ST
+                          ...
+                          $ALIAS = $OTHER
+                          ...
+                          $TB = $ALIAS
+                          ...
           - pattern-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
@@ -292,6 +373,14 @@ rules:
                         <... $INNER.Run($INNER_NAME, $INNER_F) ...>
                     - pattern: |
                         $INNER_F := func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
                         ...
                         <... $INNER.Run($INNER_NAME, $INNER_F) ...>
                 - metavariable-type:
