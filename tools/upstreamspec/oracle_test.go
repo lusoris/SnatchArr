@@ -226,7 +226,7 @@ func (d *yamlDecoder) expandSequence(n *yaml.Node, put func(any)) ([]yamlStep, e
 }
 
 // expandMapping reserves keys and values, decodes scalar keys via yaml.Node.Decode, and rejects
-// merge or non-scalar keys.
+// merge, non-scalar, or explicitly null-tagged keys.
 func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, error) {
 	if err := d.reserve(len(n.Content)); err != nil {
 		return nil, err
@@ -243,7 +243,11 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 			return nil, errOutsideOracle
 		}
 		if keyNode.ShortTag() == "!!null" {
-			// yaml.v3 decode.go (null + mapping) drops !!null keys when decoding into map[string]T.
+			// yaml.v3 decode.go drops plain null keys from map[string]T, but the builder
+			// reads explicitly tagged schema keyword names from Value, so refuse those.
+			if keyNode.Style&yaml.TaggedStyle != 0 {
+				return nil, errOutsideOracle
+			}
 			continue
 		}
 		var key string
@@ -949,6 +953,18 @@ func TestExampleOracleKeyReading(t *testing.T) {
 		}
 		checkExampleValid(t, spec, got)
 	})
+	t.Run("boundary plain null keyword key is dropped", func(t *testing.T) {
+		t.Parallel()
+		spec := fmt.Sprintf(schemaDocument("{type: integer, null: 1}", "{}"), "")
+		if _, err := exampleSchema(spec); err != nil {
+			t.Fatalf("exampleSchema: %v", err)
+		}
+		// The builder reads the plain key's Value and refuses unknown keyword "null".
+		_, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
+		if err == nil || !strings.Contains(err.Error(), `schema keyword "null" is not supported`) {
+			t.Errorf("contractOf error = %v, want unsupported null keyword", err)
+		}
+	})
 	t.Run("positive alias to schema", func(t *testing.T) {
 		t.Parallel()
 		spec := fmt.Sprintf(schemaDocument(
@@ -970,6 +986,8 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 	}{
 		{"negative merge key", "x-base: &base {type: integer}\n" + fmt.Sprintf(schemaDocument("{<<: *base}", "{}"), "")},
 		{"negative sequence key", "x-bad: {[a]: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative null-tagged keyword name in oneOf", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [~]}, {!!null type: integer}]}", "{}"), "")},
+		{"negative null-tagged key in an ignored field", "x-bad: {!!null type: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative unknown keyword", fmt.Sprintf(schemaDocument("{type: string, foo: 1}", "{}"), "")},
 		{"negative nested unknown keyword", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: string, foo: 1}}}", "{}"), "")},
