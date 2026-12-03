@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import os
 import re
-import shutil
 import subprocess  # nosec B404  # runs docker with a fixed argument list, never a shell
 import sys
 import threading
@@ -31,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import image_pin_check
 import renovate_presets_judge
 import renovate_presets_net
+from exe_lookup import which_absolute
 from renovate_managers import (
     is_non_docker_manager,
     parse_enabled_managers,
@@ -139,7 +139,10 @@ def drain_process_stderr(
 
 def run_docker_dump(image: str, dump_script: Path) -> bytes:
     """Run `renovate_presets_dump.mjs` offline inside IMAGE with a 120 s / 32 MiB bound."""
-    docker = shutil.which("docker")
+    try:
+        docker = which_absolute("docker")
+    except OSError as err:
+        raise ConfigError(f"docker lookup failed: {err}") from err
     if docker is None or not dump_script.is_file():
         raise ConfigError(f"missing docker executable or dump script ({dump_script})")
     cmd = [
