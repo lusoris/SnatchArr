@@ -722,6 +722,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/func_headers_check.py
 	python3 -I tools/ci/codacy_config.py --self-test
 	python3 -I tools/ci/codacy_config.py
+	python3 -I tools/ci/lane_brief_config.py --self-test
+	python3 -I tools/ci/lane_brief_config.py
 	bash tools/ci/nosec_check_test.sh
 	python3 -I tools/ci/nosec_check.py
 	bash tools/ci/download_retry_check_test.sh

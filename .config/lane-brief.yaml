@@ -1,0 +1,20 @@
+# Brief restrictions enforced by the host lane runner before launch.
+# A line starting with the lowercase word make counts as a command.
+# tools/ci/lane_brief_config.py checks this configuration in CI.
+# Briefs name the launcher return file with no condition attached.
+# Briefs name formatters in words.
+forbidden_by_stage:
+  audit: &brief_refusal_patterns
+    - '\.config/lefthook/engine\.sh'
+    - '(?m)^(?:(?>[^`\n]*+`[^`\n]*+`))*[^`\n]*+`(?=(?:g?make(?=[ \t`])|[^`\n]*?[ \t(;|&/]g?make(?=[ \t`])))[^`\n]*+`'
+    - '\bmake(?:[ \t]+-[^\s`]+)*[ \t]+\b(?:verify-all|[\w-]+-verify)\b'
+    - '\bpraetorctl[ \t]+(?:audit|gate)\b'
+    - '\blefthook[ \t]+run\b'
+    - '\bpre-commit[ \t]+run\b'
+    - '(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)'
+    - 'lane-return\.md\b[^\n]{0,40}?\b(?i:if|when|unless)\b|\b(?i:if|when|unless)\b[^\n]{0,40}?lane-return\.md'
+    - '\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b|\bprettier[ \t]+-'
+  fix: *brief_refusal_patterns
+  impl: *brief_refusal_patterns
+  research: *brief_refusal_patterns
+  review: *brief_refusal_patterns
