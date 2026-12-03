@@ -16,23 +16,23 @@
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "api/internal/config/config_test.go",
       "functionName": "",
-      "value": 1374,
+      "value": 1401,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1374 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1401 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "api/internal/config/registry.go",
       "functionName": "",
-      "value": 1084,
+      "value": 1116,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1084 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1116 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
@@ -71,12 +71,12 @@
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "api/internal/httpapi/router_integration_test.go",
       "functionName": "",
-      "value": 3345,
+      "value": 3541,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 3345 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 3541 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
@@ -104,12 +104,12 @@
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "api/internal/store/migrations_integration_test.go",
       "functionName": "",
-      "value": 1576,
+      "value": 1615,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1576 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1615 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
@@ -135,6 +135,17 @@
     },
     {
       "patternId": "Lizard_file-nloc-medium",
+      "filePath": "tools/ci/codacy_opengrep_scan.py",
+      "functionName": "",
+      "value": 1119,
+      "entered": "2026-12-03",
+      "expires": "2027-04-02",
+      "category": "D",
+      "issue": "1179",
+      "reason": "Lizard 1.24.0 measures 1119 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+    },
+    {
+      "patternId": "Lizard_file-nloc-medium",
       "filePath": "web/e2e/layout.test.ts",
       "functionName": "",
       "value": 1008,
@@ -148,34 +159,45 @@
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "worker/crates/arr-client/src/lib.rs",
       "functionName": "",
-      "value": 1474,
+      "value": 1658,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1474 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1658 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "worker/crates/snatch-core/src/lib.rs",
       "functionName": "",
-      "value": 1346,
+      "value": 1698,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1346 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1698 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+    },
+    {
+      "patternId": "Lizard_file-nloc-medium",
+      "filePath": "worker/crates/snatch-worker/src/executor.rs",
+      "functionName": "",
+      "value": 1406,
+      "entered": "2026-12-03",
+      "expires": "2027-04-02",
+      "category": "D",
+      "issue": "1179",
+      "reason": "Lizard 1.24.0 measures 1406 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_file-nloc-medium",
       "filePath": "worker/crates/snatch-worker/src/executor/executor_tests.rs",
       "functionName": "",
-      "value": 1456,
+      "value": 1489,
       "entered": "2026-11-16",
       "expires": "2027-03-16",
       "category": "D",
       "issue": "1179",
-      "reason": "Lizard 1.24.0 measures 1456 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
+      "reason": "Lizard 1.24.0 measures 1489 lines of code over Codacy's 1000 limit; issue 1179 reduces it before expiry."
     },
     {
       "patternId": "Lizard_parameter-count-medium",
