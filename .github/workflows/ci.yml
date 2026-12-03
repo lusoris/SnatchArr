@@ -125,6 +125,12 @@ jobs:
         run: bash tools/ci/ruff_check_test.sh && sh tools/ci/ruff_check.sh "$RUNNER_TEMP/ruff"
       - name: PyYAML for the workflow parser (pinned by hash)
         run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/pyyaml"
+      - name: tree-sitter-bash for the shell test path check (pinned by hash)
+        run: bash tools/ci/shell_parser_venv.sh "$RUNNER_TEMP/shell-parser"
+      - name: Shell test scripts call abs_command for command paths, after the planted cases
+        env:
+          SHELL_PARSER_PYTHON_BIN: ${{ runner.temp }}/shell-parser/bin/python
+        run: bash tools/ci/shell_test_paths_check_test.sh && "$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py
       - name: The workflow check refuses its planted cases
         env:
           GH_TOKEN: ${{ github.token }}

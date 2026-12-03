@@ -3,17 +3,37 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
 # Unit tests for shell_test_paths_check.py and abs_command in test_lib.sh.
+# SHELL_TEST_PATHS_CHECK and TEST_LIB override the files under test for mutation runs.
 # shellcheck disable=SC2016 # Fixture text must stay literal shell source.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-check=$HERE/shell_test_paths_check.py
+REPO_ROOT=$(cd "$HERE/../.." && pwd)
+check=${SHELL_TEST_PATHS_CHECK:-$HERE/shell_test_paths_check.py}
+test_lib=${TEST_LIB:-$HERE/test_lib.sh}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cv='command -v'
 
 # shellcheck source=tools/ci/test_lib.sh
-. "$HERE/test_lib.sh"
+. "$test_lib"
+ensure_shell_parser_python
+
+# run_parser_case NAME WANT_RC SETUP NEEDLE...: builds a fresh repository at
+# $work/NAME, runs SETUP inside it, runs `"$SHELL_PARSER_PYTHON_BIN" -I $check --root`
+# on it, and holds the exit code to WANT_RC and the output to each NEEDLE.
+run_parser_case() {
+    local case_name=$1 case_want=$2 case_setup=$3
+    shift 3
+    local case_dir="$work/$case_name" case_status=0 case_out case_needle
+    new_repo "$case_dir"
+    (cd "$case_dir" && "$case_setup")
+    case_out=$("$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$case_dir" 2>&1) || case_status=$?
+    for case_needle in "$@"; do
+        check_case "$case_name" "$case_want" "$case_status" "$case_needle" "$case_out"
+    done
+    echo "ok   $case_name"
+}
 
 # setup_capture: a $(...) capture on physical line 2.
 setup_capture() {
@@ -97,27 +117,426 @@ setup_read_error() {
     rm a_test.sh
 }
 
-run_repo_case capture 1 setup_capture 'a_test.sh:2: command -v output used'
-run_repo_case backtick 1 setup_backtick 'a_test.sh:1: command -v output used'
-run_repo_case stderr-only 1 setup_stderr_only 'a_test.sh:1: command -v output used'
-run_repo_case bare-capture 1 setup_bare_capture 'a_test.sh:1: command -v output used'
-run_repo_case continued 1 setup_continued 'a_test.sh:1: command -v output used'
-run_repo_case count 1 setup_count 'shell_test_paths_check: 2 command -v capture(s)'
-run_repo_case presence 0 setup_presence 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case presence-spaced 0 setup_presence_spaced 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case presence-stderr-first 0 setup_presence_stderr_first 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case comment 0 setup_comment 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case single-quoted 0 setup_single_quoted 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case lookalike 0 setup_lookalike 'shell_test_paths_check: ok (1 test scripts)'
-run_repo_case not-test 0 setup_not_test 'shell_test_paths_check: ok (0 test scripts)'
-run_repo_case testdata 0 setup_testdata 'shell_test_paths_check: ok (0 test scripts)'
-run_repo_case untracked 0 setup_untracked 'shell_test_paths_check: ok (0 test scripts)'
-run_repo_case read-error 2 setup_read_error 'shell_test_paths_check: cannot run:'
+# setup_attached_redirect: attached >/dev/null redirect without space passes (C1Bh, C18T, EXtT).
+setup_attached_redirect() {
+    track a_test.sh 'if command -v go>/dev/null; then :; fi'
+}
 
-mkdir -p "$work/abs/bin"
+# setup_double_quoted_text: literal text in double quotes passes (C1Bm, EXtT).
+setup_double_quoted_text() {
+    track a_test.sh 'printf '\''%s\n'\'' "use command -v git"'
+}
+
+# setup_double_quoted_subst: command substitution inside double quotes is still caught (C1Bm).
+setup_double_quoted_subst() {
+    track a_test.sh 'printf '\''%s\n'\'' "got $(command -v git)"'
+}
+
+# setup_ansi_c_quote: '#' inside ANSI-C $'...' does not hide later code (C1Bq).
+setup_ansi_c_quote() {
+    cat << 'EOF' > a_test.sh
+printf '%s\n' $'it\'s # text'; p=$(command -v git)
+EOF
+    git add a_test.sh
+}
+
+# setup_separate_redirect: redirect on a separate statement does not cover command -v (C18r).
+setup_separate_redirect() {
+    track a_test.sh 'p=$(command -v sh 2>/dev/null; >/dev/null)'
+}
+
+# setup_overridden_redirect: later redirect away from /dev/null is a finding (C18r).
+setup_overridden_redirect() {
+    track a_test.sh 'command -v sh >/dev/null >captured'
+}
+
+# setup_dup_self: 1>&1 after >/dev/null keeps fd1 on /dev/null and passes (EXtL).
+setup_dup_self() {
+    track a_test.sh 'p=$(command -v go >/dev/null 1>&1)'
+}
+
+# setup_dup_err_before_devnull: 2>&1 before >/dev/null still leaves fd1 on /dev/null.
+setup_dup_err_before_devnull() {
+    track a_test.sh 'command -v go 2>&1 >/dev/null'
+}
+
+# setup_stdout_to_stderr: >&2 sends output to stderr, not /dev/null, so it is a finding.
+setup_stdout_to_stderr() {
+    track a_test.sh 'command -v go >&2'
+}
+
+# setup_closed_stdout: closing fd1 with >&- discards output and passes.
+setup_closed_stdout() {
+    track a_test.sh 'command -v go >&-'
+}
+
+# setup_quoted_name: quoted "command" name is unquoted and caught (EXrC).
+setup_quoted_name() {
+    track a_test.sh 'p=$("command" -v go)'
+}
+
+# setup_eval_capture: literal eval containing a capture is re-parsed and caught (EXrC).
+setup_eval_capture() {
+    track a_test.sh "eval 'p=\$(command -v go)'"
+}
+
+# setup_sh_c_devnull: sh -c with stdout redirected to /dev/null passes (EXrC).
+setup_sh_c_devnull() {
+    track a_test.sh "sh -c 'command -v go >/dev/null'"
+}
+
+# setup_sh_c_double_dash: -- after -c is an option terminator, not the script (R4).
+setup_sh_c_double_dash() {
+    track a_test.sh "sh -c -- 'p=\$(command -v go)'"
+}
+
+# setup_bash_c_double_dash_devnull: -- after -c still re-parses the script (R4).
+setup_bash_c_double_dash_devnull() {
+    track a_test.sh "bash -c -- 'command -v go >/dev/null'"
+}
+
+# setup_sh_c_dash_script: a dash-led script after -c is the script operand (R4).
+setup_sh_c_dash_script() {
+    track a_test.sh 'sh -c -- -x'
+}
+
+# setup_env_chdir_short: env -C consumes its directory and unwraps the command (R5).
+setup_env_chdir_short() {
+    track a_test.sh 'p=$(env -C /tmp command -v go)'
+}
+
+# setup_env_chdir_equals: env --chdir= consumes its directory and unwraps (R5).
+setup_env_chdir_equals() {
+    track a_test.sh 'p=$(env --chdir=/tmp command -v go)'
+}
+
+# setup_env_chdir_long: env --chdir consumes its directory and unwraps (R5).
+setup_env_chdir_long() {
+    track a_test.sh 'env --chdir /tmp command -v go >/dev/null'
+}
+
+# setup_nonliteral_eval: non-literal eval argument mentioning command fails closed.
+setup_nonliteral_eval() {
+    track a_test.sh 'eval "p=\$(command -v $tool)"'
+}
+
+# setup_builtin_command: builtin command -v capture is caught.
+setup_builtin_command() {
+    track a_test.sh 'p=$(builtin command -v go)'
+}
+
+# setup_combined_flag: combined -pv flag holding v is caught.
+setup_combined_flag() {
+    track a_test.sh 'p=$(command -pv go)'
+}
+
+# setup_upper_v: command -V is human description, not -v path lookup.
+setup_upper_v() {
+    track a_test.sh 'd=$(command -V go)'
+}
+
+# setup_pipeline: command -v piped into another command is a finding.
+setup_pipeline() {
+    track a_test.sh 'command -v go | head -n1'
+}
+
+# setup_pipeline_devnull: command -v redirected to /dev/null in a pipeline passes.
+setup_pipeline_devnull() {
+    track a_test.sh 'command -v go >/dev/null | head -n1'
+}
+
+# setup_error_node: syntax producing an ERROR node on line 2 fails closed with exit 2.
+setup_error_node() {
+    track a_test.sh 'true' 'command -v go <>/dev/null'
+}
+
+# setup_missing_node: unclosed compound statement producing a MISSING node fails closed with exit 2.
+setup_missing_node() {
+    track a_test.sh 'if command -v go >/dev/null; then'
+}
+
+# setup_depth_ok: nested shell at the exact depth bound 4 passes.
+setup_depth_ok() {
+    track a_test.sh 'eval eval eval eval command -v go >/dev/null'
+}
+
+# setup_depth_exceeded: nested shell past depth bound 4 exits 2 with path:line.
+setup_depth_exceeded() {
+    track a_test.sh 'eval eval eval eval eval command -v go >/dev/null'
+}
+
+# setup_prefix_devnull_suffix_stderr: prefix >/dev/null overridden by suffix >&2 is a finding (F1).
+setup_prefix_devnull_suffix_stderr() {
+    track a_test.sh '>/dev/null command -v go >&2'
+}
+
+# setup_prefix_stderr_suffix_devnull: prefix >&2 overridden by suffix >/dev/null passes (F1).
+setup_prefix_stderr_suffix_devnull() {
+    track a_test.sh '>&2 command -v go >/dev/null'
+}
+
+# setup_prefix_err_then_devnull: two prefix redirects ending with fd1 on /dev/null pass (F1).
+setup_prefix_err_then_devnull() {
+    track a_test.sh '2>/dev/null >/dev/null command -v go'
+}
+
+# setup_prefix_devnull_then_dup_err: prefix >/dev/null followed by prefix 2>&1 passes (F1).
+setup_prefix_devnull_then_dup_err() {
+    track a_test.sh '>/dev/null 2>&1 command -v go'
+}
+
+# setup_brace_group_devnull: brace compound redirected to /dev/null passes (F1).
+setup_brace_group_devnull() {
+    track a_test.sh '{ command -v go; } >/dev/null'
+}
+
+# setup_subshell_group_devnull: subshell compound redirected to /dev/null passes (F1).
+setup_subshell_group_devnull() {
+    track a_test.sh '( command -v go ) >/dev/null'
+}
+
+# setup_brace_group_inner_stderr: inner >&2 duplicates inherited fd2 despite outer >/dev/null (F1).
+setup_brace_group_inner_stderr() {
+    track a_test.sh '{ command -v go >&2; } >/dev/null'
+}
+
+# setup_brace_group_stderr_only: brace compound redirecting only fd2 leaves fd1 inherited (F1).
+setup_brace_group_stderr_only() {
+    track a_test.sh '{ command -v go; } 2>/dev/null'
+}
+
+# setup_exec_command: exec wrapper before command -v is stripped and caught (F2).
+setup_exec_command() {
+    track a_test.sh 'p=$(exec command -v go)'
+}
+
+# setup_time_command: time wrapper before command -v is stripped and caught (F2).
+setup_time_command() {
+    track a_test.sh 'p=$(time command -v go)'
+}
+
+# setup_time_p_command: time -p wrapper before command -v is stripped and caught (F2).
+setup_time_p_command() {
+    track a_test.sh 'p=$(time -p command -v go)'
+}
+
+# setup_nohup_command: nohup wrapper before command -v is stripped and caught (F2).
+setup_nohup_command() {
+    track a_test.sh 'p=$(nohup command -v go)'
+}
+
+# setup_env_command: env NAME=value wrapper before command -v is stripped and caught (F2).
+setup_env_command() {
+    track a_test.sh 'p=$(env LC_ALL=C command -v go)'
+}
+
+# setup_command_command: outer command wrapper before command -v is stripped and caught (F2).
+setup_command_command() {
+    track a_test.sh 'p=$(command command -v go)'
+}
+
+# setup_bin_sh_c: /bin/sh -c matches by basename sh and catches inner capture (F2).
+setup_bin_sh_c() {
+    track a_test.sh "/bin/sh -c 'p=\$(command -v go)'"
+}
+
+# setup_env_bash_c: env wrapper before bash -c catches inner capture (F2).
+setup_env_bash_c() {
+    track a_test.sh "env bash -c 'p=\$(command -v go)'"
+}
+
+# setup_usr_bin_env_dash_c: /usr/bin/env -i before dash -c catches inner capture (F2).
+setup_usr_bin_env_dash_c() {
+    track a_test.sh "/usr/bin/env -i dash -c 'p=\$(command -v go)'"
+}
+
+# setup_exec_bash_c_devnull: exec bash -c redirecting inner command -v to /dev/null passes (F2).
+setup_exec_bash_c_devnull() {
+    track a_test.sh "exec bash -c 'command -v go >/dev/null'"
+}
+
+# setup_zsh_c: zsh -c re-parses and catches inner capture (F2).
+setup_zsh_c() {
+    track a_test.sh "zsh -c 'p=\$(command -v go)'"
+}
+
+# setup_env_s_wrapper_stop: unsupported env -S stops wrapper stripping without a finding (F2).
+setup_env_s_wrapper_stop() {
+    track a_test.sh "p=\$(env -S 'x' command -v go)"
+}
+
+# setup_wrapper_depth_ok: eight wrapper words in a row at the bound pass (F2).
+setup_wrapper_depth_ok() {
+    track a_test.sh 'nohup nohup nohup nohup nohup nohup nohup nohup command -v go >/dev/null'
+}
+
+# setup_wrapper_depth_exceeded: nine wrapper words in a row exit 2 naming path:line (F2).
+setup_wrapper_depth_exceeded() {
+    track a_test.sh 'nohup nohup nohup nohup nohup nohup nohup nohup nohup command -v go'
+}
+
+# setup_upper_v_not_wrapper: command -V is not a wrapper and does not unwrap trailing words (F2).
+setup_upper_v_not_wrapper() {
+    track a_test.sh 'd=$(command -V command -v go)'
+}
+
+# setup_wrapper_options: allowed exec, env and command -p flags strip through to command -v (F2).
+setup_wrapper_options() {
+    track a_test.sh 'p=$(exec -cl -a myenv env -i -0 -u FOO --unset=BAR --ignore-environment --null A=1 command -p command -v go)'
+}
+
+# setup_read_write_redirect: 1<>/dev/null is outside the parser grammar and fails closed (F3).
+setup_read_write_redirect() {
+    track a_test.sh 'command -v go 1<>/dev/null'
+}
+
+run_parser_case capture 1 setup_capture 'a_test.sh:2: command -v output used'
+run_parser_case backtick 1 setup_backtick 'a_test.sh:1: command -v output used'
+run_parser_case stderr-only 1 setup_stderr_only 'a_test.sh:1: command -v output used'
+run_parser_case bare-capture 1 setup_bare_capture 'a_test.sh:1: command -v output used'
+run_parser_case continued 1 setup_continued 'a_test.sh:1: command -v output used'
+run_parser_case count 1 setup_count 'shell_test_paths_check: 2 command -v capture(s)'
+run_parser_case presence 0 setup_presence 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case presence-spaced 0 setup_presence_spaced 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case presence-stderr-first 0 setup_presence_stderr_first 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case comment 0 setup_comment 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case single-quoted 0 setup_single_quoted 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case lookalike 0 setup_lookalike 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case not-test 0 setup_not_test 'shell_test_paths_check: ok (0 test scripts)'
+run_parser_case testdata 0 setup_testdata 'shell_test_paths_check: ok (0 test scripts)'
+run_parser_case untracked 0 setup_untracked 'shell_test_paths_check: ok (0 test scripts)'
+run_parser_case read-error 2 setup_read_error 'shell_test_paths_check: cannot run:'
+
+run_parser_case attached-redirect 0 setup_attached_redirect 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case double-quoted-text 0 setup_double_quoted_text 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case double-quoted-subst 1 setup_double_quoted_subst 'a_test.sh:1: command -v output used'
+run_parser_case ansi-c-quote 1 setup_ansi_c_quote 'a_test.sh:1: command -v output used'
+run_parser_case separate-redirect 1 setup_separate_redirect 'a_test.sh:1: command -v output used'
+run_parser_case overridden-redirect 1 setup_overridden_redirect 'a_test.sh:1: command -v output used'
+run_parser_case dup-self 0 setup_dup_self 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case dup-err-before-devnull 0 setup_dup_err_before_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case stdout-to-stderr 1 setup_stdout_to_stderr 'a_test.sh:1: command -v output used'
+run_parser_case closed-stdout 0 setup_closed_stdout 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case quoted-name 1 setup_quoted_name 'a_test.sh:1: command -v output used'
+run_parser_case eval-capture 1 setup_eval_capture 'a_test.sh:1: command -v output used'
+run_parser_case sh-c-devnull 0 setup_sh_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case sh-c-double-dash 1 setup_sh_c_double_dash 'a_test.sh:1: command -v output used'
+run_parser_case bash-c-double-dash-devnull 0 setup_bash_c_double_dash_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case sh-c-dash-script 0 setup_sh_c_dash_script 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case env-chdir-short 1 setup_env_chdir_short 'a_test.sh:1: command -v output used'
+run_parser_case env-chdir-equals 1 setup_env_chdir_equals 'a_test.sh:1: command -v output used'
+run_parser_case env-chdir-long-devnull 0 setup_env_chdir_long 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case nonliteral-eval 1 setup_nonliteral_eval '(cannot verify inside a non-literal eval or sh -c argument)'
+run_parser_case builtin-command 1 setup_builtin_command 'a_test.sh:1: command -v output used'
+run_parser_case combined-flag 1 setup_combined_flag 'a_test.sh:1: command -v output used'
+run_parser_case upper-v 0 setup_upper_v 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case pipeline 1 setup_pipeline 'a_test.sh:1: command -v output used'
+run_parser_case pipeline-devnull 0 setup_pipeline_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case error-node 2 setup_error_node 'shell_test_paths_check: cannot run: a_test.sh:2:'
+run_parser_case missing-node 2 setup_missing_node 'shell_test_paths_check: cannot run: a_test.sh:1:'
+run_parser_case depth-ok 0 setup_depth_ok 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case depth-exceeded 2 setup_depth_exceeded 'shell_test_paths_check: cannot run: a_test.sh:1:'
+
+run_parser_case prefix-devnull-suffix-stderr 1 setup_prefix_devnull_suffix_stderr 'a_test.sh:1: command -v output used'
+run_parser_case prefix-stderr-suffix-devnull 0 setup_prefix_stderr_suffix_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case prefix-err-then-devnull 0 setup_prefix_err_then_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case prefix-devnull-then-dup-err 0 setup_prefix_devnull_then_dup_err 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case brace-group-devnull 0 setup_brace_group_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case subshell-group-devnull 0 setup_subshell_group_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case brace-group-inner-stderr 1 setup_brace_group_inner_stderr 'a_test.sh:1: command -v output used'
+run_parser_case brace-group-stderr-only 1 setup_brace_group_stderr_only 'a_test.sh:1: command -v output used'
+
+run_parser_case exec-command 1 setup_exec_command 'a_test.sh:1: command -v output used'
+run_parser_case time-command 1 setup_time_command 'a_test.sh:1: command -v output used'
+run_parser_case time-p-command 1 setup_time_p_command 'a_test.sh:1: command -v output used'
+run_parser_case nohup-command 1 setup_nohup_command 'a_test.sh:1: command -v output used'
+run_parser_case env-command 1 setup_env_command 'a_test.sh:1: command -v output used'
+run_parser_case command-command 1 setup_command_command 'a_test.sh:1: command -v output used'
+run_parser_case bin-sh-c 1 setup_bin_sh_c 'a_test.sh:1: command -v output used'
+run_parser_case env-bash-c 1 setup_env_bash_c 'a_test.sh:1: command -v output used'
+run_parser_case usr-bin-env-dash-c 1 setup_usr_bin_env_dash_c 'a_test.sh:1: command -v output used'
+run_parser_case exec-bash-c-devnull 0 setup_exec_bash_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case zsh-c 1 setup_zsh_c 'a_test.sh:1: command -v output used'
+run_parser_case env-s-wrapper-stop 0 setup_env_s_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case wrapper-depth-ok 0 setup_wrapper_depth_ok 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case wrapper-depth-exceeded 2 setup_wrapper_depth_exceeded 'shell_test_paths_check: cannot run: a_test.sh:1:'
+run_parser_case upper-v-not-wrapper 0 setup_upper_v_not_wrapper 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case wrapper-options 1 setup_wrapper_options 'a_test.sh:1: command -v output used'
+
+# check_wrapper_stop_counted: verify env -S is counted under ScanStats.wrapper_stops.
+check_wrapper_stop_counted() {
+    local stop_count
+    stop_count=$("$SHELL_PARSER_PYTHON_BIN" -I -c '
+import importlib.util, pathlib, sys
+check_path = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(check_path.parent))
+spec = importlib.util.spec_from_file_location("stp_mod", check_path)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+stats = mod.ScanStats()
+mod.scan_repository(pathlib.Path(sys.argv[2]).resolve(), stats)
+print(stats.wrapper_stops)
+' "$check" "$work/env-s-wrapper-stop")
+    if [ "$stop_count" != "1" ]; then
+        printf 'FAIL env-s-wrapper-stop: wrapper_stops=%s, want 1\n' "$stop_count" >&2
+        exit 1
+    fi
+    echo "ok   env-s-wrapper-stop-counted"
+}
+
+check_wrapper_stop_counted
+
+# check_read_write_redirect: verify 1<>/dev/null exits 2 with path:line and no finding line (F3).
+check_read_write_redirect() {
+    local rw_dir="$work/read-write-redirect" rw_rc=0 rw_out
+    new_repo "$rw_dir"
+    (cd "$rw_dir" && setup_read_write_redirect)
+    rw_out=$("$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$rw_dir" 2>&1) || rw_rc=$?
+    check_case read-write-redirect 2 "$rw_rc" 'shell_test_paths_check: cannot run: a_test.sh:1:' "$rw_out"
+    case "$rw_out" in
+        *"command -v output used"* | *"command -v capture(s)"*)
+            printf 'FAIL read-write-redirect: unexpected finding line:\n%s\n' "$rw_out" >&2
+            exit 1
+            ;;
+    esac
+    echo "ok   read-write-redirect"
+}
+
+check_read_write_redirect
+
+# check_import_fail_closed: verify exit 2 and no finding lines when tree_sitter is absent.
+check_import_fail_closed() {
+    local bare_rc=0 bare_out module_rc=0 module_out
+    bare_out=$("$SHELL_PARSER_PYTHON_BIN" -I -S "$check" --root "$work/capture" 2>&1) || bare_rc=$?
+    check_case import-fail-closed 2 "$bare_rc" 'tree-sitter import failed' "$bare_out"
+    case "$bare_out" in
+        *"command -v output used"* | *"command -v capture(s)"*)
+            printf 'FAIL import-fail-closed: unexpected finding line:\n%s\n' "$bare_out" >&2
+            exit 1
+            ;;
+    esac
+    module_out=$(cd "$REPO_ROOT" && "$SHELL_PARSER_PYTHON_BIN" -I -S -c \
+        'import sys; sys.path.insert(0, "tools/ci"); import shell_test_paths_check as m; print(m.main.__name__)' \
+        2>&1) || module_rc=$?
+    check_case import-module-does-not-exit 0 "$module_rc" 'main' "$module_out"
+    echo "ok   import-fail-closed"
+}
+
+check_import_fail_closed
+
+mkdir -p "$work/abs/bin" "$work/abs-shadow" "$work/abs-path2" "$work/abs-empty3"
 printf '%s\n' '#!/bin/sh' > "$work/abs/bin/tool"
-chmod +x "$work/abs/bin/tool"
+printf '%s\n' '#!/bin/sh' > "$work/abs-shadow/tool"
+printf '%s\n' '#!/bin/sh' > "$work/abs-shadow/cd"
+printf '%s\n' '#!/bin/sh' > "$work/abs-path2/tool2"
+printf '%s\n' '#!/bin/sh' > "$work/abs-empty3/tool3"
+chmod +x "$work/abs/bin/tool" "$work/abs-shadow/tool" "$work/abs-shadow/cd" \
+    "$work/abs-path2/tool2" "$work/abs-empty3/tool3"
 abs_dir=$(cd "$work/abs" && pwd)
+abs_shadow=$(cd "$work/abs-shadow" && pwd)
+abs_path2=$(cd "$work/abs-path2" && pwd)
+abs_empty3=$(cd "$work/abs-empty3" && pwd)
 
 # abs_case NAME WANT_RC NEEDLE GOT GOT_RC: holds one abs_command result to
 # WANT_RC and NEEDLE; a passing rc 0 result must also start with /.
@@ -162,5 +581,98 @@ if [ "$got" != "$abs_dir/bin/tool" ]; then
     printf 'FAIL abs-dot-entry: got %s, want %s\n' "$got" "$abs_dir/bin/tool" >&2
     exit 1
 fi
+
+status=0
+# shellcheck disable=SC2329 # Shadowing shell function probed by abs_command, never invoked.
+got=$(cd "$abs_shadow" && tool() { :; } && PATH=":$PATH" abs_command tool) || status=$?
+abs_case abs-func-shadow-local 1 "" "$got" "$status"
+
+status=0
+got=$(cd "$abs_shadow" && PATH=":$PATH" abs_command cd) || status=$?
+abs_case abs-builtin-shadow-local 1 "" "$got" "$status"
+
+status=0
+got=$(cd "$abs_shadow" && abs_command ./tool) || status=$?
+abs_case abs-slash-relative 1 "" "$got" "$status"
+
+status=0
+got=$(cd "$abs_shadow" && abs_command /bin/sh) || status=$?
+abs_case abs-slash-absolute 1 "" "$got" "$status"
+
+status=0
+got=$(cd "$abs_shadow" && abs_command ./no-such-tool-shellcmdv) || status=$?
+abs_case abs-slash-missing 1 "" "$got" "$status"
+
+status=0
+got=$(cd "$abs_dir" && PATH="$abs_path2:$PATH" abs_command tool2) || status=$?
+abs_case abs-path-tool2 0 "$abs_path2/tool2" "$got" "$status"
+if [ "$got" != "$abs_path2/tool2" ]; then
+    printf 'FAIL abs-path-tool2: got %s, want %s\n' "$got" "$abs_path2/tool2" >&2
+    exit 1
+fi
+
+status=0
+got=$(cd "$abs_empty3" && PATH=":$PATH" abs_command tool3) || status=$?
+abs_case abs-empty-entry-tool3 0 "$abs_empty3/tool3" "$got" "$status"
+if [ "$got" != "$abs_empty3/tool3" ]; then
+    printf 'FAIL abs-empty-entry-tool3: got %s, want %s\n' "$got" "$abs_empty3/tool3" >&2
+    exit 1
+fi
+
+# assert_shell_parser_wired: verify ci.yml job workflows and Makefile workflows-verify run both scripts.
+assert_shell_parser_wired() {
+    local ci_file="$REPO_ROOT/.github/workflows/ci.yml"
+    local mk_file="$REPO_ROOT/Makefile"
+    local want_venv='bash tools/ci/shell_parser_venv.sh "$RUNNER_TEMP/shell-parser"'
+    local want_env='SHELL_PARSER_PYTHON_BIN: ${{ runner.temp }}/shell-parser/bin/python'
+    local want_test='bash tools/ci/shell_test_paths_check_test.sh'
+    local want_ci_py='"$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py'
+    local want_mk_py='"$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py'
+
+    awk -v venv="$want_venv" -v env_line="$want_env" -v tst="$want_test" -v py="$want_ci_py" '
+        /^  workflows:/ { in_job = 1; next }
+        in_job && /^  [A-Za-z0-9_-]+:/ { in_job = 0 }
+        !in_job || /^[[:space:]]*#/ { next }
+        /^      - / { step++ }
+        index($0, venv) > 0 { venv_step = step }
+        venv_step && step > venv_step && index($0, env_line) > 0 { env_step = step }
+        venv_step && step > venv_step && index($0, tst) > 0 && index($0, py) > 0 { run_step = step }
+        END {
+            if (!venv_step) {
+                printf "FAIL wiring: .github/workflows/ci.yml job workflows missing: %s\n", venv > "/dev/stderr"
+                exit 1
+            }
+            if (!env_step) {
+                printf "FAIL wiring: .github/workflows/ci.yml job workflows missing after venv step: %s\n", env_line > "/dev/stderr"
+                exit 1
+            }
+            if (!run_step || run_step != env_step) {
+                printf "FAIL wiring: .github/workflows/ci.yml job workflows missing in check step: %s && %s\n", tst, py > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$ci_file"
+
+    awk -v tst="$want_test" -v py="$want_mk_py" '
+        /^workflows-verify:/ { in_target = 1; next }
+        in_target && /^[A-Za-z0-9_.-]+:/ { in_target = 0 }
+        !in_target || /^[[:space:]]*#/ { next }
+        index($0, tst) > 0 { saw_test = 1 }
+        index($0, py) > 0 { saw_py = 1 }
+        END {
+            if (!saw_test) {
+                printf "FAIL wiring: Makefile workflows-verify missing: %s\n", tst > "/dev/stderr"
+                exit 1
+            }
+            if (!saw_py) {
+                printf "FAIL wiring: Makefile workflows-verify missing: %s\n", py > "/dev/stderr"
+                exit 1
+            }
+        }
+    ' "$mk_file"
+    echo "ok   wiring"
+}
+
+assert_shell_parser_wired
 
 echo "shell_test_paths_check_test: all cases passed"

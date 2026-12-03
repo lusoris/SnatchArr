@@ -50,13 +50,19 @@ run_bounded() {
 }
 
 # abs_command NAME: prints the absolute path of the file `command -v NAME`
-# finds, so a caller that later runs cd still reaches it. `command -v` prints
-# a PATH entry as given: bash prints ./tool for an empty entry and b/tool for
-# the entry b, zsh prints a bare tool for an empty entry; each resolves
-# against PWD here. Returns 127 when NAME is not found and 1 when the result
-# is no executable file (a builtin, function or alias).
+# finds, so a caller that later runs cd still reaches it. Rejects any NAME
+# containing `/` with 1 (resolves command names, never paths), returns 127 when
+# NAME is not found, and rejects builtins, functions and aliases with 1 by
+# re-probing `command -v` under `PATH=/dev/null` before path normalization.
+# `command -v` prints a PATH entry as given: bash prints ./tool for an empty
+# entry and b/tool for the entry b, zsh prints a bare tool for an empty entry;
+# each resolves against PWD here, and returns 0 only for an executable file.
 abs_command() {
+  case "$1" in
+    */*) return 1 ;;
+  esac
   abs_command_found="$(command -v "$1")" || return 127
+  if (PATH=/dev/null command -v "$1") >/dev/null 2>&1; then return 1; fi
   case "$abs_command_found" in
     /*) ;;
     ./*) abs_command_found="$PWD/${abs_command_found#./}" ;;
@@ -93,6 +99,28 @@ ensure_pyyaml_python() {
   fi
   PYTHON_BIN="$pyyaml_venv/bin/python"
   export PYTHON_BIN
+}
+
+# ensure_shell_parser_python: export SHELL_PARSER_PYTHON_BIN as the pinned
+# tree-sitter-bash python. An explicit SHELL_PARSER_PYTHON_BIN is kept as
+# given; with none, the venv under .cache/shell-parser-venv of the repository
+# above HERE is used (no host python3 fallback, since parse behaviour is pinned
+# by version), built by tools/ci/shell_parser_venv.sh when absent or broken.
+# Exits 1 when that build fails.
+ensure_shell_parser_python() {
+  if [ -n "${SHELL_PARSER_PYTHON_BIN:-}" ]; then
+    export SHELL_PARSER_PYTHON_BIN
+    return 0
+  fi
+  shell_parser_venv="$(cd "$HERE/../.." && pwd)/.cache/shell-parser-venv"
+  if [ ! -x "$shell_parser_venv/bin/python" ] || ! "$shell_parser_venv/bin/python" -I -c 'import tree_sitter, tree_sitter_bash' > /dev/null 2>&1; then
+    if ! bash "$HERE/shell_parser_venv.sh" "$shell_parser_venv"; then
+      echo "error: failed to install tree-sitter via tools/ci/shell_parser_venv.sh" >&2
+      exit 1
+    fi
+  fi
+  SHELL_PARSER_PYTHON_BIN="$shell_parser_venv/bin/python"
+  export SHELL_PARSER_PYTHON_BIN
 }
 
 # assert_wired CHECK FILE...: checks that each FILE, relative to the repository
