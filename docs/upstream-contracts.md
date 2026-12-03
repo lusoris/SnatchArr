@@ -210,8 +210,27 @@ What the real releases showed:
 The check says "the spec documents what the client uses". It does not say more than that.
 
 - The example of an array has one element, an enumeration its first value, `anyOf` and
-  `oneOf` their first alternative. `required` and `nullable` are not read, so a field the
-  spec documents as optional counts as present.
+  `oneOf` their first alternative, and an `allOf` with one entry that entry. The tool does
+  not merge schemas, so it refuses an `allOf` with more entries, an `allOf` with a keyword
+  beside it other than an annotation such as `description`, `nullable` or `readOnly` (a
+  constraint such as `maxLength` or `required` counts as no annotation), `anyOf` or `oneOf`
+  beside `type`, `format`, `enum`, `properties`, `items` or an assertion such as
+  `additionalProperties`, `anyOf` beside `oneOf`, and a `$ref` beside `allOf`, `anyOf` or
+  `oneOf`.
+- The first value of an enumeration is taken as it stands. The tool supports an `enum` beside
+  `type` and annotations only, and refuses one whose first value is not of the type: an
+  integer counts as a number, and an `enum` without `type` takes any first value.
+- The tool builds no value to fit a constraint. Where an example needs a schema, it refuses
+  one with a length, item, property or number bound (`minLength`, `maxItems`, `maximum`,
+  `exclusiveMinimum` and the like), `pattern`, `multipleOf` or another keyword it does not
+  read, also beside `anyOf` or `oneOf`, and one whose `required` names a property the schema
+  does not document. `additionalProperties` and `uniqueItems` hold for every example the tool
+  builds, since an object has the documented properties only and an array one element.
+- A keyword twice in one schema fails the parse, and so does a null value of any keyword but
+  `default`, `example`, `const` and the `x-` extensions, or an empty `allOf`, `anyOf`,
+  `oneOf` or `enum`. A list keyword may name its list by a YAML alias. `nullable` is not
+  read, and `required` only for that check, so a field the spec documents as optional counts
+  as present.
 - A command body is checked for field names only, not for value types or ranges. The class
   properties are read as text, not compiled: a property with `[JsonIgnore]`, a computed one,
   an override, a static one and one without a public setter are skipped.

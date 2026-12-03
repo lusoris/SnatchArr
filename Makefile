@@ -158,6 +158,7 @@ govulncheck-install: ## Install govulncheck at the tools/go/go.mod pin
 # api-verify, ci.yml and security.yml scan through this target, so all three run the same pinned
 # scanner and print its version (#161). It calls the binary govulncheck-install wrote, never the
 # PATH lookup: a developer's older govulncheck earlier on the PATH does not take its place.
+# Modules are fetched first with bounded retries, so a transient proxy error does not fail the scan (issue 1208).
 # The scan runs on the official Go release the go.mod directive names, and
 # tools/ci/govulncheck_pinned.sh fails it unless that same scan reports exactly this release: a
 # distro build such as go1.27.3-X:nodwarf5 reports none of the standard-library advisories
@@ -168,7 +169,9 @@ GO_INSTALL_DIR = $(or $(shell go env GOBIN),$(firstword $(subst :, ,$(shell go e
 api-vuln: govulncheck-install ## govulncheck at the tools/go/go.mod pin over api/ on the go.mod Go release, version printed first
 	sh tools/ci/tmpdir_abs_test.sh
 	sh tools/ci/govulncheck_pinned_test.sh
+	sh tools/ci/go_mod_download_test.sh
 	cd api
+	sh ../tools/ci/go_mod_download.sh
 	exec sh ../tools/ci/govulncheck_pinned.sh "$(GO_INSTALL_DIR)/govulncheck"
 
 sqlc-install: ## Install sqlc at the tools/go/go.mod pin, the version go generate runs
@@ -337,6 +340,7 @@ e2e-compose-app-upgrade: ## Homelab compose bundle: application upgrade from pre
 	  docker build -t $(E2E_WORKER_IMAGE) -f worker/Dockerfile . ; \
 	fi
 	bash tools/e2e/schema_check_test.sh
+	bash tools/e2e/compose_app_upgrade.sh --selftest-modules
 	SMOKE_API_IMAGE=$(E2E_API_IMAGE) SMOKE_WORKER_IMAGE=$(E2E_WORKER_IMAGE) \
 	  bash tools/e2e/planted.sh UPGRADE_PLANT tools/e2e/compose_app_upgrade.sh \
 	  "drop-row:api read-back differs" \
@@ -658,9 +662,10 @@ governance-verify: ## compile-context --verify, audit, release test levels as a 
 	$(PRAETORCTL) state audit .
 	$(PRAETORCTL) flavor audit --flavor=go-service .
 
-hooks-verify: ## Commit-message policy and pushed-range scan against planted cases
+hooks-verify: ## Commit-message policy, pushed-range scan and hook process allow-lists against planted cases
 	sh .config/hooks/commit-msg_test.sh
 	sh tools/ci/prepush_secret_scan_test.sh
+	python3 -I tools/ci/lefthook_run_allowlist_test.py
 
 semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixtures replayed first
 	. tools/ci/tool-versions.env
@@ -671,8 +676,9 @@ semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixt
 	docker pull --quiet "$$SEMGREP_IMAGE"
 	python3 -I tools/ci/semgrep_scan.py --image "$$SEMGREP_IMAGE"
 
-secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/)
+secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/, parallel-setup planted case)
 	sh tools/ci/gitleaks_scan.sh .cache/gitleaks
+	sh tools/ci/gitleaks_scan_test.sh .cache/gitleaks
 
 py-lint: ## ruff over every tracked Python file, pinned, config shared with Codacy (ruff.toml), with planted cases
 	bash tools/ci/ruff_check_test.sh
@@ -699,12 +705,13 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 	python3 -I tools/ci/roadmap_render.py --check-shape
 	sh tools/ci/roadmap_test.sh
 
-workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, and the release pull request body, against their cases
+workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
 	sh tools/ci/status_test.sh
 	sh tools/ci/security_issue_test.sh
 	sh tools/ci/squash_merge_test.sh
 	sh tools/ci/semgrep_scan_test.sh
+	python3 -I tools/ci/exe_lookup_test.py
 	sh tools/ci/codacy_opengrep_scan_test.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py --self-test
 	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref origin/main
@@ -737,6 +744,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/release/dogfood_pass.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py
+	python3 -I tools/release/image_tags_check.py --self-test
+	python3 -I tools/release/image_tags_check.py
 	python3 -I tools/ci/release_closes_check.py --self-test
 	python3 -I tools/jellyfin/naming_census.py --self-test
 

@@ -4,9 +4,10 @@
 # Copied from tekmora/discord-bot .semgrep.yml (EUPL-1.2, same author) at commit
 # 70642249adc9d99375b707cebe0eb756970905cc, which adapted them from golusoris
 # .semgrep.yml at commit 0a7d41a29c1865e883e2c7d4e97038cd9ae98ed4. Each rule has a
-# fixture under tools/ci/semgrep/testdata/ named after it: lines marked `ruleid:`
-# must be reported and lines marked `ok:` must not. The scan script replays every
-# fixture before it scans the tree, so a rule that stops firing fails the job.
+# Go or Python fixture under tools/ci/semgrep/testdata/ named after it: lines
+# marked `ruleid:` must be reported and lines marked `ok:` must not. The scan
+# script replays every fixture before it scans the tree, so a rule that stops
+# firing fails the job.
 #
 # Every rule gives zero findings on the tree; a finding is a regression.
 rules:
@@ -899,3 +900,36 @@ rules:
         - "*_test.go"
         - "api/internal/build/**"
     pattern: io.ReadAll($X.Body)
+
+  # ── PATH lookup · no bare shutil.which ─────────────────────────────────────
+  # A relative or empty entry in PATH makes shutil.which return a relative
+  # path or bare name, which names a different file once a caller or child
+  # process changes working directory. Anchor it at lookup time with
+  # exe_lookup.which_absolute without collapsing symlinks or `..`.
+  - id: no-bare-shutil-which
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Calls, aliases, stored references, and references through another module's
+      namespace to shutil.which are not allowed. Use exe_lookup.which_absolute.
+      The one allowed use is inside which_absolute in tools/ci/exe_lookup.py,
+      kept there by rule which-absolute-defined-once.
+    patterns:
+      - pattern-either:
+          - pattern: shutil.which
+          - pattern: $MOD.shutil.which
+      - pattern-not-inside: |
+          def which_absolute(...):
+              ...
+  - id: which-absolute-defined-once
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Define which_absolute only in tools/ci/exe_lookup.py and import it from
+      there, because no-bare-shutil-which exempts a function of that name.
+    paths:
+      exclude:
+        - "tools/ci/exe_lookup.py"
+    pattern: |
+      def which_absolute(...):
+          ...
