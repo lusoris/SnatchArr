@@ -69,7 +69,9 @@ class ResolveLookupTest(unittest.TestCase):
                 self.subTest(name=name),
                 mock.patch.dict(os.environ, {"PRAETORCTL": name}),
                 mock.patch.object(
-                    clones_check.shutil, "which", return_value=f"/opt/bin/{name}"
+                    clones_check.exe_lookup.shutil,
+                    "which",
+                    return_value=f"/opt/bin/{name}",
                 ) as which_mock,
             ):
                 self.assertEqual(clones_check.resolve_praetorctl(), f"/opt/bin/{name}")
@@ -80,7 +82,7 @@ class ResolveLookupTest(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"PRAETORCTL": "praetorctl"}),
             mock.patch.object(
-                clones_check.shutil, "which", return_value="bin/praetorctl"
+                clones_check.exe_lookup.shutil, "which", return_value="bin/praetorctl"
             ),
             mock.patch.object(clones_check.os, "getcwd", return_value="/caller"),
         ):
@@ -92,22 +94,22 @@ class ResolveLookupTest(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, {"PRAETORCTL": "praetorctl"}),
             mock.patch.object(
-                clones_check.shutil, "which", return_value="bin/praetorctl"
+                clones_check.exe_lookup.shutil, "which", return_value="bin/praetorctl"
             ),
             mock.patch.object(clones_check.os, "getcwd", side_effect=OSError("boom")),
             self.assertRaises(clones_check.CheckError) as ctx,
         ):
             clones_check.resolve_praetorctl()
         self.assertEqual(ctx.exception.exit_code, 2)
-        self.assertIn(
-            "cannot make 'bin/praetorctl' absolute: boom", ctx.exception.message
-        )
+        self.assertIn("cannot make 'praetorctl' absolute: boom", ctx.exception.message)
 
     def test_missing_binary_keeps_message_and_exit_code(self) -> None:
         """A failed PATH lookup reports the existing not-found message."""
         with (
             mock.patch.dict(os.environ, {"PRAETORCTL": "standardsctl"}),
-            mock.patch.object(clones_check.shutil, "which", return_value=None),
+            mock.patch.object(
+                clones_check.exe_lookup.shutil, "which", return_value=None
+            ),
             self.assertRaises(clones_check.CheckError) as ctx,
         ):
             clones_check.resolve_praetorctl()
@@ -132,7 +134,9 @@ class ResolveLookupTest(unittest.TestCase):
             with (
                 self.subTest(error=type(exc).__name__),
                 mock.patch.dict(os.environ, {"PRAETORCTL": "praetorctl"}),
-                mock.patch.object(clones_check.shutil, "which", side_effect=exc),
+                mock.patch.object(
+                    clones_check.exe_lookup.shutil, "which", side_effect=exc
+                ),
                 mock.patch.object(clones_check.subprocess, "run") as run_mock,
                 mock.patch.object(clones_check.subprocess, "Popen") as popen_mock,
                 self.assertRaises(clones_check.CheckError) as ctx,
@@ -172,7 +176,9 @@ class ResolveLookupTest(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"PRAETORCTL": "praetorctl"}),
                 mock.patch.object(clones_check, "LOOKUP_TIMEOUT_SECONDS", 0.05),
-                mock.patch.object(clones_check.shutil, "which", side_effect=stalled),
+                mock.patch.object(
+                    clones_check.exe_lookup.shutil, "which", side_effect=stalled
+                ),
                 mock.patch.object(clones_check.subprocess, "run") as run_mock,
                 mock.patch.object(clones_check.subprocess, "Popen") as popen_mock,
             ):
