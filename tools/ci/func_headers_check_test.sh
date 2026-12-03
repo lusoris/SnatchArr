@@ -199,12 +199,12 @@ edit_26() {
 
 # edit_27: edit inside a documented Go function passes.
 edit_27() {
-    sed -i "s/return 1$/return 11/" lib.go
+    sed_edit "s/return 1$/return 11/" lib.go
 }
 
 # edit_28: edit inside a bare Go function refused.
 edit_28() {
-    sed -i "s/return 2$/return 22/" lib.go
+    sed_edit "s/return 2$/return 22/" lib.go
 }
 
 # edit_29: Go method without doc comment refused.
@@ -247,14 +247,14 @@ edit_35() {
 edit_36() {
     printf '%s\n' '' 'func Multi(' '    a int,' ') int {' '    return a' '}' >>lib.go
     git add lib.go && git commit -q -m multi
-    sed -i "s/return a$/return a + 1/" lib.go
+    sed_edit "s/return a$/return a + 1/" lib.go
 }
 
 # edit_37: deletion inside a bare Go function refused.
 edit_37() {
     printf '%s\n' '' 'func bare2() int {' '    x := 1' '    return x' '}' >>lib.go
     git add lib.go && git commit -q -m bare2
-    sed -i "/x := 1/d; s/return x$/return 1/" lib.go
+    sed_edit "/x := 1/d; s/return x$/return 1/" lib.go
 }
 
 # edit_38: generated marker after the package clause does not skip the file.
@@ -270,12 +270,12 @@ edit_39() {
 
 # edit_40: edit inside a documented Rust function passes.
 edit_40() {
-    sed -i "s/^    1$/    11/" lib.rs
+    sed_edit "s/^    1$/    11/" lib.rs
 }
 
 # edit_41: edit inside a bare Rust function refused.
 edit_41() {
-    sed -i "s/^    2$/    22/" lib.rs
+    sed_edit "s/^    2$/    22/" lib.rs
 }
 
 # edit_42: plain // comment is no Rust doc comment.
@@ -327,7 +327,7 @@ edit_50() {
 edit_51() {
     printf '%s\n' '' 'fn wh<T>(v: T) -> T' 'where' '    T: Clone,' '{' '    v' '}' >>lib.rs
     git add lib.rs && git commit -q -m where
-    sed -i "s/^    v$/    v.clone()/" lib.rs
+    sed_edit "s/^    v$/    v.clone()/" lib.rs
 }
 
 # edit_52: Rust doc attribute passes.
@@ -339,7 +339,7 @@ edit_52() {
 edit_53() {
     printf '%s\n' '' 'fn bare2() -> u8 {' '    let x = 1;' '    x' '}' >>lib.rs
     git add lib.rs && git commit -q -m bare2
-    sed -i "/let x = 1;/d; s/^    x$/    1/" lib.rs
+    sed_edit "/let x = 1;/d; s/^    x$/    1/" lib.rs
 }
 
 # edit_54: Rust visibility and const qualifiers still name the function.
@@ -369,6 +369,207 @@ edit_58() {
     printf '%s\n' '' '@functools.cache' 'def deco_doc():' '    """Return three."""' '    return 3' >>lib.py
     git add lib.py && git commit -q -m deco-doc
     sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
+}
+
+# edit_59: a brace in a Go raw string does not end a bodyless declaration.
+edit_59() {
+    printf '%s\n' '' 'func raw() string {' '    s := `text' '}' '    more`' '    return s' '}' >>lib.go
+    git add lib.go && git commit -q -m raw
+    sed_edit 's/return s/return s + "!"/' lib.go;
+}
+# edit_60: Go opening brace with trailing comment starts the body.
+edit_60() {
+    printf '%s\n' '' 'func Open() { // body' '    x := 1' '    _ = x' '}' >>lib.go
+    git add lib.go && git commit -q -m open
+    sed_edit 's/x := 1/x := 2/' lib.go;
+}
+# edit_61: Unicode Go function names are reported as written.
+edit_61() {
+    printf '%s\n' '' 'func Grüße() {}' >>lib.go;
+}
+# edit_62: bodyless Go declaration does not absorb the following documented function.
+edit_62() {
+    printf '%s\n' '' 'func declaration()' '// Good is documented.' 'func Good() {}' >>lib.go
+    git add lib.go && git commit -q -m declaration
+    sed_edit 's/func Good() {}/func Good() { _ = 1 }/' lib.go;
+}
+# edit_63: Go function-like text inside a block comment is not source.
+edit_63() {
+    printf '%s\n' '' '/*' 'func Hidden() {' 'return 1' '}' '*/' >>lib.go
+    sed_edit 's/func Hidden/func Touched/' lib.go;
+}
+# edit_64: Go function-like text inside a raw string is not source.
+edit_64() {
+    printf '%s\n' '' 'var text = `' 'func Hidden() {' '}' '`' >>lib.go
+    sed_edit 's/func Hidden/func Touched/' lib.go;
+}
+# edit_65: bare Go nolint directive is not documentation.
+edit_65() {
+    printf '%s\n' '' '//nolint' 'func NoLint() {}' >>lib.go;
+}
+# edit_66: Go nolint directive with reason is not documentation.
+edit_66() {
+    printf '%s\n' '' '//nolint:gosec // reason' 'func NoLintReason() {}' >>lib.go;
+}
+# edit_67: Go documentation above a nolint directive passes.
+edit_67() {
+    printf '%s\n' '' '// Good is documented.' '//nolint:gosec' 'func Good() {}' >>lib.go
+    git add lib.go && git commit -q -m good
+    sed_edit 's/func Good() {}/func Good() { _ = 1 }/' lib.go;
+}
+# edit_68: deleting Go documentation touches the documented function.
+edit_68() {
+    sed_edit '3d' lib.go;
+}
+# edit_69: deleting a Go separator blank line does not touch the next function.
+edit_69() {
+    sed_edit '6{/^$/d;}' lib.go;
+}
+# edit_70: brace inside a Rust raw string does not end a bodyless declaration.
+edit_70() {
+    printf '%s\n' '' 'fn broken()' 'fn raw() {' '    let s = r#"text' '    }' '    more"#;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m raw
+    sed_edit 's/more/much/' lib.rs;
+}
+# edit_71: Rust raw identifier is reported as written.
+edit_71() {
+    printf '%s\n' '' 'pub fn r#match() {}' >>lib.rs;
+}
+# edit_72: Unicode Rust function name is reported.
+edit_72() {
+    printf '%s\n' '' 'pub fn grüße() {}' >>lib.rs;
+}
+# edit_73: four-slash Rust comment is not a doc comment.
+edit_73() {
+    printf '%s\n' '' '//// no doc' 'fn four_slash() {}' >>lib.rs;
+}
+# edit_74: triple-star Rust block is not a doc comment.
+edit_74() {
+    printf '%s\n' '' '/*** no doc */' 'fn triple_star() {}' >>lib.rs;
+}
+# edit_75: Rust doc hidden metadata is not text documentation.
+edit_75() {
+    printf '%s\n' '' '#[doc(hidden)]' 'fn hidden() {}' >>lib.rs;
+}
+# edit_76: Rust doc alias metadata is not text documentation.
+edit_76() {
+    printf '%s\n' '' '#[doc(alias = "x")]' 'fn alias() {}' >>lib.rs;
+}
+# edit_77: blank line after Rust line doc remains attached.
+edit_77() {
+    printf '%s\n' '' '/// documented' '' 'fn blank_doc() {}' >>lib.rs;
+}
+# edit_78: plain comment after Rust line doc remains attached.
+edit_78() {
+    printf '%s\n' '' '/// documented' '// note' 'fn plain_after_doc() {}' >>lib.rs;
+}
+# edit_79: plain Rust line comment alone remains undocumented.
+edit_79() {
+    printf '%s\n' '' '// only plain' 'fn only_plain() {}' >>lib.rs;
+}
+# edit_80: trailing comment after Rust block doc is ignored.
+edit_80() {
+    printf '%s\n' '' '/** documented */ // trailing' 'fn block_trailing() {}' >>lib.rs;
+}
+# edit_81: trailing comment after Rust attribute is ignored.
+edit_81() {
+    printf '%s\n' '' '/// documented' '#[inline] // trailing' 'fn attr_trailing() {}' >>lib.rs;
+}
+# edit_82: Rust block docs are scanned beyond twenty lines.
+edit_82() {
+    { printf '%s\n' '' '/**'
+    for _ in $(seq 1 25)
+    do printf '%s\n' ' * line'
+    done
+    printf '%s\n' ' */' 'fn long_doc() {}'
+    } >>lib.rs;
+}
+# edit_83: nested Rust block comment retains the outer doc opener.
+edit_83() {
+    printf '%s\n' '' '/** outer /* nested */ still doc */' 'fn nested_doc() {}' >>lib.rs;
+}
+# edit_84: nested doc inside plain Rust block does not make it documentation.
+edit_84() {
+    printf '%s\n' '/* plain /* nested doc /** */ */ */' 'fn nested_plain() {}' >new.rs;
+}
+# edit_85: unrelated Rust doc attribute above a bracket-ending comment is not attached.
+edit_85() {
+    printf '%s\n' '' '#[doc = "Unrelated."]' 'pub struct S;' '// see [S]' 'fn unrelated() {}' >>lib.rs;
+}
+# edit_86: function-like Rust text inside macro_rules is not source.
+edit_86() {
+    printf '%s\n' '' 'macro_rules! hidden {' '    () => {' '        fn Hidden() {}' '    };' '}' >>lib.rs
+    sed_edit 's/fn Hidden/fn Touched/' lib.rs;
+}
+# edit_87: function inside proptest invocation remains visible.
+edit_87() {
+    printf '%s\n' '' 'proptest! {' '    fn property() {' '        prop_assert!(true);' '    }' '}' >>lib.rs
+    git add lib.rs && git commit -q -m property
+    sed_edit 's/prop_assert!(true)/prop_assert!(1 == 1)/' lib.rs;
+}
+# edit_88: bodyless extern Rust function without ABI is recognized.
+edit_88() {
+    printf '%s\n' '' 'pub extern fn no_abi();' >>lib.rs;
+}
+# edit_89: deleting Rust line docs touches the function.
+edit_89() {
+    sed_edit '1d' lib.rs;
+}
+# edit_90: deleting Rust doc attribute touches the function.
+edit_90() {
+    printf '%s\n' '#[doc = "Old docs."]' 'fn old() -> u8 {' '    1' '}' '' 'fn bare() -> u8 {' '    2' '}' >lib.rs
+    git add lib.rs && git commit -q -m docattr
+    sed_edit '1d' lib.rs;
+}
+# edit_91: deleting Rust separator blank line does not touch the next function.
+edit_91() {
+    sed_edit '5{/^$/d;}' lib.rs;
+}
+# edit_92: inserted documented function and blank separator leave bare function untouched.
+edit_92() {
+    sed_edit '5i\/// New.\npub fn new_fn() {}\n' lib.rs;
+}
+# edit_93: added plain comment in bare Rust header touches the function.
+edit_93() {
+    sed_edit '4c\\// note' lib.rs;
+}
+# edit_94: @generated inside a Rust string does not skip the file.
+edit_94() {
+    printf '%s\n' 'fn string_marker() {' '    let s = "@generated";' '    let _ = s;' '}' >>lib.rs;
+}
+# edit_95: exact Rust generated marker skips the file.
+edit_95() {
+    printf '%s\n' '// @generated by tool' '' 'pub fn gen_new() {}' >gen.rs;
+}
+# edit_96: deleting shell documentation touches the function.
+edit_96() {
+    sed_edit '2d' lib.sh;
+}
+
+# edit_97: a brace inside an escaped, multiline Rust string stays inside the function.
+edit_97() {
+    printf '%s\n' '' 'fn normal_multiline() {' '    let s = "a \" b' '}' '";' '    let value = 1;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m normal-multiline
+    sed_edit 's/value = 1/value = 2/' lib.rs
+}
+
+# edit_98: function text inside a multiline Rust string is not a function.
+edit_98() {
+    printf '%s\n' '' 'const TEXT: &str = "prefix' 'fn fake() {}' 'suffix";' >>lib.rs
+    sed_edit 's/fn fake/fn edited/' lib.rs
+}
+
+# edit_99: function text inside a multiline Rust byte string is not a function.
+edit_99() {
+    printf '%s\n' '' 'const BYTES: &[u8] = b"prefix' 'fn fake_byte() {}' 'suffix";' >>lib.rs
+    sed_edit 's/fn fake_byte/fn edited_byte/' lib.rs
+}
+
+# edit_100: Rust char literals hide braces and escaped quotes while lifetimes remain code.
+edit_100() {
+    printf '%s\n' '' "fn chars<'a>(value: &'a str) {" "    let brace = '{';" "    let quote = '\\'';" '    let changed = value.len();' '}' >>lib.rs
+    git add lib.rs && git commit -q -m chars
+    sed_edit 's/changed = value.len()/changed = value.len() + 1/' lib.rs
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -429,6 +630,49 @@ expect "Rust doc comment ending in a bracket passes" 0 "ok (" edit_55
 expect "attribute with trailing comment above doc passes" 0 "ok (" edit_56
 expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_57
 expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_58
+expect "Go raw string brace does not end bodyless declaration" 1 "lib.go:12: Go function raw has no doc comment" edit_59
+expect "Go opening brace with trailing comment starts body" 1 "lib.go:12: Go function Open has no doc comment" edit_60
+expect "Unicode Go function name reported" 1 "lib.go:12: Go function Grüße has no doc comment" edit_61
+expect "bodyless Go declaration followed by documented function" 0 "ok (" edit_62
+expect "Go function text in block comment ignored" 0 "ok (" edit_63
+expect "Go function text in raw string ignored" 0 "ok (" edit_64
+expect "bare Go nolint directive refused" 1 "lib.go:13: Go function NoLint has no doc comment" edit_65
+expect "Go nolint directive with reason refused" 1 "lib.go:13: Go function NoLintReason has no doc comment" edit_66
+expect "Go doc above nolint passes" 0 "ok (" edit_67
+expect "deleting Go doc comment touches function" 1 "lib.go:3: Go function Old has no doc comment" edit_68
+expect "deleting Go separator blank passes" 0 "ok (" edit_69
+expect "Rust raw string brace does not end bodyless declaration" 1 "lib.rs:11: Rust function raw has no doc comment" edit_70
+expect "Rust raw identifier reported" 1 "lib.rs:10: Rust function r#match has no doc comment" edit_71
+expect "Unicode Rust name reported" 1 "lib.rs:10: Rust function grüße has no doc comment" edit_72
+expect "four slash Rust comment refused" 1 "lib.rs:11: Rust function four_slash has no doc comment" edit_73
+expect "triple star Rust block refused" 1 "lib.rs:11: Rust function triple_star has no doc comment" edit_74
+expect "Rust doc hidden metadata refused" 1 "lib.rs:11: Rust function hidden has no doc comment" edit_75
+expect "Rust doc alias metadata refused" 1 "lib.rs:11: Rust function alias has no doc comment" edit_76
+expect "Rust doc followed by blank line passes" 0 "ok (" edit_77
+expect "Rust doc followed by plain comment passes" 0 "ok (" edit_78
+expect "plain Rust comment alone refused" 1 "lib.rs:11: Rust function only_plain has no doc comment" edit_79
+expect "Rust block doc trailing comment passes" 0 "ok (" edit_80
+expect "Rust attribute trailing comment passes" 0 "ok (" edit_81
+expect "long Rust block doc passes" 0 "ok (" edit_82
+expect "nested Rust doc block passes" 0 "ok (" edit_83
+expect "nested doc in plain Rust block refused" 1 "new.rs:2: Rust function nested_plain has no doc comment" edit_84
+expect "unrelated Rust doc attribute refused" 1 "lib.rs:13: Rust function unrelated has no doc comment" edit_85
+expect "Rust macro_rules function text ignored" 0 "ok (" edit_86
+expect "Rust proptest function remains visible" 1 "lib.rs:11: Rust function property has no doc comment" edit_87
+expect "Rust extern without ABI recognized" 1 "lib.rs:10: Rust function no_abi has no doc comment" edit_88
+expect "deleting Rust line docs touches function" 1 "lib.rs:1: Rust function old has no doc comment" edit_89
+expect "deleting Rust doc attribute touches function" 1 "lib.rs:1: Rust function old has no doc comment" edit_90
+expect "deleting Rust separator blank passes" 0 "ok (" edit_91
+expect "insert documented Rust function before bare passes" 0 "ok (" edit_92
+expect "adding Rust plain header comment touches function" 1 "lib.rs:6: Rust function bare has no doc comment" edit_93
+expect "Rust generated string marker still checked" 1 "lib.rs:9: Rust function string_marker has no doc comment" edit_94
+expect "Rust generated marker skips file" 0 "ok (" edit_95
+expect "deleting shell doc touches function" 1 "lib.sh:2: shell function old_fn has no header comment" edit_96
+
+expect "Rust multiline normal string brace preserves function span" 1 "lib.rs:10: Rust function normal_multiline has no doc comment" edit_97
+expect "Rust multiline normal string hides function text" 0 "ok (" edit_98
+expect "Rust multiline byte string hides function text" 0 "ok (" edit_99
+expect "Rust char literal braces and quotes preserve function span" 1 "lib.rs:10: Rust function chars has no doc comment" edit_100
 
 if [ "$failed" -ne 0 ]; then
     exit 1
