@@ -607,6 +607,28 @@ echo "ok   over-max-presets"
 # 10. ignorePaths shape & segment collision with tracked pins / Docker customManagers.
 expect_preset_case "ignorepaths-bad-shape" 3 "ignorePaths[0]: key 'ignorePaths' entry 'src/**'" \
   '{"ignorePaths":["src/**"]}'
+expect_preset_case "ignorepaths-multi-segment-ok" 0 "renovate_presets: ok" \
+  '{"ignorePaths":["**/.mise/locks/**","**/.config/mise/locks/**"]}'
+expect_preset_case "ignorepaths-eight-segments-ok" 0 "renovate_presets: ok" \
+  '{"ignorePaths":["**/a/b/c/d/e/f/g/h/**"]}'
+
+REPO_TEST_NON_CONSECUTIVE="$work/repo-test-non-consecutive"
+write_base_repo "$REPO_TEST_NON_CONSECUTIVE"
+(
+  cd "$REPO_TEST_NON_CONSECUTIVE"
+  track "tests/x/sub/image.yaml" "image: alpine:3.20@sha256:${DIGEST}"
+)
+expect_preset_case "ignorepaths-multi-non-consecutive-ok" 0 "renovate_presets: ok" \
+  '{"ignorePaths":["**/tests/sub/**"]}' "{}" "$REPO_TEST_NON_CONSECUTIVE"
+
+REPO_TEST_REVERSED="$work/repo-test-reversed"
+write_base_repo "$REPO_TEST_REVERSED"
+(
+  cd "$REPO_TEST_REVERSED"
+  track "tests/sub/image.yaml" "image: alpine:3.20@sha256:${DIGEST}"
+)
+expect_preset_case "ignorepaths-multi-reversed-ok" 0 "renovate_presets: ok" \
+  '{"ignorePaths":["**/sub/tests/**"]}' "{}" "$REPO_TEST_REVERSED"
 
 REPO_TEST_PIN="$work/repo-test-pin"
 write_base_repo "$REPO_TEST_PIN"
@@ -616,6 +638,17 @@ write_base_repo "$REPO_TEST_PIN"
 )
 expect_preset_case "ignorepaths-hides-pin" 3 "matches image pin path 'tests/image.yaml'" \
   '{"ignorePaths":["**/tests/**"]}' "{}" "$REPO_TEST_PIN"
+
+REPO_TEST_MULTI_PIN="$work/repo-test-multi-pin"
+write_base_repo "$REPO_TEST_MULTI_PIN"
+(
+  cd "$REPO_TEST_MULTI_PIN"
+  track "tests/sub/image.yaml" "image: alpine:3.20@sha256:${DIGEST}"
+)
+expect_preset_case "ignorepaths-multi-hides-pin" 3 "matches image pin path 'tests/sub/image.yaml'" \
+  '{"ignorePaths":["**/tests/sub/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
+expect_preset_case "ignorepaths-multi-hides-pin-case" 3 "matches image pin path 'tests/sub/image.yaml'" \
+  '{"ignorePaths":["**/Tests/SUB/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
 
 REPO_TEST_MGR="$work/repo-test-mgr"
 write_base_repo "$REPO_TEST_MGR" '{
@@ -628,6 +661,33 @@ write_base_repo "$REPO_TEST_MGR" '{
 }'
 expect_preset_case "ignorepaths-hides-manager-file" 3 "matches manager path 'tests/versions.env'" \
   '{"ignorePaths":["**/tests/**"]}' "{}" "$REPO_TEST_MGR"
+
+REPO_TEST_MULTI_MGR="$work/repo-test-multi-mgr"
+write_base_repo "$REPO_TEST_MULTI_MGR" '{
+  "customManagers": [{
+    "customType": "regex",
+    "managerFilePatterns": ["tests/sub/versions.env"],
+    "matchStrings": ["IMG=(?<depName>renovate/renovate):(?<currentValue>[^@\\s]+)\\n"],
+    "datasourceTemplate": "docker"
+  }]
+}'
+expect_preset_case "ignorepaths-multi-hides-manager-file" 3 "matches manager path 'tests/sub/versions.env'" \
+  '{"ignorePaths":["**/tests/sub/**"]}' "{}" "$REPO_TEST_MULTI_MGR"
+
+expect_preset_case "ignorepaths-bad-nine-segments" 3 "key 'ignorePaths' entry '**/a/b/c/d/e/f/g/h/i/**'" \
+  '{"ignorePaths":["**/a/b/c/d/e/f/g/h/i/**"]}'
+expect_preset_case "ignorepaths-bad-empty-segment" 3 "key 'ignorePaths' entry '**/a//b/**'" \
+  '{"ignorePaths":["**/a//b/**"]}'
+expect_preset_case "ignorepaths-bad-dot-segment" 3 "key 'ignorePaths' entry '**/a/./b/**'" \
+  '{"ignorePaths":["**/a/./b/**"]}'
+expect_preset_case "ignorepaths-bad-dotdot-segment" 3 "key 'ignorePaths' entry '**/a/../b/**'" \
+  '{"ignorePaths":["**/a/../b/**"]}'
+expect_preset_case "ignorepaths-bad-wildcard-segment" 3 "key 'ignorePaths' entry '**/a/*/b/**'" \
+  '{"ignorePaths":["**/a/*/b/**"]}'
+expect_preset_case "ignorepaths-bad-empty-middle" 3 "key 'ignorePaths' entry '**/**'" \
+  '{"ignorePaths":["**/**"]}'
+expect_preset_case "ignorepaths-bad-missing-suffix" 3 "key 'ignorePaths' entry '**/a/b/'" \
+  '{"ignorePaths":["**/a/b/"]}'
 
 # 11. depTypeEmitters mismatch & unpinned RENOVATE_IMAGE.
 expect_preset_case "deptype-emitters-mismatch" 3 "depTypeEmitters['github-runner'] mismatch" \

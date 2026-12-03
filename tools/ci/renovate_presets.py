@@ -6,7 +6,7 @@
 Presets in `extends` merge before `renovate.json`, so `image_release_age_check.py` covers preset
 `minimumReleaseAge` / `minimumReleaseAgeBehaviour` rules, while a preset rule with `enabled: false`
 or a lookup redirect/override on a Docker-reachable rule, a Docker-capable preset `customManager`,
-a top-level redirect/disable/manager block, or an `ignorePaths` segment matching a pinned or
+a top-level redirect/disable/manager block, or an `ignorePaths` segment path matching a pinned or
 Docker-managed path would bypass coverage. Built-in presets and Docker-capable manager names come
 offline from the digest-pinned `RENOVATE_IMAGE` (`tools/ci/tool-versions.env`); `horistes` is
 fetched at a single default-branch commit SHA with a per-call deadline.
