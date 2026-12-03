@@ -103,7 +103,7 @@ check_image_user() {
 check_image_ca() {
     local image=$1 c="smoke-api-ca-$$" bundle=/etc/ssl/certs/ca-certificates.crt count
     CONTAINERS+=("$c")
-    docker create --name "$c" "$image" >/dev/null 2>&1 || fail "cannot create container from api image $image"
+    docker create --pull never --name "$c" "$image" >/dev/null 2>&1 || fail "cannot create container from api image $image"
     docker cp "$c:$bundle" "$LOG_DIR/ca.crt" >/dev/null 2>&1 || fail "api image $image has no CA bundle at $bundle"
     count=$(grep -c 'BEGIN CERTIFICATE' "$LOG_DIR/ca.crt") || fail "api image $image CA bundle $bundle holds no certificate"
     echo "smoke: api image CA bundle holds $count certificates"
@@ -182,7 +182,7 @@ if [ -n "${SMOKE_API_IMAGE:-}" ]; then
     for kv in "${API_ENV[@]}"; do
         api_docker_env+=(-e "$kv")
     done
-    start api docker run --rm --init --network host --read-only \
+    start api docker run --pull never --rm --init --network host --read-only \
         --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
         --memory "$API_MEM" --memory-swap "$API_MEM" \
         --name "$cname_api" \
@@ -218,7 +218,7 @@ fi
 if [ -n "${SMOKE_WORKER_IMAGE:-}" ]; then
     cname_w1="smoke-w1-$$"
     CONTAINERS+=("$cname_w1")
-    start w1 docker run --rm --init --network host --read-only \
+    start w1 docker run --pull never --rm --init --network host --read-only \
         --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
         --memory "$WORKER_MEM" --memory-swap "$WORKER_MEM" \
         --name "$cname_w1" \
@@ -232,7 +232,7 @@ if [ -n "${SMOKE_WORKER_IMAGE:-}" ]; then
 
     cname_w2="smoke-w2-$$"
     CONTAINERS+=("$cname_w2")
-    start w2 docker run --rm --init --network host --read-only \
+    start w2 docker run --pull never --rm --init --network host --read-only \
         --user 65532:65532 --cap-drop ALL --security-opt no-new-privileges \
         --memory "$WORKER_MEM" --memory-swap "$WORKER_MEM" \
         --name "$cname_w2" \

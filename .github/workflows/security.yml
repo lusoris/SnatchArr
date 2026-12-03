@@ -85,7 +85,8 @@ jobs:
     name: web (dependency graph snapshot)
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    # pull budget: 10 min + pull_retry worst case 11 min = 21 min
+    timeout-minutes: 21
     permissions:
       contents: write
     steps:
@@ -97,7 +98,8 @@ jobs:
           TRIVY_IMAGE: mirror.gcr.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
         run: |
           set -euo pipefail
-          docker pull --quiet "$TRIVY_IMAGE"
+          . tools/e2e/pull_retry.sh
+          pull_retry timeout 120 docker pull --quiet "$TRIVY_IMAGE"
           python3 -I tools/ci/dependency_snapshot.py --trivy "$TRIVY_IMAGE" --out "$RUNNER_TEMP/snapshot.json"
       - name: Submit dependency snapshot
         env:

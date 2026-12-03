@@ -41,7 +41,8 @@ jobs:
   smoke:
     name: ${{ inputs.target }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    # pull budget: 40 min + pull_retry worst case 22 min = 62 min
+    timeout-minutes: 62
     permissions:
       contents: read
     services:

@@ -173,7 +173,10 @@ fi
 # current owner/name (shared with .github/workflows/workflow-refs.yml).
 GH_TOKEN="$TOKEN" bash "$HERE/workflow_refs.sh" "$ROOT"
 
-"$DOCKER" run --rm -v "$ROOT:/repo:ro" -w /repo \
+# shellcheck source=tools/e2e/pull_retry.sh
+. "$REPO_ROOT/tools/e2e/pull_retry.sh"
+"$DOCKER" image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1 || pull_retry timeout 120 "$DOCKER" pull --quiet "$ACTIONLINT_IMAGE"
+"$DOCKER" run --pull never --rm -v "$ROOT:/repo:ro" -w /repo \
   -v "$REPO_ROOT/.github/actionlint.yaml:/actionlint.yaml:ro" \
   "$ACTIONLINT_IMAGE" -no-color -config-file /actionlint.yaml "${FILES[@]}"
 echo "actionlint: ${#FILES[@]} workflow files passed"

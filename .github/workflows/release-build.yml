@@ -46,7 +46,8 @@ jobs:
   image:
     name: image (${{ matrix.component }})
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    # pull budget: 60 min + pull_retry worst case 22 min = 82 min
+    timeout-minutes: 82
     permissions:
       contents: read
       packages: write

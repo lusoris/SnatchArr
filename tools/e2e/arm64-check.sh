@@ -59,7 +59,7 @@ check_elf() {
     entry=$(docker inspect -f '{{index .Config.Entrypoint 0}}' "$image" 2>/dev/null) || fail "cannot read $role image $image entrypoint"
     cname="smoke-$role-elf-$$"
     dir=$(mktemp -d)
-    docker create --name "$cname" --platform "linux/$arch" "$image" >/dev/null 2>&1 || fail "cannot create $role container from $image"
+    docker create --pull never --name "$cname" --platform "linux/$arch" "$image" >/dev/null 2>&1 || fail "cannot create $role container from $image"
     if ! docker cp "$cname:$entry" "$dir/entry" >/dev/null 2>&1; then
         drop "$cname"
         rm -rf "$dir"
@@ -74,13 +74,14 @@ check_elf() {
     esac
 }
 
+# check_api ARGS: check the API image on ARM64.
 check_api() {
     local image=$1 got out rc=0
     got=$(docker inspect -f '{{.Architecture}}' "$image" 2>/dev/null) || fail "cannot inspect api image $image"
     [ "$got" = "$arch" ] || fail "api image $image architecture is '$got', want $arch"
     check_elf api "$image"
 
-    out=$(docker run --rm --platform "linux/$arch" "$image" 2>&1) || rc=$?
+    out=$(docker run --pull never --rm --platform "linux/$arch" "$image" 2>&1) || rc=$?
     case "$rc" in
         126|127|139) fail "api image $image failed to execute (exit $rc): $out" ;;
         1) ;;
@@ -93,6 +94,7 @@ check_api() {
     echo "arm64-check: api image $image executed cleanly (config error exit 1 verified)"
 }
 
+# check_worker ARGS: check the worker image on ARM64.
 check_worker() {
     local image=$1 got out cname tries=0 found=0
     got=$(docker inspect -f '{{.Architecture}}' "$image" 2>/dev/null) || fail "cannot inspect worker image $image"
@@ -100,7 +102,7 @@ check_worker() {
     check_elf worker "$image"
 
     cname="smoke-worker-$arch-$$"
-    docker run -d --rm --name "$cname" --platform "linux/$arch" "$image" >/dev/null 2>&1 || fail "failed to start worker container"
+    docker run --pull never -d --rm --name "$cname" --platform "linux/$arch" "$image" >/dev/null 2>&1 || fail "failed to start worker container"
     cleanup() {
         drop "$cname"
     }
