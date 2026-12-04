@@ -367,7 +367,9 @@ type compileJob struct {
 // after the first of anyOf and oneOf compile exactly because openapi.go builds only from the first
 // alternative, so no cut null reaches them. additionalProperties, contains, propertyNames,
 // unevaluatedItems and unevaluatedProperties compile exactly because the builder builds no value
-// from them. Queued jobs count against maxOracleNodes before they are converted.
+// from them. Siblings of a $ref compile exactly because the builder follows the $ref alone.
+// A oneOf is refused when entry 0 can reach a cut and its relaxed types overlap a later entry.
+// Queued jobs count against maxOracleNodes before they are converted.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	return newSchemaCompiler(components).compile(response)
 }
@@ -439,22 +441,260 @@ func (c *schemaCompiler) convertOne(job compileJob) error {
 		if err := copyKeywords(target, job.src); err != nil {
 			return err
 		}
+		if !job.exactMode {
+			if err := c.checkOneOfCut(job); err != nil {
+				return err
+			}
+		}
 		c.enqueueChildren(job.src, target, job.open, job.unguarded, job.exactMode)
 		return nil
 	}
-	ref, isString := rawRef.(string)
-	name, hasPrefix := strings.CutPrefix(ref, schemaPrefix)
-	_, known := c.components[name]
-	if !isString || !hasPrefix || !known || slices.Contains(job.unguarded, name) {
+	name, _, err := c.oracleComponent(rawRef)
+	if err != nil || slices.Contains(job.unguarded, name) {
 		return errOutsideOracle
 	}
-	var err error
 	target, err = c.convertComponentRef(job, name)
 	if err != nil {
 		return err
 	}
-	c.enqueueChildren(job.src, target, job.open, job.unguarded, job.exactMode)
+	c.enqueueChildren(job.src, target, job.open, job.unguarded, true)
 	return nil
+}
+
+// checkOneOfCut refuses a first entry that can reach a cut and overlap a later entry.
+func (c *schemaCompiler) checkOneOfCut(job compileJob) error {
+	entries, _ := job.src["oneOf"].([]any)
+	if len(entries) < 2 {
+		return nil
+	}
+	first, _ := entries[0].(map[string]any)
+	cut, err := c.oracleReachesCut(first, job.open)
+	if err != nil || !cut {
+		return err
+	}
+	types, err := c.oneOfTypes(entries[0], false)
+	if err != nil {
+		return err
+	}
+	relaxed := types | oracleNull
+	for _, later := range entries[1:] {
+		types, err := c.oneOfTypes(later, true)
+		if err != nil {
+			return err
+		}
+		if relaxed.overlaps(types) {
+			return errOutsideOracle
+		}
+	}
+	return nil
+}
+
+// oracleCutStep records a mapping and the open components along its path.
+type oracleCutStep struct {
+	schema map[string]any
+	open   []string
+}
+
+// oracleReachesCut walks the child mappings that can compile in variant mode.
+func (c *schemaCompiler) oracleReachesCut(schema map[string]any, open []string) (bool, error) {
+	stack := []oracleCutStep{{schema, open}}
+	seen := make(map[string]bool)
+	for range maxOracleNodes {
+		if len(stack) == 0 {
+			return false, nil
+		}
+		step := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		raw, hasRef := step.schema["$ref"]
+		if !hasRef {
+			stack = appendOracleCutChildren(stack, step)
+			continue
+		}
+		name, target, err := c.oracleComponent(raw)
+		if err != nil {
+			return false, err
+		}
+		if slices.Contains(step.open, name) {
+			return true, nil
+		}
+		id := variantID(name, step.open, nil)
+		if !seen[id] {
+			seen[id] = true
+			stack = append(stack, oracleCutStep{target, insertSorted(step.open, name)})
+		}
+	}
+	if len(stack) > 0 {
+		return false, errOutsideOracle
+	}
+	return false, nil
+}
+
+// appendOracleCutChild pushes a child only when the compiler treats it as a mapping.
+func appendOracleCutChild(dst []oracleCutStep, child any, open []string) []oracleCutStep {
+	if schema, ok := child.(map[string]any); ok {
+		dst = append(dst, oracleCutStep{schema, open})
+	}
+	return dst
+}
+
+// appendOracleCutChildren adds child mappings the compiler visits in the caller's mode
+// and that can apply to an instance.
+func appendOracleCutChildren(dst []oracleCutStep, step oracleCutStep) []oracleCutStep {
+	for _, key := range []string{"properties", "patternProperties", "dependentSchemas"} {
+		children, _ := step.schema[key].(map[string]any)
+		for _, child := range children {
+			dst = appendOracleCutChild(dst, child, step.open)
+		}
+	}
+	for _, key := range []string{"items", "if", "then", "else", "contentSchema"} {
+		dst = appendOracleCutChild(dst, step.schema[key], step.open)
+	}
+	for _, key := range []string{"allOf", "prefixItems"} {
+		children, _ := step.schema[key].([]any)
+		for _, child := range children {
+			dst = appendOracleCutChild(dst, child, step.open)
+		}
+	}
+	for _, key := range []string{"anyOf", "oneOf"} {
+		children, _ := step.schema[key].([]any)
+		if len(children) > 0 {
+			dst = appendOracleCutChild(dst, children[0], step.open)
+		}
+	}
+	return dst
+}
+
+// oracleComponent looks up the named component of a schema reference.
+func (c *schemaCompiler) oracleComponent(raw any) (string, map[string]any, error) {
+	ref, isString := raw.(string)
+	name, hasPrefix := strings.CutPrefix(ref, schemaPrefix)
+	target, known := c.components[name]
+	if !isString || !hasPrefix || !known {
+		return "", nil, errOutsideOracle
+	}
+	return name, target, nil
+}
+
+// oracleTypes tracks possible JSON types, with distinct atoms for integral and fractional numbers.
+type oracleTypes uint8
+
+const (
+	// oracleNull is the set containing the null value.
+	oracleNull oracleTypes = 1 << iota
+	// oracleBoolean contains Boolean values.
+	oracleBoolean
+	// oracleObject contains JSON objects.
+	oracleObject
+	// oracleArray contains JSON arrays.
+	oracleArray
+	// oracleInteger contains integral numbers, regardless of their JSON spelling.
+	oracleInteger
+	// oracleFractional contains non-integral numbers.
+	oracleFractional
+	// oracleString contains strings.
+	oracleString
+	// oracleNumber contains all JSON numbers.
+	oracleNumber = oracleInteger | oracleFractional
+	// oracleAllTypes contains every JSON type.
+	oracleAllTypes = oracleNull | oracleBoolean | oracleObject | oracleArray | oracleNumber | oracleString
+)
+
+// overlaps reports whether the two type sets have any values in common.
+func (types oracleTypes) overlaps(other oracleTypes) bool {
+	return types&other != 0
+}
+
+// oneOfTypes follows a branch's component references to find its type bounds.
+// Exact entries may also use enum and const to bound their types.
+func (c *schemaCompiler) oneOfTypes(entry any, exact bool) (oracleTypes, error) {
+	schema, _ := entry.(map[string]any)
+	for range maxOracleNodes {
+		raw, hasRef := schema["$ref"]
+		if !hasRef {
+			return oracleSchemaTypes(schema, exact), nil
+		}
+		_, target, err := c.oracleComponent(raw)
+		if err != nil {
+			return 0, err
+		}
+		schema = target
+	}
+	return 0, errOutsideOracle
+}
+
+// oracleSchemaTypes bounds the types of a mapping after resolving its reference, if any.
+func oracleSchemaTypes(schema map[string]any, exact bool) oracleTypes {
+	switch declared := schema["type"].(type) {
+	case string:
+		return oracleNamedType(declared)
+	case []any:
+		var types oracleTypes
+		for _, value := range declared {
+			name, _ := value.(string)
+			types |= oracleNamedType(name)
+		}
+		return types
+	}
+	if exact {
+		if values, ok := schema["enum"].([]any); ok {
+			var types oracleTypes
+			for _, value := range values {
+				types |= oracleValueType(value)
+			}
+			return types
+		}
+		if value, ok := schema["const"]; ok {
+			return oracleValueType(value)
+		}
+	}
+	return oracleAllTypes
+}
+
+// oracleNamedType returns the type set of a JSON Schema type name.
+func oracleNamedType(name string) oracleTypes {
+	switch name {
+	case "null":
+		return oracleNull
+	case "boolean":
+		return oracleBoolean
+	case "object":
+		return oracleObject
+	case "array":
+		return oracleArray
+	case "integer":
+		return oracleInteger
+	case "number":
+		return oracleNumber
+	case "string":
+		return oracleString
+	default:
+		return oracleAllTypes
+	}
+}
+
+// oracleValueType returns the JSON type of a decoded enum or const value.
+func oracleValueType(value any) oracleTypes {
+	switch value := value.(type) {
+	case nil:
+		return oracleNull
+	case bool:
+		return oracleBoolean
+	case map[string]any:
+		return oracleObject
+	case []any:
+		return oracleArray
+	case int, int64, uint64:
+		return oracleInteger
+	case float64:
+		if math.Trunc(value) == value {
+			return oracleInteger
+		}
+		return oracleFractional
+	case string:
+		return oracleString
+	default:
+		return oracleAllTypes
+	}
 }
 
 // convertComponentRef copies keywords and rewrites $ref for a known component schema reference.
@@ -566,7 +806,8 @@ func insertSorted(open []string, name string) []string {
 // oneOf and every entry of allOf and prefixItems keep the caller's mode. enum, const, default
 // and example values are data, never schemas, and stay untouched. additionalProperties, contains,
 // propertyNames, unevaluatedItems and unevaluatedProperties compile exactly because the builder
-// builds no value from them; items keeps the caller's mode.
+// builds no value from them; items keeps the caller's mode. The caller passes exact mode for
+// siblings of a $ref because the builder follows the $ref alone.
 func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
 	for _, key := range []string{"properties", "patternProperties"} {
 		c.enqueueMap(src, dst, key, open, nil, exact)
@@ -679,7 +920,7 @@ func exactExampleNumbers(example []byte) error {
 	return errOutsideOracle
 }
 
-// oracleSchemaChildren lists the subschema fields visited by jsonschema-go v0.4.3 everyChild.
+// oracleSchemaChildren lists subschemas that can apply to an instance without a reference.
 func oracleSchemaChildren(s *jsonschema.Schema) []*jsonschema.Schema {
 	children := []*jsonschema.Schema{
 		s.Items, s.AdditionalItems, s.Contains, s.UnevaluatedItems,
@@ -690,7 +931,7 @@ func oracleSchemaChildren(s *jsonschema.Schema) []*jsonschema.Schema {
 		children = append(children, group...)
 	}
 	for _, group := range []map[string]*jsonschema.Schema{
-		s.Defs, s.Definitions, s.DependencySchemas, s.Properties, s.PatternProperties, s.DependentSchemas,
+		s.DependencySchemas, s.Properties, s.PatternProperties, s.DependentSchemas,
 	} {
 		for _, child := range group {
 			children = append(children, child)
@@ -699,8 +940,18 @@ func oracleSchemaChildren(s *jsonschema.Schema) []*jsonschema.Schema {
 	return children
 }
 
-// oracleMultiples collects each reachable schema's multipleOf once, including definitions.
-func oracleMultiples(root *jsonschema.Schema) []float64 {
+// oracleRefTarget resolves a compiler-generated reference through the root definitions.
+func oracleRefTarget(ref string, defs map[string]*jsonschema.Schema) (*jsonschema.Schema, error) {
+	key, ok := strings.CutPrefix(ref, "#/$defs/")
+	if !ok || defs[key] == nil {
+		return nil, errOutsideOracle
+	}
+	return defs[key], nil
+}
+
+// oracleMultiples collects multipleOf once from each schema reachable through validation keywords
+// or a reference to a root definition.
+func oracleMultiples(root *jsonschema.Schema) ([]float64, error) {
 	var multiples []float64
 	seen := make(map[*jsonschema.Schema]bool)
 	stack := []*jsonschema.Schema{root}
@@ -715,8 +966,15 @@ func oracleMultiples(root *jsonschema.Schema) []float64 {
 			multiples = append(multiples, *s.MultipleOf)
 		}
 		stack = append(stack, oracleSchemaChildren(s)...)
+		if s.Ref != "" {
+			target, err := oracleRefTarget(s.Ref, root.Defs)
+			if err != nil {
+				return nil, err
+			}
+			stack = append(stack, target)
+		}
 	}
-	return multiples
+	return multiples, nil
 }
 
 // oracleNumbers collects float64 values from a decoded JSON instance without recursion.
@@ -742,7 +1000,11 @@ func oracleNumbers(instance any) []float64 {
 
 // exactOracleMultiples refuses rounded divisibility verdicts and more than maxOracleNodes pairs.
 func exactOracleMultiples(root *jsonschema.Schema, instance any) error {
-	multiples, numbers := oracleMultiples(root), oracleNumbers(instance)
+	multiples, err := oracleMultiples(root)
+	if err != nil {
+		return err
+	}
+	numbers := oracleNumbers(instance)
 	if len(multiples) > 0 && len(numbers) > maxOracleNodes/len(multiples) {
 		return errOutsideOracle
 	}
@@ -803,6 +1065,15 @@ type oracleVisitFrame struct {
 	exit     bool
 }
 
+// pushOracleVisitFrames schedules the children above their parent's exit frame.
+func pushOracleVisitFrames(stack []oracleVisitFrame, parent oracleVisit, children []oracleVisit) []oracleVisitFrame {
+	stack = append(stack, oracleVisitFrame{visit: parent, children: children, exit: true})
+	for _, child := range children {
+		stack = append(stack, oracleVisitFrame{visit: child})
+	}
+	return stack
+}
+
 // appendOracleVisits appends the non-nil schema applications at a single instance node.
 func appendOracleVisits(dst []oracleVisit, instance *oracleInstance, schemas ...*jsonschema.Schema) []oracleVisit {
 	for _, schema := range schemas {
@@ -813,9 +1084,13 @@ func appendOracleVisits(dst []oracleVisit, instance *oracleInstance, schemas ...
 	return dst
 }
 
-// oraclePropertyVisits over-counts patterns and additional/unevaluated properties at every key.
-// Property names are string instances, separate from the values stored under those names.
-func oraclePropertyVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance) []oracleVisit {
+// oraclePropertyVisits charges the entire property fan-out before appending any visits.
+// It counts patterns and additional/unevaluated properties at every key and visits property names
+// as string instances.
+func oraclePropertyVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance, remaining int) ([]oracleVisit, error) {
+	if !oraclePropertyVisitsFit(s, n, remaining) {
+		return dst, errOutsideOracle
+	}
 	for key, child := range n.properties {
 		dst = appendOracleVisits(dst, child, s.Properties[key], s.AdditionalProperties, s.UnevaluatedProperties)
 		dst = appendOracleVisits(dst, n.names[key], s.PropertyNames)
@@ -823,13 +1098,49 @@ func oraclePropertyVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInst
 			dst = appendOracleVisits(dst, child, pattern)
 		}
 	}
+	return dst, nil
+}
+
+// oraclePropertyVisitsFit checks the fixed visits per key plus the named property visits.
+func oraclePropertyVisitsFit(s *jsonschema.Schema, n *oracleInstance, remaining int) bool {
+	fixed := 0
+	for _, schema := range []*jsonschema.Schema{s.AdditionalProperties, s.UnevaluatedProperties, s.PropertyNames} {
+		if schema != nil {
+			fixed++
+		}
+	}
+	for _, pattern := range s.PatternProperties {
+		if pattern != nil {
+			fixed++
+		}
+	}
+	if fixed > 0 && len(n.properties) > remaining/fixed {
+		return false
+	}
+	remaining -= len(n.properties) * fixed
+	for key := range n.properties {
+		if s.Properties[key] != nil {
+			remaining--
+		}
+	}
+	return remaining >= 0
+}
+
+// oracleItemVisits counts item constraints at every index and prefix constraints at their index.
+func oracleItemVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance) []oracleVisit {
+	for i, child := range n.items {
+		dst = appendOracleVisits(dst, child, s.Items, s.Contains, s.UnevaluatedItems)
+		if i < len(s.PrefixItems) {
+			dst = appendOracleVisits(dst, child, s.PrefixItems[i])
+		}
+	}
 	return dst
 }
 
 // oracleVisitChildren bounds every schema application made by jsonschema-go's 2020-12 validator.
 // It includes all in-place branches and over-counts items, contains and unevaluatedItems at each
-// element; only prefixItems and named properties select a particular child.
-func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema) ([]oracleVisit, error) {
+// element. Property fan-out must fit the remaining allowance after the in-place visits.
+func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema, remaining int) ([]oracleVisit, error) {
 	s, n := v.schema, v.instance
 	children := appendOracleVisits(nil, n, s.Not, s.If, s.Then, s.Else)
 	for _, group := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf} {
@@ -839,21 +1150,17 @@ func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema) ([]o
 		children = appendOracleVisits(children, n, dependent)
 	}
 	if s.Ref != "" {
-		key, ok := strings.CutPrefix(s.Ref, "#/$defs/")
-		if !ok || defs[key] == nil {
-			return nil, errOutsideOracle
+		target, err := oracleRefTarget(s.Ref, defs)
+		if err != nil {
+			return nil, err
 		}
-		children = appendOracleVisits(children, n, defs[key])
+		children = appendOracleVisits(children, n, target)
 	}
 	n.expand()
-	children = oraclePropertyVisits(children, s, n)
-	for i, child := range n.items {
-		children = appendOracleVisits(children, child, s.Items, s.Contains, s.UnevaluatedItems)
-		if i < len(s.PrefixItems) {
-			children = appendOracleVisits(children, child, s.PrefixItems[i])
-		}
+	if len(n.properties) > 0 {
+		return oraclePropertyVisits(children, s, n, remaining-len(children))
 	}
-	return children, nil
+	return oracleItemVisits(children, s, n), nil
 }
 
 // sumOracleVisits adds completed child counts, saturating at budget + 1 before addition overflows.
@@ -870,7 +1177,8 @@ func sumOracleVisits(children []oracleVisit, memo map[oracleVisit]int, budget in
 
 // countOracleVisits memoizes (schema, instance) visit counts with an explicit postorder stack.
 // An active pair is an in-place cycle; descending recursion uses a distinct instance node.
-// Counts saturate at budget + 1; cycles, unknown references and excess visits refuse validation.
+// Entry frames are charged before pushing. Counts saturate at budget + 1; cycles, unknown
+// references and excess visits refuse validation.
 func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, error) {
 	if budget < 1 {
 		return budget + 1, errOutsideOracle
@@ -878,6 +1186,7 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 	first := oracleVisit{root, &oracleInstance{value: instance}}
 	memo, active := make(map[oracleVisit]int), make(map[oracleVisit]bool)
 	stack := []oracleVisitFrame{{visit: first}}
+	pushed := 1
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -896,15 +1205,16 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 		if active[frame.visit] {
 			return 0, errOutsideOracle
 		}
-		children, err := oracleVisitChildren(frame.visit, root.Defs)
+		children, err := oracleVisitChildren(frame.visit, root.Defs, budget-pushed)
 		if err != nil {
 			return 0, err
 		}
-		active[frame.visit] = true
-		stack = append(stack, oracleVisitFrame{visit: frame.visit, children: children, exit: true})
-		for _, child := range children {
-			stack = append(stack, oracleVisitFrame{visit: child})
+		if len(children) > budget-pushed {
+			return budget + 1, errOutsideOracle
 		}
+		pushed += len(children)
+		active[frame.visit] = true
+		stack = pushOracleVisitFrames(stack, frame.visit, children)
 	}
 	return memo[first], nil
 }
@@ -963,11 +1273,37 @@ func runOracleCases(t *testing.T, tests []oracleCase) {
 				t.Fatalf("exampleSchema: %v", err)
 			}
 			err = validateExample(resolved, []byte(test.example))
-			if got := err == nil; got != test.valid {
-				t.Errorf("valid = %t, want %t (%v)", got, test.valid, err)
+			if (err == nil) != test.valid || errors.Is(err, errOutsideOracle) {
+				t.Errorf("validateExample = %v, want valid=%t with a validation verdict", err, test.valid)
 			}
 		})
 	}
+}
+
+// runRefusedOracleCases checks for an oracle refusal during schema compilation or validation.
+func runRefusedOracleCases(t *testing.T, tests []oracleCase) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			resolved, err := exampleSchema(fmt.Sprintf(schemaDocument(test.response, test.schemas), ""))
+			if err == nil {
+				err = validateExample(resolved, []byte(test.example))
+			}
+			if !errors.Is(err, errOutsideOracle) {
+				t.Errorf("oracle error = %v, want %v", err, errOutsideOracle)
+			}
+		})
+	}
+}
+
+// TestExampleOracleRefusals checks that either stage can decline to give a validation verdict.
+func TestExampleOracleRefusals(t *testing.T) {
+	t.Parallel()
+	runRefusedOracleCases(t, []oracleCase{
+		{"negative missing component refuses compilation", refASchema, "{}", `{}`, false},
+		{"negative inexact example refuses validation", "{type: integer}", "{}", `9007199254740993`, false},
+	})
 }
 
 // TestExampleOracle checks core constraints, non-cyclic and cyclic oneOf, and path-dependent cuts.
@@ -1444,7 +1780,10 @@ func TestExampleOracleCycleKeys(t *testing.T) {
 	laterSchemas := "{X1: {type: object, properties: {q: {$ref: '#/components/schemas/X1'}}}}"
 	additional := "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', additionalProperties: {$ref: '#/components/schemas/A'}}}}, B: {type: object, properties: {p: {}}}}"
 	items := "{A: {type: array, items: {$ref: '#/components/schemas/A'}}}"
+	refSiblings := "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', properties: {p: " + refASchema + "}}}}, B: {type: object, properties: {p: {}}}}"
 	runOracleCases(t, []oracleCase{
+		{"negative ref siblings keep their target exact", refASchema, refSiblings, `{"child":{"p":null}}`, false},
+		{"positive ref siblings accept their target", refASchema, refSiblings, `{"child":{"p":{}}}`, true},
 		{"negative additionalProperties beside a ref keeps its target exact", refASchema, additional, `{"child":{"p":null}}`, false},
 		{"positive additionalProperties beside a ref accepts its target", refASchema, additional, `{"child":{"p":{}}}`, true},
 		{"positive items cycle keeps its cut", refASchema, items, `[null]`, true},
@@ -1456,6 +1795,56 @@ func TestExampleOracleCycleKeys(t *testing.T) {
 		{"negative later entry property cycle keeps its exact copy type check", laterResp, laterSchemas, `{"p":{"q":1}}`, false},
 		{"positive later entry property cycle keeps its exact copy first branch", laterResp, laterSchemas, `"s"`, true},
 	})
+	checkOracleCutOneOf(t)
+}
+
+// checkOracleCutOneOf covers direct and nested overlaps, and disjoint alternatives that still validate.
+func checkOracleCutOneOf(t *testing.T) {
+	t.Helper()
+	runOutsideOracleCases(t, []outsideSpecCase{
+		{
+			"negative cut oneOf entry overlaps a later null enum",
+			fmt.Sprintf(schemaDocument(refASchema,
+				"{A: {type: object, properties: {child: {oneOf: ["+refASchema+", {enum: [null]}]}}}}"), ""),
+		},
+		{
+			"negative nested cut oneOf entry overlaps a later object",
+			fmt.Sprintf(schemaDocument(refASchema,
+				"{A: {type: object, properties: {child: {oneOf: [{type: object, properties: {x: "+refASchema+"}}, {type: object}]}}}}"), ""),
+		},
+	})
+	disjoint := "{A: {type: object, properties: {child: {oneOf: [" + refASchema + ", {type: integer}]}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive cut oneOf entry disjoint from integer accepts null", refASchema, disjoint, `{"child":null}`, true},
+		{"positive cut oneOf later integer", refASchema, disjoint, `{"child":1}`, true},
+		{"negative cut oneOf rejects string", refASchema, disjoint, `{"child":"s"}`, false},
+	})
+}
+
+// TestExampleOracleTypeOverlap checks declared and inferred sets used to compare oneOf entries.
+func TestExampleOracleTypeOverlap(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		left, right map[string]any
+		overlap     bool
+	}{
+		{"integer and number overlap", map[string]any{"type": "integer"}, map[string]any{"type": "number"}, true},
+		{"integer and string are disjoint", map[string]any{"type": "integer"}, map[string]any{"type": "string"}, false},
+		{"null and null enum overlap", map[string]any{"type": "null"}, map[string]any{"enum": []any{nil}}, true},
+		{"unconstrained type overlaps boolean", nil, map[string]any{"type": "boolean"}, true},
+		{"integer and fractional const are disjoint", map[string]any{"type": "integer"}, map[string]any{"const": 1.5}, false},
+		{"type list and integral enum overlap", map[string]any{"type": []any{"object", "integer"}}, map[string]any{"enum": []any{float64(1)}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			left := oracleSchemaTypes(tc.left, true)
+			right := oracleSchemaTypes(tc.right, true)
+			if got := left.overlaps(right); got != tc.overlap {
+				t.Errorf("type overlap = %t, want %t", got, tc.overlap)
+			}
+		})
+	}
 }
 
 // chainSchemasPastBound builds a component reference chain exceeding maxOracleNodes.
@@ -1625,19 +2014,32 @@ func TestExampleOracleMultipleOfExactness(t *testing.T) {
 	t.Parallel()
 	checkOracleMultiplePairs(t)
 	cases := []struct {
-		name, schema, example string
-		outside, valid, build bool
+		name, schema, example, schemas string
+		outside, valid, build          bool
 	}{
-		{"negative oneOf branch undecidable at 2^55", "{oneOf: [{enum: [36028797018963968]}, {multipleOf: 3}]}", "36028797018963968", true, false, true},
-		{"negative plain multipleOf undecidable at 2^54", "{type: integer, multipleOf: 3}", "18014398509481984", true, false, false},
-		{"boundary 2^53 decided by both", "{type: integer, multipleOf: 3}", "9007199254740992", false, false, false},
-		{"positive control 6", "{type: number, multipleOf: 3}", "6", false, true, false},
-		{"negative control 5", "{type: number, multipleOf: 3}", "5", false, false, false},
+		{"negative oneOf branch undecidable at 2^55", "{oneOf: [{enum: [36028797018963968]}, {multipleOf: 3}]}", "36028797018963968", "", true, false, true},
+		{"negative plain multipleOf undecidable at 2^54", "{type: integer, multipleOf: 3}", "18014398509481984", "", true, false, false},
+		{"boundary 2^53 decided by both", "{type: integer, multipleOf: 3}", "9007199254740992", "", false, false, false},
+		{"positive control 6", "{type: number, multipleOf: 3}", "6", "", false, true, false},
+		{"negative control 5", "{type: number, multipleOf: 3}", "5", "", false, false, false},
+		{
+			"negative unused definition divisor reaches validation",
+			"{oneOf: [{enum: [36028797018963968]}, {type: integer, $defs: {unused: {multipleOf: 3}}}]}",
+			"36028797018963968", "", false, false, true,
+		},
+		{
+			"negative referenced divisor still refuses",
+			"{oneOf: [{enum: [36028797018963968]}, {$ref: '#/components/schemas/D'}]}",
+			"36028797018963968", "{D: {type: integer, multipleOf: 3}}", true, false, false,
+		},
 	}
 	for _, tc := range cases {
+		if tc.schemas == "" {
+			tc.schemas = "{}"
+		}
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			spec := fmt.Sprintf(schemaDocument(tc.schema, "{}"), "")
+			spec := fmt.Sprintf(schemaDocument(tc.schema, tc.schemas), "")
 			resolved, err := exampleSchema(spec)
 			if err != nil {
 				t.Fatalf("exampleSchema: %v", err)
@@ -1711,6 +2113,60 @@ func TestExampleOracleValidationBudget(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestExampleOracleVisitAllocation checks that property products fit before visits are appended.
+func TestExampleOracleVisitAllocation(t *testing.T) {
+	t.Parallel()
+	t.Run("negative property-pattern product refused before append", func(t *testing.T) {
+		t.Parallel()
+		schema, instance := oraclePatternProduct(t, 3000, 3000)
+		visits, err := oraclePropertyVisits(nil, schema, instance, maxOracleVisits)
+		if !errors.Is(err, errOutsideOracle) || len(visits) != 0 || cap(visits) != 0 {
+			t.Errorf("property visits = (len %d, cap %d, %v), want (0, 0, %v)", len(visits), cap(visits), err, errOutsideOracle)
+		}
+	})
+	t.Run("negative countOracleVisits refuses the product", func(t *testing.T) {
+		t.Parallel()
+		schema, instance := oraclePatternProduct(t, 3000, 3000)
+		root := &jsonschema.Schema{AnyOf: []*jsonschema.Schema{schema}}
+		if _, err := countOracleVisits(root, instance.value, maxOracleVisits); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("countOracleVisits: %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("boundary product at the allowance passes", func(t *testing.T) {
+		t.Parallel()
+		// Three properties times two patterns require six visits.
+		schema, instance := oraclePatternProduct(t, 3, 2)
+		visits, err := oraclePropertyVisits(nil, schema, instance, 6)
+		if err != nil || len(visits) != 6 {
+			t.Errorf("property visits = (len %d, %v), want (6, nil)", len(visits), err)
+		}
+		visits, err = oraclePropertyVisits(nil, schema, instance, 5)
+		if !errors.Is(err, errOutsideOracle) || len(visits) != 0 {
+			t.Errorf("property visits = (len %d, %v), want (0, %v)", len(visits), err, errOutsideOracle)
+		}
+	})
+}
+
+// oraclePatternProduct builds a decoded patternProperties schema and an expanded object instance.
+func oraclePatternProduct(t *testing.T, properties, patterns int) (*jsonschema.Schema, *oracleInstance) {
+	t.Helper()
+	entries := make([]string, patterns)
+	for i := range entries {
+		entries[i] = fmt.Sprintf(`"^p%d$":{}`, i)
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal([]byte(`{"patternProperties":{`+strings.Join(entries, ",")+`}}`), &schema); err != nil {
+		t.Fatalf("decode patternProperties: %v", err)
+	}
+	object := make(map[string]any, properties)
+	for i := range properties {
+		object["p"+strconv.Itoa(i)] = nil
+	}
+	instance := &oracleInstance{value: object}
+	instance.expand()
+	return &schema, instance
 }
 
 // checkOracleMultiplePairs checks the number/divisor product on both sides of maxOracleNodes.
