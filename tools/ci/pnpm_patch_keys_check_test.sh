@@ -13,6 +13,10 @@ trap 'rm -rf "$work"' EXIT
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
 
+# Read both bounds without running the checker CLI.
+bounds=$(python3 -I -B -c 'import runpy, sys; g = runpy.run_path(sys.argv[1]); print(g["MAX_FILES"], g["MAX_BYTES"])' "$check")
+read -r max_files max_bytes <<< "$bounds"
+
 # workspace KEY VALUE: write one patched dependency to the workspace file.
 workspace() {
     printf '%s\n' 'patchedDependencies:' "  '$1': ${2:-patches/test.patch}" > pnpm-workspace.yaml
@@ -197,6 +201,48 @@ setup_scoped_at_only() { tracked_workspace '@scope/name'; }
 # setup_empty_selector: track a key with an empty selector.
 setup_empty_selector() { tracked_workspace 'a@'; }
 
+# tracked_workspace_bytes BYTES: stage one range key padded with a YAML comment.
+tracked_workspace_bytes() {
+    local want=$1 size
+    workspace 'a@^1.0.0'
+    size=$(wc -c < pnpm-workspace.yaml)
+    if (( size + 2 > want )); then
+        printf 'FAIL workspace fixture: no room for a YAML comment at %s bytes\n' "$want" >&2
+        return 1
+    fi
+    printf '#%*s\n' "$((want - size - 2))" '' >> pnpm-workspace.yaml
+    size=$(wc -c < pnpm-workspace.yaml)
+    if (( size != want )); then
+        printf 'FAIL workspace fixture: got %s bytes, want %s\n' "$size" "$want" >&2
+        return 1
+    fi
+    git add pnpm-workspace.yaml
+}
+
+# setup_bytes_at_bound: track a workspace at the byte limit.
+setup_bytes_at_bound() { tracked_workspace_bytes "$max_bytes"; }
+
+# setup_bytes_over_bound: track a workspace one byte over the limit.
+setup_bytes_over_bound() { tracked_workspace_bytes "$((max_bytes + 1))"; }
+
+# tracked_workspace_files COUNT: stage COUNT workspaces without patched dependencies.
+tracked_workspace_files() {
+    local count=$1 number dir
+    mkdir workspaces
+    for ((number = 1; number <= count; number++)); do
+        dir=workspaces/$number
+        mkdir "$dir"
+        printf '%s\n' 'packages:' '  - .' > "$dir/pnpm-workspace.yaml"
+    done
+    git add -- workspaces
+}
+
+# setup_files_at_bound: track workspaces up to the file limit.
+setup_files_at_bound() { tracked_workspace_files "$max_files"; }
+
+# setup_files_over_bound: track one workspace more than the file limit.
+setup_files_over_bound() { tracked_workspace_files "$((max_files + 1))"; }
+
 expect exact-scoped 3 "pnpm-workspace.yaml: patchedDependencies key '@redocly/openapi-core@1.34.20' pins exact version 1.34.20" setup_exact_scoped
 expect exact-unscoped 3 "pnpm-workspace.yaml: patchedDependencies key 'left-pad@1.3.0' pins exact version 1.3.0" setup_exact_unscoped
 expect exact-eq 3 "pins exact version 1.2.3" setup_exact_eq
@@ -244,3 +290,7 @@ expect untracked-exact 0 "pnpm-patch-keys: ok, 0 keys in 0 files" setup_untracke
 expect partial-version 0 "pnpm-patch-keys: ok, 1 keys in 1 files" setup_partial_version
 expect scoped-at-only 0 "pnpm-patch-keys: ok, 1 keys in 1 files" setup_scoped_at_only
 expect empty-selector 3 "key 'a@' has selector '' outside the accepted forms" setup_empty_selector
+expect bytes-at-bound 0 "pnpm-patch-keys: ok, 1 keys in 1 files" setup_bytes_at_bound
+expect bytes-over-bound 1 "pnpm-workspace.yaml: file exceeds the bound of $max_bytes bytes" setup_bytes_over_bound
+expect files-at-bound 0 "pnpm-patch-keys: ok, 0 keys in $max_files files" setup_files_at_bound
+expect files-over-bound 1 "$((max_files + 1)) workspace files exceed the bound of $max_files" setup_files_over_bound
