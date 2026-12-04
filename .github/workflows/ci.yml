@@ -213,7 +213,7 @@ jobs:
   trivy:
     name: Trivy (lockfiles, secrets, Dockerfiles, Helm chart)
     runs-on: ubuntu-26.04
-    # pull budget: 20 min + pull_retry worst case 11 min = 31 min
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull_image.sh)
     timeout-minutes: 31
     steps:
       - *stop-draft
@@ -224,8 +224,7 @@ jobs:
           TRIVY_IMAGE: mirror.gcr.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
         run: |
           set -euo pipefail
-          . tools/e2e/pull_retry.sh
-          pull_retry timeout 120 docker pull --quiet "$TRIVY_IMAGE"
+          bash tools/ci/pull_image.sh "$TRIVY_IMAGE"
           python3 -I tools/ci/trivy_scan.py --trivy "$TRIVY_IMAGE"
 
   # Every component job needs this one, so its draft step holds all of them back on a draft:

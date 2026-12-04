@@ -725,6 +725,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	bash tools/ci/nosec_check_test.sh
 	python3 -I tools/ci/nosec_check.py
 	bash tools/ci/download_retry_check_test.sh
+	bash tools/ci/pull_image_test.sh
 	python3 -I tools/ci/download_retry_check.py
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
