@@ -638,6 +638,8 @@ write_base_repo "$REPO_TEST_PIN"
 )
 expect_preset_case "ignorepaths-hides-pin" 3 "matches image pin path 'tests/image.yaml'" \
   '{"ignorePaths":["**/tests/**"]}' "{}" "$REPO_TEST_PIN"
+expect_preset_case "ignorepaths-hides-pin-file-name" 3 "matches image pin path 'tests/image.yaml'" \
+  '{"ignorePaths":["**/image.yaml/**"]}' "{}" "$REPO_TEST_PIN"
 
 REPO_TEST_MULTI_PIN="$work/repo-test-multi-pin"
 write_base_repo "$REPO_TEST_MULTI_PIN"
@@ -647,6 +649,10 @@ write_base_repo "$REPO_TEST_MULTI_PIN"
 )
 expect_preset_case "ignorepaths-multi-hides-pin" 3 "matches image pin path 'tests/sub/image.yaml'" \
   '{"ignorePaths":["**/tests/sub/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
+expect_preset_case "ignorepaths-multi-hides-pin-file-name" 3 "matches image pin path 'tests/sub/image.yaml'" \
+  '{"ignorePaths":["**/sub/image.yaml/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
+expect_preset_case "ignorepaths-multi-hides-pin-whole-path" 3 "matches image pin path 'tests/sub/image.yaml'" \
+  '{"ignorePaths":["**/tests/sub/image.yaml/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
 expect_preset_case "ignorepaths-multi-hides-pin-case" 3 "matches image pin path 'tests/sub/image.yaml'" \
   '{"ignorePaths":["**/Tests/SUB/**"]}' "{}" "$REPO_TEST_MULTI_PIN"
 
@@ -673,6 +679,8 @@ write_base_repo "$REPO_TEST_MULTI_MGR" '{
 }'
 expect_preset_case "ignorepaths-multi-hides-manager-file" 3 "matches manager path 'tests/sub/versions.env'" \
   '{"ignorePaths":["**/tests/sub/**"]}' "{}" "$REPO_TEST_MULTI_MGR"
+expect_preset_case "ignorepaths-multi-hides-manager-file-name" 3 "matches manager path 'tests/sub/versions.env'" \
+  '{"ignorePaths":["**/sub/versions.env/**"]}' "{}" "$REPO_TEST_MULTI_MGR"
 
 expect_preset_case "ignorepaths-bad-nine-segments" 3 "key 'ignorePaths' entry '**/a/b/c/d/e/f/g/h/i/**'" \
   '{"ignorePaths":["**/a/b/c/d/e/f/g/h/i/**"]}'
