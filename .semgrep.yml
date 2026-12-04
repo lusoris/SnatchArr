@@ -767,6 +767,39 @@ rules:
         - "api/internal/build/**"
     pattern: io.ReadAll($X.Body)
 
+  # ── HTTP · a wrapper RoundTripper forwards CloseIdleConnections ─────────────
+  # http.Client.CloseIdleConnections stops at a transport that lacks the method.
+  # Semgrep matches one file, so keep the forwarder beside RoundTrip.
+  # Match the receiver form: a value with a value-receiver RoundTrip still lacks
+  # CloseIdleConnections if that method has a pointer receiver.
+  - id: roundtripper-forwards-close-idle
+    languages: [go]
+    severity: ERROR
+    message: >-
+      A RoundTripper that delegates to another RoundTripper must also define
+      CloseIdleConnections in the same file, with the same receiver, forwarding
+      through idleconn.Close so http.Client.CloseIdleConnections reaches the
+      underlying pool.
+    paths:
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern: |
+          func ($R $T) RoundTrip($Q *http.Request) (*http.Response, error) {
+            $...BODY
+          }
+      - metavariable-pattern:
+          metavariable: $...BODY
+          pattern: $X.RoundTrip(...)
+      - pattern-not-inside: |
+          func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+          ...
+          func ($R3 $T) CloseIdleConnections() { ... }
+      - pattern-not-inside: |
+          func ($R3 $T) CloseIdleConnections() { ... }
+          ...
+          func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+
   # ── PATH lookup · no bare shutil.which ─────────────────────────────────────
   # A relative or empty entry in PATH makes shutil.which return a relative
   # path or bare name, which names a different file once a caller or child

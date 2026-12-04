@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/golusoris/goenvoy/arr/v2"
+
+	"github.com/lusoris/SnatchArr/api/internal/idleconn"
 )
 
 // BaseFactory builds goenvoy clients with a shared API response policy.
@@ -129,6 +131,9 @@ func (t apiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return nil, pageErr
 }
 
+// CloseIdleConnections closes idle connections in the shared arr transport pool.
+func (t apiTransport) CloseIdleConnections() { idleconn.Close(t.base) }
+
 // HintAPIError adds a base URL hint for an empty 404, preserving the API error chain.
 func HintAPIError(err error, app string) error {
 	apiErr, ok := errors.AsType[*arr.APIError](err)
@@ -170,6 +175,9 @@ func (t cappedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = &cappedBody{ReadCloser: resp.Body, reader: &io.LimitedReader{R: resp.Body, N: t.maxBytes + 1}}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards idle connection cleanup to the base transport.
+func (t cappedTransport) CloseIdleConnections() { idleconn.Close(t.base) }
 
 type cappedBody struct {
 	io.ReadCloser

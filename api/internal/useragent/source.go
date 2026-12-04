@@ -21,6 +21,7 @@ import (
 
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
+	"github.com/lusoris/SnatchArr/api/internal/idleconn"
 )
 
 const (
@@ -165,6 +166,9 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards to Base so the client can close the underlying idle connections.
+func (t Transport) CloseIdleConnections() { idleconn.Close(t.Base) }
 
 // HTTPClient preserves the standard HTTP policy while optionally resolving the identity.
 func HTTPClient(timeout time.Duration, source Provider) *http.Client {
