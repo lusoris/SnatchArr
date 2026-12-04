@@ -33,6 +33,9 @@ jobs:
   # below, so workflow lint and CI/release script self-tests still gate it.
   workflows:
     name: Workflows (actionlint, pinned actions)
+    # Linux only (HISS-21): the checks read repository files, workflow text and planted fixtures,
+    # so their verdict is independent of the runner OS. The Renovate steps use Docker to pull and
+    # run the image and cosign to verify it. tools/ci/workflow-check.sh needs bash 4.4 or newer.
     runs-on: ubuntu-26.04
     # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
     timeout-minutes: 66
