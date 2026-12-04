@@ -152,6 +152,10 @@ jobs:
         timeout-minutes: 15
         env:
           PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
+          # The baseline shrink check compares against the event base, not origin/main, which
+          # can move on during the run. A push compares the pushed commit with itself; the step
+          # "The Opengrep baseline only shrinks" checks it against its before commit.
+          OPENGREP_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
         run: make workflows-verify
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
