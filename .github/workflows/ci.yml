@@ -34,8 +34,8 @@ jobs:
   workflows:
     name: Workflows (actionlint, pinned actions)
     runs-on: ubuntu-26.04
-    # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
-    timeout-minutes: 51
+    # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
+    timeout-minutes: 66
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -145,6 +145,11 @@ jobs:
           export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
           ref="$(bash tools/ci/renovate_image_pull.sh)"
           python3 -I tools/ci/renovate_presets.py --image "$ref"
+      - name: The full workflows-verify target passes every check and its planted cases
+        timeout-minutes: 15
+        env:
+          PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
+        run: make workflows-verify
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
   # arrive in any path. Each script first scans a case planted at run time and fails unless the

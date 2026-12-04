@@ -1142,7 +1142,7 @@ test_bash3_builtins_wiring() {
 
 test_bash3_builtins_wiring
 
-# workflow_timeout_source: emit the Python setup for the Workflows timeout check.
+# workflow_timeout_source: emit the Python setup for Workflows timeout checks and the job failure fixture.
 workflow_timeout_source() {
   cat <<'PY'
 import pathlib
@@ -1163,9 +1163,15 @@ job_m = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", 
 steps_m = re.search(r"^    steps:\n(?P<body>.*)\Z", job_m.group("body"), re.M | re.S) if job_m else None
 if job_m is None or steps_m is None:
     raise SystemExit("workflows job or steps block is missing")
-job_mins = re.findall(r"^    timeout-minutes: ([0-9]+)$", job_m.group("body"), re.M)
-if len(job_mins) != 1:
+job_timeouts = list(re.finditer(r"^    timeout-minutes: ([0-9]+)$", job_m.group("body"), re.M))
+if len(job_timeouts) != 1:
     raise SystemExit("workflows job timeout-minutes must appear once")
+job_timeout = job_timeouts[0]
+job_minutes = int(job_timeout[1])
+if mode == "plant-job-continue":
+    end = job_m.start("body") + job_timeout.end()
+    sys.stdout.write(text[:end] + "\n    continue-on-error: true" + text[end:])
+    sys.exit(0)
 blocks = re.findall(r"^      - .*?(?=^      - |\Z)", steps_m.group("body"), re.M | re.S)
 PY
 }
@@ -1177,6 +1183,7 @@ markers = {
     "      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3": "cosign-installer",
     "      - name: The Renovate pull helper and preset check refuse their planted cases": "planted-cases",
     "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases": "presets",
+    "      - name: The full workflows-verify target passes every check and its planted cases": "workflows-verify",
 }
 step_sum, presets_step, presets_min, seen = 0, None, 0, set()
 for block in blocks:
@@ -1207,9 +1214,9 @@ if mode in ("minimum", "minimum-without-dump"):
     print(((required if mode == "minimum" else base_req) + 59) // 60)
 elif presets_min * 60 < required:
     raise SystemExit(f"workflows step timeout {presets_min * 60}s is below required {required}s")
-elif int(job_mins[0]) < BASE_JOB_MINUTES + step_sum:
+elif job_minutes < BASE_JOB_MINUTES + step_sum:
     raise SystemExit(
-        f"workflows job timeout {job_mins[0]}m is below base job budget + step sum "
+        f"workflows job timeout {job_minutes}m is below base job budget + step sum "
         f"({BASE_JOB_MINUTES + step_sum}m)"
     )
 PY
@@ -1219,6 +1226,11 @@ PY
 assert_workflow_timeout() {
   { workflow_timeout_source; workflow_timeout_checks; } |
     python3 -I - "$1" "${2:-assert}" "${3:-$HERE/renovate_image_pull.sh}" "${4:-$HERE/renovate_presets.py}"
+}
+
+# plant_workflow_job_continue CI_YML TARGET: add continue-on-error after the Workflows job timeout.
+plant_workflow_job_continue() {
+  workflow_timeout_source | python3 -I - "$1" plant-job-continue > "$2"
 }
 
 # write_workflow_timeout SOURCE TARGET MINUTES: rewrite exactly one timeout in the Workflows presets step.
@@ -1296,26 +1308,18 @@ for tag, mins in (("job-at-bound", 25 + step_sum), ("job-below-bound", 24 + step
     mut, c = re.subn(r"^    timeout-minutes: [0-9]+$", f"    timeout-minutes: {mins}", job, flags=re.M)
     assert c == 1
     (out_dir / f"ci-{tag}.yml").write_text(text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8")
-planted_re = re.compile(
-    r"(^      - name: The Renovate pull helper and preset check refuse their planted cases\n)"
-    r"        timeout-minutes: [0-9]+\n",
-    re.M,
-)
-mut_planted, cp = planted_re.subn(r"\1", job, count=1)
-assert cp == 1
-(out_dir / "ci-planted-step-no-timeout.yml").write_text(
-    text[: job_m.start("body")] + mut_planted + text[job_m.end("body") :], encoding="utf-8"
-)
-cosign_re = re.compile(
-    r"(^      - uses: sigstore/cosign-installer@[^\n]+\n)"
-    r"        timeout-minutes: [0-9]+\n",
-    re.M,
-)
-mut_cosign, cc = cosign_re.subn(r"\1", job, count=1)
-assert cc == 1
-(out_dir / "ci-cosign-step-no-timeout.yml").write_text(
-    text[: job_m.start("body")] + mut_cosign + text[job_m.end("body") :], encoding="utf-8"
-)
+for tag, marker in (
+    ("planted", "name: The Renovate pull helper and preset check refuse their planted cases"),
+    ("cosign", r"uses: sigstore/cosign-installer@[^\n]+"),
+    ("workflows-verify", "name: The full workflows-verify target passes every check and its planted cases"),
+):
+    mut, count = re.subn(
+        rf"(^      - {marker}\n)        timeout-minutes: [0-9]+\n", r"\1", job, flags=re.M
+    )
+    assert count == 1
+    (out_dir / f"ci-{tag}-step-no-timeout.yml").write_text(
+        text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8"
+    )
 PY
 }
 
@@ -1359,6 +1363,11 @@ test_workflow_timeout() {
   check_case "workflow-cosign-step-missing-timeout" 1 "$rc" \
     "workflows step must carry exactly one timeout-minutes: - uses: sigstore/cosign-installer" "$out"
 
+  rc=0; out="$(assert_workflow_timeout "$work/ci-workflows-verify-step-no-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflows-verify-step-missing-timeout" 1 "$rc" \
+    "workflows step must carry exactly one timeout-minutes: - name: The full workflows-verify target" "$out"
+  echo "ok   workflows-verify-step-missing-timeout"
+
   sed '/^readonly COSIGN_TIMEOUT_SECONDS=/d' "$HERE/renovate_image_pull.sh" > "$work/pull-no-cosign-timeout.sh"
   rc=0; out="$(assert_workflow_timeout "$ci" assert "$work/pull-no-cosign-timeout.sh" 2>&1)" || rc=$?
   check_case "workflow-missing-cosign-const" 1 "$rc" "missing timeout constant" "$out"
@@ -1374,7 +1383,7 @@ test_workflow_timeout() {
   echo "ok   workflow-timeout-26-and-boundaries (minimum=${minimum}m)"
 }
 
-# assert_workflow_failure_wiring CI_YML: require the Workflows job and Renovate steps to fail closed.
+# assert_workflow_failure_wiring CI_YML: require the Workflows job and checked steps to fail closed.
 assert_workflow_failure_wiring() {
   python3 -I - "$1" <<'PY'
 import pathlib
@@ -1389,21 +1398,49 @@ job = job_m.group("body")
 if re.search(r"^    (?:if|continue-on-error):", job, re.M):
     raise SystemExit("workflows job has conditional or non-failing execution")
 blocks = re.findall(r"^      - .*?(?=^      - |\Z)", job, re.M | re.S)
+verify_step = "      - name: The full workflows-verify target passes every check and its planted cases"
 markers = (
     "      - name: The Renovate pull helper and preset check refuse their planted cases",
     "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases",
+    verify_step,
 )
 for marker in markers:
-    block = next((candidate for candidate in blocks if candidate.startswith(marker)), None)
+    block = next((candidate for candidate in blocks if candidate.splitlines()[0] == marker), None)
     if block is None:
         raise SystemExit(f"workflows step is missing: {marker.strip()}")
     if re.search(r"^        (?:if|continue-on-error):", block, re.M):
         raise SystemExit(f"workflows step is conditional or non-failing: {marker.strip()}")
+    if marker == verify_step and re.findall(r"^        run: (.*)$", block, re.M) != ["make workflows-verify"]:
+        raise SystemExit("workflows-verify step must run the whole target")
 PY
 }
 
+# test_workflow_verify_failure_wiring CI_YML: reject conditional, non-failing and no-op target steps.
+test_workflow_verify_failure_wiring() {
+  local ci="$1" key value rc out
+  local step=$'      - name: The full workflows-verify target passes every check and its planted cases\n'
+  local run=$'        run: make workflows-verify\n'
+  local fixture="$work/ci-workflows-verify-wiring.yml"
+  for key in continue-on-error if; do
+    value=true
+    if [ "$key" = if ]; then
+      value=false
+    fi
+    plant_replacement "$ci" "$fixture" "$step" "$step        $key: $value"$'\n'
+    rc=0; out="$(assert_workflow_failure_wiring "$fixture" 2>&1)" || rc=$?
+    check_case "workflows-verify-step-$key" 1 "$rc" "is conditional or non-failing" "$out"
+    echo "ok   workflows-verify-step-$key"
+  done
+  plant_replacement "$ci" "$fixture" "$run" $'        run: true\n'
+  rc=0; out="$(assert_workflow_failure_wiring "$fixture" 2>&1)" || rc=$?
+  check_case "workflows-verify-step-no-op" 1 "$rc" "must run the whole target" "$out"
+  echo "ok   workflows-verify-step-no-op"
+}
+
 expect_named_pass "real-ci-workflow-timeout" assert_workflow_timeout "$HERE/../../.github/workflows/ci.yml"
+echo "ok   real-ci-workflow-timeout"
 expect_named_pass "real-workflow-failure-wiring" assert_workflow_failure_wiring "$HERE/../../.github/workflows/ci.yml"
+echo "ok   real-workflow-failure-wiring"
 
 presets_step=$'      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases\n        timeout-minutes: 18\n'
 plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-presets-continue.yml" \
@@ -1414,10 +1451,11 @@ plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-presets-if.ym
   "$presets_step" "$presets_step        if: true\n"
 expect_named_fail "workflow-presets-if" "presets if passed" \
   assert_workflow_failure_wiring "$work/ci-presets-if.yml"
-plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-job-continue.yml" \
-  $'    timeout-minutes: 51\n' $'    timeout-minutes: 51\n    continue-on-error: true\n'
+plant_workflow_job_continue "$HERE/../../.github/workflows/ci.yml" "$work/ci-job-continue.yml"
 expect_named_fail "workflow-job-continue-on-error" "job continue-on-error passed" \
   assert_workflow_failure_wiring "$work/ci-job-continue.yml"
+echo "ok   workflow-job-continue-on-error"
+test_workflow_verify_failure_wiring "$HERE/../../.github/workflows/ci.yml"
 
 sed '/python3 -I tools\/ci\/renovate_presets.py/d' "$HERE/../../.github/workflows/ci.yml" \
   > "$work/ci-no-check.yml"
