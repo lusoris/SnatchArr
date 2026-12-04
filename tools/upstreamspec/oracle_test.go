@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"slices"
 	"sort"
@@ -23,6 +24,9 @@ import (
 
 // maxOracleNodes bounds both YAML nodes decoded and schema mappings converted by the oracle.
 const maxOracleNodes = 1 << 14
+
+// maxOracleVisits bounds schema visits one validation may make, apart from maxOracleNodes.
+const maxOracleVisits = maxOracleNodes << 4
 
 // draft202012 is the dialect the oracle states; jsonschema-go validates it and draft-07 only.
 const draft202012 = "https://json-schema.org/draft/2020-12/schema"
@@ -226,7 +230,7 @@ func (d *yamlDecoder) expandSequence(n *yaml.Node, put func(any)) ([]yamlStep, e
 }
 
 // expandMapping reserves keys and values, decodes scalar keys via yaml.Node.Decode, and rejects
-// merge, non-scalar, or explicitly null-tagged keys.
+// merge, non-scalar, explicitly null-tagged keys, or keys whose decoded spelling differs from Value.
 func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, error) {
 	if err := d.reserve(len(n.Content)); err != nil {
 		return nil, err
@@ -253,6 +257,10 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 		var key string
 		if err := keyNode.Decode(&key); err != nil {
 			return nil, fmt.Errorf("decode key: %w: %w", errOutsideOracle, err)
+		}
+		// The builder reads keyword names from Value; yaml.v3 decodes a !!binary key from base64.
+		if key != keyNode.Value {
+			return nil, errOutsideOracle
 		}
 		entries = append(entries, entry{key: key, val: valNode})
 	}
@@ -357,8 +365,9 @@ type compileJob struct {
 // matching where openapi.go resolve cuts a recursive cycle with nil; every other reference points
 // to variant (Name, open + Name, unguarded + Name) and keeps target constraints intact. Entries
 // after the first of anyOf and oneOf compile exactly because openapi.go builds only from the first
-// alternative, so no cut null reaches them. Queued jobs count against maxOracleNodes before they
-// are converted.
+// alternative, so no cut null reaches them. additionalProperties, contains, propertyNames,
+// unevaluatedItems and unevaluatedProperties compile exactly because the builder builds no value
+// from them. Queued jobs count against maxOracleNodes before they are converted.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	return newSchemaCompiler(components).compile(response)
 }
@@ -555,7 +564,9 @@ func insertSorted(open []string, name string) []string {
 // enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings,
 // forcing exact mode on not and on entries after the first of anyOf and oneOf; entry 0 of anyOf and
 // oneOf and every entry of allOf and prefixItems keep the caller's mode. enum, const, default
-// and example values are data, never schemas, and stay untouched.
+// and example values are data, never schemas, and stay untouched. additionalProperties, contains,
+// propertyNames, unevaluatedItems and unevaluatedProperties compile exactly because the builder
+// builds no value from them; items keeps the caller's mode.
 func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
 	for _, key := range []string{"properties", "patternProperties"} {
 		c.enqueueMap(src, dst, key, open, nil, exact)
@@ -563,8 +574,9 @@ func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarde
 	for _, key := range []string{"dependentSchemas", "definitions", "$defs"} {
 		c.enqueueMap(src, dst, key, open, unguarded, exact)
 	}
-	for _, key := range []string{"items", "additionalProperties", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
-		c.enqueueSingle(src, dst, key, open, nil, exact)
+	c.enqueueSingle(src, dst, "items", open, nil, exact)
+	for _, key := range []string{"additionalProperties", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
+		c.enqueueSingle(src, dst, key, open, nil, true)
 	}
 	for _, key := range []string{"if", "then", "else", "contentSchema"} {
 		c.enqueueSingle(src, dst, key, open, unguarded, exact)
@@ -667,10 +679,241 @@ func exactExampleNumbers(example []byte) error {
 	return errOutsideOracle
 }
 
-// validateExample checks example against resolved. exactExampleNumbers first refuses, with
-// errOutsideOracle, an example number float64 cannot hold exactly; decodeSpec refuses such numbers
-// in the schema, so decoding both sides as float64 keeps equal values equal and distinct values
-// distinct.
+// oracleSchemaChildren lists the subschema fields visited by jsonschema-go v0.4.3 everyChild.
+func oracleSchemaChildren(s *jsonschema.Schema) []*jsonschema.Schema {
+	children := []*jsonschema.Schema{
+		s.Items, s.AdditionalItems, s.Contains, s.UnevaluatedItems,
+		s.AdditionalProperties, s.PropertyNames, s.UnevaluatedProperties, s.Not, s.If, s.Then,
+		s.Else, s.ContentSchema,
+	}
+	for _, group := range [][]*jsonschema.Schema{s.PrefixItems, s.ItemsArray, s.AllOf, s.AnyOf, s.OneOf} {
+		children = append(children, group...)
+	}
+	for _, group := range []map[string]*jsonschema.Schema{
+		s.Defs, s.Definitions, s.DependencySchemas, s.Properties, s.PatternProperties, s.DependentSchemas,
+	} {
+		for _, child := range group {
+			children = append(children, child)
+		}
+	}
+	return children
+}
+
+// oracleMultiples collects each reachable schema's multipleOf once, including definitions.
+func oracleMultiples(root *jsonschema.Schema) []float64 {
+	var multiples []float64
+	seen := make(map[*jsonschema.Schema]bool)
+	stack := []*jsonschema.Schema{root}
+	for len(stack) > 0 {
+		s := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if s == nil || seen[s] {
+			continue
+		}
+		seen[s] = true
+		if s.MultipleOf != nil {
+			multiples = append(multiples, *s.MultipleOf)
+		}
+		stack = append(stack, oracleSchemaChildren(s)...)
+	}
+	return multiples
+}
+
+// oracleNumbers collects float64 values from a decoded JSON instance without recursion.
+func oracleNumbers(instance any) []float64 {
+	var numbers []float64
+	stack := []any{instance}
+	for len(stack) > 0 {
+		v := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch value := v.(type) {
+		case float64:
+			numbers = append(numbers, value)
+		case []any:
+			stack = append(stack, value...)
+		case map[string]any:
+			for _, child := range value {
+				stack = append(stack, child)
+			}
+		}
+	}
+	return numbers
+}
+
+// exactOracleMultiples refuses rounded divisibility verdicts and more than maxOracleNodes pairs.
+func exactOracleMultiples(root *jsonschema.Schema, instance any) error {
+	multiples, numbers := oracleMultiples(root), oracleNumbers(instance)
+	if len(multiples) > 0 && len(numbers) > maxOracleNodes/len(multiples) {
+		return errOutsideOracle
+	}
+	for _, x := range numbers {
+		for _, m := range multiples {
+			_, fraction := math.Modf(x / m)
+			quotient := new(big.Rat).Quo(new(big.Rat).SetFloat64(x), new(big.Rat).SetFloat64(m))
+			if (fraction == 0) != quotient.IsInt() {
+				return errOutsideOracle
+			}
+		}
+	}
+	return nil
+}
+
+// oracleInstance gives each instance value and property name a stable identity for memoization.
+// Children are expanded once, only when a schema visits this node.
+type oracleInstance struct {
+	value      any
+	expanded   bool
+	properties map[string]*oracleInstance
+	names      map[string]*oracleInstance
+	items      []*oracleInstance
+}
+
+// expand creates immediate instance children without recursing into their values.
+func (n *oracleInstance) expand() {
+	if n.expanded {
+		return
+	}
+	n.expanded = true
+	switch value := n.value.(type) {
+	case map[string]any:
+		n.properties = make(map[string]*oracleInstance, len(value))
+		n.names = make(map[string]*oracleInstance, len(value))
+		for key, child := range value {
+			n.properties[key] = &oracleInstance{value: child}
+			n.names[key] = &oracleInstance{value: key}
+		}
+	case []any:
+		n.items = make([]*oracleInstance, len(value))
+		for i, child := range value {
+			n.items[i] = &oracleInstance{value: child}
+		}
+	}
+}
+
+// oracleVisit identifies a schema application to one instance node, including string property names.
+type oracleVisit struct {
+	schema   *jsonschema.Schema
+	instance *oracleInstance
+}
+
+// oracleVisitFrame retains child visits until their memoized counts can be summed on exit.
+type oracleVisitFrame struct {
+	visit    oracleVisit
+	children []oracleVisit
+	exit     bool
+}
+
+// appendOracleVisits appends the non-nil schema applications at a single instance node.
+func appendOracleVisits(dst []oracleVisit, instance *oracleInstance, schemas ...*jsonschema.Schema) []oracleVisit {
+	for _, schema := range schemas {
+		if schema != nil {
+			dst = append(dst, oracleVisit{schema, instance})
+		}
+	}
+	return dst
+}
+
+// oraclePropertyVisits over-counts patterns and additional/unevaluated properties at every key.
+// Property names are string instances, separate from the values stored under those names.
+func oraclePropertyVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance) []oracleVisit {
+	for key, child := range n.properties {
+		dst = appendOracleVisits(dst, child, s.Properties[key], s.AdditionalProperties, s.UnevaluatedProperties)
+		dst = appendOracleVisits(dst, n.names[key], s.PropertyNames)
+		for _, pattern := range s.PatternProperties {
+			dst = appendOracleVisits(dst, child, pattern)
+		}
+	}
+	return dst
+}
+
+// oracleVisitChildren bounds every schema application made by jsonschema-go's 2020-12 validator.
+// It includes all in-place branches and over-counts items, contains and unevaluatedItems at each
+// element; only prefixItems and named properties select a particular child.
+func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema) ([]oracleVisit, error) {
+	s, n := v.schema, v.instance
+	children := appendOracleVisits(nil, n, s.Not, s.If, s.Then, s.Else)
+	for _, group := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf} {
+		children = appendOracleVisits(children, n, group...)
+	}
+	for _, dependent := range s.DependentSchemas {
+		children = appendOracleVisits(children, n, dependent)
+	}
+	if s.Ref != "" {
+		key, ok := strings.CutPrefix(s.Ref, "#/$defs/")
+		if !ok || defs[key] == nil {
+			return nil, errOutsideOracle
+		}
+		children = appendOracleVisits(children, n, defs[key])
+	}
+	n.expand()
+	children = oraclePropertyVisits(children, s, n)
+	for i, child := range n.items {
+		children = appendOracleVisits(children, child, s.Items, s.Contains, s.UnevaluatedItems)
+		if i < len(s.PrefixItems) {
+			children = appendOracleVisits(children, child, s.PrefixItems[i])
+		}
+	}
+	return children, nil
+}
+
+// sumOracleVisits adds completed child counts, saturating at budget + 1 before addition overflows.
+func sumOracleVisits(children []oracleVisit, memo map[oracleVisit]int, budget int) int {
+	total := 1
+	for _, child := range children {
+		if memo[child] > budget-total {
+			return budget + 1
+		}
+		total += memo[child]
+	}
+	return total
+}
+
+// countOracleVisits memoizes (schema, instance) visit counts with an explicit postorder stack.
+// An active pair is an in-place cycle; descending recursion uses a distinct instance node.
+// Counts saturate at budget + 1; cycles, unknown references and excess visits refuse validation.
+func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, error) {
+	if budget < 1 {
+		return budget + 1, errOutsideOracle
+	}
+	first := oracleVisit{root, &oracleInstance{value: instance}}
+	memo, active := make(map[oracleVisit]int), make(map[oracleVisit]bool)
+	stack := []oracleVisitFrame{{visit: first}}
+	for len(stack) > 0 {
+		frame := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if frame.exit {
+			count := sumOracleVisits(frame.children, memo, budget)
+			if count > budget {
+				return count, errOutsideOracle
+			}
+			memo[frame.visit] = count
+			delete(active, frame.visit)
+			continue
+		}
+		if _, ok := memo[frame.visit]; ok {
+			continue
+		}
+		if active[frame.visit] {
+			return 0, errOutsideOracle
+		}
+		children, err := oracleVisitChildren(frame.visit, root.Defs)
+		if err != nil {
+			return 0, err
+		}
+		active[frame.visit] = true
+		stack = append(stack, oracleVisitFrame{visit: frame.visit, children: children, exit: true})
+		for _, child := range children {
+			stack = append(stack, oracleVisitFrame{visit: child})
+		}
+	}
+	return memo[first], nil
+}
+
+// validateExample checks example against resolved, refusing numbers float64 cannot hold exactly,
+// rounded multipleOf verdicts that disagree with exact divisibility, and more than maxOracleNodes
+// number/divisor pairs with errOutsideOracle. decodeSpec applies the same exact-number domain to
+// the schema, keeping equal values equal and distinct values distinct. Validation also refuses
+// in-place cycles, unknown references and visit counts above maxOracleVisits.
 func validateExample(resolved *jsonschema.Resolved, example []byte) error {
 	if err := exactExampleNumbers(example); err != nil {
 		return err
@@ -678,6 +921,12 @@ func validateExample(resolved *jsonschema.Resolved, example []byte) error {
 	var instance any
 	if err := json.Unmarshal(example, &instance); err != nil {
 		return fmt.Errorf("decode example: %w", err)
+	}
+	if err := exactOracleMultiples(resolved.Schema(), instance); err != nil {
+		return err
+	}
+	if _, err := countOracleVisits(resolved.Schema(), instance, maxOracleVisits); err != nil {
+		return err
 	}
 	if err := resolved.Validate(instance); err != nil {
 		return fmt.Errorf("validate: %w", err)
@@ -988,6 +1237,8 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 		{"negative sequence key", "x-bad: {[a]: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative null-tagged keyword name in oneOf", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [~]}, {!!null type: integer}]}", "{}"), "")},
 		{"negative null-tagged key in an ignored field", "x-bad: {!!null type: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative binary-tagged keyword name in oneOf", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [~]}, {!!binary dHlwZQ==: integer}]}", "{}"), "")},
+		{"negative binary-tagged key in an ignored field", "x-bad: {!!binary dHlwZQ==: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative unknown keyword", fmt.Sprintf(schemaDocument("{type: string, foo: 1}", "{}"), "")},
 		{"negative nested unknown keyword", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: string, foo: 1}}}", "{}"), "")},
@@ -1191,7 +1442,13 @@ func TestExampleOracleCycleKeys(t *testing.T) {
 	propCycle := "{A: {type: object, properties: {x: {$ref: '#/components/schemas/B'}}}, B: {$ref: '#/components/schemas/A'}}"
 	laterResp := "{anyOf: [{type: string}, {type: object, properties: {p: {$ref: '#/components/schemas/X1'}}}]}"
 	laterSchemas := "{X1: {type: object, properties: {q: {$ref: '#/components/schemas/X1'}}}}"
+	additional := "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', additionalProperties: {$ref: '#/components/schemas/A'}}}}, B: {type: object, properties: {p: {}}}}"
+	items := "{A: {type: array, items: {$ref: '#/components/schemas/A'}}}"
 	runOracleCases(t, []oracleCase{
+		{"negative additionalProperties beside a ref keeps its target exact", refASchema, additional, `{"child":{"p":null}}`, false},
+		{"positive additionalProperties beside a ref accepts its target", refASchema, additional, `{"child":{"p":{}}}`, true},
+		{"positive items cycle keeps its cut", refASchema, items, `[null]`, true},
+		{"negative items cycle keeps its type check", refASchema, items, `[1]`, false},
 		{"positive property-only cycle keeps its variant cut", refASchema, propCycle, `{"x":null}`, true},
 		{"positive property-only cycle keeps its variant nested cut", refASchema, propCycle, `{"x":{"x":null}}`, true},
 		{"negative property-only cycle keeps its variant type check", refASchema, propCycle, `{"x":1}`, false},
@@ -1361,4 +1618,154 @@ func FuzzExampleValid(f *testing.F) {
 			t.Errorf("example %s does not satisfy its schema: %v", file.Operations["GET /x"].Response, err)
 		}
 	})
+}
+
+// TestExampleOracleMultipleOfExactness checks floating-point divisibility against exact arithmetic.
+func TestExampleOracleMultipleOfExactness(t *testing.T) {
+	t.Parallel()
+	checkOracleMultiplePairs(t)
+	cases := []struct {
+		name, schema, example string
+		outside, valid, build bool
+	}{
+		{"negative oneOf branch undecidable at 2^55", "{oneOf: [{enum: [36028797018963968]}, {multipleOf: 3}]}", "36028797018963968", true, false, true},
+		{"negative plain multipleOf undecidable at 2^54", "{type: integer, multipleOf: 3}", "18014398509481984", true, false, false},
+		{"boundary 2^53 decided by both", "{type: integer, multipleOf: 3}", "9007199254740992", false, false, false},
+		{"positive control 6", "{type: number, multipleOf: 3}", "6", false, true, false},
+		{"negative control 5", "{type: number, multipleOf: 3}", "5", false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fmt.Sprintf(schemaDocument(tc.schema, "{}"), "")
+			resolved, err := exampleSchema(spec)
+			if err != nil {
+				t.Fatalf("exampleSchema: %v", err)
+			}
+			if tc.build {
+				if got := string(buildGETXExample(t, spec)); got != tc.example {
+					t.Fatalf("builder example = %s, want %s", got, tc.example)
+				}
+			}
+			err = validateExample(resolved, []byte(tc.example))
+			if errors.Is(err, errOutsideOracle) != tc.outside || (err == nil) != tc.valid {
+				t.Errorf("validateExample = %v, want outside=%t valid=%t", err, tc.outside, tc.valid)
+			}
+		})
+	}
+}
+
+// oracleFanoutChain builds fifteen anyOf levels, sharing the next component across alternatives.
+func oracleFanoutChain(width int) string {
+	parts := make([]string, 0, 16)
+	for i := range 15 {
+		ref := "{$ref: '#/components/schemas/C" + strconv.Itoa(i+1) + "'}"
+		parts = append(parts, fmt.Sprintf("C%d: {anyOf: [%s]}", i, strings.Join(slices.Repeat([]string{ref}, width), ", ")))
+	}
+	parts = append(parts, "C15: {type: integer}")
+	return fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/C0'}", "{"+strings.Join(parts, ", ")+"}"), "")
+}
+
+// TestExampleOracleValidationBudget checks shared-reference fan-out and exact visit boundaries.
+func TestExampleOracleValidationBudget(t *testing.T) {
+	t.Parallel()
+	checkOracleVisitCases(t)
+	for _, tc := range []struct {
+		name  string
+		width int
+		want  error
+	}{
+		{"negative anyOf fan-out chain past the visit budget", 4, errOutsideOracle},
+		{"positive single-alternative chain validates", 1, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			resolved, err := exampleSchema(oracleFanoutChain(tc.width))
+			if err != nil {
+				t.Fatalf("exampleSchema: %v", err)
+			}
+			if err := validateExample(resolved, []byte("1")); !errors.Is(err, tc.want) {
+				t.Errorf("validateExample = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		budget int
+		want   error
+	}{
+		{"boundary count at the budget passes", 4, nil},
+		{"boundary count past the budget refuses", 3, errOutsideOracle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			// One root plus three integer alternatives makes exactly four visits.
+			spec := fmt.Sprintf(schemaDocument("{anyOf: [{type: integer}, {type: integer}, {type: integer}]}", "{}"), "")
+			resolved, err := exampleSchema(spec)
+			if err != nil {
+				t.Fatalf("exampleSchema: %v", err)
+			}
+			count, err := countOracleVisits(resolved.Schema(), float64(1), tc.budget)
+			if count != 4 || !errors.Is(err, tc.want) {
+				t.Errorf("countOracleVisits = (%d, %v), want (4, %v)", count, err, tc.want)
+			}
+		})
+	}
+}
+
+// checkOracleMultiplePairs checks the number/divisor product on both sides of maxOracleNodes.
+func checkOracleMultiplePairs(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		name  string
+		pairs int
+		want  error
+	}{
+		{"boundary multipleOf pairs at the bound", maxOracleNodes, nil},
+		{"negative multipleOf pairs past the bound", maxOracleNodes + 1, errOutsideOracle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			multiple := float64(3)
+			root := &jsonschema.Schema{MultipleOf: &multiple}
+			instance := slices.Repeat([]any{float64(6)}, tc.pairs)
+			if err := exactOracleMultiples(root, instance); !errors.Is(err, tc.want) {
+				t.Errorf("exactOracleMultiples = %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+// checkOracleVisitCases covers in-place keywords, descending keywords, references and cycles.
+func checkOracleVisitCases(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		name, schema, instance string
+		count                  int
+		want                   error
+	}{
+		{"positive all in-place keywords counted", `{"allOf":[{},{}],"anyOf":[{},{}],"oneOf":[{},{}],"not":{},"if":{},"then":{},"else":{},"dependentSchemas":{"a":{}}}`, `{"a":1}`, 12, nil},
+		{"positive object keywords and string names counted", `{"properties":{"a":{},"absent":{}},"patternProperties":{"x":{},"y":{}},"additionalProperties":{},"unevaluatedProperties":{},"propertyNames":{"properties":{"x":{}}}}`, `{"a":{"x":1},"b":2}`, 12, nil},
+		{"positive array keywords and prefix indices counted", `{"prefixItems":[{},{},{}],"items":{},"contains":{},"unevaluatedItems":{}}`, `[1,2]`, 9, nil},
+		{"positive descending reference cycle terminates", `{"$ref":"#/$defs/A","$defs":{"A":{"properties":{"next":{"$ref":"#/$defs/A"}}}}}`, `{"next":{"next":null}}`, 6, nil},
+		{"negative in-place reference cycle", `{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}`, `1`, 0, errOutsideOracle},
+		{"negative reference outside defs", `{"$ref":"#/else/A"}`, `1`, 0, errOutsideOracle},
+		{"negative missing reference target", `{"$ref":"#/$defs/absent"}`, `1`, 0, errOutsideOracle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var root jsonschema.Schema
+			if err := json.Unmarshal([]byte(tc.schema), &root); err != nil {
+				t.Fatalf("decode schema: %v", err)
+			}
+			var instance any
+			if err := json.Unmarshal([]byte(tc.instance), &instance); err != nil {
+				t.Fatalf("decode instance: %v", err)
+			}
+			count, err := countOracleVisits(&root, instance, maxOracleVisits)
+			if count != tc.count || !errors.Is(err, tc.want) {
+				t.Errorf("countOracleVisits = (%d, %v), want (%d, %v)", count, err, tc.count, tc.want)
+			}
+		})
+	}
 }
