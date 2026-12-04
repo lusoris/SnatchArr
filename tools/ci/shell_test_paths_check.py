@@ -8,11 +8,13 @@ Exit 0 = clean, 1 = findings, 2 = the check could not run.
 The parser does not read the `<>` operator, so a script using it cannot be checked (exit 2).
 Check function bodies where defined; caller redirects do not clear inner findings.
 `coproc` and GNU `/usr/bin/time` options beyond `-p` stop stripping without findings.
+`env -S` supports safe literal strings; unsupported or dynamic strings fail closed (exit 2).
 """
 
 from __future__ import annotations
 
 import argparse
+import shlex
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,8 +93,7 @@ class TreeContext:
     root: Node
     depth: int
     outer_line: int | None
-    fd1: str
-    fd2: str
+    fds: dict[int, str]
     stats: ScanStats
 
 
@@ -157,12 +158,10 @@ def take_digits(body: bytes, start: int, max_len: int, allowed: frozenset[int]) 
 def decode_unicode_escape(digits: bytes) -> bytes:
     """Encode a hexadecimal Unicode scalar value to UTF-8 bytes."""
     codepoint = int(digits, 16)
-    if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
-        return (
-            chr(codepoint).encode("utf-8", errors="surrogateescape")
-            if codepoint <= 0x10FFFF
-            else b""
-        )
+    if codepoint > 0x10FFFF:
+        return b""
+    if 0xD800 <= codepoint <= 0xDFFF:
+        return chr(codepoint).encode("utf-8", errors="surrogatepass")
     return chr(codepoint).encode("utf-8")
 
 
@@ -483,6 +482,8 @@ def step_env_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
     idx = 0
     limit = len(arg_nodes)
     while idx < limit:
+        if is_env_split_option(arg_nodes[idx]):
+            return "not_wrapper", 0
         action, nxt = step_env_option(arg_nodes, idx)
         if action == "stop":
             return "stop", 0
@@ -492,6 +493,66 @@ def step_env_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
     while idx < limit and is_env_assignment(arg_nodes[idx]):
         idx += 1
     return "strip", idx
+
+
+def is_env_split_option(node: Node) -> bool:
+    """Recognize literal and dynamic split options before stripping an env wrapper."""
+    value = literal_text(node)
+    prefix = leading_literal_prefix(node) if value is None else value
+    return prefix.startswith(("-S", "--split-string=")) or prefix == "--split-string"
+
+
+def env_split_parts(
+    value: str, idx: int, arg_nodes: list[Node]
+) -> tuple[str | None, list[Node]] | None:
+    """Return the split-string operand and remaining arguments for one env option."""
+    if value in ("-S", "--split-string"):
+        if idx + 1 >= len(arg_nodes):
+            return None, []
+        return literal_text(arg_nodes[idx + 1]), arg_nodes[idx + 2 :]
+    if value.startswith("-S") and len(value) > 2:
+        return value[2:], arg_nodes[idx + 1 :]
+    if value.startswith("--split-string="):
+        return value.removeprefix("--split-string="), arg_nodes[idx + 1 :]
+    return None
+
+
+def split_env_words(text: str | None, rel_path: str, line: int) -> list[str]:
+    """Split the supported env operand grammar, refusing expansion and escapes."""
+    error = f"{rel_path}:{line}: env -S string was not inspected"
+    if text is None or any(char in text for char in "\\$#\n\r\v\f"):
+        raise RuntimeError(error)
+    try:
+        words = shlex.split(text, posix=True)
+    except ValueError as exc:
+        raise RuntimeError(error) from exc
+    if not words:
+        raise RuntimeError(error)
+    return words
+
+
+def env_split_source(
+    name: str | None, arg_nodes: list[Node], rel_path: str, line: int
+) -> bytes | None:
+    """Reparse split words followed by the remaining arguments in their original quoting."""
+    if name is None or cmd_basename(name) != "env":
+        return None
+    idx = 0
+    while idx < len(arg_nodes):
+        node = arg_nodes[idx]
+        if is_env_split_option(node):
+            value = literal_text(node)
+            parts = (
+                env_split_parts(value, idx, arg_nodes) if value is not None else None
+            )
+            split_text, rest = parts if parts is not None else (None, [])
+            words = split_env_words(split_text, rel_path, line)
+            prefix = shlex.join(words).encode("utf-8", errors="surrogateescape")
+            return b" ".join([prefix, *(arg.text or b"" for arg in rest)])
+        action, idx = step_env_option(arg_nodes, idx)
+        if action != "next":
+            break
+    return None
 
 
 def wrapper_step(base: str, arg_nodes: list[Node]) -> tuple[str, int] | None:
@@ -657,31 +718,70 @@ def command_redirects(cmd: Node) -> list[Node]:
     return reds
 
 
-def resolve_fds(cmd: Node, ctx: TreeContext) -> tuple[str, str]:
-    """Compute final (fd1, fd2) targets for cmd from outer context and redirects."""
+def resolve_fds(cmd: Node, ctx: TreeContext) -> dict[int, str]:
+    """Compute final descriptor targets for cmd from outer context and redirects."""
     chain, reached_root = ancestor_chain(cmd, ctx.root)
-    fds: dict[int, str] = (
-        {1: ctx.fd1, 2: ctx.fd2} if reached_root else {1: "inherited", 2: "inherited"}
-    )
-    for ancestor, child in reversed(chain):
-        if ancestor.type == "pipeline":
-            pipe_out, pipe_err = pipeline_stage_pipes(ancestor, child)
-            if pipe_out:
-                fds[1] = "pipe"
-            if pipe_err:
-                fds[2] = "pipe"
-        elif (
-            ancestor.type == "redirected_statement"
-            and child != cmd
-            and ancestor.child_by_field_name("body") == child
-        ):
-            for red in ancestor.children_by_field_name("redirect"):
+    fds = dict(ctx.fds)
+    if not reached_root:
+        fds[1] = "inherited"
+        fds[2] = "inherited"
+    if not reached_root:
+        outer_node = chain[-1][0] if chain else cmd
+        boundary = outer_node.parent
+        if boundary is not None and boundary.type == "function_definition":
+            for red in boundary.children_by_field_name("redirect"):
                 if red.type == "file_redirect":
                     apply_file_redirect(red, fds)
+    pipe_err = apply_ancestor_context(cmd, chain, fds)
     for red in command_redirects(cmd):
         if red.type == "file_redirect":
             apply_file_redirect(red, fds)
-    return fds[1], fds[2]
+    if pipe_err:
+        fds[2] = fds[1]
+    return fds
+
+
+def apply_node_redirects(node: Node, fds: dict[int, str]) -> None:
+    """Apply the redirects owned by one compound statement in source order."""
+    for red in node.children_by_field_name("redirect"):
+        if red.type == "file_redirect":
+            apply_file_redirect(red, fds)
+
+
+def is_command_stage(stage: Node, cmd: Node) -> bool:
+    """Identify a simple pipeline stage whose prefix and suffix redirects apply together."""
+    return stage == cmd or (
+        stage.type == "redirected_statement"
+        and stage.child_by_field_name("body") == cmd
+    )
+
+
+def apply_ancestor_context(
+    cmd: Node, chain: list[tuple[Node, Node]], fds: dict[int, str]
+) -> bool:
+    """Apply pipeline and compound redirects outside the command node."""
+    pipe_err = False
+    redirected_stage = None
+    for ancestor, child in reversed(chain):
+        if ancestor.type == "pipeline":
+            pipe_out, stage_pipe_err = pipeline_stage_pipes(ancestor, child)
+            if pipe_out:
+                fds[1] = "pipe"
+            if stage_pipe_err:
+                if is_command_stage(child, cmd):
+                    pipe_err = True
+                else:
+                    apply_node_redirects(child, fds)
+                    fds[2] = fds[1]
+                    redirected_stage = child
+        elif (
+            ancestor.type == "redirected_statement"
+            and child != cmd
+            and ancestor != redirected_stage
+            and ancestor.child_by_field_name("body") == child
+        ):
+            apply_node_redirects(ancestor, fds)
+    return pipe_err
 
 
 def sh_c_script_arg(arg_nodes: list[Node]) -> Node | None:
@@ -774,10 +874,20 @@ def inspect_command(
         return None
     line = ctx.outer_line if ctx.outer_line is not None else cmd.start_point[0] + 1
     name, arg_nodes = strip_wrappers(raw_name, raw_args, rel_path, line, ctx.stats)
+    env_source = env_split_source(name, arg_nodes, rel_path, line)
+    if env_source is not None:
+        if ctx.depth + 1 > MAX_NESTED_DEPTH:
+            raise RuntimeError(
+                f"{rel_path}:{line}: nested shell depth exceeds {MAX_NESTED_DEPTH}"
+            )
+        fds = resolve_fds(cmd, ctx)
+        sub_root = parse_checked(parser, rel_path, env_source, line)
+        return TreeContext(sub_root, ctx.depth + 1, line, fds, ctx.stats)
     if name is None:
         return None
     if is_command_v(name, arg_nodes):
-        fd1, _ = resolve_fds(cmd, ctx)
+        fds = resolve_fds(cmd, ctx)
+        fd1 = fds.get(1, "inherited")
         ctx.stats.command_v_sites.append((rel_path, line, fd1))
         if fd1 not in ("path:/dev/null", "closed"):
             findings.append(f"{rel_path}:{line}: {FINDING}")
@@ -793,9 +903,9 @@ def inspect_command(
         raise RuntimeError(
             f"{rel_path}:{line}: nested shell depth exceeds {MAX_NESTED_DEPTH}"
         )
-    fd1, fd2 = resolve_fds(cmd, ctx)
+    fds = resolve_fds(cmd, ctx)
     sub_root = parse_checked(parser, rel_path, code or b"", line)
-    return TreeContext(sub_root, ctx.depth + 1, line, fd1, fd2, ctx.stats)
+    return TreeContext(sub_root, ctx.depth + 1, line, fds, ctx.stats)
 
 
 def scan_script(
@@ -806,7 +916,10 @@ def scan_script(
     active_stats = stats if stats is not None else ScanStats()
     findings: list[str] = []
     stack: list[tuple[TreeContext, Node]] = [
-        (TreeContext(root, 0, None, "inherited", "inherited", active_stats), root)
+        (
+            TreeContext(root, 0, None, {1: "inherited", 2: "inherited"}, active_stats),
+            root,
+        )
     ]
     steps = 0
     while stack:

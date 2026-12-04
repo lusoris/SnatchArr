@@ -105,7 +105,8 @@ ensure_pyyaml_python() {
 # tree-sitter-bash python. An explicit SHELL_PARSER_PYTHON_BIN is kept as
 # given; with none, the venv under .cache/shell-parser-venv of the repository
 # above HERE is used (no host python3 fallback, since parse behaviour is pinned
-# by version), built by tools/ci/shell_parser_venv.sh when absent or broken.
+# by version). Rebuild via tools/ci/shell_parser_venv.sh when absent, broken,
+# or when the requirements fingerprint or installed versions differ from the pins.
 # Exits 1 when that build fails.
 ensure_shell_parser_python() {
   if [ -n "${SHELL_PARSER_PYTHON_BIN:-}" ]; then
@@ -113,7 +114,21 @@ ensure_shell_parser_python() {
     return 0
   fi
   shell_parser_venv="$(cd "$HERE/../.." && pwd)/.cache/shell-parser-venv"
-  if [ ! -x "$shell_parser_venv/bin/python" ] || ! "$shell_parser_venv/bin/python" -I -c 'import tree_sitter, tree_sitter_bash' > /dev/null 2>&1; then
+  shell_parser_req="$(cd "$HERE/../.." && pwd)/tools/ci/shell-parser-requirements.txt"
+  shell_parser_fingerprint="$(sha256sum "$shell_parser_req" | awk '{print $1}')"
+  if [ ! -x "$shell_parser_venv/bin/python" ] || \
+    [ ! -f "$shell_parser_venv/.requirements.sha256" ] || \
+    [ "$(cat "$shell_parser_venv/.requirements.sha256")" != "$shell_parser_fingerprint" ] || \
+    ! "$shell_parser_venv/bin/python" -I -c '
+import importlib.metadata as m
+import re
+import sys
+from pathlib import Path
+import tree_sitter, tree_sitter_bash
+req = Path(sys.argv[1]).read_text()
+pins = dict(re.findall(r"^(tree-sitter(?:-bash)?)==(\S+)", req, re.M))
+assert pins == {"tree-sitter": m.version("tree-sitter"), "tree-sitter-bash": m.version("tree-sitter-bash")}
+' "$shell_parser_req" > /dev/null 2>&1; then
     if ! bash "$HERE/shell_parser_venv.sh" "$shell_parser_venv"; then
       echo "error: failed to install tree-sitter via tools/ci/shell_parser_venv.sh" >&2
       exit 1

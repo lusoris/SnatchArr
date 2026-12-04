@@ -55,11 +55,10 @@ run_step() {
   fi
 }
 
-# select_python: print the first interpreter in CPython 3.10-3.14 (the binary wheel range of
-# tree-sitter 0.27.0 and CI's py314 target) with venv installed, or python3 as fallback.
+# select_python: print the first interpreter in CPython 3.11-3.14 with venv installed.
 select_python() {
   local candidate remaining ver
-  for candidate in python3 python3.14 python3.13 python3.12 python3.11 python3.10; do
+  for candidate in python3 python3.14 python3.13 python3.12 python3.11; do
     command -v "$candidate" > /dev/null 2>&1 || continue
     remaining=$((deadline_at - SECONDS))
     if [ "$remaining" -le 0 ]; then
@@ -67,19 +66,21 @@ select_python() {
       exit 1
     fi
     ver="$(python3 -I "$HERE/run_bounded.py" "$remaining" "$candidate" -I -c \
-      'import sys, venv; print(f"{sys.version_info[0]}.{sys.version_info[1]}")' 2> /dev/null)" || continue
+      'import sys, venv; print(sys.implementation.name, f"{sys.version_info[0]}.{sys.version_info[1]}")' 2> /dev/null)" || continue
     case "$ver" in
-      3.1[0-4])
+      'cpython 3.1'[1-4])
         printf '%s\n' "$candidate"
         return 0
         ;;
     esac
   done
-  printf 'python3\n'
+  echo 'error: tree-sitter setup needs CPython 3.11 to 3.14 with venv; none found on PATH' >&2
+  return 1
 }
 
 VENV_PYTHON="$(select_python)"
 run_step venv "$VENV_PYTHON" -m venv "$DIR"
 run_step "pip install" "$DIR/bin/pip" install --quiet --disable-pip-version-check \
-  --timeout 15 --retries 2 --require-hashes --no-deps --only-binary :all: -r "$SHELL_PARSER_REQ"
+  --timeout 15 --retries 2 --require-hashes --no-deps --only-binary :all: --force-reinstall -r "$SHELL_PARSER_REQ"
 run_step "import check" "$DIR/bin/python" -I -c 'import tree_sitter, tree_sitter_bash'
+sha256sum "$SHELL_PARSER_REQ" | awk '{print $1}' > "$DIR/.requirements.sha256"

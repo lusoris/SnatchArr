@@ -28,7 +28,7 @@ run_parser_case() {
     local case_dir="$work/$case_name" case_status=0 case_out case_needle
     new_repo "$case_dir"
     (cd "$case_dir" && "$case_setup")
-    case_out=$("$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$case_dir" 2>&1) || case_status=$?
+    case_out=$(run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$case_dir" 2>&1) || case_status=$?
     for case_needle in "$@"; do
         check_case "$case_name" "$case_want" "$case_status" "$case_needle" "$case_out"
     done
@@ -360,7 +360,12 @@ setup_zsh_c() {
     track a_test.sh "zsh -c 'p=\$(command -v go)'"
 }
 
-# setup_env_s_wrapper_stop: unsupported env -S stops wrapper stripping without a finding (F2).
+# setup_wrapper_stop: unsupported GNU time option stops wrapper stripping without a finding.
+setup_wrapper_stop() {
+    track a_test.sh "p=\$(time -v command -v go)"
+}
+
+# setup_env_s_wrapper_stop: x is the command after splitting, so its arguments are not wrappers.
 setup_env_s_wrapper_stop() {
     track a_test.sh "p=\$(env -S 'x' command -v go)"
 }
@@ -458,15 +463,16 @@ run_parser_case usr-bin-env-dash-c 1 setup_usr_bin_env_dash_c 'a_test.sh:1: comm
 run_parser_case exec-bash-c-devnull 0 setup_exec_bash_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case zsh-c 1 setup_zsh_c 'a_test.sh:1: command -v output used'
 run_parser_case env-s-wrapper-stop 0 setup_env_s_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case wrapper-stop 0 setup_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-depth-ok 0 setup_wrapper_depth_ok 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-depth-exceeded 2 setup_wrapper_depth_exceeded 'shell_test_paths_check: cannot run: a_test.sh:1:'
 run_parser_case upper-v-not-wrapper 0 setup_upper_v_not_wrapper 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-options 1 setup_wrapper_options 'a_test.sh:1: command -v output used'
 
-# check_wrapper_stop_counted: verify env -S is counted under ScanStats.wrapper_stops.
+# check_wrapper_stop_counted: verify unsupported time options count as wrapper stops.
 check_wrapper_stop_counted() {
     local stop_count
-    stop_count=$("$SHELL_PARSER_PYTHON_BIN" -I -c '
+    stop_count=$(run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I -c '
 import importlib.util, pathlib, sys
 check_path = pathlib.Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(check_path.parent))
@@ -477,22 +483,80 @@ spec.loader.exec_module(mod)
 stats = mod.ScanStats()
 mod.scan_repository(pathlib.Path(sys.argv[2]).resolve(), stats)
 print(stats.wrapper_stops)
-' "$check" "$work/env-s-wrapper-stop")
+' "$check" "$work/wrapper-stop")
     if [ "$stop_count" != "1" ]; then
-        printf 'FAIL env-s-wrapper-stop: wrapper_stops=%s, want 1\n' "$stop_count" >&2
+        printf 'FAIL wrapper-stop: wrapper_stops=%s, want 1\n' "$stop_count" >&2
         exit 1
     fi
-    echo "ok   env-s-wrapper-stop-counted"
+    echo "ok   wrapper-stop-counted"
 }
 
 check_wrapper_stop_counted
+
+# setup_source: stage the literal source supplied by run_source_case.
+setup_source() {
+    track a_test.sh "$fixture_source"
+}
+
+# run_source_case NAME RC SOURCE: require both the status and the matching diagnostic.
+run_source_case() {
+    local fixture_source=$3 needle
+    case "$2" in
+        0) needle='shell_test_paths_check: ok (1 test scripts)' ;;
+        1) needle='a_test.sh:1: command -v output used' ;;
+        2) needle='a_test.sh:1: env -S string was not inspected' ;;
+    esac
+    run_parser_case "$1" "$2" setup_source "$needle"
+}
+
+# setup_surrogate_continuation: an earlier surrogate must not abort the later file's scan.
+setup_surrogate_continuation() {
+    track a_test.sh "eval printf '%s\\n' \$'\\uD800'"
+    track b_test.sh 'p=$(command -v go)'
+}
+
+run_parser_case surrogate-continuation 1 setup_surrogate_continuation 'b_test.sh:1: command -v output used'
+run_source_case surrogate-low 0 "eval \$'\\uDC80' 'command -v go >/dev/null'"
+run_source_case unicode-above-max 0 "eval printf '%s\\n' \$'\\U110000'"
+run_source_case function-definition-stdout 0 'probe() { command -v git; } >/dev/null; probe'
+run_source_case function-caller-known-limit 1 'probe() { command -v git; }; probe >/dev/null'
+run_source_case function-definition-stderr 1 'probe() { command -v git; } 2>/dev/null'
+run_source_case function-keyword-stdout 0 'function probe { command -v git; } >/dev/null'
+run_source_case pipe-both-shell-stderr 1 "bash -c 'command -v git >&2' 2>/dev/null |& cat"
+run_source_case pipe-both-shell-stdout 0 "bash -c 'command -v git >&2' >/dev/null |& cat"
+run_source_case pipe-both-direct-stderr 1 'command -v git 2>/dev/null |& cat'
+run_source_case pipe-both-group-stderr 1 '{ command -v git >&2; } 2>/dev/null |& cat'
+run_source_case pipe-both-group-stdout 0 '{ command -v git >&2; } >/dev/null |& cat'
+run_source_case pipe-both-inner-redirect 0 '{ command -v git 2>/dev/null >&2; } 2>&1 |& cat'
+run_source_case shell-fd3-null 0 "bash -c 'command -v git >&3' 3>/dev/null"
+run_source_case eval-fd3-null 0 "eval 'command -v git >&3' 3>/dev/null"
+run_source_case shell-fd3-inherited 1 "bash -c 'command -v git >&3'"
+run_source_case shell-fd3-duplicate 1 "bash -c 'command -v git >&3' 3>&1"
+run_source_case env-s-shell-capture 1 "env -S 'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-shell-null 0 "env -S 'bash -c' 'command -v go >/dev/null'"
+run_source_case env-s-equals 1 "p=\$(env --split-string='command -v' go)"
+run_source_case env-s-backslash 2 "env -S 'bash -c \\\"x\\\"' 'p=\$(command -v go)'"
+run_source_case env-s-attached 1 "env -S'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-long 1 "env --split-string 'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-quoted-words 1 "env -S '\"bash\" -c' 'p=\$(command -v go)'"
+run_source_case env-s-wrapped 1 "exec env -S 'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-options 1 "env -i -S 'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-argument 0 "env printf -S 'bash -c' 'p=\$(command -v go)'"
+run_source_case env-s-dynamic 2 'env -S "$split"'
+run_source_case env-s-dynamic-attached 2 'env -S"$split"'
+run_source_case env-s-dynamic-long 2 'env --split-string="$split"'
+run_source_case env-s-dollar 2 "env -S '\$split'"
+run_source_case env-s-comment 2 "env -S 'bash # comment'"
+run_source_case env-s-empty 2 "env -S ''"
+run_source_case env-s-unclosed-quote 2 "env -S '\"bash'"
+run_source_case env-s-newline 2 $'env -S \'bash\n-c\''
 
 # check_read_write_redirect: verify 1<>/dev/null exits 2 with path:line and no finding line (F3).
 check_read_write_redirect() {
     local rw_dir="$work/read-write-redirect" rw_rc=0 rw_out
     new_repo "$rw_dir"
     (cd "$rw_dir" && setup_read_write_redirect)
-    rw_out=$("$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$rw_dir" 2>&1) || rw_rc=$?
+    rw_out=$(run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I "$check" --root "$rw_dir" 2>&1) || rw_rc=$?
     check_case read-write-redirect 2 "$rw_rc" 'shell_test_paths_check: cannot run: a_test.sh:1:' "$rw_out"
     case "$rw_out" in
         *"command -v output used"* | *"command -v capture(s)"*)
@@ -508,7 +572,7 @@ check_read_write_redirect
 # check_import_fail_closed: verify exit 2 and no finding lines when tree_sitter is absent.
 check_import_fail_closed() {
     local bare_rc=0 bare_out module_rc=0 module_out
-    bare_out=$("$SHELL_PARSER_PYTHON_BIN" -I -S "$check" --root "$work/capture" 2>&1) || bare_rc=$?
+    bare_out=$(run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I -S "$check" --root "$work/capture" 2>&1) || bare_rc=$?
     check_case import-fail-closed 2 "$bare_rc" 'tree-sitter import failed' "$bare_out"
     case "$bare_out" in
         *"command -v output used"* | *"command -v capture(s)"*)
@@ -516,7 +580,7 @@ check_import_fail_closed() {
             exit 1
             ;;
     esac
-    module_out=$(cd "$REPO_ROOT" && "$SHELL_PARSER_PYTHON_BIN" -I -S -c \
+    module_out=$(cd "$REPO_ROOT" && run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I -S -c \
         'import sys; sys.path.insert(0, "tools/ci"); import shell_test_paths_check as m; print(m.main.__name__)' \
         2>&1) || module_rc=$?
     check_case import-module-does-not-exit 0 "$module_rc" 'main' "$module_out"
@@ -626,8 +690,8 @@ assert_shell_parser_wired() {
     local want_venv='bash tools/ci/shell_parser_venv.sh "$RUNNER_TEMP/shell-parser"'
     local want_env='SHELL_PARSER_PYTHON_BIN: ${{ runner.temp }}/shell-parser/bin/python'
     local want_test='bash tools/ci/shell_test_paths_check_test.sh'
-    local want_ci_py='"$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py'
-    local want_mk_py='"$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py'
+    local want_ci_py='python3 -I tools/ci/run_bounded.py 300 "$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py'
+    local want_mk_py='python3 -I tools/ci/run_bounded.py 300 "$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py'
 
     awk -v venv="$want_venv" -v env_line="$want_env" -v tst="$want_test" -v py="$want_ci_py" '
         /^  workflows:/ { in_job = 1; next }
@@ -674,5 +738,188 @@ assert_shell_parser_wired() {
 }
 
 assert_shell_parser_wired
+
+# prepare_interpreter_fixture DIR: isolate PATH and fake only interpreter discovery and setup.
+prepare_interpreter_fixture() {
+    local dir=$1 tool
+    mkdir -p "$dir/bin" "$dir/calls"
+    for tool in dirname mkdir cp sha256sum awk; do
+        ln -s "$(abs_command "$tool")" "$dir/bin/$tool"
+    done
+    cat > "$dir/bin/python3" <<'SH'
+#!/bin/bash
+set -eu
+if [[ ${2:-} == */run_bounded.py ]]; then
+    exec "$FIXTURE_REAL_PYTHON" "$@"
+fi
+if [ "${1:-}" = -m ] && [ "${2:-}" = venv ]; then
+    printf '%s\n' "${0##*/}" > "$FIXTURE_CALLS/selected"
+    mkdir -p "$3/bin"
+    cp "$0" "$3/bin/python"
+    cp "$FIXTURE_CALLS/pip-stub" "$3/bin/pip"
+    exit 0
+fi
+if [[ ${3:-} == *sys.version_info* ]]; then
+    version=$FIXTURE_VERSION
+    if [ "${0##*/}" = python3.14 ]; then version=$FIXTURE_ALT_VERSION; fi
+    if [[ $3 == *implementation* ]]; then printf '%s ' "$FIXTURE_IMPLEMENTATION"; fi
+    printf '%s\n' "$version"
+fi
+SH
+    cat > "$dir/calls/pip-stub" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" > "$FIXTURE_CALLS/pip-args"
+SH
+    chmod +x "$dir/bin/python3" "$dir/calls/pip-stub"
+}
+
+# check_interpreter_case NAME VERSION ALT IMPLEMENTATION WANT_RC SELECTED: no real venv writes.
+check_interpreter_case() {
+    local name=$1 dir="$work/$1" rc=0 out setup bash_bin
+    setup="$(cd "$(dirname "$test_lib")" && pwd)/shell_parser_venv.sh"
+    bash_bin=$(abs_command bash)
+    prepare_interpreter_fixture "$dir"
+    if [ -n "$3" ]; then cp "$dir/bin/python3" "$dir/bin/python3.14"; fi
+    out=$(PATH="$dir/bin" FIXTURE_VERSION="$2" FIXTURE_ALT_VERSION="$3" \
+        FIXTURE_IMPLEMENTATION="$4" FIXTURE_CALLS="$dir/calls" \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" \
+        run_bounded 120 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
+    check_case "$name" "$5" "$rc" '' "$out"
+    if [ "$5" -eq 0 ]; then
+        check_case "$name-selection" 0 0 "$6" "$(cat "$dir/calls/selected")"
+        if ! grep -Fxq -- '--force-reinstall' "$dir/calls/pip-args"; then
+            echo "FAIL $name: pip did not force reinstall" >&2
+            exit 1
+        fi
+        if [ "$(cat "$dir/venv/.requirements.sha256")" != "$(sha256sum "$(dirname "$setup")/shell-parser-requirements.txt" | awk '{print $1}')" ]; then
+            echo "FAIL $name: installed requirements fingerprint differs" >&2
+            exit 1
+        fi
+    else
+        check_case "$name-message" 1 "$rc" \
+            'error: tree-sitter setup needs CPython 3.11 to 3.14 with venv; none found on PATH' "$out"
+        if [ -e "$dir/venv" ]; then
+            echo "FAIL $name: rejected interpreter created a venv" >&2
+            exit 1
+        fi
+    fi
+    echo "ok   $name"
+}
+
+check_interpreter_case interpreter-skip-310 3.10 3.14 cpython 0 python3.14
+check_interpreter_case interpreter-only-310 3.10 '' cpython 1 ''
+check_interpreter_case interpreter-minimum 3.11 '' cpython 0 python3
+check_interpreter_case interpreter-315 3.15 '' cpython 1 ''
+check_interpreter_case interpreter-pypy 3.14 '' pypy 1 ''
+
+# prepare_cache_fixture DIR VERSION: private venv, real metadata reader, fake installed packages.
+prepare_cache_fixture() {
+    local dir=$1 version=$2 package pin
+    mkdir -p "$dir/tools/ci" "$dir/.cache/shell-parser-venv/bin" "$dir/site"
+    cp "$test_lib" "$dir/tools/ci/test_lib.sh"
+    cp "$(dirname "$test_lib")/shell-parser-requirements.txt" "$dir/tools/ci/"
+    for package in tree-sitter tree-sitter-bash; do
+        pin=$(sed -n "s/^$package==\([^ ]*\).*/\1/p" "$dir/tools/ci/shell-parser-requirements.txt")
+        if [ "$version" = mismatch ]; then pin=0.0.0; fi
+        mkdir -p "$dir/site/${package//-/_}-$pin.dist-info"
+        printf 'Name: %s\nVersion: %s\n' "$package" "$pin" > "$dir/site/${package//-/_}-$pin.dist-info/METADATA"
+    done
+    if [ "$version" = broken-import ]; then
+        printf 'raise ImportError("fixture: broken parser import")\n' > "$dir/site/tree_sitter.py"
+    fi
+    cat > "$dir/.cache/shell-parser-venv/bin/python" <<'SH'
+#!/bin/sh
+set -eu
+printf 'checked\n' >> "$FIXTURE_CALLS"
+code=$3
+shift 3
+exec "$FIXTURE_REAL_PYTHON" -I -c "import sys; sys.path.insert(0, sys.argv.pop(1)); $code" "$FIXTURE_SITE" "$@"
+SH
+    cat > "$dir/tools/ci/shell_parser_venv.sh" <<'SH'
+#!/bin/sh
+printf 'rebuilt\n' >> "$FIXTURE_CALLS"
+SH
+    chmod +x "$dir/.cache/shell-parser-venv/bin/python"
+    sha256sum "$dir/tools/ci/shell-parser-requirements.txt" | awk '{print $1}' > "$dir/.cache/shell-parser-venv/.requirements.sha256"
+}
+
+# check_cache_case NAME FINGERPRINT VERSION REBUILDS: distinguish pins, fingerprint and explicit override.
+check_cache_case() {
+    local name=$1 dir="$work/$1" rc=0 out calls='' expected
+    prepare_cache_fixture "$dir" "$3"
+    case "$2" in
+        stale) printf 'stale\n' > "$dir/.cache/shell-parser-venv/.requirements.sha256" ;;
+        missing) rm "$dir/.cache/shell-parser-venv/.requirements.sha256" ;;
+    esac
+    expected="$dir/.cache/shell-parser-venv/bin/python"
+    if [ "$2" = explicit ]; then expected="$dir/explicit-not-executable"; fi
+    out=$(FIXTURE_CALLS="$dir/calls" FIXTURE_SITE="$dir/site" \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" \
+        run_bounded 120 bash -c '
+            HERE=$1/tools/ci
+            . "$HERE/test_lib.sh"
+            SHELL_PARSER_PYTHON_BIN=""
+            if [ "$2" = explicit ]; then SHELL_PARSER_PYTHON_BIN=$1/explicit-not-executable; fi
+            ensure_shell_parser_python
+            printf "%s\n" "$SHELL_PARSER_PYTHON_BIN"
+        ' bash "$dir" "$2" 2>&1) || rc=$?
+    check_case "$name" 0 "$rc" "$expected" "$out"
+    if [ -e "$dir/calls" ]; then calls=$(cat "$dir/calls"); fi
+    if [ "$4" = yes ]; then
+        check_case "$name-rebuild" 0 0 rebuilt "$calls"
+    elif [[ $calls == *rebuilt* ]] || { [ "$2" = explicit ] && [ -n "$calls" ]; }; then
+        echo "FAIL $name: unexpected cache check or rebuild: $calls" >&2
+        exit 1
+    elif [ "$2" != explicit ]; then
+        check_case "$name-versions" 0 0 checked "$calls"
+    fi
+    echo "ok   $name"
+}
+
+check_cache_case cache-stale-fingerprint stale matching yes
+check_cache_case cache-missing-fingerprint missing matching yes
+check_cache_case cache-matching-fingerprint matching matching no
+check_cache_case cache-wrong-version matching mismatch yes
+check_cache_case cache-broken-import matching broken-import yes
+check_cache_case cache-explicit-interpreter explicit mismatch no
+
+# require_provenance_exception FILE TODAY: require the exact exception and enforce its expiry.
+require_provenance_exception() {
+    local line expires
+    line=$(grep -E '^# exception HISS-11 category A \(90 days\) expires [0-9]{4}-[0-9]{2}-[0-9]{2}: tree-sitter and tree-sitter-bash publish no PyPI provenance; hashes pin the bytes; issue 1464$' "$1") || {
+        echo 'provenance exception missing' >&2
+        return 1
+    }
+    expires=${line#* expires }
+    expires=${expires%%:*}
+    if [[ $2 > $expires ]]; then
+        echo "provenance exception expired: $expires" >&2
+        return 1
+    fi
+}
+
+# check_provenance_exception: live date plus missing, expired and exact-boundary planted cases.
+check_provenance_exception() {
+    local req rc=0 out
+    req="$(dirname "$test_lib")/shell-parser-requirements.txt"
+    local exception='# exception HISS-11 category A (90 days) expires 2027-03-04: tree-sitter and tree-sitter-bash publish no PyPI provenance; hashes pin the bytes; issue 1464'
+    out=$(require_provenance_exception "$req" "$(date +%F)" 2>&1) || rc=$?
+    check_case provenance-exception 0 "$rc" '' "$out"
+    printf '%s\n' "$exception" > "$work/exception.txt"
+    require_provenance_exception "$work/exception.txt" 2027-03-04
+    rc=0
+    out=$(require_provenance_exception "$work/exception.txt" 2027-03-05 2>&1) || rc=$?
+    check_case provenance-expired 1 "$rc" 'provenance exception expired' "$out"
+    sed '/^# exception /d' "$req" > "$work/no-exception.txt"
+    rc=0
+    out=$(require_provenance_exception "$work/no-exception.txt" "$(date +%F)" 2>&1) || rc=$?
+    check_case provenance-missing 1 "$rc" 'provenance exception missing' "$out"
+    echo "ok   provenance-exception"
+    echo "ok   provenance-expiry-boundary"
+    echo "ok   provenance-expired"
+    echo "ok   provenance-missing"
+}
+
+check_provenance_exception
 
 echo "shell_test_paths_check_test: all cases passed"

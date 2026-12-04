@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
+# exception HISS-11 category A (90 days) expires 2027-03-04: tree-sitter and tree-sitter-bash publish no PyPI provenance; hashes pin the bytes; issue 1464
 # Read by tools/ci/shell_parser_venv.sh and tools/ci/shell_test_paths_check.py; pinned by version and hashes.
 # Renovate pip_requirements refreshes hashes with hashin.
 tree-sitter==0.27.0 \

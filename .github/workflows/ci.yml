@@ -130,7 +130,7 @@ jobs:
       - name: Shell test scripts call abs_command for command paths, after the planted cases
         env:
           SHELL_PARSER_PYTHON_BIN: ${{ runner.temp }}/shell-parser/bin/python
-        run: bash tools/ci/shell_test_paths_check_test.sh && "$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py
+        run: bash tools/ci/shell_test_paths_check_test.sh && python3 -I tools/ci/run_bounded.py 300 "$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py
       - name: The workflow check refuses its planted cases
         env:
           GH_TOKEN: ${{ github.token }}
