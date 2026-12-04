@@ -11,6 +11,7 @@ check=$HERE/func_headers_check.py
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
+expect_output=
 
 # shellcheck source=tools/ci/test_lib.sh
 # shellcheck disable=SC1091 # standalone shellcheck does not follow sourced files
@@ -37,18 +38,23 @@ sed_edit() {
 # EDIT changes $repo; WORKSPACE sets GOWORK to its fixture file; LOCALE=c or utf8 selects Python's filesystem mode.
 expect() {
     local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} tool_path=${6:-} more_text=${7:-} run_dir=${8:-} workspace=${9:-} locale=${10:-} count=${11:-1} file_blocks=${12:-} out status
-    local -a environment=() command=(python3 -I)
+    local -a command=(env)
     repo="$work/$(printf '%s' "$name" | tr -c 'a-z0-9' '-')"
     seed_repo "$repo"
     (cd "$repo" && "$edit")
     if [ "$locale" = c ]; then
-        environment+=(LC_ALL=C)
+        command+=(LC_ALL=C)
+    elif [ "$locale" = utf8 ]; then
+        :
+    fi
+    if [ -n "$tool_path" ]; then
+        command+=("PATH=$tool_path")
+    fi
+    command+=(python3 -I)
+    if [ "$locale" = c ]; then
         command+=(-X utf8=0)
     elif [ "$locale" = utf8 ]; then
         command+=(-X utf8=1)
-    fi
-    if [ -n "$tool_path" ]; then
-        environment+=("PATH=$tool_path")
     fi
     set +e
     out=$(
@@ -61,10 +67,11 @@ expect() {
         if [ -n "$file_blocks" ]; then
             ulimit -f "$file_blocks" || exit 2
         fi
-        env "${environment[@]}" "${command[@]}" "$check" --root "$repo" "--base=$base" 2>&1
+        "${command[@]}" "$check" --root "$repo" "--base=$base" 2>&1
     )
     status=$?
     set -e
+    expect_output=$out
     if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -F -- "$text" >/dev/null ||
         { [ -n "$more_text" ] && ! printf '%s' "$out" | grep -F -- "$more_text" >/dev/null; } ||
         { [ "$want" -eq 1 ] &&
@@ -73,6 +80,74 @@ expect() {
         failed=1
     else
         echo "ok   $name"
+    fi
+}
+
+# expect_sibling_findings NAME FILES COUNT: compare each sibling file's reported functions with f_1..f_COUNT.
+expect_sibling_findings() {
+    local name=$1 files=$2 count=$3 file actual expected
+    expected=$(seq 1 "$count" | sed 's/^/f_/' | sort -u)
+    for file in $(seq 1 "$files"); do
+        actual=$(printf '%s\n' "$expect_output" | awk -F: -v path="siblings-$file.sh" \
+            '$1 == path && $3 ~ /^ shell function .* has no header comment/ {
+                sub(/^ shell function /, "", $3)
+                sub(/ has no header comment.*/, "", $3)
+                print $3
+            }' | sort -u)
+        if [ "$actual" != "$expected" ]; then
+            echo "FAIL $name: siblings-$file.sh: reported function set differs"
+            failed=1
+            return
+        fi
+    done
+    echo "ok   $name"
+}
+
+# c_locale_paths_unencodable: return success only when Python cannot encode a non-ASCII path in the C locale.
+c_locale_paths_unencodable() {
+    env LC_ALL=C python3 -I -X utf8=0 -c 'import os; name = chr(228) + chr(252) + ".sh"
+try:
+    os.fsencode(name)
+except UnicodeEncodeError:
+    raise SystemExit(0)
+raise SystemExit(1)'
+}
+
+# expect_stalled_shfmt NAME: assert that the checker terminates the stalled parser child by its parse deadline.
+expect_stalled_shfmt() {
+    local name=$1 started elapsed pid_file="$work/stall-tools/pid" pid reason='' expect_log="$work/stalled-expect.txt"
+    rm -f "$pid_file"
+    started=$SECONDS
+    expect "$name" 2 "timed out after 60 s" edit_1 main "$work/stall-tools:$PATH" >"$expect_log"
+    if grep -F "FAIL $name:" "$expect_log" >/dev/null; then
+        reason="checker did not report the parse timeout"
+    else
+        cat "$expect_log"
+    fi
+    elapsed=$((SECONDS - started))
+    if [ "$elapsed" -gt 120 ]; then
+        reason="elapsed ${elapsed}s exceeds 120s"
+    elif [ ! -f "$pid_file" ]; then
+        reason="stall process did not write pid; checker output: $(cat "$expect_log")"
+    else
+        pid=$(cat "$pid_file")
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null
+            sleep 1
+            reason="stall process $pid was still running after the parse deadline"
+        fi
+    fi
+    if [ -f "$pid_file" ]; then
+        pid=$(cat "$pid_file")
+        if kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null
+        fi
+    fi
+    if [ -n "$reason" ]; then
+        echo "FAIL $name stops shfmt within 120 s: $reason"
+        failed=1
+    else
+        echo "ok   $name stops shfmt within 120 s (${elapsed}s)"
     fi
 }
 
@@ -356,7 +431,7 @@ edit_48() {
 # edit_49: shfmt refuses the unclosed nested substitutions and reports their location.
 # shellcheck disable=SC2016 # literal command substitution openers are the fixture text
 edit_49() {
-    printf '%s\n' '#!/usr/bin/env bash' "$(printf '\$(%.0s' {1..33})" >deep-context.sh
+    printf '%s\n' '#!/usr/bin/env bash' "$(printf '$(%.0s' {1..33})" >deep-context.sh
 }
 
 # edit_50: a double-quoted hyphen delimiter is one word.
@@ -1125,7 +1200,7 @@ expect "quoted hyphen heredoc delimiter stays whole" 0 "ok (" edit_45
 expect "mixed quote heredoc delimiter ends at EOF" 1 "shell function bare_after_mixed has no header comment" edit_46
 expect "heredoc after closing quote masks function" 0 "ok (" edit_47
 expect "heredoc after closing quote in function finds end" 1 "shell function undoc_tail has no header comment" edit_48
-expect "unclosed substitutions name the parse location" 2 "deep-context.sh:2" edit_49
+expect "unclosed substitutions name the parse location" 2 "deep-context.sh:2:65: reached EOF without matching" edit_49
 expect "double-quoted hyphen heredoc delimiter stays whole" 0 "ok (" edit_50
 expect "backslash-quoted heredoc delimiter ends at EOF" 1 "shell function bare_after_backslash has no header comment" edit_51
 expect "nested arithmetic ends before real heredoc" 0 "ok (" edit_52
@@ -1161,6 +1236,32 @@ only_tools="$work/only-tools"
 mkdir -p "$only_tools"
 ln -s "$(command -v python3)" "$only_tools/python3"
 ln -s "$(command -v git)" "$only_tools/git"
+stall_tools="$work/stall-tools"
+mkdir -p "$stall_tools"
+bash_path=$(command -v bash)
+sleep_path=$(command -v sleep)
+cat >"$stall_tools/shfmt-stall" <<EOF
+#!$bash_path
+if [ "\${1:-}" = --version ]; then
+    echo v3.14.1
+    exit 0
+fi
+printf '%s\\n' "\$\$" >"$stall_tools/pid"
+exec $sleep_path 180
+EOF
+cat >"$stall_tools/go" <<EOF
+#!$bash_path
+if [ "\${1:-}" = tool ] && [ "\${2:-}" = -n ]; then
+    printf '%s\\n' '$stall_tools/shfmt-stall'
+    exit 0
+fi
+if [ "\${1:-}" = tool ] && [[ "\${2:-}" == -modfile=* ]] && [ "\${3:-}" = shfmt ]; then
+    "$stall_tools/shfmt-stall" "\${@:4}"
+    exit "\$?"
+fi
+exit 1
+EOF
+chmod +x "$stall_tools/shfmt-stall" "$stall_tools/go"
 expect "missing go fails closed for shell" 2 "go tool" edit_81 main "$only_tools"
 expect "missing go allows Python-only change" 0 "ok (" edit_82 main "$only_tools"
 outside="$work/outside-go-mod"
@@ -1199,23 +1300,28 @@ expect "form feed keeps shfmt line coordinates" 0 "ok (" edit_112
 expect "Unicode line separator keeps shfmt line coordinates" 0 "ok (" edit_113
 expect "non-ASCII shell source parses in C locale" 0 "ok (" edit_114 main "" "" "" "" c
 expect "non-ASCII shell diff decodes in C locale" 0 "ok (" edit_115 main "" "" "" "" c
-if [ "$(uname -s)" = Darwin ]; then
-    echo "skip unencodable committed path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
+if c_locale_paths_unencodable; then
+    c_paths_unencodable=1
 else
+    c_paths_unencodable=0
+fi
+if [ "$c_paths_unencodable" -eq 1 ]; then
     expect "unencodable committed path fails closed in C locale" 2 "cannot run" edit_116 main "" "" "" "" c
+else
+    echo "skip unencodable committed path fails closed in C locale: Python in the C locale encodes non-ASCII file names, so the path cannot be unencodable"
 fi
 expect "non-ASCII committed path works in UTF-8 mode" 1 "shell function f has no header comment" edit_117 main "" "" "" "" utf8
 expect "non-ASCII Python finding prints in C locale" 1 "has no docstring" edit_118 main "" "" "" "" c
-if [ "$(uname -s)" = Darwin ]; then
-    echo "skip unencodable untracked path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
-else
+if [ "$c_paths_unencodable" -eq 1 ]; then
     expect "unencodable untracked path fails closed in C locale" 2 "cannot run" edit_119 main "" "" "" "" c
+else
+    echo "skip unencodable untracked path fails closed in C locale: Python in the C locale encodes non-ASCII file names, so the path cannot be unencodable"
 fi
 expect "non-ASCII untracked path works in UTF-8 mode" 1 "shell function f has no header comment" edit_120 main "" "" "" "" utf8
-if [ "$(uname -s)" = Darwin ]; then
-    echo "skip unencodable committed Python path fails closed in C locale: macOS encodes file system paths in UTF-8 under every locale, so a C-locale path cannot be unencodable"
-else
+if [ "$c_paths_unencodable" -eq 1 ]; then
     expect "unencodable committed Python path fails closed in C locale" 2 "cannot run" edit_121 main "" "" "" "" c
+else
+    echo "skip unencodable committed Python path fails closed in C locale: Python in the C locale encodes non-ASCII file names, so the path cannot be unencodable"
 fi
 expect "non-ASCII committed Python path works in UTF-8 mode" 1 "has no docstring" edit_122 main "" "" "" "" utf8
 expect "changed symlink to a missing file is skipped" 0 "ok (" edit_123
@@ -1385,6 +1491,8 @@ edit_150() {
 expect "combined nested shell walks fail closed" 2 "cannot run" edit_148 "" "" "walks exceed"
 expect "nested shell walks below budget find bare function" 1 "shell function f_2 has no header comment" edit_149 main "" "" "" "" "" 59
 expect "large bare-function report keeps every assertion" 1 "shell function f_1400 has no header comment" edit_150 main "" "" "" "" "" 2800
+expect_sibling_findings "large bare-function report names every function of both files" 2 1400
+expect_stalled_shfmt "stalled shfmt stops at the parse deadline"
 
 if [ "$failed" -ne 0 ]; then
     exit 1

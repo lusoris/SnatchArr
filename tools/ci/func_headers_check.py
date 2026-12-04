@@ -126,17 +126,17 @@ def shfmt_env() -> dict[str, str]:
     return {**os.environ, "GOWORK": "off"}
 
 
-def build_shfmt() -> None:
-    """Build the pinned shfmt tool from this checker's repository once per run."""
+def build_shfmt() -> str:
+    """Resolve the pinned shfmt binary from this checker's repository once per run."""
     root = Path(__file__).resolve().parents[2]
     try:
         res = subprocess.run(
             [
                 "go",
                 "tool",
+                "-n",
                 f"-modfile={root / 'tools/go/go.mod'}",
                 "shfmt",
-                "--version",
             ],
             cwd=root,
             env=shfmt_env(),
@@ -151,10 +151,21 @@ def build_shfmt() -> None:
     if res.returncode != 0:
         detail = res.stderr.strip() or res.stdout.strip() or f"exit {res.returncode}"
         raise CheckError(f"go tool -modfile=tools/go/go.mod shfmt: {detail}")
+    output = res.stdout.strip()
+    binary = Path(output)
+    if (
+        len(output.splitlines()) != 1
+        or not binary.is_absolute()
+        or not regular_file(binary, "go tool -modfile=tools/go/go.mod shfmt")
+    ):
+        raise CheckError(
+            "go tool -modfile=tools/go/go.mod shfmt: expected one absolute path to an existing regular file"
+        )
+    return output
 
 
-def parse_shell(path: str, source: str) -> dict:
-    """Parse Bash source while bounding shfmt JSON in memory."""
+def parse_shell(shfmt: str, path: str, source: str) -> dict:
+    """Parse Bash source with the resolved shfmt binary while bounding JSON in memory."""
     root = Path(__file__).resolve().parents[2]
     with tempfile.TemporaryFile() as input_file, tempfile.TemporaryFile() as stderr:
         input_file.write(source.encode("utf-8"))
@@ -162,9 +173,6 @@ def parse_shell(path: str, source: str) -> dict:
         try:
             proc = subprocess.Popen(
                 [
-                    "go",
-                    "tool",
-                    f"-modfile={root / 'tools/go/go.mod'}",
                     "shfmt",
                     "--to-json",
                     "--language-dialect",
@@ -172,6 +180,7 @@ def parse_shell(path: str, source: str) -> dict:
                     "--filename",
                     path,
                 ],
+                executable=shfmt,
                 cwd=root,
                 env=shfmt_env(),
                 stdin=input_file,
@@ -588,12 +597,12 @@ def shell_header_ok(
 
 
 def shell_findings(
-    path: str, source: str, touched: set[int], gaps: set[int]
+    shfmt: str, path: str, source: str, touched: set[int], gaps: set[int]
 ) -> list[str]:
-    """List touched shell functions in path that lack an attached header comment."""
+    """List touched shell functions lacking an attached header comment using shfmt."""
     found = []
     lines = source.split("\n")  # shfmt increments line positions on newline bytes only.
-    tree = parse_shell(path, source)
+    tree = parse_shell(shfmt, path, source)
     all_heredocs = shell_heredocs(tree, path, [0])
     shell_check_joined_heredocs(all_heredocs, lines, path)
     all_spans = {(begin, finish) for begin, finish, _, _ in all_heredocs}
@@ -655,9 +664,9 @@ def python_findings(
 
 
 def file_findings(
-    root: Path, path: str, touched: set[int], gaps: set[int]
+    root: Path, path: str, touched: set[int], gaps: set[int], shfmt: str | None
 ) -> list[str]:
-    """Read one changed file from the working tree and check the functions the change touched."""
+    """Read one changed file and check touched functions using the resolved shell parser."""
     full = root / path
     if not regular_file(full, path) or not path.endswith((*SHELL_SUFFIXES, ".py")):
         return []
@@ -668,7 +677,9 @@ def file_findings(
         raise CheckError(f"{path}: {exc}") from exc
     if path.endswith(".py"):
         return python_findings(path, source, touched, gaps)
-    return shell_findings(path, source, touched, gaps)
+    if shfmt is None:
+        raise CheckError(f"{path}: go tool shfmt: parser binary unavailable")
+    return shell_findings(shfmt, path, source, touched, gaps)
 
 
 def regular_file(full: Path, path: str) -> bool:
@@ -725,7 +736,7 @@ def add_untracked(
 
 
 def run(root: Path, base: str) -> list[str]:
-    """Return every finding for the change between the merge base with base and the work tree."""
+    """Resolve shfmt once and return findings between base's merge base and the work tree."""
     if base.startswith("-"):
         raise CheckError(f"base ref {base} starts with '-'")
     merge_base = git(root, "merge-base", base, "HEAD").strip()
@@ -752,8 +763,7 @@ def run(root: Path, base: str) -> list[str]:
         for path in paths
         if path.endswith(SHELL_SUFFIXES) and regular_file(root / path, path)
     ]
-    if shell_paths:
-        build_shfmt()
+    shfmt = build_shfmt() if shell_paths else None
     for path in paths:
         findings.extend(
             file_findings(
@@ -761,6 +771,7 @@ def run(root: Path, base: str) -> list[str]:
                 path,
                 touched_by_file.get(path, set()),
                 gaps_by_file.get(path, set()),
+                shfmt,
             )
         )
     return findings
