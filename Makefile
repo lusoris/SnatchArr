@@ -728,6 +728,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/download_retry_check.py
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
+	bash tools/ci/pnpm_patch_keys_check_test.sh
+	python3 -I tools/ci/pnpm_patch_keys_check.py
 	bash tools/ci/lane_judge_guard_test.sh
 	bash tools/ci/image_pin_check_test.sh
 	python3 -I tools/ci/image_pin_check.py
