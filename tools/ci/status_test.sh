@@ -195,4 +195,9 @@ mirror_refuses "reusable commits workflow missing draft step" \
   'job commits: the first step is not "Stop on a draft pull request"' \
   '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml/, "uses: ./.github/workflows/nonexistent.yml"); print }'
 
+probe_headerless() {
+  :
+}
+probe_headerless
+
 echo "status rule: $accepted accepted, $refused refused"
