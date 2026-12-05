@@ -705,6 +705,10 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 	python3 -I tools/ci/roadmap_render.py --check-shape
 	sh tools/ci/roadmap_test.sh
 
+# The ref the Opengrep baseline shrink check in workflows-verify compares against. CI passes the
+# event base commit, since origin/main can move on while a run is in progress.
+OPENGREP_BASE_REF ?= origin/main
+
 workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, the release image tags, and release version consistency, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
 	sh tools/ci/status_test.sh
@@ -714,7 +718,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/exe_lookup_test.py
 	sh tools/ci/codacy_opengrep_scan_test.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py --self-test
-	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref origin/main
+	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref "$(OPENGREP_BASE_REF)"
 	bash tools/ci/generated_files_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/schema_check_test.sh
@@ -728,6 +732,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/download_retry_check.py
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
+	bash tools/ci/pnpm_patch_keys_check_test.sh
+	python3 -I tools/ci/pnpm_patch_keys_check.py
 	bash tools/ci/lane_judge_guard_test.sh
 	bash tools/ci/image_pin_check_test.sh
 	python3 -I tools/ci/image_pin_check.py
@@ -750,12 +756,17 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/release_closes_check.py --self-test
 	python3 -I tools/jellyfin/naming_census.py --self-test
 
-# Not part of verify-all: needs Docker, the network and a forge token (GH_TOKEN, read access).
-# The CI job "workflows" runs it on every pull request.
+# Not part of verify-all: needs Docker, cosign, the network and a forge token (GH_TOKEN, read access).
+# The CI job "workflows" runs these checks on every pull request.
 workflows-lint: ## actionlint + pinned actions (zizmor) on every workflow file, with planted cases, and live Renovate preset-closure coverage
 	bash tools/ci/workflow-check_test.sh
 	bash tools/ci/workflow-check.sh
-	python3 -I tools/ci/renovate_presets.py
+	bash tools/ci/renovate_image_pull_test.sh
+	BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh
+	. tools/ci/tool-versions.env
+	export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
+	ref="$$(bash tools/ci/renovate_image_pull.sh)"
+	python3 -I tools/ci/renovate_presets.py --image "$$ref"
 
 hooks: ## Install git hooks
 	lefthook install
