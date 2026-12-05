@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Unit tests for shell_test_paths_check.py and abs_command in test_lib.sh.
+# Unit tests for shell_test_paths_check.py, and abs_command and file_sha256 in test_lib.sh.
 # SHELL_TEST_PATHS_CHECK and TEST_LIB override the files under test for mutation runs.
 # shellcheck disable=SC2016 # Fixture text must stay literal shell source.
 set -euo pipefail
@@ -360,9 +360,14 @@ setup_zsh_c() {
     track a_test.sh "zsh -c 'p=\$(command -v go)'"
 }
 
-# setup_wrapper_stop: unsupported GNU time option stops wrapper stripping without a finding.
+# setup_wrapper_stop: an unsupported GNU time option fails closed naming path:line.
 setup_wrapper_stop() {
     track a_test.sh "p=\$(time -v command -v go)"
+}
+
+# setup_wrapper_stop_exec: an unsupported exec option stops wrapper stripping without a finding.
+setup_wrapper_stop_exec() {
+    track a_test.sh "p=\$(exec -z command -v go)"
 }
 
 # setup_env_s_wrapper_stop: x is the command after splitting, so its arguments are not wrappers.
@@ -463,13 +468,14 @@ run_parser_case usr-bin-env-dash-c 1 setup_usr_bin_env_dash_c 'a_test.sh:1: comm
 run_parser_case exec-bash-c-devnull 0 setup_exec_bash_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case zsh-c 1 setup_zsh_c 'a_test.sh:1: command -v output used'
 run_parser_case env-s-wrapper-stop 0 setup_env_s_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
-run_parser_case wrapper-stop 0 setup_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case wrapper-stop 2 setup_wrapper_stop 'shell_test_paths_check: cannot run: a_test.sh:1: time option was not inspected'
+run_parser_case wrapper-stop-exec 0 setup_wrapper_stop_exec 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-depth-ok 0 setup_wrapper_depth_ok 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-depth-exceeded 2 setup_wrapper_depth_exceeded 'shell_test_paths_check: cannot run: a_test.sh:1:'
 run_parser_case upper-v-not-wrapper 0 setup_upper_v_not_wrapper 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-options 1 setup_wrapper_options 'a_test.sh:1: command -v output used'
 
-# check_wrapper_stop_counted: verify unsupported time options count as wrapper stops.
+# check_wrapper_stop_counted: verify an unsupported exec option counts as a wrapper stop.
 check_wrapper_stop_counted() {
     local stop_count
     stop_count=$(run_bounded 120 "$SHELL_PARSER_PYTHON_BIN" -I -c '
@@ -483,7 +489,7 @@ spec.loader.exec_module(mod)
 stats = mod.ScanStats()
 mod.scan_repository(pathlib.Path(sys.argv[2]).resolve(), stats)
 print(stats.wrapper_stops)
-' "$check" "$work/wrapper-stop")
+' "$check" "$work/wrapper-stop-exec")
     if [ "$stop_count" != "1" ]; then
         printf 'FAIL wrapper-stop: wrapper_stops=%s, want 1\n' "$stop_count" >&2
         exit 1
@@ -498,7 +504,8 @@ setup_source() {
     track a_test.sh "$fixture_source"
 }
 
-# run_source_case NAME RC SOURCE: require both the status and the matching diagnostic.
+# run_source_case NAME RC SOURCE [NEEDLE]: require both the status and the matching diagnostic;
+# NEEDLE replaces the default diagnostic for RC.
 run_source_case() {
     local fixture_source=$3 needle
     case "$2" in
@@ -506,7 +513,18 @@ run_source_case() {
         1) needle='a_test.sh:1: command -v output used' ;;
         2) needle='a_test.sh:1: env -S string was not inspected' ;;
     esac
+    needle=${4:-$needle}
     run_parser_case "$1" "$2" setup_source "$needle"
+}
+
+# env_s_nested_source DEPTH: print a capture of env with DEPTH nested -S strings around command -v go.
+env_s_nested_source() {
+    local split='command -v go' quoted level
+    for ((level = 0; level < $1; level++)); do
+        quoted=${split//\'/\'\"\'\"\'}
+        split="-S '$quoted'"
+    done
+    printf 'p=$(env %s)' "$split"
 }
 
 # setup_surrogate_continuation: an earlier surrogate must not abort the later file's scan.
@@ -550,6 +568,29 @@ run_source_case env-s-comment 2 "env -S 'bash # comment'"
 run_source_case env-s-empty 2 "env -S ''"
 run_source_case env-s-unclosed-quote 2 "env -S '\"bash'"
 run_source_case env-s-newline 2 $'env -S \'bash\n-c\''
+
+time_refused='a_test.sh:1: time option was not inspected'
+run_source_case time-option-wrapped 2 "env time -v bash -c 'p=\$(command -v go)'" "$time_refused"
+run_source_case time-option-dynamic 2 'p=$(time -"$o" command -v go)' "$time_refused"
+run_source_case time-option-dashdash 1 'p=$(time -- command -v go)'
+run_source_case env-cluster-split 1 "p=\$(env -iS 'bash -c \"command -v git\"')"
+run_source_case env-cluster-attached 1 "p=\$(env -iS'bash -c \"command -v git\"')"
+run_source_case env-cluster-ivs 1 "p=\$(env -ivS 'bash -c \"command -v git\"')"
+run_source_case env-cluster-null 1 "p=\$(env -0iS 'bash -c \"command -v git\"')"
+run_source_case env-cluster-unset-devnull 0 "env -uS bash -c 'command -v git' >/dev/null"
+run_source_case env-cluster-unset-capture 1 "p=\$(env -uS bash -c 'command -v git')"
+run_source_case env-cluster-dynamic 2 'p=$(env -iS"$x" bash -c "command -v git")'
+run_source_case env-s-restart-ignore 1 "p=\$(env -S '-i bash -c \"command -v git\"')"
+run_source_case env-s-restart-unset 1 "p=\$(env -S '-u X bash -c \"command -v git\"')"
+run_source_case env-s-nested 1 "p=\$(env -S '-S \"command -v go\"')"
+run_source_case env-s-depth-4 1 "$(env_s_nested_source 4)"
+run_source_case env-s-depth-5 2 "$(env_s_nested_source 5)" 'a_test.sh:1: nested shell depth exceeds 4'
+run_source_case function-fd3-inherited 1 "p=\$(bash -c 'f() { command -v git >&3; }; f 3>&1' 3>/dev/null)"
+run_source_case function-fd3-own-null 0 "p=\$(bash -c 'f() { command -v git >&3; } 3>/dev/null; f')"
+run_source_case quoted-command-word 1 "p=\$('command' -v go)"
+run_source_case split-command-word 1 "p=\$(comm''and -v go)"
+run_source_case fd3-swap 1 'p=$(command -v go 3>&1 >/dev/null 1>&3)'
+run_source_case dup-self-after-null 0 'p=$(command -v go >/dev/null 1>&1)'
 
 # check_read_write_redirect: verify 1<>/dev/null exits 2 with path:line and no finding line (F3).
 check_read_write_redirect() {
@@ -739,13 +780,55 @@ assert_shell_parser_wired() {
 
 assert_shell_parser_wired
 
-# prepare_interpreter_fixture DIR: isolate PATH and fake only interpreter discovery and setup.
+# link_digest_tool BIN MODE: give the isolated PATH directory BIN the digest tool MODE names. host links
+# the tool file_sha256 uses here (sha256sum, else shasum; neither needs another PATH entry); fake-shasum
+# writes a shasum that accepts only -a 256 FILE and prints the real digest; short-sha256sum prints 63
+# hex digits; fail-sha256sum exits 3; none links nothing.
+link_digest_tool() {
+    case "$2" in
+        host)
+            if abs_command sha256sum > /dev/null; then
+                ln -s "$(abs_command sha256sum)" "$1/sha256sum"
+            else
+                ln -s "$(abs_command shasum)" "$1/shasum"
+            fi
+            ;;
+        fake-shasum)
+            cat > "$1/shasum" <<'SH'
+#!/bin/bash
+set -eu
+if [ $# -ne 3 ] || [ "$1" != -a ] || [ "$2" != 256 ]; then
+    echo "fake shasum: want -a 256 FILE, got: $*" >&2
+    exit 2
+fi
+exec "$FIXTURE_REAL_PYTHON" -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(), sys.argv[1], sep="  ")' "$3"
+SH
+            ;;
+        short-sha256sum)
+            printf '%s\n' '#!/bin/sh' "printf '%063d  %s\\n' 0 \"\$1\"" > "$1/sha256sum"
+            ;;
+        fail-sha256sum)
+            printf '%s\n' '#!/bin/sh' 'exit 3' > "$1/sha256sum"
+            ;;
+        none) return 0 ;;
+        *)
+            echo "FAIL link_digest_tool: unknown mode $2" >&2
+            exit 1
+            ;;
+    esac
+    if [ -f "$1/shasum" ] && [ ! -L "$1/shasum" ]; then chmod +x "$1/shasum"; fi
+    if [ -f "$1/sha256sum" ] && [ ! -L "$1/sha256sum" ]; then chmod +x "$1/sha256sum"; fi
+}
+
+# prepare_interpreter_fixture DIR [DIGEST]: isolate PATH and fake only interpreter discovery and setup;
+# DIGEST (default host) is the link_digest_tool mode for the requirements fingerprint.
 prepare_interpreter_fixture() {
     local dir=$1 tool
     mkdir -p "$dir/bin" "$dir/calls"
-    for tool in dirname mkdir cp sha256sum awk; do
+    for tool in dirname mkdir cp; do
         ln -s "$(abs_command "$tool")" "$dir/bin/$tool"
     done
+    link_digest_tool "$dir/bin" "${2:-host}"
     cat > "$dir/bin/python3" <<'SH'
 #!/bin/bash
 set -eu
@@ -791,7 +874,7 @@ check_interpreter_case() {
             echo "FAIL $name: pip did not force reinstall" >&2
             exit 1
         fi
-        if [ "$(cat "$dir/venv/.requirements.sha256")" != "$(sha256sum "$(dirname "$setup")/shell-parser-requirements.txt" | awk '{print $1}')" ]; then
+        if [ "$(cat "$dir/venv/.requirements.sha256")" != "$(file_sha256 "$(dirname "$setup")/shell-parser-requirements.txt")" ]; then
             echo "FAIL $name: installed requirements fingerprint differs" >&2
             exit 1
         fi
@@ -811,6 +894,36 @@ check_interpreter_case interpreter-only-310 3.10 '' cpython 1 ''
 check_interpreter_case interpreter-minimum 3.11 '' cpython 0 python3
 check_interpreter_case interpreter-315 3.15 '' cpython 1 ''
 check_interpreter_case interpreter-pypy 3.14 '' pypy 1 ''
+
+# check_digest_case NAME DIGEST WANT_RC NEEDLE: run shell_parser_venv.sh with only the DIGEST tool of
+# link_digest_tool on PATH; rc 0 must write the host digest as the stamp, any other rc no stamp.
+check_digest_case() {
+    local name=$1 dir="$work/$1" rc=0 out setup bash_bin stamp
+    setup="$(cd "$(dirname "$test_lib")" && pwd)/shell_parser_venv.sh"
+    bash_bin=$(abs_command bash)
+    prepare_interpreter_fixture "$dir" "$2"
+    out=$(PATH="$dir/bin" FIXTURE_VERSION=3.12 FIXTURE_ALT_VERSION='' \
+        FIXTURE_IMPLEMENTATION=cpython FIXTURE_CALLS="$dir/calls" \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" \
+        run_bounded 120 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
+    check_case "$name" "$3" "$rc" "$4" "$out"
+    stamp="$dir/venv/.requirements.sha256"
+    if [ "$3" -eq 0 ]; then
+        if [ "$(cat "$stamp")" != "$(file_sha256 "$(dirname "$setup")/shell-parser-requirements.txt")" ]; then
+            echo "FAIL $name: stamp differs from the sha256sum digest" >&2
+            exit 1
+        fi
+    elif [ -e "$stamp" ]; then
+        echo "FAIL $name: failed fingerprint wrote a stamp" >&2
+        exit 1
+    fi
+    echo "ok   $name"
+}
+
+check_digest_case venv-digest-shasum fake-shasum 0 ''
+check_digest_case venv-digest-none none 1 'error: file_sha256 needs sha256sum or shasum'
+check_digest_case venv-digest-short short-sha256sum 1 'error: file_sha256: unexpected digest for'
+check_digest_case venv-digest-fail fail-sha256sum 1 'error: file_sha256: sha256sum failed on'
 
 # prepare_cache_fixture DIR VERSION: private venv, real metadata reader, fake installed packages.
 prepare_cache_fixture() {
@@ -840,7 +953,7 @@ SH
 printf 'rebuilt\n' >> "$FIXTURE_CALLS"
 SH
     chmod +x "$dir/.cache/shell-parser-venv/bin/python"
-    sha256sum "$dir/tools/ci/shell-parser-requirements.txt" | awk '{print $1}' > "$dir/.cache/shell-parser-venv/.requirements.sha256"
+    file_sha256 "$dir/tools/ci/shell-parser-requirements.txt" > "$dir/.cache/shell-parser-venv/.requirements.sha256"
 }
 
 # check_cache_case NAME FINGERPRINT VERSION REBUILDS: distinguish pins, fingerprint and explicit override.
@@ -882,6 +995,42 @@ check_cache_case cache-matching-fingerprint matching matching no
 check_cache_case cache-wrong-version matching mismatch yes
 check_cache_case cache-broken-import matching broken-import yes
 check_cache_case cache-explicit-interpreter explicit mismatch no
+
+# check_cache_digest_case NAME DIGEST WANT_RC NEEDLE: ensure_shell_parser_python on a matching cache with
+# PATH holding only bash, cat and the DIGEST tool; rc 0 must check the pins without a rebuild, any other
+# rc must stop before the venv check or a rebuild.
+check_cache_digest_case() {
+    local name=$1 dir="$work/$1" rc=0 out calls='' tool
+    prepare_cache_fixture "$dir" matching
+    mkdir -p "$dir/bin"
+    for tool in bash cat; do
+        ln -s "$(abs_command "$tool")" "$dir/bin/$tool"
+    done
+    link_digest_tool "$dir/bin" "$2"
+    out=$(FIXTURE_CALLS="$dir/calls" FIXTURE_SITE="$dir/site" \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" \
+        run_bounded 120 "$(abs_command bash)" -c '
+            HERE=$1/tools/ci
+            . "$HERE/test_lib.sh"
+            SHELL_PARSER_PYTHON_BIN=""
+            PATH=$2
+            ensure_shell_parser_python
+            printf "%s\n" "$SHELL_PARSER_PYTHON_BIN"
+        ' bash "$dir" "$dir/bin" 2>&1) || rc=$?
+    check_case "$name" "$3" "$rc" "$4" "$out"
+    if [ -e "$dir/calls" ]; then calls=$(cat "$dir/calls"); fi
+    if [ "$3" -eq 0 ]; then
+        check_case "$name-versions" 0 0 checked "$calls"
+    fi
+    if [[ $calls == *rebuilt* ]] || { [ "$3" -ne 0 ] && [ -n "$calls" ]; }; then
+        echo "FAIL $name: unexpected cache check or rebuild: $calls" >&2
+        exit 1
+    fi
+    echo "ok   $name"
+}
+
+check_cache_digest_case cache-digest-shasum fake-shasum 0 "/.cache/shell-parser-venv/bin/python"
+check_cache_digest_case cache-digest-none none 1 'error: file_sha256 needs sha256sum or shasum'
 
 # require_provenance_exception FILE TODAY: require the exact exception and enforce its expiry.
 require_provenance_exception() {

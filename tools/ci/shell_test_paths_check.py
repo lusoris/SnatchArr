@@ -7,7 +7,8 @@ Scope: tracked *_test.sh files, skipping tools/**/testdata/**.
 Exit 0 = clean, 1 = findings, 2 = the check could not run.
 The parser does not read the `<>` operator, so a script using it cannot be checked (exit 2).
 Check function bodies where defined; caller redirects do not clear inner findings.
-`coproc` and GNU `/usr/bin/time` options beyond `-p` stop stripping without findings.
+`coproc` and unsupported wrapper options stop stripping without findings.
+A `time` option other than `-p` or `--` fails closed (exit 2).
 `env -S` supports safe literal strings; unsupported or dynamic strings fail closed (exit 2).
 """
 
@@ -43,6 +44,7 @@ SHELL_SET = frozenset(SHELL_NAMES)
 COMMAND_FLAGS = frozenset({"p", "v", "V"})
 COMMAND_NON_WRAPPER_FLAGS = frozenset({"v", "V"})
 ENV_LONG_FLAGS = frozenset({"--ignore-environment", "--null"})
+ENV_SPLIT_CLUSTER_FLAGS = frozenset("0iv")
 BOUNDARY_TYPES = frozenset(
     {"command_substitution", "process_substitution", "function_definition"}
 )
@@ -377,14 +379,14 @@ def step_command_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
 
 
 def step_time_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
-    """Parse `time` with optional `-p`."""
+    """Parse `time` with optional `-p`; any other option word asks the caller to refuse."""
     idx = 0
     limit = len(arg_nodes)
     while idx < limit:
         val = literal_text(arg_nodes[idx])
         if val is None:
             if is_dynamic_option(arg_nodes[idx]):
-                return "stop", 0
+                return "refuse", 0
             break
         if val == "--":
             idx += 1
@@ -392,7 +394,7 @@ def step_time_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
         if val == "-" or not val.startswith("-"):
             break
         if val.startswith("--") or any(ch != "p" for ch in val[1:]):
-            return "stop", 0
+            return "refuse", 0
         idx += 1
     return "strip", idx
 
@@ -496,22 +498,35 @@ def step_env_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
 
 
 def is_env_split_option(node: Node) -> bool:
-    """Recognize literal and dynamic split options before stripping an env wrapper."""
+    """Recognize literal and dynamic split options, alone or ending a short cluster, before stripping env."""
     value = literal_text(node)
     prefix = leading_literal_prefix(node) if value is None else value
-    return prefix.startswith(("-S", "--split-string=")) or prefix == "--split-string"
+    if prefix.startswith("--"):
+        return prefix.startswith("--split-string=") or prefix == "--split-string"
+    return env_split_index(prefix) is not None
+
+
+def env_split_index(word: str) -> int | None:
+    """Return the position of `S` in a short env cluster whose earlier letters are `0`, `i` or `v`."""
+    if not word.startswith("-") or word.startswith("--"):
+        return None
+    pos = word.find("S")
+    if pos < 1 or any(ch not in ENV_SPLIT_CLUSTER_FLAGS for ch in word[1:pos]):
+        return None
+    return pos
 
 
 def env_split_parts(
     value: str, idx: int, arg_nodes: list[Node]
 ) -> tuple[str | None, list[Node]] | None:
-    """Return the split-string operand and remaining arguments for one env option."""
-    if value in ("-S", "--split-string"):
+    """Return the split-string operand and remaining arguments for one env option or cluster."""
+    pos = env_split_index(value)
+    if value == "--split-string" or (pos is not None and pos == len(value) - 1):
         if idx + 1 >= len(arg_nodes):
             return None, []
         return literal_text(arg_nodes[idx + 1]), arg_nodes[idx + 2 :]
-    if value.startswith("-S") and len(value) > 2:
-        return value[2:], arg_nodes[idx + 1 :]
+    if pos is not None:
+        return value[pos + 1 :], arg_nodes[idx + 1 :]
     if value.startswith("--split-string="):
         return value.removeprefix("--split-string="), arg_nodes[idx + 1 :]
     return None
@@ -534,7 +549,10 @@ def split_env_words(text: str | None, rel_path: str, line: int) -> list[str]:
 def env_split_source(
     name: str | None, arg_nodes: list[Node], rel_path: str, line: int
 ) -> bytes | None:
-    """Reparse split words followed by the remaining arguments in their original quoting."""
+    """Rebuild `env`, the split words and the remaining arguments in their original quoting.
+
+    GNU env restarts option parsing on the split words, so the rebuilt command keeps the `env` word.
+    """
     if name is None or cmd_basename(name) != "env":
         return None
     idx = 0
@@ -548,7 +566,7 @@ def env_split_source(
             split_text, rest = parts if parts is not None else (None, [])
             words = split_env_words(split_text, rel_path, line)
             prefix = shlex.join(words).encode("utf-8", errors="surrogateescape")
-            return b" ".join([prefix, *(arg.text or b"" for arg in rest)])
+            return b" ".join([b"env", prefix, *(arg.text or b"" for arg in rest)])
         action, idx = step_env_option(arg_nodes, idx)
         if action != "next":
             break
@@ -585,6 +603,8 @@ def strip_wrappers(
         action, idx = step
         if action == "not_wrapper":
             break
+        if action == "refuse":
+            raise RuntimeError(f"{rel_path}:{line}: {base} option was not inspected")
         if action == "stop":
             stats.wrapper_stops += 1
             return None, []
@@ -725,13 +745,11 @@ def resolve_fds(cmd: Node, ctx: TreeContext) -> dict[int, str]:
     if not reached_root:
         fds[1] = "inherited"
         fds[2] = "inherited"
-    if not reached_root:
-        outer_node = chain[-1][0] if chain else cmd
-        boundary = outer_node.parent
+        boundary = (chain[-1][0] if chain else cmd).parent
         if boundary is not None and boundary.type == "function_definition":
-            for red in boundary.children_by_field_name("redirect"):
-                if red.type == "file_redirect":
-                    apply_file_redirect(red, fds)
+            # A function body runs with its caller's descriptors, which the definition cannot see.
+            fds = dict.fromkeys(fds, "inherited")
+            apply_node_redirects(boundary, fds)
     pipe_err = apply_ancestor_context(cmd, chain, fds)
     for red in command_redirects(cmd):
         if red.type == "file_redirect":

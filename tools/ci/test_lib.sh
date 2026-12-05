@@ -9,7 +9,8 @@
 #
 # Provides check_case for exit code and needle assertions, run_bounded for a
 # deadline on one command, abs_command for a command path that stays valid
-# after cd, new_repo for initializing throwaway test git repositories, track
+# after cd, file_sha256 for a file digest with sha256sum or shasum (also used
+# by tools/ci/shell_parser_venv.sh), new_repo for initializing throwaway test git repositories, track
 # and run_repo_case for staged-fixture checker cases, assert_wired for holding
 # CI and the Makefile to both readers of a checker, and ensure_pyyaml_python
 # for the PyYAML-capable interpreter the workflow checks need.
@@ -75,6 +76,36 @@ abs_command() {
   return 1
 }
 
+# file_sha256 FILE: prints the lowercase hex SHA-256 of FILE with sha256sum when
+# abs_command finds it (Linux, Git Bash), else shasum -a 256 (macOS). Prints an
+# error to stderr and returns 1 when neither tool exists, the tool fails, or its
+# first word is not 64 lowercase hex digits, so no caller compares an empty digest.
+file_sha256() {
+  if file_sha256_tool="$(abs_command sha256sum)"; then
+    file_sha256_out="$("$file_sha256_tool" "$1")" || {
+      echo "error: file_sha256: sha256sum failed on $1" >&2
+      return 1
+    }
+  elif file_sha256_tool="$(abs_command shasum)"; then
+    file_sha256_out="$("$file_sha256_tool" -a 256 "$1")" || {
+      echo "error: file_sha256: shasum failed on $1" >&2
+      return 1
+    }
+  else
+    echo 'error: file_sha256 needs sha256sum or shasum' >&2
+    return 1
+  fi
+  file_sha256_out="${file_sha256_out%% *}"
+  case "$file_sha256_out" in
+    '' | *[!0-9a-f]*) file_sha256_out='' ;;
+  esac
+  if [ "${#file_sha256_out}" -ne 64 ]; then
+    echo "error: file_sha256: unexpected digest for $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$file_sha256_out"
+}
+
 # ensure_pyyaml_python: export PYTHON_BIN as a PyYAML-capable python. An
 # explicit PYTHON_BIN is kept as given; with none, host python3 serves when it
 # imports yaml, else the venv under .cache/pyyaml-venv of the repository above
@@ -107,7 +138,7 @@ ensure_pyyaml_python() {
 # above HERE is used (no host python3 fallback, since parse behaviour is pinned
 # by version). Rebuild via tools/ci/shell_parser_venv.sh when absent, broken,
 # or when the requirements fingerprint or installed versions differ from the pins.
-# Exits 1 when that build fails.
+# Exits 1 when that build fails or file_sha256 cannot fingerprint the requirements.
 ensure_shell_parser_python() {
   if [ -n "${SHELL_PARSER_PYTHON_BIN:-}" ]; then
     export SHELL_PARSER_PYTHON_BIN
@@ -115,7 +146,9 @@ ensure_shell_parser_python() {
   fi
   shell_parser_venv="$(cd "$HERE/../.." && pwd)/.cache/shell-parser-venv"
   shell_parser_req="$(cd "$HERE/../.." && pwd)/tools/ci/shell-parser-requirements.txt"
-  shell_parser_fingerprint="$(sha256sum "$shell_parser_req" | awk '{print $1}')"
+  if ! shell_parser_fingerprint="$(file_sha256 "$shell_parser_req")"; then
+    exit 1
+  fi
   if [ ! -x "$shell_parser_venv/bin/python" ] || \
     [ ! -f "$shell_parser_venv/.requirements.sha256" ] || \
     [ "$(cat "$shell_parser_venv/.requirements.sha256")" != "$shell_parser_fingerprint" ] || \

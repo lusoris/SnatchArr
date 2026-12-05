@@ -5,7 +5,8 @@
 # Installs tree-sitter and tree-sitter-bash pinned by version and hashes into a virtual
 # environment at DIR, then checks that the environment's python imports tree_sitter and
 # tree_sitter_bash under -I.
-# Platform (HISS-21): runs on Linux in CI and on maintainer hosts; requires bash and python3 venv.
+# Platform (HISS-21): runs on Linux in CI and on maintainer hosts; requires bash, python3 venv,
+# and sha256sum or shasum for the requirements fingerprint (file_sha256 in tools/ci/test_lib.sh).
 #
 #   tools/ci/shell_parser_venv.sh DIR
 #
@@ -31,6 +32,8 @@ DIR="$1"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 SHELL_PARSER_REQ="$REPO_ROOT/tools/ci/shell-parser-requirements.txt"
+# shellcheck source=tools/ci/test_lib.sh
+. "$HERE/test_lib.sh"
 
 deadline_at=$((SECONDS + DEADLINE_SECONDS))
 
@@ -83,4 +86,5 @@ run_step venv "$VENV_PYTHON" -m venv "$DIR"
 run_step "pip install" "$DIR/bin/pip" install --quiet --disable-pip-version-check \
   --timeout 15 --retries 2 --require-hashes --no-deps --only-binary :all: --force-reinstall -r "$SHELL_PARSER_REQ"
 run_step "import check" "$DIR/bin/python" -I -c 'import tree_sitter, tree_sitter_bash'
-sha256sum "$SHELL_PARSER_REQ" | awk '{print $1}' > "$DIR/.requirements.sha256"
+fingerprint="$(file_sha256 "$SHELL_PARSER_REQ")" || exit 1
+printf '%s\n' "$fingerprint" > "$DIR/.requirements.sha256"
