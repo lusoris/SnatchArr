@@ -231,7 +231,9 @@ rules:
   # A sub-second deadline over a whole test run flakes under host load; bound
   # the operation under test after the handler holds the request and give the
   # run a backstop of seconds.
-  # Negative and zero deadlines count as sub-second.
+  # Negative and zero deadlines count as sub-second, including bare 0,
+  # time.Duration(0), and any unary-negative expression -$X (even double
+  # negation such as -(-2 * time.Second), since time.Second is not folded).
   - id: test-subsecond-run-deadline
     languages: [go]
     severity: ERROR
@@ -280,6 +282,9 @@ rules:
       - pattern: context.WithTimeout($T.Context(), time.Millisecond)
       - pattern: context.WithTimeout($T.Context(), time.Microsecond)
       - pattern: context.WithTimeout($T.Context(), time.Nanosecond)
+      - pattern: context.WithTimeout($T.Context(), 0)
+      - pattern: context.WithTimeout($T.Context(), time.Duration(0))
+      - pattern: context.WithTimeout($T.Context(), -$X)
 
   # ── HISS-02 · no sub-second HTTP client timeout in tests ───────────────────
   # Client.Timeout starts before the handler holds the request: dial latency
