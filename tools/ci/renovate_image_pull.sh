@@ -30,7 +30,7 @@
 #   - cosign verify (run inside this helper before any pull): 300 s
 #   - renovate_presets.py Docker dump deadline (DOCKER_TIMEOUT_SECONDS): 120 s
 #   Total subprocess budget: 540 + 54 + 300 + 120 = 1014 s (ceil(1014 / 60) + 1 = 18 min step;
-#   25 min for steps without a step timeout + 3 + 5 + 18 = 51 min job).
+#   25 min for steps without a step timeout + 3 + 5 + 18 + 15 for workflows-verify = 66 min job).
 #
 # Platforms: bash with GNU coreutils timeout, cosign and docker on Linux CI and maintainer hosts;
 # macOS and Windows skipped where GNU timeout, cosign or Docker is absent.
