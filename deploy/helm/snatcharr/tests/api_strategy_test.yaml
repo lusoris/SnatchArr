@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+suite: api rollout strategy
+templates:
+  - configmap.yaml
+  - api-deployment.yaml
+release:
+  name: snatcharr
+  namespace: media
+tests:
+  # rollingUpdate: null in the manifest does nothing under server-side apply (#1359); the
+  # strategy is exactly type Recreate, and the hook in api-strategy-migration.yaml clears an
+  # inherited rollingUpdate.
+  - it: api never overlaps old and new pods (Recreate, nothing else)
+    template: api-deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - notExists:
+          path: spec.strategy.rollingUpdate

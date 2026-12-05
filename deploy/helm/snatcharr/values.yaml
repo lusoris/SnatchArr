@@ -194,6 +194,20 @@ api:
   #  - name: db-ca
   #    mountPath: /etc/snatcharr/db-ca
   #    readOnly: true
+  # Pre-install/pre-upgrade hook Job (templates/api-strategy-migration.yaml): clears the
+  # defaulted rollingUpdate an API Deployment created under RollingUpdate still carries, so the
+  # Recreate strategy applies under server-side apply. Its Role grants patch on the one API
+  # Deployment only. Disable only when that Deployment already has no rollingUpdate, or when the
+  # cluster does not run hook Jobs; then send the manual patch from docs/deployment.md
+  # ("API Deployment strategy migration") before the upgrade.
+  strategyMigration:
+    enabled: true
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 64Mi
 
 worker:
   replicaCount: 1

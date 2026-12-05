@@ -222,6 +222,8 @@ Exit codes:
 
 ## Helm
 
+For installations with Seerr links, follow the [Seerr upgrade and rollback procedure](seerr.md#upgrading-and-rolling-back).
+
 Requirements: Kubernetes 1.29+, and the
 [CloudNativePG](https://cloudnative-pg.io/) operator unless you bring your own Postgres.
 
@@ -247,7 +249,8 @@ attempts by any client will lock out the proxy IP and block all users from loggi
 
 CI installs the chart on every pull request that touches `deploy/` or a Dockerfile
 (`make e2e-chart-install`, `tools/e2e/chart_install.sh`): the defaults on CloudNativePG and an
-upgrade from the last published chart, each until the API and worker Deployments are Available
+upgrade from published chart 0.8.1 (`CHART_ROLLING_VERSION`) and from the newest published
+chart when that differs, each until the API and worker Deployments are Available
 and `/readyz` answers 200, and the upgrade must keep the generated Secret. A planted install
 whose Secret holds the published development crypto key must be refused first, with the API's
 error named.
@@ -256,7 +259,8 @@ error named.
 
 | Resource | Notes |
 | --- | --- |
-| Deployment `-api` | probes on `/startupz`, `/livez`, `/readyz` (readiness: Postgres and the leader gate, which is down while the election fails or a periodic loop failed to start); `/tmp` is a memory-backed emptyDir; `replicaCount` may exceed 1, periodic work runs on the elected replica |
+| Job `-api-strategy-migration` | pre-install and pre-upgrade hook with its own ServiceAccount, Role and RoleBinding; see [API Deployment strategy migration](#api-deployment-strategy-migration) |
+| Deployment `-api` | `Recreate` strategy; probes on `/startupz`, `/livez`, `/readyz` (readiness: Postgres and the leader gate, which is down while the election fails or a periodic loop failed to start); `/tmp` is a memory-backed emptyDir; `replicaCount` may exceed 1, periodic work runs on the elected replica |
 | Deployment `-worker` | dials `<release>-api:9090`; liveness probe on `/livez` (port `worker.httpPort`, 8081), which fails once no API call succeeded for `worker.staleSecs` (180 s); readiness probe on `/readyz`, which also fails until the first successful API call (a lease long-poll returns within `worker.leaseWaitSecs`), so the Deployment is Available only once its workers reached the API; `/metrics` there counts failed API calls per call in `snatcharr_worker_api_failures_total`; optional HPA 1..4 on CPU, or a KEDA ScaledObject on queued runs (below) |
 | Service `-api` | `http` 8080, `grpc` 9090 (h2c) |
 | Ingress or HTTPRoute | `api.ingress.*` or `api.httpRoute.*` |
@@ -272,6 +276,74 @@ the worker probes need a worker image newer than 0.2.1. The minimum per componen
 `snatcharr.minImageVersion` (`templates/_helpers.tpl`); `tests/image_test.yaml` holds the planted
 case, chart 0.1.8 with worker image 0.1.5. A tag that is no release, such as a commit build, is
 not compared.
+
+### API Deployment strategy migration
+
+Chart 0.9.0 runs the API Deployment with `Recreate`, so an older API process never writes Seerr
+links next to a newer one ([Seerr upgrade and rollback](seerr.md#upgrading-and-rolling-back)).
+A Deployment that an earlier chart created under `RollingUpdate` still carries the
+`spec.strategy.rollingUpdate` block the API server defaulted. Server-side apply cannot remove it,
+because no field manager owns it, so the upgrade fails:
+
+```text
+spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate'
+```
+
+Server-side apply is the Helm 4 default for `helm install`; `helm upgrade` and `helm rollback`
+default to `--server-side auto`, which keeps the release's previous method. The ArgoCD
+`Application` in `deploy/argocd/` applies server-side too.
+
+The chart therefore runs a pre-install and pre-upgrade hook first
+(`templates/api-strategy-migration.yaml`, on by default through `api.strategyMigration.enabled`).
+Its Job runs `snatcharr-api migrate-deployment-strategy <api-deployment>` and sends one JSON
+merge patch with field manager `snatcharr-strategy-migration`:
+
+```json
+{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}
+```
+
+- RBAC: the hook's own ServiceAccount, Role and RoleBinding grant `patch` on the one API
+  Deployment by name and nothing else. Helm deletes them and the Job once the hook succeeds.
+  When the Job fails, Helm still deletes the ServiceAccount, Role and RoleBinding, which
+  succeeded before it, and keeps the failed Job for its log until the next hook run.
+- Names: the hook objects take the chart's full name plus `-api-strategy-migration`. A full
+  name longer than 40 characters becomes its first 31 characters, a hyphen and 8 hex digits
+  of its SHA-256, so the Job name stays within the 63-character label limit and two releases
+  in one namespace whose long full names share a prefix keep separate hook objects.
+- Deadline: the Job has 240 seconds, image pull included, and retries twice.
+- Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
+  Job exits 0 without a change.
+- ArgoCD runs the hook as a `PreSync` hook.
+- Image: the subcommand ships from API image 0.9.0, so the chart refuses a pinned
+  `image.api.tag` older than 0.9.0.
+- NetworkPolicy: the chart's policies select only the API and worker pods. In a namespace with
+  its own default-deny egress policy, allow pods labelled
+  `app.kubernetes.io/component=api-strategy-migration` to reach the Kubernetes API server.
+- Without hooks (`helm upgrade --no-hooks`, `api.strategyMigration.enabled=false`, or a tool
+  that drops Helm hooks), send the same patch once before the upgrade:
+
+```sh
+kubectl -n <namespace> get deployment \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api
+kubectl -n <namespace> patch deployment <api-deployment> --type merge \
+  --field-manager snatcharr-strategy-migration \
+  -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
+A rollback to an earlier chart keeps `Recreate` under server-side apply, because the migration's
+field manager still owns `spec.strategy.type`, and returns to `RollingUpdate` under client-side
+apply. Drain the API before every rollback as the
+[Seerr rollback procedure](seerr.md#upgrading-and-rolling-back) describes; the next upgrade's
+hook migrates the Deployment again.
+
+Checks: `tests/api_strategy_migration_test.yaml` in the chart holds the rendered hook, its RBAC
+and the opt-out; `api/internal/strategymigrate` tests the patch, the 404 path and refused
+answers, including a 200 answer for another object. `tools/e2e/chart_install.sh` (CI job
+`e2e-chart-install`) installs chart 0.8.1, the last published chart on `RollingUpdate`, fails
+unless its Deployment persisted `rollingUpdate`, upgrades with that original Deployment, then
+drains, rolls back, restores replicas and upgrades again, and requires the strategy to be
+exactly `{"type":"Recreate"}` after each upgrade. It repeats the same steps from the newest
+published chart when that is another version.
 
 ### Worker autoscaling
 
