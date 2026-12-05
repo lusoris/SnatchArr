@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/golusoris/goenvoy/arr/v2"
 	"github.com/google/uuid"
@@ -567,7 +568,9 @@ func discoverAndListDownloadClient(t *testing.T, f *integrationFixture, instID u
 		ID: 101, Name: "qbit-disc", Implementation: "QBittorrent", ImplementationName: "qBittorrent", Enable: &enabled,
 		Fields: fields,
 	}}
-	ctx := withUser(t.Context(), f.admin)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ctx = withUser(ctx, f.admin)
 	res, err := f.h.DiscoverDownloadClients(ctx, oas.DiscoverDownloadClientsParams{InstanceId: instID})
 	if err != nil {
 		t.Fatalf("%s %s discovery error = %v, want nil", caseName, call, err)
