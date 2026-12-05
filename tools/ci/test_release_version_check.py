@@ -28,7 +28,11 @@ def _history_cases() -> tuple[tuple[str, str, int], ...]:
             56,
         ),
         ("linked predecessor", current + linked + older, 56),
-        ("fenced copy of current heading", "~~~markdown\n" + current + "~~~\n" + current + linked, 56),
+        (
+            "fenced copy of current heading",
+            "~~~markdown\n" + current + "~~~\n" + current + linked,
+            56,
+        ),
         ("linked predecessor without older heading", current + linked, 56),
     )
 
@@ -74,13 +78,58 @@ def _write_fixture(root: Path, quote: str, app_quote: str, history: str) -> None
         (root / name).write_text(text, encoding="utf-8")
 
 
+def _check_release(root: Path, *args: str) -> tuple[int, str, str]:
+    """Run the release checker against an isolated root and capture its diagnostics."""
+    out, err = StringIO(), StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        status = main(["--root", str(root), *args])
+    return status, out.getvalue(), err.getvalue()
+
+
 class ReleaseSelfTest(unittest.TestCase):
-    def test_self_test_with_versions_colliding_with_wrong_version(self) -> None:
-        """Self-test stays correct when releases overlap the old 9.9.9 sentinel."""
-        history = {label: text for label, text, _ in _history_cases()}["linked predecessor"]
+    def test_invalid_utf8_manifest(self) -> None:
+        """Reject a non-UTF-8 manifest with exit 2 and name the file."""
+        history = {label: text for label, text, _ in _history_cases()}[
+            "linked predecessor"
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(root, "", "", history)
+            manifest = root / ".release-please-manifest.json"
+            manifest.write_bytes(b"\xff\xfe{}")
+            status, _, err = _check_release(root, "--tag-version", "1.2.3")
+            self.assertEqual(status, 2, err)
+            self.assertTrue(err.startswith(f"{manifest.name}:1:"), err)
+
+    def test_release_version_validation(self) -> None:
+        """Accept valid prerelease identifiers and reject invalid version strings."""
+        valid = ["1.2.3-0", "1.2.3-alpha-1.0"]
+        invalid = ["1.2.3-rc..1", "1.2.3-rc.01", "1.2.3+build.5"]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / ".release-please-manifest.json"
+            for version in valid:
+                with self.subTest(version=version, valid=True):
+                    manifest.write_text(json.dumps({".": version}), encoding="utf-8")
+                    self.assertEqual(check.release_version(root), version)
+            for version in invalid:
+                with self.subTest(version=version, valid=False):
+                    manifest.write_text(json.dumps({".": version}), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        check.release_version(root)
+
+    def test_stable_and_prerelease_transitions(self) -> None:
+        """Exercise release transitions and values that collide with planted versions."""
+        history = {label: text for label, text, _ in _history_cases()}[
+            "linked predecessor"
+        ]
         for current, previous, older in (
             ("9.9.9", "9.9.8", "9.9.7"),
             ("10.0.0", "9.9.9", "9.9.8"),
+            ("1.3.0-rc.1", "1.2.3", "1.2.2"),
+            ("1.3.0-rc.2", "1.3.0-rc.1", "1.2.3"),
+            ("1.3.0", "1.3.0-rc.2", "1.2.3"),
+            ("1.3.0-" + "abcdefghij" * 10, "1.2.3", "1.2.2"),
         ):
             with (
                 self.subTest(current=current, previous=previous),
@@ -95,12 +144,25 @@ class ReleaseSelfTest(unittest.TestCase):
                     ):
                         text = text.replace(old, new)
                     path.write_text(text, encoding="utf-8")
-                stdout, stderr = StringIO(), StringIO()
-                with redirect_stdout(stdout), redirect_stderr(stderr):
-                    status = main(["--root", str(root), "--self-test"])
-                self.assertEqual(status, 0, stderr.getvalue())
-                self.assertEqual(stdout.getvalue().strip(), "self-test ok 56 cases")
+                status, out, err = _check_release(root, "--self-test")
+                self.assertEqual(status, 0, err)
+                self.assertEqual(out.strip(), "self-test ok 56 cases")
 
+                status, _, err = _check_release(root, "--tag-version", current)
+                self.assertEqual(status, 0, err)
+
+                status, _, _ = _check_release(root, "--tag-version", previous)
+                self.assertEqual(status, 1, "wrong full tag was accepted")
+
+                chart = root / "Chart.yaml"
+                chart.write_text(
+                    chart.read_text(encoding="utf-8").replace(
+                        f"version: {current}", f"version: {previous}", 1
+                    ),
+                    encoding="utf-8",
+                )
+                status, _, _ = _check_release(root, "--tag-version", current)
+                self.assertEqual(status, 1, "stale marked version was accepted")
 
     def test_chart_quotes_and_changelog_history(self) -> None:
         """Run the bounded self-test against plain and mixed-quote fixtures."""
@@ -144,10 +206,7 @@ class ReleaseConsistencyRegressions(unittest.TestCase):
 
     def test_wrong_heading_outside_fence_is_reported(self) -> None:
         """Check the line number of a mismatched heading after a fence."""
-        text = (
-            "```\n## 1.2.3 (2026-02-01)\n```\n"
-            "## 1.2.2 (2026-01-01)\n"
-        )
+        text = "```\n## 1.2.3 (2026-02-01)\n```\n## 1.2.2 (2026-01-01)\n"
         self.assertEqual(
             check.check_changelog(text, "CHANGELOG.md", "1.2.3"),
             ["CHANGELOG.md:4: 1.2.2 != 1.2.3"],

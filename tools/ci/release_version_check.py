@@ -24,24 +24,27 @@ MAX_LINES = 50_000
 MAX_FILES = 64
 MAX_CASES = 56
 CORE = r"[0-9]+\.[0-9]+\.[0-9]+"
+RELEASE_SUFFIX = r"(?:-[0-9A-Za-z.-]+)?"
 VERSION = re.compile(rf"(?<!\w)v?({CORE}(?:[-+][0-9A-Za-z.+-]+)?)(?!\w|\.[0-9])")
 # Match plain or quoted chart scalars. The optional image digest stays opaque
 # and, for a quoted image, must be inside the same quotes as the tag.
 VALUE_LINE = re.compile(
-    rf"(?:(?:version|appVersion):[ \t]+(?P<field_quote>['\"]?){CORE}(?P=field_quote)"
-    rf"|image:[ \t]+(?P<image_quote>['\"]?)[^\s@'\"]+:{CORE}"
+    rf"(?:(?:version|appVersion):[ \t]+(?P<field_quote>['\"]?){CORE}{RELEASE_SUFFIX}(?P=field_quote)"
+    rf"|image:[ \t]+(?P<image_quote>['\"]?)[^\s@'\"]+:{CORE}{RELEASE_SUFFIX}"
     rf"(?:@[^\s'\"]+)?(?P=image_quote))(?=$|[ \t]+#)"
-    rf"|\[!\[Release\]\(\S*?[?&]message=v{CORE}(?=[&)])"
+    rf"|\[!\[Release\]\(\S*?[?&]message=v{CORE}{RELEASE_SUFFIX}(?=[&)])"
 )
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*$")
 HEADING = re.compile(r"^ {0,3}##(?:[ \t]+|(?=\r?$))", re.MULTILINE)
 HEADING_LINK = re.compile(r"^\[([^\]]+)\]\(([^)]*)\)")
-COMPARE_LINK = re.compile(rf"^(.+)/compare/v({CORE})\.\.\.v({CORE})$")
+COMPARE_LINK = re.compile(
+    rf"^(.+)/compare/v({CORE}{RELEASE_SUFFIX})\.\.\.v({CORE}{RELEASE_SUFFIX})$"
+)
 RELEASE_NUMBER = re.compile(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}")
 HEADING_DATE = r"[0-9]{4}-[0-9]{2}-[0-9]{2}"
 DATED_SUFFIX = re.compile(rf" \({HEADING_DATE}\)")
-BARE_HEADING = re.compile(rf"({CORE}){DATED_SUFFIX.pattern}")
+BARE_HEADING = re.compile(rf"({CORE}{RELEASE_SUFFIX}){DATED_SUFFIX.pattern}")
 BLOCK_METADATA = re.compile(r"artifacthub\.io/images: \||- name: \S+")
 SINGLE = "x-release-please-version"
 START = "x-release-please-start-version"
@@ -83,14 +86,31 @@ def load_object(root: Path, name: str) -> dict:
     return obj
 
 
+def valid_release_version(value: str) -> bool:
+    """Accept canonical release versions and validate each prerelease identifier."""
+    core, sep, pre = value.partition("-")
+    if not RELEASE_NUMBER.fullmatch(core):
+        return False
+    if not sep:
+        return True
+    for ident in pre.split("."):
+        if not ident or not ident.isascii():
+            return False
+        if not all(c.isalnum() or c == "-" for c in ident):
+            return False
+        if ident.isdigit() and len(ident) > 1 and ident.startswith("0"):
+            return False
+    return True
+
+
 def release_version(root: Path) -> str:
-    """Require one numeric release version for the root package."""
+    """Require one release version for the root package, including prereleases."""
     obj = load_object(root, MANIFEST)
     version = obj.get(".")
     if (
         obj.keys() != {"."}
         or not isinstance(version, str)
-        or not re.fullmatch(CORE, version)
+        or not valid_release_version(version)
     ):
         raise ValueError(
             f"{MANIFEST}:1: expected exactly one '.' key with a major.minor.patch version"
@@ -263,7 +283,7 @@ def check_changelog(text: str, name: str, version: str) -> list[str]:
     number, first = headings[0]
     if len(headings) == 1:
         bare = BARE_HEADING.fullmatch(first)
-        if not bare or not RELEASE_NUMBER.fullmatch(bare[1]):
+        if not bare or not valid_release_version(bare[1]):
             return [f"{name}:{number}: expected ## {version} (YYYY-MM-DD)"]
         if bare[1] != version:
             return [f"{name}:{number}: {bare[1]} != {version}"]
@@ -301,9 +321,7 @@ def fence_open(line: str) -> str:
 def fence_closes(line: str, opener: str) -> bool:
     """Return whether line closes a fence opened with the given run."""
     match = FENCE_CLOSE.match(line)
-    return bool(
-        match and match[1][0] == opener[0] and len(match[1]) >= len(opener)
-    )
+    return bool(match and match[1][0] == opener[0] and len(match[1]) >= len(opener))
 
 
 def changelog_headings(text: str, name: str) -> list[tuple[int, str]]:
@@ -327,15 +345,15 @@ def heading_version(text: str) -> str:
     """Validate a dated predecessor heading and return its release number."""
     bare = BARE_HEADING.fullmatch(text)
     if bare:
-        return bare[1] if RELEASE_NUMBER.fullmatch(bare[1]) else ""
+        return bare[1] if valid_release_version(bare[1]) else ""
     link = HEADING_LINK.match(text)
     if not link or not DATED_SUFFIX.fullmatch(text, link.end()):
         return ""
     label, target = link.groups()
-    if not RELEASE_NUMBER.fullmatch(label) or re.search(r"\s", target):
+    if not valid_release_version(label) or re.search(r"\s", target):
         return ""
     compare = COMPARE_LINK.fullmatch(target)
-    if compare and compare[3] == label and RELEASE_NUMBER.fullmatch(compare[2]):
+    if compare and compare[3] == label and valid_release_version(compare[2]):
         return label
     return ""
 
@@ -457,7 +475,14 @@ def stale_chart_fields(chart: str, text: str, version: str, old: str) -> list[Ca
         start = field.end("field_quote")
         stale = original.copy()
         stale[i] = stale[i][:start] + old + stale[i][start + len(version) :]
-        cases.append(case(f"{chart} {key}", {chart: "".join(stale)}, 1, f"{chart}:{i + 1}: {old} != {version}"))
+        cases.append(
+            case(
+                f"{chart} {key}",
+                {chart: "".join(stale)},
+                1,
+                f"{chart}:{i + 1}: {old} != {version}",
+            )
+        )
     return cases
 
 
@@ -465,7 +490,11 @@ def planted_cases(
     files: dict[str, str], names: list[str], changelog: str, version: str
 ) -> list[Case]:
     """Build independent mutations of the real release inputs."""
-    chart = next(name for name in names if re.search(r"^appVersion:[ \t]", files[name], re.MULTILINE))
+    chart = next(
+        name
+        for name in names
+        if re.search(r"^appVersion:[ \t]", files[name], re.MULTILINE)
+    )
     badge = next(name for name in names if "&message=v" in files[name])
     history = files[changelog]
     headings = changelog_headings(history, changelog)
@@ -486,7 +515,11 @@ def planted_cases(
         stale_line(badge, files[badge], "&message=v", version, old),
         case(
             "stale current changelog heading",
-            {changelog: replace_line(history, first_number, first_prefix + version, first_prefix + old)},
+            {
+                changelog: replace_line(
+                    history, first_number, first_prefix + version, first_prefix + old
+                )
+            },
             1,
             f"{changelog}:{first_number}: {old} != {version}",
         ),
@@ -623,16 +656,144 @@ def unmarked_value_cases(files: dict[str, str], chart: str, version: str) -> lis
         i, field = chart_field(original, key)
         removed = original.copy()
         removed[i] = removed[i].replace(f"# {SINGLE}", "", 1)
-        missing = f"{chart}:{i + 1}: release version field without a release-please marker"
-        cases.append(case(f"Chart.yaml {key} marker removed", {chart: "".join(removed)}, 1, missing))
+        missing = (
+            f"{chart}:{i + 1}: release version field without a release-please marker"
+        )
+        cases.append(
+            case(
+                f"Chart.yaml {key} marker removed",
+                {chart: "".join(removed)},
+                1,
+                missing,
+            )
+        )
         if key == "version":
             start, end = field.start("field_quote"), field.end()
             for quote in ('"', "'"):
                 quoted = removed.copy()
-                quoted[i] = removed[i][:start] + quote + stale + quote + removed[i][end:]
-                cases.append(case(f"unmarked Chart.yaml version quoted with {quote}", {chart: "".join(quoted)}, 1, missing))
+                quoted[i] = (
+                    removed[i][:start] + quote + stale + quote + removed[i][end:]
+                )
+                cases.append(
+                    case(
+                        f"unmarked Chart.yaml version quoted with {quote}",
+                        {chart: "".join(quoted)},
+                        1,
+                        missing,
+                    )
+                )
     nested = files[chart] + '\ndependencies:\n  - name: x\n    version: "1.2.3"\n'
-    cases.append(case("unmarked quoted nested dependency version", {chart: nested}, 0, f"release {version},"))
+    cases.append(
+        case(
+            "unmarked quoted nested dependency version",
+            {chart: nested},
+            0,
+            f"release {version},",
+        )
+    )
+    return cases
+
+
+def _quote_chart_fields(
+    original: list[str],
+    fields: dict[str, tuple[int, re.Match[str]]],
+    version: str,
+    quote: str,
+) -> tuple[list[str], dict[int, int]]:
+    """Quote chart version fields and record each closing quote column."""
+    quoted = original.copy()
+    closing = {}
+    for i, field in fields.values():
+        start = field.start("field_quote")
+        quoted[i] = (
+            f"{original[i][:start]}{quote}{version}{quote}{original[i][field.end() :]}"
+        )
+        closing[i] = start + len(version) + 1
+    return quoted, closing
+
+
+def _quote_chart_images(
+    original: list[str],
+    chart: str,
+    images: list[int],
+    quote: str,
+    quoted: list[str],
+    closing: dict[int, int],
+) -> None:
+    """Quote Artifact Hub image references and record their closing columns."""
+    for position, i in enumerate(images):
+        text = original[i].lstrip()
+        indent = len(original[i]) - len(text)
+        image = VALUE_LINE.match(text.rstrip())
+        if not image or image["image_quote"] is None:
+            raise ValueError(f"{chart}:{i + 1}: expected an image scalar")
+        start = indent + image.start("image_quote")
+        end = indent + image.end()
+        reference = text[
+            image.end("image_quote") : image.end() - len(image["image_quote"])
+        ]
+        if position == 1:
+            reference = reference.partition("@")[0]
+        quoted[i] = f"{original[i][:start]}{quote}{reference}{quote}{original[i][end:]}"
+        closing[i] = start + len(reference) + 1
+
+
+def _quoted_scalar_mismatch_cases(
+    chart: str,
+    fields: dict[str, tuple[int, re.Match[str]]],
+    images: list[int],
+    quoted: list[str],
+    closing: dict[int, int],
+    quote: str,
+    other: str,
+    malformed: str,
+) -> list[Case]:
+    """Build mismatched closing quote cases for fields and the first image."""
+    cases = []
+    for i in (*(index for index, _ in fields.values()), images[0]):
+        mismatch = quoted.copy()
+        end = closing[i]
+        mismatch[i] = mismatch[i][:end] + other + mismatch[i][end + 1 :]
+        cases.append(
+            case(
+                f"mismatched {quote} at line {i + 1}",
+                {chart: "".join(mismatch)},
+                1,
+                f"{chart}:{i + 1}: {malformed}",
+            )
+        )
+    return cases
+
+
+def _quoted_scalar_unmarked_cases(
+    chart: str,
+    fields: dict[str, tuple[int, re.Match[str]]],
+    images: list[int],
+    quoted: list[str],
+    quote: str,
+    missing: str,
+) -> list[Case]:
+    """Build marker-removal cases for a quoted appVersion and image."""
+    i, _ = fields["appVersion"]
+    unmarked = quoted.copy()
+    unmarked[i] = unmarked[i].replace(f"# {SINGLE}", "", 1)
+    cases = [
+        case(
+            f"unmarked appVersion quoted with {quote}",
+            {chart: "".join(unmarked)},
+            1,
+            f"{chart}:{i + 1}: {missing}",
+        )
+    ]
+    image = quoted[images[0 if quote == "'" else 1]].lstrip()
+    cases.append(
+        case(
+            f"unmarked image quoted with {quote}",
+            {chart: "".join(quoted).rstrip() + "\n" + image},
+            1,
+            f"{chart}:{len(quoted) + 1}: {missing}",
+        )
+    )
     return cases
 
 
@@ -640,70 +801,78 @@ def quoted_scalar_cases(files: dict[str, str], chart: str, version: str) -> list
     """Quote the real Chart.yaml fields and Artifact Hub image references."""
     original = files[chart].splitlines(keepends=True)
     fields = {key: chart_field(original, key) for key in ("version", "appVersion")}
-    images = [i for i, line in enumerate(original) if line.lstrip().startswith("image:")]
+    images = [
+        i for i, line in enumerate(original) if line.lstrip().startswith("image:")
+    ]
     if len(images) < 2:
         raise ValueError(f"{chart}: expected both Artifact Hub image references")
     malformed = "expected a chart version, image tag or release badge"
     missing = "release version field without a release-please marker"
     cases = []
     for quote, other in (("'", '"'), ('"', "'")):
-        quoted = original.copy()
-        closing = {}
-        for i, field in fields.values():
-            start = field.start("field_quote")
-            quoted[i] = f"{original[i][:start]}{quote}{version}{quote}{original[i][field.end():]}"
-            closing[i] = start + len(version) + 1
-        for position, i in enumerate(images):
-            text = original[i].lstrip()
-            indent = len(original[i]) - len(text)
-            image = VALUE_LINE.match(text.rstrip())
-            if not image or image["image_quote"] is None:
-                raise ValueError(f"{chart}:{i + 1}: expected an image scalar")
-            start = indent + image.start("image_quote")
-            end = indent + image.end()
-            reference = text[image.end("image_quote") : image.end() - len(image["image_quote"])]
-            if position == 1:
-                reference = reference.partition("@")[0]
-            quoted[i] = f"{original[i][:start]}{quote}{reference}{quote}{original[i][end:]}"
-            closing[i] = start + len(reference) + 1
-        cases.append(case(f"marked scalars quoted with {quote}", {chart: "".join(quoted)}, 0, f"release {version},"))
-        for i in (*(index for index, _ in fields.values()), images[0]):
-            mismatch = quoted.copy()
-            end = closing[i]
-            mismatch[i] = mismatch[i][:end] + other + mismatch[i][end + 1 :]
-            cases.append(case(f"mismatched {quote} at line {i + 1}", {chart: "".join(mismatch)}, 1, f"{chart}:{i + 1}: {malformed}"))
-        i, _ = fields["appVersion"]
-        unmarked = quoted.copy()
-        unmarked[i] = unmarked[i].replace(f"# {SINGLE}", "", 1)
-        cases.append(case(f"unmarked appVersion quoted with {quote}", {chart: "".join(unmarked)}, 1, f"{chart}:{i + 1}: {missing}"))
-        image = quoted[images[0 if quote == "'" else 1]].lstrip()
-        cases.append(case(f"unmarked image quoted with {quote}", {chart: "".join(quoted).rstrip() + "\n" + image}, 1, f"{chart}:{len(quoted) + 1}: {missing}"))
+        quoted, closing = _quote_chart_fields(original, fields, version, quote)
+        _quote_chart_images(original, chart, images, quote, quoted, closing)
+        cases.append(
+            case(
+                f"marked scalars quoted with {quote}",
+                {chart: "".join(quoted)},
+                0,
+                f"release {version},",
+            )
+        )
+        cases.extend(
+            _quoted_scalar_mismatch_cases(
+                chart, fields, images, quoted, closing, quote, other, malformed
+            )
+        )
+        cases.extend(
+            _quoted_scalar_unmarked_cases(chart, fields, images, quoted, quote, missing)
+        )
     return cases
 
 
-def predecessor_cases(changelog: str, version: str, base: str) -> list[Case]:
-    """Check predecessor syntax at its own line without relying on older history."""
-    previous = "0.1.0" if version != "0.1.0" else "0.0.1"
+def _predecessor_history_cases(
+    changelog: str, version: str, previous: str, base: str
+) -> list[Case]:
+    """Build dated and linked predecessor history cases."""
     date = "2026-01-01"
-    tag = f"{base}/releases/tag/v{previous}"
     compare = f"{base}/compare/v0.0.0...v{previous}"
-    cases = [
-        case(
-            "first release links to its tag",
-            {changelog: f"## [{version}]({base}/releases/tag/v{version}) ({date})\n"},
-            1,
-            f"{changelog}:1: expected ## {version} (YYYY-MM-DD)",
-        ),
-    ]
+    tag = f"{base}/releases/tag/v{previous}"
+    cases = []
     for label, predecessor, heading, status in (
         ("bare historic first release", previous, f"{previous} ({date})", 0),
-        ("tag-linked historic first release", previous, f"[{previous}]({tag}) ({date})", 1),
+        (
+            "tag-linked historic first release",
+            previous,
+            f"[{previous}]({tag}) ({date})",
+            1,
+        ),
         ("invalid predecessor version", "00.1.0", f"00.1.0 ({date})", 1),
         ("malformed bare predecessor date", previous, f"{previous} (2026-1-01)", 1),
-        ("malformed linked predecessor date", previous, f"[{previous}]({compare}) (2026-01)", 1),
-        ("predecessor compare ends at the wrong version", previous, f"[{previous}]({base}/compare/v0.0.0...v9.9.9) ({date})", 1),
-        ("predecessor compare has a malformed target", previous, f"[{previous}]({base}/compare/v0.0.0...not-a-tag) ({date})", 1),
-        ("dated compare-linked predecessor", previous, f"[{previous}]({compare}) ({date})", 0),
+        (
+            "malformed linked predecessor date",
+            previous,
+            f"[{previous}]({compare}) (2026-01)",
+            1,
+        ),
+        (
+            "predecessor compare ends at the wrong version",
+            previous,
+            f"[{previous}]({base}/compare/v0.0.0...v9.9.9) ({date})",
+            1,
+        ),
+        (
+            "predecessor compare has a malformed target",
+            previous,
+            f"[{previous}]({base}/compare/v0.0.0...not-a-tag) ({date})",
+            1,
+        ),
+        (
+            "dated compare-linked predecessor",
+            previous,
+            f"[{previous}]({compare}) ({date})",
+            0,
+        ),
     ):
         first = f"[{version}]({base}/compare/v{predecessor}...v{version}) ({date})"
         history = f"## {first}\n\nRelease notes.\n   ## {heading}\n"
@@ -714,6 +883,22 @@ def predecessor_cases(changelog: str, version: str, base: str) -> list[Case]:
             else f"release {version},"
         )
         cases.append(case(label, {changelog: history}, status, expected))
+    return cases
+
+
+def predecessor_cases(changelog: str, version: str, base: str) -> list[Case]:
+    """Check predecessor syntax at its own line without relying on older history."""
+    previous = "0.1.0" if version != "0.1.0" else "0.0.1"
+    date = "2026-01-01"
+    cases = [
+        case(
+            "first release links to its tag",
+            {changelog: f"## [{version}]({base}/releases/tag/v{version}) ({date})\n"},
+            1,
+            f"{changelog}:1: expected ## {version} (YYYY-MM-DD)",
+        ),
+        *_predecessor_history_cases(changelog, version, previous, base),
+    ]
     return cases
 
 
@@ -743,7 +928,9 @@ def changelog_cases(
         without_version[second_number - 1] = without_version[second_number - 1].replace(
             second, "Unreleased", 1
         )
-        cases.extend(changelog_link_cases(history, changelog, version, previous, base, first))
+        cases.extend(
+            changelog_link_cases(history, changelog, version, previous, base, first)
+        )
         cases.append(
             case(
                 "second changelog heading without a version",
@@ -755,12 +942,10 @@ def changelog_cases(
     return cases
 
 
-def changelog_link_cases(
-    history: str, changelog: str, version: str, previous: str, base: str, first: str
-) -> list[Case]:
-    """Cover malformed and mismatched release-please compare links."""
-    (first_number, _), (second_number, second) = changelog_headings(history, changelog)[:2]
-    wrong = wrong_version(version, previous)
+def _different_base_changelog(
+    history: str, second_number: int, second: str, previous: str, base: str
+) -> str:
+    """Return changelog text with the predecessor compare base malformed."""
     different_base = history.splitlines(keepends=True)
     i = second_number - 1
     if BARE_HEADING.fullmatch(second):
@@ -769,13 +954,32 @@ def changelog_link_cases(
         date = second[len(previous) :]
         linked = f"[{previous}]({base}/compare/v0.0.0...v{previous}){date}"
         different_base[i] = different_base[i].replace(second, linked, 1)
-    different_base[i] = different_base[i].replace(f"({base}/compare/", f"({base}//compare/", 1)
+    different_base[i] = different_base[i].replace(
+        f"({base}/compare/", f"({base}//compare/", 1
+    )
+    return "".join(different_base)
+
+
+def _wrong_changelog_link_cases(
+    history: str,
+    changelog: str,
+    version: str,
+    previous: str,
+    base: str,
+    first: str,
+    first_number: int,
+    wrong: str,
+) -> list[Case]:
+    """Build changelog cases with a wrong release or compare source."""
     return [
         case(
             "changelog link to the wrong release",
             {
                 changelog: replace_line(
-                    history, first_number, first, f"{base}/compare/v{previous}...v{wrong}"
+                    history,
+                    first_number,
+                    first,
+                    f"{base}/compare/v{previous}...v{wrong}",
                 )
             },
             1,
@@ -785,21 +989,47 @@ def changelog_link_cases(
             "changelog link from the wrong release",
             {
                 changelog: replace_line(
-                    history, first_number, first, f"{base}/compare/v{wrong}...v{version}"
+                    history,
+                    first_number,
+                    first,
+                    f"{base}/compare/v{wrong}...v{version}",
                 )
             },
             1,
             "compare link from",
         ),
+    ]
+
+
+def changelog_link_cases(
+    history: str, changelog: str, version: str, previous: str, base: str, first: str
+) -> list[Case]:
+    """Cover malformed and mismatched release-please compare links."""
+    (first_number, _), (second_number, second) = changelog_headings(history, changelog)[
+        :2
+    ]
+    wrong = wrong_version(version, previous)
+    return [
+        *_wrong_changelog_link_cases(
+            history, changelog, version, previous, base, first, first_number, wrong
+        ),
         case(
             "changelog link base differs",
-            {changelog: "".join(different_base)},
+            {
+                changelog: _different_base_changelog(
+                    history, second_number, second, previous, base
+                )
+            },
             1,
             "compare link base",
         ),
         case(
             "changelog heading truncated",
-            {changelog: replace_line(history, first_number, first, f"{base}/compare/v{previous}")},
+            {
+                changelog: replace_line(
+                    history, first_number, first, f"{base}/compare/v{previous}"
+                )
+            },
             1,
             "expected ## [",
         ),
@@ -863,7 +1093,9 @@ def extra_file_cases(
     expected = before.copy()
     expected[expected.index({"type": "generic", "path": chart})] = chart
     if badge not in before or after != expected:
-        raise ValueError("string_config must preserve existing entries and replace the chart object")
+        raise ValueError(
+            "string_config must preserve existing entries and replace the chart object"
+        )
     return [
         case(
             "README as a string extra file",
