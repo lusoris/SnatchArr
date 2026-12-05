@@ -170,6 +170,9 @@ func (t Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 // CloseIdleConnections forwards to Base so the client can close the underlying idle connections.
 func (t Transport) CloseIdleConnections() { idleconn.Close(t.Base) }
 
+// Unwrap returns Base so idleconn.Close walks the transport chain without re-entry.
+func (t Transport) Unwrap() http.RoundTripper { return t.Base }
+
 // HTTPClient preserves the standard HTTP policy while optionally resolving the identity.
 func HTTPClient(timeout time.Duration, source Provider) *http.Client {
 	client := &http.Client{Timeout: timeout}

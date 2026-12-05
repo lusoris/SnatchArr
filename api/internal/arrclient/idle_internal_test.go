@@ -50,3 +50,23 @@ func TestTransportCloseIdleConnections(t *testing.T) {
 		})
 	}
 }
+
+func TestTransportUnwrap(t *testing.T) {
+	t.Parallel()
+
+	base := &countingIdleTransport{}
+	for _, tc := range []struct {
+		name string
+		got  http.RoundTripper
+		want http.RoundTripper
+	}{
+		{"API", apiTransport{base: base}.Unwrap(), base},
+		{"capped API", cappedTransport{base: base, maxBytes: 1024}.Unwrap(), base},
+		{"API without base", apiTransport{}.Unwrap(), nil},
+		{"capped API without base", cappedTransport{}.Unwrap(), nil},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: Unwrap() = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+}

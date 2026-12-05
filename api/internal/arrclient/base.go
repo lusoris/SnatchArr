@@ -134,6 +134,9 @@ func (t apiTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // CloseIdleConnections closes idle connections in the shared arr transport pool.
 func (t apiTransport) CloseIdleConnections() { idleconn.Close(t.base) }
 
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t apiTransport) Unwrap() http.RoundTripper { return t.base }
+
 // HintAPIError adds a base URL hint for an empty 404, preserving the API error chain.
 func HintAPIError(err error, app string) error {
 	apiErr, ok := errors.AsType[*arr.APIError](err)
@@ -178,6 +181,9 @@ func (t cappedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // CloseIdleConnections forwards idle connection cleanup to the base transport.
 func (t cappedTransport) CloseIdleConnections() { idleconn.Close(t.base) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t cappedTransport) Unwrap() http.RoundTripper { return t.base }
 
 type cappedBody struct {
 	io.ReadCloser

@@ -39,6 +39,9 @@ func (t *limitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // CloseIdleConnections forwards idle connection cleanup through the rate limiter.
 func (t *limitTransport) CloseIdleConnections() { idleconn.Close(t.next) }
 
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *limitTransport) Unwrap() http.RoundTripper { return t.next }
+
 // capTransport bounds every response body: goenvoy reads bodies without a cap.
 type capTransport struct {
 	next http.RoundTripper
@@ -56,6 +59,9 @@ func (t *capTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // CloseIdleConnections forwards idle connection cleanup to the underlying transport.
 func (t *capTransport) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *capTransport) Unwrap() http.RoundTripper { return t.next }
 
 type capBody struct {
 	rc   io.ReadCloser

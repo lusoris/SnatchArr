@@ -859,3 +859,21 @@ func TestHTTPClientCloseIdleConnections(t *testing.T) {
 		})
 	}
 }
+
+func TestTransportUnwrap(t *testing.T) {
+	t.Parallel()
+
+	base := &countingIdleTransport{}
+	for _, tc := range []struct {
+		name string
+		got  http.RoundTripper
+		want http.RoundTripper
+	}{
+		{"with base", Transport{Base: base}.Unwrap(), base},
+		{"without base", Transport{}.Unwrap(), nil},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: Unwrap() = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+}
