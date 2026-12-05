@@ -1414,10 +1414,27 @@ plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-presets-if.ym
   "$presets_step" "$presets_step        if: true\n"
 expect_named_fail "workflow-presets-if" "presets if passed" \
   assert_workflow_failure_wiring "$work/ci-presets-if.yml"
-plant_replacement "$HERE/../../.github/workflows/ci.yml" "$work/ci-job-continue.yml" \
-  $'    timeout-minutes: 51\n' $'    timeout-minutes: 51\n    continue-on-error: true\n'
+python3 -I - "$HERE/../../.github/workflows/ci.yml" "$work/ci-job-continue.yml" <<'PY'
+import pathlib
+import re
+import sys
+
+src, dst = map(pathlib.Path, sys.argv[1:3])
+text = src.read_text(encoding="utf-8")
+job = re.search(r"^  workflows:\n(?P<body>.*?)(?=^  [a-z][a-z0-9_-]*:\n|\Z)", text, re.M | re.S)
+if job is None:
+    raise SystemExit("workflows job is missing")
+body = job.group("body")
+timeouts = list(re.finditer(r"^    timeout-minutes: [0-9]+$", body, re.M))
+if len(timeouts) != 1:
+    raise SystemExit(f"workflows job timeout-minutes count: {len(timeouts)} (expected 1)")
+timeout = timeouts[0]
+body = body[:timeout.end()] + "\n    continue-on-error: true" + body[timeout.end():]
+dst.write_text(text[:job.start("body")] + body + text[job.end("body"):], encoding="utf-8")
+PY
 expect_named_fail "workflow-job-continue-on-error" "job continue-on-error passed" \
   assert_workflow_failure_wiring "$work/ci-job-continue.yml"
+echo "ok   workflow-job-continue-on-error"
 
 sed '/python3 -I tools\/ci\/renovate_presets.py/d' "$HERE/../../.github/workflows/ci.yml" \
   > "$work/ci-no-check.yml"

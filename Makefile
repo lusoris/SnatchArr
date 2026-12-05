@@ -673,7 +673,7 @@ semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixt
 	  echo "semgrep-scan: skipped: docker is not on PATH"
 	  exit 0
 	fi
-	docker pull --quiet "$$SEMGREP_IMAGE"
+	bash -c '. tools/e2e/pull_retry.sh && pull_retry timeout 300 docker pull --quiet "$$1"' semgrep-pull "$$SEMGREP_IMAGE"
 	python3 -I tools/ci/semgrep_scan.py --image "$$SEMGREP_IMAGE"
 
 secret-scan: ## gitleaks over every local ref, as CI job secret-scan (pinned release, cached in .cache/, parallel-setup planted case)
@@ -725,6 +725,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	bash tools/ci/nosec_check_test.sh
 	python3 -I tools/ci/nosec_check.py
 	bash tools/ci/download_retry_check_test.sh
+	bash tools/ci/pull_image_test.sh
 	python3 -I tools/ci/download_retry_check.py
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py

@@ -7,16 +7,37 @@ inputs:
     description: Whether to install QEMU for multi-arch builds
     required: false
     default: 'false'
+  binfmt-image:
+    description: Pinned binfmt image for QEMU setup
+    required: false
+    default: mirror.gcr.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+  buildkit-image:
+    description: Pinned BuildKit image for Buildx setup
+    required: false
+    default: mirror.gcr.io/moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
 runs:
   using: composite
   steps:
+    - name: Pre-pull builder images
+      shell: bash
+      env:
+        BINFMT_IMAGE: ${{ inputs.binfmt-image }}
+        BUILDKIT_IMAGE: ${{ inputs.buildkit-image }}
+        QEMU: ${{ inputs.qemu }}
+      run: |
+        . tools/e2e/pull_retry.sh
+        pull_retry timeout 120 docker pull --quiet "$BUILDKIT_IMAGE"
+        if [[ "$QEMU" == 'true' ]]; then
+          pull_retry timeout 120 docker pull --quiet "$BINFMT_IMAGE"
+        fi
     - if: inputs.qemu == 'true'
-      uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-      with:
-        image: mirror.gcr.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+      shell: bash
+      env:
+        BINFMT_IMAGE: ${{ inputs.binfmt-image }}
+      run: docker run --rm --privileged --pull never "$BINFMT_IMAGE" --install all
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       with:
-        driver-opts: image=mirror.gcr.io/moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+        driver-opts: image=${{ inputs.buildkit-image }}
         buildkitd-config-inline: |
           [registry."docker.io"]
             mirrors = ["mirror.gcr.io"]

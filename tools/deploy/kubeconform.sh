@@ -29,11 +29,17 @@ if [ -z "$min" ]; then
   exit 1
 fi
 
+# kc ARGS: run kubeconform with the selected arguments.
 kc() {
   if command -v kubeconform >/dev/null 2>&1; then
     kubeconform "$@"
   else
-    docker run --rm -i "$IMAGE" "$@"
+    if [ "${kc_pulled:-0}" -eq 0 ]; then
+      docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+        bash -c '. "$1" && pull_retry timeout 120 docker pull --quiet "$2"' kc-pull "$(dirname "$0")/../e2e/pull_retry.sh" "$IMAGE"
+      kc_pulled=1
+    fi
+    docker run --pull never --rm -i "$IMAGE" "$@"
   fi
 }
 

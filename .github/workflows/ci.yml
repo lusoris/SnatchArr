@@ -35,7 +35,8 @@ jobs:
     name: Workflows (actionlint, pinned actions)
     runs-on: ubuntu-26.04
     # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
-    timeout-minutes: 51
+    # pull budget: 51 min + pull_retry worst case 11 min = 62 min (tools/ci/workflow-check.sh)
+    timeout-minutes: 62
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -175,7 +176,8 @@ jobs:
     runs-on: ubuntu-26.04
     # The Opengrep mirror adds at most 180 s of download and two CLI runs of at most 240 s each
     # (tools/ci/codacy_opengrep_scan.py); a full local run measured 34 s on 2026-11-12.
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min
+    timeout-minutes: 31
     steps:
       - *stop-draft
       - &checkout
@@ -198,7 +200,8 @@ jobs:
         run: |
           set -euo pipefail
           . tools/ci/tool-versions.env
-          docker pull --quiet "$SEMGREP_IMAGE"
+          . tools/e2e/pull_retry.sh
+          pull_retry timeout 120 docker pull --quiet "$SEMGREP_IMAGE"
           python3 -I tools/ci/semgrep_scan.py --image "$SEMGREP_IMAGE"
       - name: Install the pinned Codacy analysis CLI
         working-directory: tools/ci/codacy_opengrep
@@ -213,7 +216,8 @@ jobs:
   trivy:
     name: Trivy (lockfiles, secrets, Dockerfiles, Helm chart)
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull_image.sh)
+    timeout-minutes: 31
     steps:
       - *stop-draft
       - *checkout
@@ -223,7 +227,7 @@ jobs:
           TRIVY_IMAGE: mirror.gcr.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
         run: |
           set -euo pipefail
-          docker pull --quiet "$TRIVY_IMAGE"
+          bash tools/ci/pull_image.sh "$TRIVY_IMAGE"
           python3 -I tools/ci/trivy_scan.py --trivy "$TRIVY_IMAGE"
 
   # Every component job needs this one, so its draft step holds all of them back on a draft:
@@ -624,7 +628,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # pull budget: 30 min + pull_retry worst case 22 min = 52 min
+    timeout-minutes: 52
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -880,7 +885,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 50
+    # pull budget: 50 min + pull_retry worst case 22 min = 72 min
+    timeout-minutes: 72
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0

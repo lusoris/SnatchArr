@@ -48,10 +48,13 @@ esac
 
 results=$root/web/test-results
 mkdir -p "$root/web/e2e/visual" "$results"
+# shellcheck source=tools/e2e/pull_retry.sh
+. "$(dirname "$0")/pull_retry.sh"
+docker image inspect "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1 || pull_retry timeout 600 docker pull --quiet "$PLAYWRIGHT_IMAGE"
 # The web tree is copied inside the container without node_modules and build output, so the
 # host's install is never touched; only the baseline (read-only unless --update) and
 # web/test-results (Playwright replaces its visual directory) are mounted writable.
-docker run --rm --ipc=host --user "$(id -u):$(id -g)" \
+docker run --pull never --rm --ipc=host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CI=1 \
     -e SNATCHARR_VISUAL=1 -e SNATCHARR_VISUAL_DIR=/baseline -e SNATCHARR_VISUAL_OUT=/results/visual \
     -e SNATCHARR_VISUAL_PLANT="${SNATCHARR_VISUAL_PLANT:-}" -e UPDATE="$update" \
