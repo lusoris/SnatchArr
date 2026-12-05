@@ -1051,7 +1051,10 @@ check_digest_escape_case() {
     local name=$1 dir="$work/$1/a\\b" rc=0 out want
     mkdir -p "$dir"
     cp "$REPO_ROOT/tools/ci/shell-parser-requirements.txt" "$dir/req.txt"
-    want=$(python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$dir/req.txt")
+    want=$(run_bounded 120 python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$dir/req.txt") || {
+        printf 'FAIL %s: reference digest exited %s\n' "$name" "$?" >&2
+        exit 1
+    }
     out=$(file_sha256 "$dir/req.txt" 2>&1) || rc=$?
     check_case "$name" 0 "$rc" "$want" "$out"
     if [ "$out" != "$want" ]; then
