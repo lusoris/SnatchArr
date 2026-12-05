@@ -12,7 +12,7 @@ permissions: {}
 jobs:
   release-please:
     name: Release
-    uses: plurano/horistes/.github/workflows/release-please.yml@c9632c6f9a06ccd560ffe4e1637649bcf19221db # main
+    uses: plurano/horistes/.github/workflows/release-please.yml@cf90b3a81fd3ee205b32df36b406417a8b31f433 # main
     with:
       app_client_id: ${{ vars.RELEASE_APP_CLIENT_ID }}
     secrets:
