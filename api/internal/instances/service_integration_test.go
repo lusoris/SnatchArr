@@ -21,6 +21,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
@@ -231,7 +232,7 @@ func TestService_Test_StoresEveryProductOfTheAPI(t *testing.T) {
 		}
 	}
 	// Negative: the store refuses a value outside the enumeration.
-	err = f.st.Q().RecordInstanceCheck(t.Context(), sqlcgen.RecordInstanceCheckParams{
+	err = f.st.Q().RecordInstanceCheck(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.RecordInstanceCheckParams{
 		ID: created.ID, LastSeenProduct: new("a_later_product"), LastCheckAt: new(f.clk.Now()),
 	})
 	if err == nil || !strings.Contains(err.Error(), productCheck) {
@@ -679,7 +680,7 @@ func TestServiceSnapshot(t *testing.T) {
 				instID = uuid.Nil
 			}
 			if tc.corrupt {
-				_, err = f.st.Pool().Exec(t.Context(), "UPDATE instances SET api_key_enc = $1 WHERE id = $2", []byte("invalid ciphertext"), instID)
+				_, err = f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE instances SET api_key_enc = $1 WHERE id = $2", []byte("invalid ciphertext"), instID)
 				if err != nil {
 					t.Fatal(err)
 				}

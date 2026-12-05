@@ -22,6 +22,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -142,7 +143,7 @@ func (l testLink) create(t *testing.T, f syncFixture) (domain.SeerrLink, *fakeSe
 // check compares what the store and the fake Seerr saw with the wanted state.
 func (l testLink) check(t *testing.T, f syncFixture, link domain.SeerrLink, fake *fakeSeerr) {
 	t.Helper()
-	row, err := f.st.Q().GetSeerrLink(t.Context(), link.ID)
+	row, err := f.st.Q().GetSeerrLink(testctx.Deadline(t, storetest.DBTimeout), link.ID)
 	if err != nil {
 		t.Fatalf("get link %s: %v", l.name, err)
 	}
@@ -294,7 +295,7 @@ func TestNewTicker_RecordsTheLastSuccess(t *testing.T) {
 func TestNewTicker_CountsAFailedListing(t *testing.T) {
 	t.Parallel()
 	f := newSyncFixture(t, slog.New(slog.DiscardHandler))
-	if _, err := f.st.Pool().Exec(t.Context(), `DROP TABLE seerr_links CASCADE`); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DROP TABLE seerr_links CASCADE`); err != nil {
 		t.Fatalf("drop seerr_links: %v", err)
 	}
 	reg := startTicker(t, f)
@@ -351,7 +352,7 @@ func TestService_Sync_MatchesInstanceByKeyWhenURLsDiffer(t *testing.T) {
 		t.Errorf("res.Seen = %d, want 1", res.Seen)
 	}
 
-	row, err := f.st.Q().GetSeerrRequest(t.Context(), sqlcgen.GetSeerrRequestParams{
+	row, err := f.st.Q().GetSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.GetSeerrRequestParams{
 		LinkID:    link.ID,
 		RequestID: 42,
 	})
@@ -394,7 +395,7 @@ func (tc syncRequestedByCase) run(t *testing.T) {
 	if _, err = f.svc.Sync(t.Context(), link.ID); err != nil {
 		t.Fatalf("Sync() = %v", err)
 	}
-	row, err := f.st.Q().GetSeerrRequest(t.Context(), sqlcgen.GetSeerrRequestParams{LinkID: link.ID, RequestID: 77})
+	row, err := f.st.Q().GetSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.GetSeerrRequestParams{LinkID: link.ID, RequestID: 77})
 	if err != nil {
 		t.Fatalf("GetSeerrRequest: %v", err)
 	}

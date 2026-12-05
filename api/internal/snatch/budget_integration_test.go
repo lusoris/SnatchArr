@@ -14,6 +14,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jonboulle/clockwork"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/store"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
@@ -37,7 +39,7 @@ func grantConcurrently(t *testing.T, budgets []*Budget, instances []uuid.UUID, c
 		instanceID := instances[i%len(instances)]
 		wg.Go(func() {
 			<-release
-			g, err := b.Acquire(t.Context(), instanceID, capacity, globalCap, 1)
+			g, err := b.Acquire(testctx.Deadline(t, storetest.DBTimeout), instanceID, capacity, globalCap, 1)
 			if err != nil {
 				t.Errorf("Acquire() = %v", err)
 				return
@@ -72,7 +74,7 @@ func TestRollingCapAcrossBoundary(t *testing.T) {
 	const capacity = 10
 	st := storetest.New(t)
 	instanceID := newInstance(t, st)
-	if g, err := budgetAt(st, spendStart).Acquire(t.Context(), instanceID, capacity, 0, 4); err != nil || g.Granted != 4 {
+	if g, err := budgetAt(st, spendStart).Acquire(testctx.Deadline(t, storetest.DBTimeout), instanceID, capacity, 0, 4); err != nil || g.Granted != 4 {
 		t.Fatalf("first Acquire() = %+v, %v; want 4 granted", g, err)
 	}
 	if got := grantConcurrently(t, straddling(st, 12), []uuid.UUID{instanceID}, capacity, 0); got != capacity-4 {
@@ -83,7 +85,7 @@ func TestRollingCapAcrossBoundary(t *testing.T) {
 		t.Fatalf("Used() = %d, %v, %v; want %d, %v", used, resets, err, capacity, want)
 	}
 	later := budgetAt(st, spendStart.Add(60*time.Minute+30*time.Second)) // 11:01:00: the 10:00 bucket left the span
-	if g, err := later.Acquire(t.Context(), instanceID, capacity, 0, capacity); err != nil || g.Granted != 4 {
+	if g, err := later.Acquire(testctx.Deadline(t, storetest.DBTimeout), instanceID, capacity, 0, capacity); err != nil || g.Granted != 4 {
 		t.Fatalf("Acquire() after the first spend expired = %+v, %v; want 4 granted", g, err)
 	}
 }
@@ -98,7 +100,7 @@ func TestRollingGlobalCapAcrossBoundary(t *testing.T) {
 	for i := range instances {
 		instances[i] = newInstance(t, st)
 	}
-	if g, err := budgetAt(st, spendStart).Acquire(t.Context(), instances[0], capacity, globalCap, 2); err != nil || g.Granted != 2 {
+	if g, err := budgetAt(st, spendStart).Acquire(testctx.Deadline(t, storetest.DBTimeout), instances[0], capacity, globalCap, 2); err != nil || g.Granted != 2 {
 		t.Fatalf("first Acquire() = %+v, %v; want 2 granted", g, err)
 	}
 	if got := grantConcurrently(t, straddling(st, requests), instances, capacity, globalCap); got != globalCap-2 {
@@ -159,7 +161,7 @@ func TestAcquireRejectsNegativeCost(t *testing.T) {
 	st := storetest.New(t)
 	instanceID := newInstance(t, st)
 	b := budgetAt(st, spendStart)
-	if _, err := b.Acquire(t.Context(), instanceID, 10, 0, -1); err == nil {
+	if _, err := b.Acquire(testctx.Deadline(t, storetest.DBTimeout), instanceID, 10, 0, -1); err == nil {
 		t.Error("Acquire(requested -1) = nil error")
 	}
 	if _, err := b.AcquireItems(t.Context(), instanceID, 10, 0, []BudgetItem{{Cost: 1}, {Cost: -1, Atomic: true}}); err == nil {
