@@ -22,6 +22,8 @@ type schemaCompiler struct {
 	variants   map[string]string
 	queue      []compileJob
 	converted  int
+	// walkAllowance bounds popped cut-walk and followed oneOf $ref steps across one compile.
+	walkAllowance int
 }
 
 // compileJob is one schema mapping conversion task on the explicit compiler queue.
@@ -42,10 +44,12 @@ type compileJob struct {
 // to variant (Name, open + Name, unguarded + Name) and keeps target constraints intact. Entries
 // after the first of anyOf and oneOf compile exactly because openapi.go builds only from the first
 // alternative, so no cut null reaches them. additionalProperties, contains, propertyNames,
-// unevaluatedItems and unevaluatedProperties compile exactly because the builder builds no value
-// from them. Siblings of a $ref compile exactly because the builder follows the $ref alone.
+// unevaluatedItems, unevaluatedProperties, not and if compile exactly because the builder builds
+// no value from them and a cut null under if would decide the branch. Siblings of a $ref compile
+// exactly because the builder follows the $ref alone.
 // A oneOf is refused when entry 0 can reach a cut and its relaxed types overlap a later entry.
-// Queued jobs count against maxOracleNodes before they are converted.
+// Queued jobs count against maxOracleNodes before they are converted. Cut-reachability walks and
+// oneOf $ref lookups share one maxOracleNodes step allowance across the compile.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	return newSchemaCompiler(components).compile(response)
 }
@@ -53,10 +57,11 @@ func compileSchema(response map[string]any, components map[string]map[string]any
 // newSchemaCompiler initializes a schemaCompiler for the named component schemas of a document.
 func newSchemaCompiler(components map[string]map[string]any) *schemaCompiler {
 	return &schemaCompiler{
-		components: components,
-		defs:       make(map[string]any, len(components)*2),
-		exact:      make(map[string]string, len(components)),
-		variants:   make(map[string]string, len(components)),
+		components:    components,
+		defs:          make(map[string]any, len(components)*2),
+		exact:         make(map[string]string, len(components)),
+		variants:      make(map[string]string, len(components)),
+		walkAllowance: maxOracleNodes,
 	}
 }
 
@@ -172,6 +177,7 @@ type oracleCutStep struct {
 }
 
 // oracleReachesCut walks the child mappings that can compile in variant mode.
+// Each popped step deducts one unit from walkAllowance and refuses the schema once exhausted.
 func (c *schemaCompiler) oracleReachesCut(schema map[string]any, open []string) (bool, error) {
 	stack := []oracleCutStep{{schema, open}}
 	seen := make(map[string]bool)
@@ -179,6 +185,10 @@ func (c *schemaCompiler) oracleReachesCut(schema map[string]any, open []string) 
 		if len(stack) == 0 {
 			return false, nil
 		}
+		if c.walkAllowance <= 0 {
+			return false, errOutsideOracle
+		}
+		c.walkAllowance--
 		step := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		raw, hasRef := step.schema["$ref"]
@@ -214,7 +224,9 @@ func appendOracleCutChild(dst []oracleCutStep, child any, open []string) []oracl
 }
 
 // appendOracleCutChildren adds child mappings the compiler visits in the caller's mode
-// and that can apply to an instance.
+// and that can apply to an instance, skipping exact-mode keywords such as additionalProperties,
+// contains, propertyNames, unevaluatedItems, unevaluatedProperties, not, later anyOf/oneOf entries,
+// and if (where a cut null would decide the branch).
 func appendOracleCutChildren(dst []oracleCutStep, step oracleCutStep) []oracleCutStep {
 	for _, key := range []string{"properties", "patternProperties", "dependentSchemas"} {
 		children, _ := step.schema[key].(map[string]any)
@@ -222,7 +234,7 @@ func appendOracleCutChildren(dst []oracleCutStep, step oracleCutStep) []oracleCu
 			dst = appendOracleCutChild(dst, child, step.open)
 		}
 	}
-	for _, key := range []string{"items", "if", "then", "else", "contentSchema"} {
+	for _, key := range []string{"items", "then", "else", "contentSchema"} {
 		dst = appendOracleCutChild(dst, step.schema[key], step.open)
 	}
 	for _, key := range []string{"allOf", "prefixItems"} {
@@ -282,6 +294,7 @@ func (types oracleTypes) overlaps(other oracleTypes) bool {
 
 // oneOfTypes follows a branch's component references to find its type bounds.
 // Exact entries may also use enum and const to bound their types.
+// Each $ref step followed deducts one unit from walkAllowance and refuses the schema once exhausted.
 func (c *schemaCompiler) oneOfTypes(entry any, exact bool) (oracleTypes, error) {
 	schema, _ := entry.(map[string]any)
 	for range maxOracleNodes {
@@ -289,6 +302,10 @@ func (c *schemaCompiler) oneOfTypes(entry any, exact bool) (oracleTypes, error) 
 		if !hasRef {
 			return oracleSchemaTypes(schema, exact), nil
 		}
+		if c.walkAllowance <= 0 {
+			return 0, errOutsideOracle
+		}
+		c.walkAllowance--
 		_, target, err := c.oracleComponent(raw)
 		if err != nil {
 			return 0, err
@@ -478,12 +495,13 @@ func insertSorted(open []string, name string) []string {
 }
 
 // enqueueChildren clones schema-bearing containers below src into dst and enqueues child mappings,
-// forcing exact mode on not and on entries after the first of anyOf and oneOf; entry 0 of anyOf and
-// oneOf and every entry of allOf and prefixItems keep the caller's mode. enum, const, default
-// and example values are data, never schemas, and stay untouched. additionalProperties, contains,
-// propertyNames, unevaluatedItems and unevaluatedProperties compile exactly because the builder
-// builds no value from them; items keeps the caller's mode. The caller passes exact mode for
-// siblings of a $ref because the builder follows the $ref alone.
+// forcing exact mode on if (where a cut null would decide the branch), on not, and on entries after
+// the first of anyOf and oneOf; entry 0 of anyOf and oneOf, then, else, contentSchema, and every
+// entry of allOf and prefixItems keep the caller's mode. enum, const, default and example values
+// are data, never schemas, and stay untouched. additionalProperties, contains, propertyNames,
+// unevaluatedItems and unevaluatedProperties compile exactly because the builder builds no value
+// from them; items keeps the caller's mode. The caller passes exact mode for siblings of a $ref
+// because the builder follows the $ref alone.
 func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarded []string, exact bool) {
 	for _, key := range []string{"properties", "patternProperties"} {
 		c.enqueueMap(src, dst, key, open, nil, exact)
@@ -495,10 +513,12 @@ func (c *schemaCompiler) enqueueChildren(src, dst map[string]any, open, unguarde
 	for _, key := range []string{"additionalProperties", "contains", "propertyNames", "unevaluatedItems", "unevaluatedProperties"} {
 		c.enqueueSingle(src, dst, key, open, nil, true)
 	}
-	for _, key := range []string{"if", "then", "else", "contentSchema"} {
+	for _, key := range []string{"then", "else", "contentSchema"} {
 		c.enqueueSingle(src, dst, key, open, unguarded, exact)
 	}
-	c.enqueueSingle(src, dst, "not", nil, unguarded, true)
+	for _, key := range []string{"if", "not"} {
+		c.enqueueSingle(src, dst, key, nil, unguarded, true)
+	}
 	c.enqueueSlice(src, dst, "allOf", open, unguarded, exact, false)
 	for _, key := range []string{"anyOf", "oneOf"} {
 		c.enqueueSlice(src, dst, key, open, unguarded, exact, true)
@@ -601,6 +621,111 @@ func TestSchemaCompilerQueueBound(t *testing.T) {
 	})
 }
 
+// walkAllowanceComponents builds an acyclic 57-component chain W0..W56 where W0..W55 each have
+// 100 properties referencing W_{i+1} and W56 is {type: string}, against walkAllowance = 16384:
+// one oneOf cut walk pops 1 + 56 + 56*100 + 1 = 5658 steps (> 16384/3 = 5461, < 16384), k = 3
+// walks try 3*5658 = 16974 > 16384 steps, and compile converts 1 + 3 + 6 + 56*202 + 2 = 11324
+// mappings (< 16384) because W0's exact and variant $defs are shared across all k properties.
+func walkAllowanceComponents() map[string]map[string]any {
+	const (
+		levels = 56
+		fanout = 100
+	)
+	components := make(map[string]map[string]any, levels+1)
+	for i := range levels {
+		nextRef := schemaPrefix + "W" + strconv.Itoa(i+1)
+		props := make(map[string]any, fanout)
+		for j := range fanout {
+			props["p"+strconv.Itoa(j)] = map[string]any{"$ref": nextRef}
+		}
+		components["W"+strconv.Itoa(i)] = map[string]any{"type": "object", "properties": props}
+	}
+	components["W"+strconv.Itoa(levels)] = map[string]any{"type": "string"}
+	return components
+}
+
+// walkAllowanceResponse builds an object response with count properties pointing at W0, either
+// wrapped in {oneOf: [{$ref: W0}, {type: integer}]} or as bare $ref mappings.
+func walkAllowanceResponse(count int, withOneOf bool) map[string]any {
+	props := make(map[string]any, count)
+	for i := range count {
+		ref := map[string]any{"$ref": schemaPrefix + "W0"}
+		if withOneOf {
+			props["q"+strconv.Itoa(i)] = map[string]any{
+				"oneOf": []any{ref, map[string]any{"type": "integer"}},
+			}
+			continue
+		}
+		props["q"+strconv.Itoa(i)] = ref
+	}
+	return map[string]any{"type": "object", "properties": props}
+}
+
+// oneOfRefWalkFixture builds a cyclic Self component and a 601-step exact $ref chain R0..R600
+// referenced by 28 later oneOf entries (3 cut steps + 1 + 28*601 = 16832 > 16384; 635 jobs).
+func oneOfRefWalkFixture() (map[string]any, map[string]map[string]any) {
+	const (
+		chain  = 600
+		laters = 28
+	)
+	components := make(map[string]map[string]any, chain+2)
+	components["Self"] = map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"self": map[string]any{"$ref": schemaPrefix + "Self"}},
+	}
+	for i := range chain {
+		components["R"+strconv.Itoa(i)] = map[string]any{"$ref": schemaPrefix + "R" + strconv.Itoa(i+1)}
+	}
+	components["R"+strconv.Itoa(chain)] = map[string]any{"type": "integer"}
+	entries := make([]any, 0, laters+1)
+	entries = append(entries, map[string]any{"$ref": schemaPrefix + "Self"})
+	for range laters {
+		entries = append(entries, map[string]any{"$ref": schemaPrefix + "R0"})
+	}
+	return map[string]any{"oneOf": entries}, components
+}
+
+// TestSchemaCompilerWalkAllowance checks that cut-reachability walks and oneOf $ref lookups share
+// one maxOracleNodes step allowance across a compile.
+func TestSchemaCompilerWalkAllowance(t *testing.T) {
+	t.Parallel()
+	t.Run("negative repeated oneOf walks exhaust the allowance", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(walkAllowanceComponents())
+		if _, err := c.compile(walkAllowanceResponse(3, true)); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("compile error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("boundary one oneOf walk inside the allowance", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(walkAllowanceComponents())
+		if _, err := c.compile(walkAllowanceResponse(1, true)); err != nil {
+			t.Fatalf("compile error = %v, want nil", err)
+		}
+		if used := maxOracleNodes - c.walkAllowance; used != 5658 {
+			t.Errorf("used walkAllowance = %d (remaining %d), want 5658", used, c.walkAllowance)
+		}
+	})
+	t.Run("positive no oneOf leaves the allowance untouched", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(walkAllowanceComponents())
+		if _, err := c.compile(walkAllowanceResponse(3, false)); err != nil {
+			t.Fatalf("compile error = %v, want nil", err)
+		}
+		if c.walkAllowance != maxOracleNodes {
+			t.Errorf("walkAllowance = %d, want %d", c.walkAllowance, maxOracleNodes)
+		}
+	})
+	t.Run("negative repeated oneOf type ref walks exhaust the allowance", func(t *testing.T) {
+		t.Parallel()
+		resp, components := oneOfRefWalkFixture()
+		c := newSchemaCompiler(components)
+		if _, err := c.compile(resp); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("compile error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+}
+
 // TestExampleOracleCycleKeys checks that exactKey and variantKey include the unguarded reference
 // set so unguarded cycles behind shared components return errOutsideOracle while guarded cycles pass.
 func TestExampleOracleCycleKeys(t *testing.T) {
@@ -646,6 +771,7 @@ func TestExampleOracleCycleKeys(t *testing.T) {
 		{"positive later entry property cycle keeps its exact copy first branch", laterResp, laterSchemas, `"s"`, true},
 	})
 	checkOracleCutOneOf(t)
+	checkOracleCutIf(t)
 }
 
 // checkOracleCutOneOf covers direct and nested overlaps, and disjoint alternatives that still validate.
@@ -668,6 +794,22 @@ func checkOracleCutOneOf(t *testing.T) {
 		{"positive cut oneOf entry disjoint from integer accepts null", refASchema, disjoint, `{"child":null}`, true},
 		{"positive cut oneOf later integer", refASchema, disjoint, `{"child":1}`, true},
 		{"negative cut oneOf rejects string", refASchema, disjoint, `{"child":"s"}`, false},
+	})
+}
+
+// checkOracleCutIf checks that if compiles in exact mode so a cycle cut does not flip the branch
+// for null or count as a cut path in oneOf.
+func checkOracleCutIf(t *testing.T) {
+	t.Helper()
+	ifCycle := "{A: {type: object, properties: {child: {if: " + refASchema +
+		", then: {type: integer}, else: {type: 'null'}}}}}"
+	ifInOneOf := "{A: {type: object, properties: {child: {oneOf: [{if: " + refASchema +
+		", then: {type: integer}, else: {type: string}}, {enum: [null]}]}}}}"
+	runOracleCases(t, []oracleCase{
+		{"positive if cycle keeps null on the else branch", refASchema, ifCycle, `{"child":null}`, true},
+		{"negative if cycle rejects an integer", refASchema, ifCycle, `{"child":1}`, false},
+		{"negative if cycle object takes the then branch", refASchema, ifCycle, `{"child":{}}`, false},
+		{"positive exact if in oneOf is not treated as a cut path", refASchema, ifInOneOf, `{"child":null}`, true},
 	})
 }
 
