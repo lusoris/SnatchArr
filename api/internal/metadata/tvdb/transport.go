@@ -11,6 +11,8 @@ import (
 	"net/http"
 
 	"golang.org/x/time/rate"
+
+	"github.com/lusoris/SnatchArr/api/internal/idleconn"
 )
 
 // errBodyTooLarge reports a TVDB response past the byte cap.
@@ -34,6 +36,12 @@ func (t *limitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+// CloseIdleConnections forwards idle connection cleanup through the rate limiter.
+func (t *limitTransport) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *limitTransport) Unwrap() http.RoundTripper { return t.next }
+
 // capTransport bounds every response body: goenvoy reads bodies without a cap.
 type capTransport struct {
 	next http.RoundTripper
@@ -48,6 +56,12 @@ func (t *capTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = &capBody{rc: resp.Body, left: t.max}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards idle connection cleanup to the underlying transport.
+func (t *capTransport) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *capTransport) Unwrap() http.RoundTripper { return t.next }
 
 type capBody struct {
 	rc   io.ReadCloser
