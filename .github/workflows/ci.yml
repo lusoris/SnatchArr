@@ -95,6 +95,9 @@ jobs:
       # Releases publish X.Y.Z and X.Y only; `latest` stays on 0.8.1 (docs/deployment.md, Image tags).
       - name: The release image tags check refuses its measured and planted cases
         run: python3 -I tools/release/image_tags_check.py --self-test && python3 -I tools/release/image_tags_check.py
+      # Linux only (HISS-21): the check reads repository text files with the Python standard library, so its verdict does not depend on the runner OS.
+      - name: The release version matches in every file release-please writes, after its planted cases
+        run: make check-release-version
       # A dependency-only change must still run deploy (Helm).
       - name: The deploy path filter covers the root Go module files, after its planted cases
         run: python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
