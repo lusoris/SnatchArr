@@ -782,8 +782,9 @@ assert_shell_parser_wired
 
 # link_digest_tool BIN MODE: give the isolated PATH directory BIN the digest tool MODE names. host links
 # the tool file_sha256 uses here (sha256sum, else shasum; neither needs another PATH entry); fake-shasum
-# writes a shasum that accepts only -a 256 FILE and prints the real digest; short-sha256sum prints 63
-# hex digits; fail-sha256sum exits 3; none links nothing.
+# writes a shasum that accepts only -a 256 with the file on stdin and prints the real digest; short-sha256sum
+# prints 63 hex digits; fail-sha256sum exits 3; stall-sha256sum and stall-shasum sleep 30 s; none links
+# nothing.
 link_digest_tool() {
     case "$2" in
         host)
@@ -797,11 +798,11 @@ link_digest_tool() {
             cat > "$1/shasum" <<'SH'
 #!/bin/bash
 set -eu
-if [ $# -ne 3 ] || [ "$1" != -a ] || [ "$2" != 256 ]; then
-    echo "fake shasum: want -a 256 FILE, got: $*" >&2
+if [ $# -ne 2 ] || [ "$1" != -a ] || [ "$2" != 256 ]; then
+    echo "fake shasum: want -a 256 with the file on stdin, got: $*" >&2
     exit 2
 fi
-exec "$FIXTURE_REAL_PYTHON" -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest(), sys.argv[1], sep="  ")' "$3"
+exec "$FIXTURE_REAL_PYTHON" -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest(), "-", sep="  ")'
 SH
             ;;
         short-sha256sum)
@@ -809,6 +810,9 @@ SH
             ;;
         fail-sha256sum)
             printf '%s\n' '#!/bin/sh' 'exit 3' > "$1/sha256sum"
+            ;;
+        stall-sha256sum | stall-shasum)
+            printf '%s\n' '#!/bin/sh' "exec '$(abs_command sleep)' 30" > "$1/${2#stall-}"
             ;;
         none) return 0 ;;
         *)
@@ -818,6 +822,13 @@ SH
     esac
     if [ -f "$1/shasum" ] && [ ! -L "$1/shasum" ]; then chmod +x "$1/shasum"; fi
     if [ -f "$1/sha256sum" ] && [ ! -L "$1/sha256sum" ]; then chmod +x "$1/sha256sum"; fi
+}
+
+# link_bounded_python BIN: give the isolated PATH directory BIN a python3 that runs FIXTURE_REAL_PYTHON,
+# so run_bounded in file_sha256 works there.
+link_bounded_python() {
+    printf '%s\n' '#!/bin/sh' 'exec "$FIXTURE_REAL_PYTHON" "$@"' > "$1/python3"
+    chmod +x "$1/python3"
 }
 
 # prepare_interpreter_fixture DIR [DIGEST]: isolate PATH and fake only interpreter discovery and setup;
@@ -930,7 +941,7 @@ prepare_cache_fixture() {
     local dir=$1 version=$2 package pin
     mkdir -p "$dir/tools/ci" "$dir/.cache/shell-parser-venv/bin" "$dir/site"
     cp "$test_lib" "$dir/tools/ci/test_lib.sh"
-    cp "$(dirname "$test_lib")/shell-parser-requirements.txt" "$dir/tools/ci/"
+    cp "$(dirname "$test_lib")/shell-parser-requirements.txt" "$(dirname "$test_lib")/run_bounded.py" "$dir/tools/ci/"
     for package in tree-sitter tree-sitter-bash; do
         pin=$(sed -n "s/^$package==\([^ ]*\).*/\1/p" "$dir/tools/ci/shell-parser-requirements.txt")
         if [ "$version" = mismatch ]; then pin=0.0.0; fi
@@ -997,8 +1008,8 @@ check_cache_case cache-broken-import matching broken-import yes
 check_cache_case cache-explicit-interpreter explicit mismatch no
 
 # check_cache_digest_case NAME DIGEST WANT_RC NEEDLE: ensure_shell_parser_python on a matching cache with
-# PATH holding only bash, cat and the DIGEST tool; rc 0 must check the pins without a rebuild, any other
-# rc must stop before the venv check or a rebuild.
+# PATH holding only bash, cat, link_bounded_python and the DIGEST tool; rc 0 must check the pins
+# without a rebuild, any other rc must stop before the venv check or a rebuild.
 check_cache_digest_case() {
     local name=$1 dir="$work/$1" rc=0 out calls='' tool
     prepare_cache_fixture "$dir" matching
@@ -1006,6 +1017,7 @@ check_cache_digest_case() {
     for tool in bash cat; do
         ln -s "$(abs_command "$tool")" "$dir/bin/$tool"
     done
+    link_bounded_python "$dir/bin"
     link_digest_tool "$dir/bin" "$2"
     out=$(FIXTURE_CALLS="$dir/calls" FIXTURE_SITE="$dir/site" \
         FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" \
@@ -1031,6 +1043,45 @@ check_cache_digest_case() {
 
 check_cache_digest_case cache-digest-shasum fake-shasum 0 "/.cache/shell-parser-venv/bin/python"
 check_cache_digest_case cache-digest-none none 1 'error: file_sha256 needs sha256sum or shasum'
+
+# check_digest_escape_case NAME: file_sha256 with the host tool on a copy of the requirements under a
+# directory whose name holds a backslash must print the hashlib digest; GNU sha256sum given such a file
+# name escapes it and puts a backslash before the digest.
+check_digest_escape_case() {
+    local name=$1 dir="$work/$1/a\\b" rc=0 out want
+    mkdir -p "$dir"
+    cp "$REPO_ROOT/tools/ci/shell-parser-requirements.txt" "$dir/req.txt"
+    want=$(python3 -I -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$dir/req.txt")
+    out=$(file_sha256 "$dir/req.txt" 2>&1) || rc=$?
+    check_case "$name" 0 "$rc" "$want" "$out"
+    if [ "$out" != "$want" ]; then
+        printf 'FAIL %s: digest %s, want %s\n' "$name" "$out" "$want" >&2
+        exit 1
+    fi
+    echo "ok   $name"
+}
+
+check_digest_escape_case digest-backslash-dir
+
+# check_digest_deadline_case NAME DIGEST: file_sha256 FILE 1 with PATH holding only link_bounded_python
+# and the stalling DIGEST tool must end with the deadline error inside the 20 s outer bound.
+check_digest_deadline_case() {
+    local name=$1 dir="$work/$1" rc=0 out
+    mkdir -p "$dir/bin"
+    link_bounded_python "$dir/bin"
+    link_digest_tool "$dir/bin" "$2"
+    out=$(FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" run_bounded 20 "$(abs_command bash)" -c '
+        HERE=$(cd "$(dirname "$1")" && pwd)
+        . "$1"
+        PATH=$2
+        file_sha256 "$3" 1
+    ' bash "$test_lib" "$dir/bin" "$REPO_ROOT/tools/ci/shell-parser-requirements.txt" 2>&1) || rc=$?
+    check_case "$name" 1 "$rc" "error: file_sha256: ${2#stall-} passed its 1 s deadline on" "$out"
+    echo "ok   $name"
+}
+
+check_digest_deadline_case digest-deadline-sha256sum stall-sha256sum
+check_digest_deadline_case digest-deadline-shasum stall-shasum
 
 # require_provenance_exception FILE TODAY: require the exact exception and enforce its expiry.
 require_provenance_exception() {

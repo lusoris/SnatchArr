@@ -76,23 +76,35 @@ abs_command() {
   return 1
 }
 
-# file_sha256 FILE: prints the lowercase hex SHA-256 of FILE with sha256sum when
-# abs_command finds it (Linux, Git Bash), else shasum -a 256 (macOS). Prints an
-# error to stderr and returns 1 when neither tool exists, the tool fails, or its
-# first word is not 64 lowercase hex digits, so no caller compares an empty digest.
+# file_sha256 FILE [SECONDS]: prints the lowercase hex SHA-256 of FILE with
+# sha256sum when abs_command finds it (Linux, Git Bash), else shasum -a 256
+# (macOS). The tool reads FILE on stdin, so no file name (and no escaping of
+# one) reaches its output, and runs under run_bounded with a deadline of
+# SECONDS (default 30). Prints an error to stderr and returns 1 when neither
+# tool exists, the deadline passes, the tool fails, or its first word is not 64
+# lowercase hex digits, so no caller compares an empty digest.
 file_sha256() {
+  file_sha256_secs="${2:-30}"
   if file_sha256_tool="$(abs_command sha256sum)"; then
-    file_sha256_out="$("$file_sha256_tool" "$1")" || {
-      echo "error: file_sha256: sha256sum failed on $1" >&2
-      return 1
-    }
+    file_sha256_name=sha256sum
   elif file_sha256_tool="$(abs_command shasum)"; then
-    file_sha256_out="$("$file_sha256_tool" -a 256 "$1")" || {
-      echo "error: file_sha256: shasum failed on $1" >&2
-      return 1
-    }
+    file_sha256_name=shasum
   else
     echo 'error: file_sha256 needs sha256sum or shasum' >&2
+    return 1
+  fi
+  file_sha256_rc=0
+  if [ "$file_sha256_name" = shasum ]; then
+    file_sha256_out="$(run_bounded "$file_sha256_secs" "$file_sha256_tool" -a 256 < "$1")" || file_sha256_rc=$?
+  else
+    file_sha256_out="$(run_bounded "$file_sha256_secs" "$file_sha256_tool" < "$1")" || file_sha256_rc=$?
+  fi
+  if [ "$file_sha256_rc" -eq 124 ]; then
+    echo "error: file_sha256: $file_sha256_name passed its $file_sha256_secs s deadline on $1" >&2
+    return 1
+  fi
+  if [ "$file_sha256_rc" -ne 0 ]; then
+    echo "error: file_sha256: $file_sha256_name failed on $1" >&2
     return 1
   fi
   file_sha256_out="${file_sha256_out%% *}"
