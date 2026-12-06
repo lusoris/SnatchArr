@@ -5,13 +5,15 @@ Recreate and deletes the spec.strategy.rollingUpdate that a release created unde
 RollingUpdate default still carries. Server-side apply cannot remove that defaulted field (no field
 manager owns it), so without this hook the upgrade fails validation. On a fresh install the
 Deployment does not exist yet and the hook exits 0. RBAC: patch on the one API Deployment by name.
-`dig` with default true: `helm upgrade --reuse-values` from a chart without this key keeps it on.
+Rendered only when api.strategyMigration.enabled is true (`dig` default true so `helm upgrade
+--reuse-values` keeps it on) and snatcharr.apiStrategyMigration is true (API >=0.9.0 or a pinned
+non-release tag); copies only nodeAffinity from api.affinity so podAffinity cannot stall a fresh install.
 Hook object names keep the job-name label within 63 characters (at most 40 + "-api-strategy-migration"):
 a full name of up to 40 characters stays whole; a longer one becomes its first 31 characters plus
 "-" and 8 hex digits of its sha256, so two long full names that share a prefix still get distinct
 hook objects. The Deployment name stays the full name.
 */ -}}
-{{- if dig "strategyMigration" "enabled" true .Values.api }}
+{{- if and (dig "strategyMigration" "enabled" true .Values.api) (eq (include "snatcharr.apiStrategyMigration" .) "true") }}
 {{- $full := include "snatcharr.fullname" . }}
 {{- $base := $full }}
 {{- if gt (len $full) 40 }}
@@ -120,9 +122,10 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.api.affinity }}
+      {{- with ((.Values.api).affinity).nodeAffinity }}
       affinity:
-        {{- toYaml . | nindent 8 }}
+        nodeAffinity:
+          {{- toYaml . | nindent 10 }}
       {{- end }}
       {{- with .Values.api.tolerations }}
       tolerations:

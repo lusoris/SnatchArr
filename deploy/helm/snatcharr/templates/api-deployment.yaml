@@ -14,8 +14,11 @@ spec:
   # run next to a newer one. This costs API downtime on every upgrade. A release created under
   # the former RollingUpdate default keeps a defaulted rollingUpdate that server-side apply
   # cannot remove; the pre-install/pre-upgrade hook in api-strategy-migration.yaml clears it first.
+  # Paired with snatcharr.apiStrategyMigration (API >=0.9.0 or a pinned non-release tag); older appVersion omits strategy.
+  {{- if eq (include "snatcharr.apiStrategyMigration" .) "true" }}
   strategy:
     type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "snatcharr.selectorLabels" $sel | nindent 6 }}

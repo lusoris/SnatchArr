@@ -201,6 +201,7 @@ func TestRunReportsBoundedBody(t *testing.T) {
 func TestRunLoadFailures(t *testing.T) {
 	t.Parallel()
 	srv := apiServer(t, reply{200, `{"spec":{"strategy":{"type":"Recreate"}}}`})
+	caSrv := apiServer(t, reply{200, patched(`{"type":"Recreate"}`)})
 	env := envFor(t, srv)
 	without := func(drop string) func(string) string {
 		return func(k string) string {
@@ -219,10 +220,13 @@ func TestRunLoadFailures(t *testing.T) {
 		fsys[name] = &fstest.MapFile{Data: data}
 		return fsys
 	}
+	wrongCA := secretsFor(caSrv)
+	wrongCA["ca.crt"] = &fstest.MapFile{Data: otherCA(t)}
 	cases := []struct {
 		name    string
 		getenv  func(string) string
 		secrets fstest.MapFS
+		wantErr string
 	}{
 		{name: "no host", getenv: without("KUBERNETES_SERVICE_HOST"), secrets: secretsFor(srv)},
 		{name: "no port", getenv: without("KUBERNETES_SERVICE_PORT"), secrets: secretsFor(srv)},
@@ -233,7 +237,7 @@ func TestRunLoadFailures(t *testing.T) {
 		{name: "invalid namespace", getenv: env, secrets: with("namespace", []byte("Media"))},
 		{name: "no ca.crt", getenv: env, secrets: with("ca.crt", nil)},
 		{name: "ca.crt without PEM", getenv: env, secrets: with("ca.crt", []byte("not a certificate"))},
-		{name: "wrong CA", getenv: env, secrets: with("ca.crt", otherCA(t))},
+		{name: "wrong CA", getenv: envFor(t, caSrv), secrets: wrongCA, wantErr: "certificate"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -241,6 +245,9 @@ func TestRunLoadFailures(t *testing.T) {
 			code, out, errOut := run(t.Context(), []string{testName}, tc.getenv, tc.secrets)
 			if code != 1 || out != "" || errOut == "" {
 				t.Fatalf("Run = %d, stdout %q, stderr %q; want 1 with a message", code, out, errOut)
+			}
+			if tc.wantErr != "" && !strings.Contains(errOut, tc.wantErr) {
+				t.Fatalf("stderr %q does not contain %q", errOut, tc.wantErr)
 			}
 		})
 	}
@@ -293,6 +300,15 @@ func TestRunUsage(t *testing.T) {
 
 func TestValidName(t *testing.T) {
 	t.Parallel()
+	dottedMax := strings.Join([]string{
+		strings.Repeat("a", 63),
+		strings.Repeat("b", 63),
+		strings.Repeat("c", 63),
+		strings.Repeat("d", 61),
+	}, ".")
+	if len(dottedMax) != maxName {
+		t.Fatalf("len(dottedMax) = %d, want %d", len(dottedMax), maxName)
+	}
 	cases := []struct {
 		name string
 		want bool
@@ -300,14 +316,22 @@ func TestValidName(t *testing.T) {
 		{name: "snatcharr-api", want: true},
 		{name: "a", want: true},
 		{name: "0", want: true},
+		{name: "a.b", want: true},
 		{name: "my.release-api", want: true},
+		{name: "0.0", want: true},
 		{name: strings.Repeat("a", maxName), want: true},
+		{name: dottedMax, want: true},
 		{name: strings.Repeat("a", maxName+1)},
 		{name: ""},
 		{name: "-api"},
 		{name: "api-"},
 		{name: ".api"},
 		{name: "api."},
+		{name: "api..example"},
+		{name: "api.-example"},
+		{name: "api-.example"},
+		{name: "-api.example"},
+		{name: "api.example-"},
 		{name: "Api"},
 		{name: "api_x"},
 		{name: "api/x"},

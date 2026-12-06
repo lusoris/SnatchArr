@@ -2,13 +2,18 @@
 # SPDX-License-Identifier: EUPL-1.2
 suite: api strategy migration hook (#1359)
 templates:
+  - configmap.yaml
+  - api-deployment.yaml
   - api-strategy-migration.yaml
 release:
   name: snatcharr
   namespace: media
 tests:
-  # Positive: on by default, four hook documents in creation order.
+  # Positive: on by default for >=0.9.0 API images, four hook documents in creation order.
   - it: positive - renders ServiceAccount, Role, RoleBinding and Job by default
+    template: api-strategy-migration.yaml
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - hasDocuments:
           count: 4
@@ -29,7 +34,10 @@ tests:
           value: snatcharr-api-strategy-migration
 
   - it: positive - the Role patches the one API Deployment by name, nothing else
+    template: api-strategy-migration.yaml
     documentIndex: 1
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - equal:
           path: rules
@@ -40,8 +48,10 @@ tests:
               verbs: ["patch"]
 
   - it: positive - fullnameOverride names the same Deployment the chart renders
+    template: api-strategy-migration.yaml
     documentIndex: 1
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: media-snatch
     asserts:
       - equal:
@@ -52,7 +62,10 @@ tests:
           value: media-snatch-api-strategy-migration
 
   - it: positive - the RoleBinding binds that Role to the hook ServiceAccount only
+    template: api-strategy-migration.yaml
     documentIndex: 2
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - equal:
           path: roleRef
@@ -68,6 +81,7 @@ tests:
               namespace: media
 
   - it: positive - the Job runs the API image subcommand on the API Deployment name
+    template: api-strategy-migration.yaml
     documentIndex: 3
     set:
       image.api.tag: 0.9.0
@@ -103,6 +117,9 @@ tests:
               memory: 64Mi
 
   - it: positive - token mounted on the hook pod only, never by the ServiceAccount
+    template: api-strategy-migration.yaml
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - equal:
           path: automountServiceAccountToken
@@ -114,7 +131,10 @@ tests:
         documentIndex: 3
 
   - it: positive - pod and container security contexts are the chart defaults
+    template: api-strategy-migration.yaml
     documentIndex: 3
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - equal:
           path: spec.template.spec.securityContext
@@ -134,8 +154,10 @@ tests:
               drop: [ALL]
 
   - it: positive - security context values reach the hook pod
+    template: api-strategy-migration.yaml
     documentIndex: 3
     set:
+      image.api.tag: 0.9.0
       podSecurityContext.runAsUser: 1234
       containerSecurityContext.readOnlyRootFilesystem: false
     asserts:
@@ -147,6 +169,9 @@ tests:
           value: false
 
   - it: positive - hook annotations order RBAC before the Job and delete after success
+    template: api-strategy-migration.yaml
+    set:
+      image.api.tag: 0.9.0
     asserts:
       - equal:
           path: metadata.annotations
@@ -171,10 +196,102 @@ tests:
             helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
         documentIndex: 3
 
+  # Positive: the hook Job copies only nodeAffinity from api.affinity so a required podAffinity
+  # cannot leave the hook pod Pending before any API pod exists; the API Deployment keeps all three.
+  - it: positive - api.affinity with required podAffinity, podAntiAffinity and nodeAffinity gives the Job nodeAffinity only while the API Deployment keeps all three
+    set:
+      image.api.tag: 0.9.0
+      api:
+        affinity:
+          nodeAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: kubernetes.io/arch
+                      operator: In
+                      values: [amd64]
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: api
+                topologyKey: kubernetes.io/hostname
+          podAntiAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: api
+                topologyKey: kubernetes.io/hostname
+    asserts:
+      - template: api-strategy-migration.yaml
+        documentIndex: 3
+        equal:
+          path: spec.template.spec.affinity.nodeAffinity
+          value:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              nodeSelectorTerms:
+                - matchExpressions:
+                    - key: kubernetes.io/arch
+                      operator: In
+                      values: [amd64]
+      - template: api-strategy-migration.yaml
+        documentIndex: 3
+        isNull:
+          path: spec.template.spec.affinity.podAffinity
+      - template: api-strategy-migration.yaml
+        documentIndex: 3
+        isNull:
+          path: spec.template.spec.affinity.podAntiAffinity
+      - template: api-deployment.yaml
+        equal:
+          path: spec.template.spec.affinity
+          value:
+            nodeAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                nodeSelectorTerms:
+                  - matchExpressions:
+                      - key: kubernetes.io/arch
+                        operator: In
+                        values: [amd64]
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: api
+                  topologyKey: kubernetes.io/hostname
+            podAntiAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/component: api
+                  topologyKey: kubernetes.io/hostname
+
+  # Boundary: when api.affinity has podAffinity only, the Job omits affinity completely.
+  - it: boundary - api.affinity with podAffinity only renders no affinity on the Job
+    template: api-strategy-migration.yaml
+    documentIndex: 3
+    set:
+      image.api.tag: 0.9.0
+      api:
+        affinity:
+          podAffinity:
+            requiredDuringSchedulingIgnoredDuringExecution:
+              - labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/component: api
+                topologyKey: kubernetes.io/hostname
+    asserts:
+      - notExists:
+          path: spec.template.spec.affinity
+      - isNull:
+          path: spec.template.spec.affinity
+
   # Boundary: a 63-character full name keeps every hook name within the 63-character Job name
   # limit, while the Role and the Job still target the full API Deployment name.
   - it: boundary - a 63-character full name keeps every hook name within 63 characters
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     asserts:
       - matchRegex:
@@ -199,7 +316,9 @@ tests:
 
   # Boundary: a 40-character full name stays whole (40 + 23 = 63 characters).
   - it: boundary - a 40-character full name stays whole
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     asserts:
       - equal:
@@ -208,7 +327,9 @@ tests:
 
   # Boundary: a 41-character full name takes the hash form.
   - it: boundary - a 41-character full name takes 31 characters plus a hash
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     asserts:
       - equal:
@@ -217,7 +338,9 @@ tests:
 
   # Boundary: a cut that ends on a hyphen drops it, so the name has no double hyphen.
   - it: boundary - a cut ending on a hyphen drops the hyphen
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb
     asserts:
       - equal:
@@ -227,7 +350,9 @@ tests:
   # Negative: two long full names that share their first 40 characters (two releases in one
   # namespace) get distinct hook objects, so one release's hook never replaces the other's.
   - it: negative - long full names sharing a prefix do not collide (blue)
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-blue
     asserts:
       - equal:
@@ -238,7 +363,9 @@ tests:
           value: [aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-blue-api]
         documentIndex: 1
   - it: negative - long full names sharing a prefix do not collide (green)
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       fullnameOverride: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-green
     asserts:
       - equal:
@@ -251,7 +378,9 @@ tests:
 
   # Boundary: helm upgrade --reuse-values from a chart without the key keeps the hook on.
   - it: boundary - api values without strategyMigration still render the hook
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       api.strategyMigration: null
     asserts:
       - hasDocuments:
@@ -261,9 +390,11 @@ tests:
           value: 64Mi
         documentIndex: 3
 
-  # Negative: disabled renders nothing.
+  # Negative: disabled renders nothing even when the API image satisfies the version gate.
   - it: negative - strategyMigration.enabled=false renders no hook
+    template: api-strategy-migration.yaml
     set:
+      image.api.tag: 0.9.0
       api.strategyMigration.enabled: false
     asserts:
       - hasDocuments:

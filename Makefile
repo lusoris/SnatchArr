@@ -438,6 +438,7 @@ e2e-cnpg-backup-restore: ## Chart on CloudNativePG: base backup, database lost, 
 # on until the API and worker are Available and /readyz answers, after a planted install the API
 # refuses (#144). Needs a cluster with the CloudNativePG operator, like e2e-cnpg-pg-upgrade.
 e2e-chart-install: ## Chart install + upgrade from the last published chart until Ready (needs a cluster with the operator)
+	bash tools/e2e/chart_drain_test.sh
 	bash tools/e2e/chart_install.sh
 
 # ── web/ (SvelteKit + sveltesentio) ───────────────────────────────────────────
@@ -531,6 +532,7 @@ deploy-verify: ## helm unittest + render.sh + chart_checks.sh planted cases + he
 	python3 -I tools/deploy/unittest_lint.py
 	helm unittest deploy/helm/snatcharr
 	sh tools/deploy/render_test.sh
+	bash tools/e2e/chart_drain_test.sh
 	helm lint --strict deploy/helm/snatcharr
 	render=$$(mktemp -d)
 	trap 'rm -rf "$$render"' EXIT

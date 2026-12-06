@@ -97,26 +97,41 @@ func report(w io.Writer, code int, line string) int {
 	return code
 }
 
-// ValidName reports whether name is a DNS-1123 subdomain: at most 253 lowercase letters, digits,
-// '-' or '.', starting and ending with a letter or digit.
+// ValidName reports whether name is a DNS-1123 subdomain: dot-separated non-empty labels of
+// lowercase letters, digits or '-', each starting and ending with a letter or digit, at most 253
+// bytes in total.
 func ValidName(name string) bool {
 	if name == "" || len(name) > maxName {
 		return false
 	}
-	for i := range len(name) {
-		if !nameByte(name[i], i == 0 || i == len(name)-1) {
+	for label := range strings.SplitSeq(name, ".") {
+		if !validLabel(label) {
 			return false
 		}
 	}
 	return true
 }
 
-// nameByte reports whether c may stand in a DNS-1123 subdomain; edge marks the first or last byte.
+// validLabel reports whether label is non-empty, starts and ends with [a-z0-9], and holds only
+// [a-z0-9-] in between.
+func validLabel(label string) bool {
+	if label == "" {
+		return false
+	}
+	for i := range len(label) {
+		if !nameByte(label[i], i == 0 || i == len(label)-1) {
+			return false
+		}
+	}
+	return true
+}
+
+// nameByte reports whether c may stand in a DNS-1123 label; edge marks the first or last byte.
 func nameByte(c byte, edge bool) bool {
 	if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
 		return true
 	}
-	return !edge && (c == '-' || c == '.')
+	return !edge && c == '-'
 }
 
 // Load builds the Target for name from the service account files (token, ca.crt, namespace) and

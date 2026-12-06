@@ -314,8 +314,14 @@ merge patch with field manager `snatcharr-strategy-migration`:
 - Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
   Job exits 0 without a change.
 - ArgoCD runs the hook as a `PreSync` hook.
-- Image: the subcommand ships from API image 0.9.0, so the chart refuses a pinned
-  `image.api.tag` older than 0.9.0.
+- Image: the subcommand ships from API image 0.9.0. Both the `Recreate` strategy and the hook
+  apply from API image 0.9.0 (`snatcharr.apiStrategyMigration` in `templates/_helpers.tpl`) or a
+  pinned non-release build tag; while `Chart.yaml` still carries `appVersion: 0.8.1` and
+  `image.api.tag` is empty, the chart omits both and keeps the default `RollingUpdate` strategy. A
+  pinned release `image.api.tag` older than 0.9.0 fails the render.
+- Scheduling: the hook Job takes `nodeSelector`, `tolerations` and only `nodeAffinity` from
+  `api.affinity`; `podAffinity` and `podAntiAffinity` stay on the API Deployment so a required pod
+  affinity cannot hold the hook pod `Pending` before any API pod exists.
 - NetworkPolicy: the chart's policies select only the API and worker pods. In a namespace with
   its own default-deny egress policy, allow pods labelled
   `app.kubernetes.io/component=api-strategy-migration` to reach the Kubernetes API server.
@@ -336,14 +342,17 @@ apply. Drain the API before every rollback as the
 [Seerr rollback procedure](seerr.md#upgrading-and-rolling-back) describes; the next upgrade's
 hook migrates the Deployment again.
 
-Checks: `tests/api_strategy_migration_test.yaml` in the chart holds the rendered hook, its RBAC
-and the opt-out; `api/internal/strategymigrate` tests the patch, the 404 path and refused
-answers, including a 200 answer for another object. `tools/e2e/chart_install.sh` (CI job
-`e2e-chart-install`) installs chart 0.8.1, the last published chart on `RollingUpdate`, fails
-unless its Deployment persisted `rollingUpdate`, upgrades with that original Deployment, then
-drains, rolls back, restores replicas and upgrades again, and requires the strategy to be
-exactly `{"type":"Recreate"}` after each upgrade. It repeats the same steps from the newest
-published chart when that is another version.
+Checks: `tests/api_strategy_test.yaml` and `tests/api_strategy_migration_test.yaml` in the chart
+hold the image version gate, the rendered hook, its RBAC, the `nodeAffinity`-only rule and the
+opt-out; `api/internal/strategymigrate` tests DNS-1123 subdomain name validation, CA verification,
+the patch, the 404 path and refused answers, including a 200 answer for another object;
+`tools/e2e/chart_drain_test.sh` tests `tools/e2e/chart_drain.sh` against failed pod listings and
+request-timeout bounds. `tools/e2e/chart_install.sh` (CI job `e2e-chart-install`) installs chart
+0.8.1, the last published chart on `RollingUpdate`, fails unless its Deployment persisted
+`rollingUpdate`, upgrades with that original Deployment, then drains, rolls back, restores
+replicas and upgrades again, and requires the strategy to be exactly `{"type":"Recreate"}` after
+each upgrade. It repeats the same steps from the newest published chart when that is another
+version.
 
 ### Worker autoscaling
 

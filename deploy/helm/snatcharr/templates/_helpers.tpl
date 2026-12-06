@@ -109,6 +109,21 @@ these templates with 0.8.1 images and hide the version this check compares.
 {{- include "snatcharr.image" (dict "root" . "component" "api") -}}
 {{- end -}}
 
+{{/*
+snatcharr.apiStrategyMigration prints "true" when the rendered API image carries the
+migrate-deployment-strategy subcommand (#1359): any non-empty image.api.tag (a pinned release tag
+below snatcharr.minImageVersion already fails in snatcharr.image; a non-release build tag is not a
+release), or an empty tag when Chart.AppVersion satisfies snatcharr.minImageVersion for api.
+*/}}
+{{- define "snatcharr.apiStrategyMigration" -}}
+{{- $tag := ((.Values.image).api).tag | default "" | toString -}}
+{{- if $tag -}}
+true
+{{- else if semverCompare (include "snatcharr.minImageVersion" "api") (trimPrefix "v" (.Chart.AppVersion | toString)) -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "snatcharr.workerImage" -}}
 {{- include "snatcharr.image" (dict "root" . "component" "worker") -}}
 {{- end -}}

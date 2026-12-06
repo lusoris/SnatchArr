@@ -43,6 +43,8 @@ pf=""
 label="chart-install"
 # shellcheck source=tools/e2e/live_lib.sh
 . "$(dirname "$0")/live_lib.sh"
+# shellcheck source=tools/e2e/chart_drain.sh
+. "$(dirname "$0")/chart_drain.sh"
 
 # diagnose prints what an operator needs to see why an install is not Ready.
 diagnose() {
@@ -144,7 +146,8 @@ wait_ready() {
 
 # strategy prints the API Deployment's spec.strategy as the API server returns it (JSON).
 strategy() {
-    kubectl -n "$ns" get deploy "$release-api" -o jsonpath='{.spec.strategy}'
+    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" -o jsonpath='{.spec.strategy}'
 }
 
 # migrated fails unless the API strategy is exactly type Recreate without rollingUpdate and no
@@ -153,7 +156,8 @@ migrated() {
     local got left
     got=$(strategy)
     [ "$got" = '{"type":"Recreate"}' ] || fail "$1: API strategy is $got, want {\"type\":\"Recreate\"}"
-    left=$(kubectl -n "$ns" get job,serviceaccount,role,rolebinding \
+    left=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get job,serviceaccount,role,rolebinding \
         -l app.kubernetes.io/component=api-strategy-migration -o name)
     [ -z "$left" ] || fail "$1: strategy migration hook objects left: $left"
     echo "ok   $1: API strategy exactly Recreate, no hook object left"
@@ -162,23 +166,11 @@ migrated() {
 # applied fails unless a field manager holds the API Deployment through server-side apply.
 applied() {
     local managers
-    managers=$(kubectl -n "$ns" get deploy "$release-api" \
+    managers=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" \
         -o jsonpath='{range .metadata.managedFields[?(@.operation=="Apply")]}{.manager}{" "}{end}')
     [ -n "$managers" ] || fail "$1: no server-side apply manager on the API Deployment"
     echo "ok   $1: server-side apply by ${managers% }"
-}
-
-# drained scales the API to 0 and waits up to 180 s until no API pod is left.
-drained() {
-    local start=$SECONDS
-    kubectl -n "$ns" scale "deploy/$release-api" --replicas=0 >/dev/null
-    while ((SECONDS - start < 180)); do
-        if [ -z "$(kubectl -n "$ns" get pods -l app.kubernetes.io/component=api -o name)" ]; then
-            return 0
-        fi
-        sleep 2
-    done
-    fail "API pods still present in $ns 180s after scaling to 0"
 }
 
 # secret_keys prints the generated Secret one key per line, sorted (a go-template ranges over a
@@ -240,7 +232,8 @@ upgrade_leg() {
         echo "chart-install: chart $previous persisted the API strategy $before: no rollingUpdate, the hook only confirms" ;;
     esac
     applied "chart $previous install"
-    replicas=$(kubectl -n "$ns" get deploy "$release-api" -o jsonpath='{.spec.replicas}')
+    replicas=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" -o jsonpath='{.spec.replicas}')
     for round in first second; do
         helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
         kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
@@ -260,7 +253,8 @@ upgrade_leg() {
     # again. Revision 1 is the published install; its replica count comes back after the rollback.
     drained
     helm rollback "$release" 1 -n "$ns" >/dev/null
-    kubectl -n "$ns" scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
+    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
     wait_ready
     kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
     pf=""

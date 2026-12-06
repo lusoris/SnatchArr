@@ -200,6 +200,7 @@ api:
   # Deployment only. Disable only when that Deployment already has no rollingUpdate, or when the
   # cluster does not run hook Jobs; then send the manual patch from docs/deployment.md
   # ("API Deployment strategy migration") before the upgrade.
+  # Applies from API image 0.9.0 or a pinned non-release tag (snatcharr.apiStrategyMigration); appVersion 0.8.1 keeps RollingUpdate.
   strategyMigration:
     enabled: true
     resources:
