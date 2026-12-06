@@ -1,0 +1,99 @@
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+suite: api rollout strategy
+templates:
+  - configmap.yaml
+  - api-deployment.yaml
+  - api-strategy-migration.yaml
+release:
+  name: snatcharr
+  namespace: media
+tests:
+  # rollingUpdate: null in the manifest does nothing under server-side apply (#1359); the
+  # strategy is exactly type Recreate, and the hook in api-strategy-migration.yaml clears an
+  # inherited rollingUpdate.
+  - it: api never overlaps old and new pods (Recreate, nothing else)
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.9.0
+    asserts:
+      - equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - notExists:
+          path: spec.strategy.rollingUpdate
+
+  # Boundary: while Chart.yaml still carries appVersion 0.8.1 and image.api.tag is empty, neither
+  # the Recreate strategy nor the migration hook renders, so main-tracking installs do not run the
+  # hook on the 0.8.1 image.
+  - it: boundary - default values (appVersion 0.8.1, empty tag) render neither the strategy block nor any hook object
+    asserts:
+      - template: api-deployment.yaml
+        notExists:
+          path: spec.strategy
+      - template: api-strategy-migration.yaml
+        hasDocuments:
+          count: 0
+
+  - it: positive - image.api.tag 0.9.0 renders Recreate and the hook
+    set:
+      image.api.tag: 0.9.0
+    asserts:
+      - template: api-deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - template: api-strategy-migration.yaml
+        hasDocuments:
+          count: 4
+
+  - it: positive - a non-release tag (e2e) renders both
+    set:
+      image.api.tag: e2e
+    asserts:
+      - template: api-deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - template: api-strategy-migration.yaml
+        hasDocuments:
+          count: 4
+      - template: api-strategy-migration.yaml
+        documentIndex: 3
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-api:e2e
+
+  - it: boundary - tag 0.9.0-rc.1 renders both
+    set:
+      image.api.tag: 0.9.0-rc.1
+    asserts:
+      - template: api-deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - template: api-strategy-migration.yaml
+        hasDocuments:
+          count: 4
+
+  - it: boundary - chart appVersion 0.9.0 with an empty tag renders both
+    chart:
+      appVersion: 0.9.0
+    asserts:
+      - template: api-deployment.yaml
+        equal:
+          path: spec.strategy
+          value:
+            type: Recreate
+      - template: api-strategy-migration.yaml
+        hasDocuments:
+          count: 4
+      - template: api-strategy-migration.yaml
+        documentIndex: 3
+        equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/lusoris/snatcharr-api:0.9.0

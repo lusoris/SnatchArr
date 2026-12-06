@@ -330,6 +330,10 @@ jobs:
               - 'tools/e2e/cnpg_backup_restore.sh'
               - 'tools/e2e/cnpg_lib.sh'
               - 'tools/e2e/chart_install.sh'
+              # The deploy job runs these through deploy-verify and e2e-chart-install.
+              - 'tools/e2e/chart_drain.sh'
+              - 'tools/e2e/chart_drain_test.sh'
+              - 'tools/e2e/live_lib.sh'
               - 'tools/e2e/fingerprint.sql'
               - 'tools/e2e/dev_compose_smoke.sh'
               - 'tools/e2e/planted.sh'

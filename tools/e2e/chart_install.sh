@@ -8,10 +8,19 @@
 #      crypto key, which the chart renders but the API refuses in the prod profile; wait_ready
 #      must refuse the install and name that error from the API log;
 #   2. installs the chart with its defaults on CloudNativePG, waits until the API and worker
-#      Deployments are Available and GET /readyz answers 200 through a port-forward;
-#   3. installs the last published chart (CHART_PREVIOUS_VERSION, default: the newest version in
-#      the OCI repository) on its released images, upgrades it to the chart of this checkout and
-#      checks the same, plus that the generated Secret survived the upgrade unchanged.
+#      Deployments are Available and GET /readyz answers 200 through a port-forward, the API
+#      strategy is exactly Recreate and the strategy migration hook left nothing behind (#1359);
+#   3. installs a published chart on its released images, upgrades it to the chart of this
+#      checkout and checks the same, plus that the generated Secret survived the upgrade
+#      unchanged. Helm 4 installs with server-side apply and upgrades with the method of the
+#      previous release, so the upgrade takes the server-side path that rejected the inherited
+#      rollingUpdate (#1359); a second identical upgrade checks the hook is idempotent;
+#   4. rolls that release back to the published chart after draining the API (docs/seerr.md),
+#      restores the replicas, and upgrades to this checkout once more.
+# Steps 3 and 4 run from CHART_ROLLING_VERSION (default 0.8.1, the last published chart whose
+# API Deployment used RollingUpdate), which must persist a rollingUpdate for the hook to clear,
+# and again from CHART_PREVIOUS_VERSION (default: the newest version in the OCI repository) when
+# that is another version.
 # Each step runs in its own namespace, deleted before the next one starts.
 #
 # Needs a cluster with the CloudNativePG operator (CI: the kind cluster of the deploy job; on a
@@ -34,6 +43,8 @@ pf=""
 label="chart-install"
 # shellcheck source=tools/e2e/live_lib.sh
 . "$(dirname "$0")/live_lib.sh"
+# shellcheck source=tools/e2e/chart_drain.sh
+. "$(dirname "$0")/chart_drain.sh"
 
 # diagnose prints what an operator needs to see why an install is not Ready.
 diagnose() {
@@ -133,6 +144,35 @@ wait_ready() {
     fail "GET /readyz in $ns did not answer 200"
 }
 
+# strategy prints the API Deployment's spec.strategy as the API server returns it (JSON).
+strategy() {
+    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" -o jsonpath='{.spec.strategy}'
+}
+
+# migrated fails unless the API strategy is exactly type Recreate without rollingUpdate and no
+# object of the strategy migration hook is left in the namespace ($1 names the step).
+migrated() {
+    local got left
+    got=$(strategy)
+    [ "$got" = '{"type":"Recreate"}' ] || fail "$1: API strategy is $got, want {\"type\":\"Recreate\"}"
+    left=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get job,serviceaccount,role,rolebinding \
+        -l app.kubernetes.io/component=api-strategy-migration -o name)
+    [ -z "$left" ] || fail "$1: strategy migration hook objects left: $left"
+    echo "ok   $1: API strategy exactly Recreate, no hook object left"
+}
+
+# applied fails unless a field manager holds the API Deployment through server-side apply.
+applied() {
+    local managers
+    managers=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" \
+        -o jsonpath='{range .metadata.managedFields[?(@.operation=="Apply")]}{.manager}{" "}{end}')
+    [ -n "$managers" ] || fail "$1: no server-side apply manager on the API Deployment"
+    echo "ok   $1: server-side apply by ${managers% }"
+}
+
 # secret_keys prints the generated Secret one key per line, sorted (a go-template ranges over a
 # map in key order).
 secret_keys() {
@@ -169,23 +209,68 @@ esac
 new_namespace install
 helm install "$release" "$chart" -n "$ns" "${images[@]}" "${small[@]}" >/dev/null
 wait_ready
+migrated "fresh install"
 
-# 3. Upgrade from the last published chart.
+# upgrade_leg VERSION STEP NEED: steps 3 and 4 from published chart VERSION in namespace
+# snatcharr-STEP. NEED=rolling fails unless that chart persisted a rollingUpdate, so the strategy
+# hook has a field to clear and the checks below cannot pass without it.
+upgrade_leg() {
+    # 3. Upgrade from the published chart.
+    local previous=$1 need=$3 before replicas round
+    new_namespace "$2"
+    helm install "$release" "$oci" --version "$previous" -n "$ns" "${small[@]}" >/dev/null
+    wait_ready
+    echo "ok   published chart $previous installed"
+    kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
+    pf=""
+    secret_keys >"$work/secret-before.txt"
+    before=$(strategy)
+    case "$before" in
+    *'"rollingUpdate":'*) echo "ok   chart $previous persisted the API strategy $before: the hook has a field to clear" ;;
+    *) [ "$need" != rolling ] ||
+        fail "chart $previous persisted the API strategy $before: no rollingUpdate, so the hook would not be exercised"
+        echo "chart-install: chart $previous persisted the API strategy $before: no rollingUpdate, the hook only confirms" ;;
+    esac
+    applied "chart $previous install"
+    replicas=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" -o jsonpath='{.spec.replicas}')
+    for round in first second; do
+        helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
+        kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
+            fail "API rollout after the $round upgrade from $previous did not finish"
+        wait_ready
+        kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
+        pf=""
+        migrated "$round upgrade from chart $previous"
+        applied "$round upgrade from chart $previous"
+    done
+    secret_keys >"$work/secret-after.txt"
+    cmp -s "$work/secret-before.txt" "$work/secret-after.txt" ||
+        fail "the generated Secret changed in the upgrade from $previous"
+    echo "ok   upgrade from chart $previous to this checkout: Ready, Secret unchanged"
+
+    # 4. Roll back to the published chart with the API drained first (docs/seerr.md), then upgrade
+    # again. Revision 1 is the published install; its replica count comes back after the rollback.
+    drained
+    helm rollback "$release" 1 -n "$ns" >/dev/null
+    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
+    wait_ready
+    kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
+    pf=""
+    echo "ok   rollback to chart $previous after draining: Ready, API strategy $(strategy)"
+    helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
+    kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
+        fail "API rollout after the upgrade following the rollback did not finish"
+    wait_ready
+    migrated "upgrade after the rollback to chart $previous"
+}
+
+rolling="${CHART_ROLLING_VERSION:-0.8.1}"
 previous="${CHART_PREVIOUS_VERSION:-$(helm show chart "$oci" | sed -n 's/^version: //p')}"
 [ -n "$previous" ] || fail "no published chart version found at $oci"
-new_namespace upgrade
-helm install "$release" "$oci" --version "$previous" -n "$ns" "${small[@]}" >/dev/null
-wait_ready
-echo "ok   published chart $previous installed"
-kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
-pf=""
-secret_keys >"$work/secret-before.txt"
-helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
-kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
-    fail "API rollout after the upgrade from $previous did not finish"
-wait_ready
-secret_keys >"$work/secret-after.txt"
-cmp -s "$work/secret-before.txt" "$work/secret-after.txt" ||
-    fail "the generated Secret changed in the upgrade from $previous"
-echo "ok   upgrade from chart $previous to this checkout: Ready, Secret unchanged"
-echo "chart install and upgrade passed"
+upgrade_leg "$rolling" upgrade rolling
+if [ "$previous" != "$rolling" ]; then
+    upgrade_leg "$previous" upgrade-newest any
+fi
+echo "chart install, upgrade and rollback passed"
