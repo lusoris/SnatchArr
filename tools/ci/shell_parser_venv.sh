@@ -11,7 +11,8 @@
 #   tools/ci/shell_parser_venv.sh DIR
 #
 # SHELL_PARSER_VENV_DEADLINE_SECONDS (default 60, whole seconds from 1 to 9999) bounds the three
-# setup steps together; pip install also gets a 15 s socket timeout and 2 retries.
+# setup steps and the requirements fingerprint together; pip install also gets a 15 s socket
+# timeout and 2 retries.
 # Exit status: 0 installed and verified, 1 failed to install or import tree-sitter or the deadline
 # passed, 2 usage or a deadline outside 1-9999.
 # Needs python3 with venv and network.
@@ -81,10 +82,22 @@ select_python() {
   return 1
 }
 
+# requirements_fingerprint: print the SHA-256 of the requirements file through file_sha256, bounded
+# by the seconds left before deadline_at; exits 1 when the deadline has passed or file_sha256 fails.
+requirements_fingerprint() {
+  local remaining
+  remaining=$((deadline_at - SECONDS))
+  if [ "$remaining" -le 0 ]; then
+    echo "error: tree-sitter setup deadline of $DEADLINE_SECONDS s passed at requirements fingerprint" >&2
+    exit 1
+  fi
+  file_sha256 "$SHELL_PARSER_REQ" "$remaining" || exit 1
+}
+
 VENV_PYTHON="$(select_python)"
 run_step venv "$VENV_PYTHON" -m venv "$DIR"
 run_step "pip install" "$DIR/bin/pip" install --quiet --disable-pip-version-check \
   --timeout 15 --retries 2 --require-hashes --no-deps --only-binary :all: --force-reinstall -r "$SHELL_PARSER_REQ"
 run_step "import check" "$DIR/bin/python" -I -c 'import tree_sitter, tree_sitter_bash'
-fingerprint="$(file_sha256 "$SHELL_PARSER_REQ")" || exit 1
+fingerprint="$(requirements_fingerprint)" || exit 1
 printf '%s\n' "$fingerprint" > "$DIR/.requirements.sha256"

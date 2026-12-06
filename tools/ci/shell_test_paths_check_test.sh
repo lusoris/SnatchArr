@@ -936,6 +936,32 @@ check_digest_case venv-digest-none none 1 'error: file_sha256 needs sha256sum or
 check_digest_case venv-digest-short short-sha256sum 1 'error: file_sha256: unexpected digest for'
 check_digest_case venv-digest-fail fail-sha256sum 1 'error: file_sha256: sha256sum failed on'
 
+# check_venv_digest_budget_case NAME: shell_parser_venv.sh with a 3 s deadline and a stalling
+# sha256sum must end the requirements fingerprint on the seconds the setup steps left (1 to 3), not
+# on the 30 s file_sha256 default, inside a 20 s outer bound, and write no stamp.
+check_venv_digest_budget_case() {
+    local name=$1 dir="$work/$1" rc=0 out setup bash_bin
+    setup="$(cd "$(dirname "$test_lib")" && pwd)/shell_parser_venv.sh"
+    bash_bin=$(abs_command bash)
+    prepare_interpreter_fixture "$dir" stall-sha256sum
+    out=$(PATH="$dir/bin" FIXTURE_VERSION=3.12 FIXTURE_ALT_VERSION='' \
+        FIXTURE_IMPLEMENTATION=cpython FIXTURE_CALLS="$dir/calls" \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" SHELL_PARSER_VENV_DEADLINE_SECONDS=3 \
+        run_bounded 20 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
+    check_case "$name" 1 "$rc" 'error: file_sha256: sha256sum passed its ' "$out"
+    if ! grep -Eq 'passed its [1-3] s deadline on ' <<< "$out"; then
+        printf 'FAIL %s: fingerprint deadline is not the remaining setup budget\n%s\n' "$name" "$out" >&2
+        exit 1
+    fi
+    if [ -e "$dir/venv/.requirements.sha256" ]; then
+        echo "FAIL $name: failed fingerprint wrote a stamp" >&2
+        exit 1
+    fi
+    echo "ok   $name"
+}
+
+check_venv_digest_budget_case venv-digest-budget
+
 # prepare_cache_fixture DIR VERSION: private venv, real metadata reader, fake installed packages.
 prepare_cache_fixture() {
     local dir=$1 version=$2 package pin
