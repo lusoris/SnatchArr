@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golusoris/golusoris/core/clock"
@@ -107,36 +108,22 @@ func await(t *testing.T, done, ch <-chan struct{}, what string) {
 	}
 }
 
-// awaitValue returns the string sent on ch before done closes, or fails the test.
-func awaitValue(t *testing.T, done <-chan struct{}, ch <-chan string, what string) string {
+// readyValue returns the string already sent on ch, or fails the test when the sender still waits.
+// Call it after synctest.Wait, so every goroutine of the bubble has run until it blocks.
+func readyValue(t *testing.T, ch <-chan string, what string) string {
 	t.Helper()
 	select {
 	case got := <-ch:
 		return got
-	case <-done:
-		t.Fatalf("timed out waiting for %s", what)
-		return ""
-	}
-}
-
-// awaitCanceledJoiner waits up to 2s for ch while the shared read is still held.
-func awaitCanceledJoiner(t *testing.T, ch <-chan string) string {
-	t.Helper()
-	const bound = 2 * time.Second
-	start := time.Now()
-	select {
-	case got := <-ch:
-		if elapsed := time.Since(start); elapsed >= bound {
-			t.Errorf("joiner returned after %s, want under %s", elapsed, bound)
-		}
-		return got
-	case <-time.After(bound):
-		t.Fatalf("joiner did not return within %s", bound)
+	default:
+		t.Fatalf("%s has not returned while the shared read is held", what)
 		return ""
 	}
 }
 
 // newHeldSource builds a Source whose first read blocks on r.release, unblocking it on cleanup.
+// Call it inside a synctest bubble: its channels then belong to the bubble, so synctest.Wait
+// sees a caller that waits on the held read as durably blocked.
 func newHeldSource(t *testing.T) (*Source, *blockingReader, func()) {
 	t.Helper()
 	r := &blockingReader{
@@ -473,36 +460,34 @@ func TestSourceJoinerDeadlineDoesNotWaitForSharedRead(t *testing.T) {
 
 // TestSourceCanceledStarterGetsFallbackAfterSharedRead checks that canceling the starter leaves
 // the shared read intact for joiners and returns the fallback to the starter once the read ends.
+// It runs in a synctest bubble: synctest.Wait returns once the joiner waits on the held read,
+// so the starter is canceled only after the joiner joined, with no wall-clock bound.
 func TestSourceCanceledStarterGetsFallbackAfterSharedRead(t *testing.T) {
 	t.Parallel()
-	s, r, unblock := newHeldSource(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		s, r, unblock := newHeldSource(t)
+		starterCtx, cancelStarter := context.WithCancel(t.Context())
+		defer cancelStarter()
+		starterDone := make(chan string, 1)
+		go func() { starterDone <- s.Current(starterCtx) }()
+		<-r.entered
 
-	starterCtx, cancelStarter := context.WithCancel(ctx)
-	defer cancelStarter()
-	starterDone := make(chan string, 1)
-	go func() { starterDone <- s.Current(starterCtx) }()
-	await(t, ctx.Done(), r.entered, "reader entry")
+		joinerDone := make(chan string, 1)
+		go func() { joinerDone <- s.Current(t.Context()) }()
+		synctest.Wait()
 
-	joinerStarted := make(chan struct{})
-	joinerDone := make(chan string, 1)
-	go func() {
-		close(joinerStarted)
-		joinerDone <- s.Current(ctx)
-	}()
-	await(t, ctx.Done(), joinerStarted, "joiner start")
+		cancelStarter()
+		synctest.Wait()
+		unblock()
 
-	cancelStarter()
-	unblock()
-
-	if got := awaitValue(t, ctx.Done(), starterDone, "canceled starter"); got != s.fallback {
-		t.Errorf("canceled starter = %q, want fallback %q", got, s.fallback)
-	}
-	if got := awaitValue(t, ctx.Done(), joinerDone, "live joiner"); got != "shared/override" {
-		t.Errorf("live joiner = %q, want %q", got, "shared/override")
-	}
-	assertSingleUncanceledRead(t, r)
+		if got := <-starterDone; got != s.fallback {
+			t.Errorf("canceled starter = %q, want fallback %q", got, s.fallback)
+		}
+		if got := <-joinerDone; got != "shared/override" {
+			t.Errorf("live joiner = %q, want %q", got, "shared/override")
+		}
+		assertSingleUncanceledRead(t, r)
+	})
 }
 
 // TestSourceJoinerCancelDoesNotWaitForSharedRead checks that a joiner with a canceled context
@@ -518,45 +503,43 @@ func TestSourceJoinerCancelDoesNotWaitForSharedRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			checkCanceledJoinerWhileHeld(t, tc.preCancel)
+			synctest.Test(t, func(t *testing.T) {
+				checkCanceledJoinerWhileHeld(t, tc.preCancel)
+			})
 		})
 	}
 }
 
 // checkCanceledJoinerWhileHeld runs one held-read flight and cancels a joiner before or after start.
+// It must run in a synctest bubble: after synctest.Wait the canceled joiner must already have
+// returned while the read is still held, so a joiner that waits for the read fails at once.
 func checkCanceledJoinerWhileHeld(t *testing.T, preCancel bool) {
 	t.Helper()
 	s, r, unblock := newHeldSource(t)
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-
 	starterDone := make(chan string, 1)
-	go func() { starterDone <- s.Current(ctx) }()
-	await(t, ctx.Done(), r.entered, "reader entry")
+	go func() { starterDone <- s.Current(t.Context()) }()
+	<-r.entered
 
-	joinerCtx, cancelJoiner := context.WithCancel(ctx)
+	joinerCtx, cancelJoiner := context.WithCancel(t.Context())
 	defer cancelJoiner()
 	if preCancel {
 		cancelJoiner()
 	}
-	joinerStarted := make(chan struct{})
 	joinerDone := make(chan string, 1)
-	go func() {
-		close(joinerStarted)
-		joinerDone <- s.Current(joinerCtx)
-	}()
-	await(t, ctx.Done(), joinerStarted, "joiner start")
+	go func() { joinerDone <- s.Current(joinerCtx) }()
+	synctest.Wait()
 	if !preCancel {
 		cancelJoiner()
+		synctest.Wait()
 	}
 
-	if got := awaitCanceledJoiner(t, joinerDone); got != s.fallback {
+	if got := readyValue(t, joinerDone, "canceled joiner"); got != s.fallback {
 		t.Errorf("joiner Current = %q, want fallback %q", got, s.fallback)
 	}
 	assertSingleUncanceledRead(t, r)
 
 	unblock()
-	if got := awaitValue(t, ctx.Done(), starterDone, "starter"); got != "shared/override" {
+	if got := <-starterDone; got != "shared/override" {
 		t.Errorf("starter Current = %q, want %q", got, "shared/override")
 	}
 	assertSingleUncanceledRead(t, r)
