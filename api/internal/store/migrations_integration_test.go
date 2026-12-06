@@ -1989,6 +1989,8 @@ func TestMigration000063UnblocksCapsSave(t *testing.T) {
 // that bypasses the settings service, such as a replica still on the old validation during a
 // rolling upgrade, fails with a check violation for a header control and still saves a tab. Down
 // drops the check, so the same write succeeds again.
+//
+//nolint:tparallel // sequential subtests share migrator state
 func TestMigration000063RefusesHeaderControlWrites(t *testing.T) {
 	t.Parallel()
 	st := storetest.New(t)
@@ -2002,6 +2004,7 @@ func TestMigration000063RefusesHeaderControlWrites(t *testing.T) {
 	if err := m.Steps(1); err != nil {
 		t.Fatal(err)
 	}
+	//nolint:paralleltest // sequential subtests share migrator state
 	for _, tc := range []struct {
 		name, value string
 		refused     bool
