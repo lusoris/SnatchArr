@@ -354,6 +354,58 @@ rules:
       - pattern: '($C : *http.Client).Timeout = time.Nanosecond'
       - pattern: '($C : http.Client).Timeout = time.Nanosecond'
 
+  # ── HISS-02 · no parent deadline in a parallel subtest ─────────────────────
+  # t.Parallel returns only after the parent test function returns and a
+  # -parallel slot frees, so a deadline made before t.Run keeps running while
+  # the subtest waits and can expire before its first statement (issue 1498).
+  - id: test-parallel-subtest-shared-deadline
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+    message: >-
+      a parallel subtest uses a deadline context made before t.Run. The deadline
+      keeps running while the subtest waits in t.Parallel for its parent and for
+      a -parallel slot, so it can expire before the subtest's first statement.
+      Make the deadline context inside the subtest, after t.Parallel().
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              $CTX, $CANCEL := context.$WITH(...)
+              ...
+              $R.Run($NAME, func($ST *testing.T) {
+                ...
+                $ST.Parallel()
+                ...
+              })
+          - pattern-inside: |
+              $CTX, $CANCEL = context.$WITH(...)
+              ...
+              $R.Run($NAME, func($ST *testing.T) {
+                ...
+                $ST.Parallel()
+                ...
+              })
+      - metavariable-regex:
+          metavariable: $WITH
+          regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+      - pattern-inside: |
+          func($ST *testing.T) {
+            ...
+          }
+      # A subtest that makes its own context of the same name after t.Parallel
+      # uses that one.
+      - pattern-not-inside: |
+          func($ST *testing.T) {
+            ...
+            $ST.Parallel()
+            ...
+            $CTX, $C2 := $X
+            ...
+          }
+      - pattern: $CTX
+
   # ── HISS-10 · no io/ioutil ─────────────────────────────────────────────────
   # Deprecated since Go 1.16; its functions moved to io and os.
   - id: no-io-ioutil
