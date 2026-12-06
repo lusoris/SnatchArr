@@ -127,7 +127,9 @@ mirror_refuses() {
   echo "ok   $1"
 }
 
-sh "$HERE/status.sh" mirror "$WORKFLOW" > /dev/null
+mirror_rc=0
+mirror_out="$(sh "$HERE/status.sh" mirror "$WORKFLOW" 2>&1)" || mirror_rc=$?
+check_case "the CI workflow matches the rule table" 0 "$mirror_rc" "matches the rule table" "$mirror_out"
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
 
@@ -179,6 +181,7 @@ mirror_refuses "draft step dropped from the semgrep job" \
    in_job && /^      - (name: Stop on a draft pull request|\*stop-draft)$/ { skip = 1; next }
    skip && /^      - / { skip = 0 } !skip { print }'
 # The jobs share the step through the YAML anchor &stop-draft: an alias reads the anchor's name.
+# shellcheck disable=SC2016 # an awk program: $0 is awk's record, not shell expansion
 mirror_refuses "anchored draft step names another step" \
   'job semgrep: the first step is not "Stop on a draft pull request"' \
   'prev == "      - &stop-draft" { sub(/name: Stop on a draft pull request$/, "name: Stop early") }

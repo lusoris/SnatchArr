@@ -5,19 +5,12 @@
 import { fireEvent, screen } from '@testing-library/svelte';
 import { ProblemError } from '@sveltesentio/core';
 import { QueryClient } from '@tanstack/svelte-query';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { api } from '#lib/api/client.js';
 import type { components } from '#lib/api/schema.js';
 import { m } from '#lib/paraglide/messages.js';
-import {
-	expectStackedLabels,
-	installDialogPolyfill,
-	renderWithQuery,
-	stubGet
-} from '#lib/testing/harness.js';
+import { expectStackedLabels, renderWithQuery, stubGet } from '#lib/testing/harness.js';
 import AccountPage from './+page.svelte';
-
-beforeAll(installDialogPolyfill);
 
 type ApiKey = components['schemas']['ApiKey'];
 type CreatedApiKey = components['schemas']['CreatedApiKey'];
