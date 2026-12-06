@@ -33,8 +33,12 @@ jobs:
   # below, so workflow lint and CI/release script self-tests still gate it.
   workflows:
     name: Workflows (actionlint, pinned actions)
+    # Linux only (HISS-21): the checks read repository files, workflow text and planted fixtures,
+    # so their verdict is independent of the runner OS. The Renovate steps use Docker to pull and
+    # run the image and cosign to verify it. tools/ci/workflow-check.sh needs bash 4.4 or newer.
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
+    timeout-minutes: 66
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -97,28 +101,15 @@ jobs:
       # The devcontainer installs the engine at a literal ref; it must be the PRAETOR_REF pin below.
       - name: Every literal Praetor ref equals the engine pin, after its planted cases
         run: bash tools/ci/engine_pin_check_test.sh && python3 -I tools/ci/engine_pin_check.py
+      # A pnpm patch key pinned to an exact version stops lock maintenance (ERR_PNPM_UNUSED_PATCH).
+      - name: Every pnpm patch key is a version range, after its planted cases
+        run: bash tools/ci/pnpm_patch_keys_check_test.sh && python3 -I tools/ci/pnpm_patch_keys_check.py
       # CI services, scripts and testcontainers pin one image tag in several files; all name one digest,
       # and every undated image pin carries Renovate release-age coverage. Both readers of each check
       # run: the working tree as checked out, and the index, where a working-tree-encoding file
       # reads as its staged UTF-8 blob.
       - name: Image digest pins use one digest per tag and carry Renovate release-age coverage, after their planted cases
         run: bash tools/ci/image_pin_check_test.sh && python3 -I tools/ci/image_pin_check.py && python3 -I tools/ci/image_pin_check.py --index && bash tools/ci/image_release_age_check_test.sh && python3 -I tools/ci/image_release_age_check.py && python3 -I tools/ci/image_release_age_check.py --index
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # mirror.gcr.io carries no signatures, so the same digest is verified on ghcr.io.
-          RENOVATE_SIGNED_REPO: ghcr.io/renovatebot/renovate
-          RENOVATE_SIGNER_ISSUER: https://token.actions.githubusercontent.com
-          RENOVATE_SIGNER: https://github.com/renovatebot/renovate/.github/workflows/build.yml@refs/heads/main
-        run: |
-          set -euo pipefail
-          bash tools/ci/renovate_presets_test.sh
-          . tools/ci/tool-versions.env
-          digest="${RENOVATE_IMAGE##*@}"
-          timeout 300 cosign verify --certificate-oidc-issuer "$RENOVATE_SIGNER_ISSUER" --certificate-identity "$RENOVATE_SIGNER" "$RENOVATE_SIGNED_REPO@$digest" > /dev/null
-          timeout 600 docker pull --quiet "$RENOVATE_IMAGE"
-          python3 -I tools/ci/renovate_presets.py
       - name: The release dogfood gate and pass recorder refuse their planted cases
         run: make release-dogfood-check
       - name: Python lint (ruff, pinned) and its planted cases
@@ -139,6 +130,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
         run: bash tools/ci/workflow-check.sh
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        timeout-minutes: 3
+      - name: The Renovate pull helper and preset check refuse their planted cases
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bash tools/ci/renovate_presets_test.sh
+          bash tools/ci/renovate_image_pull_test.sh
+          BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh
+      # Subprocess budget: 540 s pulls (2 * 3 * 90 s) + 54 s backoff + 300 s cosign + 120 s
+      # Docker dump = 1014 s; ceil(1014 / 60) + 1 = 17 + 1 = 18 min.
+      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
+        timeout-minutes: 18
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . tools/ci/tool-versions.env
+          export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
+          ref="$(bash tools/ci/renovate_image_pull.sh)"
+          python3 -I tools/ci/renovate_presets.py --image "$ref"
+      - name: The full workflows-verify target passes every check and its planted cases
+        timeout-minutes: 15
+        env:
+          PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
+          # The baseline shrink check compares against the event base, not origin/main, which
+          # can move on during the run. A push compares the pushed commit with itself; the step
+          # "The Opengrep baseline only shrinks" checks it against its before commit.
+          OPENGREP_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: make workflows-verify
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
   # arrive in any path. Each script first scans a case planted at run time and fails unless the
@@ -181,7 +202,9 @@ jobs:
           sh tools/ci/codacy_opengrep_scan_test.sh
           python3 -I tools/ci/codacy_opengrep_scan.py --self-test
       - name: The scan script refuses its planted cases
-        run: sh tools/ci/semgrep_scan_test.sh
+        run: |
+          sh tools/ci/semgrep_scan_test.sh
+          python3 -I tools/ci/exe_lookup_test.py
       - name: Replay the rule fixtures, then scan the tracked Go files
         # No rule pack is fetched from the registry; the fixtures sit in tools/ci/semgrep/testdata.
         run: |

@@ -17,8 +17,8 @@ require (
 	github.com/golusoris/goenvoy/arr/readarr v1.5.5
 	github.com/golusoris/goenvoy/arr/seerr v1.6.4
 	github.com/golusoris/goenvoy/arr/sonarr v1.6.2
-	github.com/golusoris/goenvoy/arr/v2 v2.6.3
-	github.com/golusoris/goenvoy/arr/whisparr v1.6.2
+	github.com/golusoris/goenvoy/arr/v2 v2.7.0
+	github.com/golusoris/goenvoy/arr/whisparr v1.8.0
 	github.com/golusoris/goenvoy/downloadclient/deluge/v2 v2.0.6
 	github.com/golusoris/goenvoy/downloadclient/nzbget/v2 v2.0.5
 	github.com/golusoris/goenvoy/downloadclient/qbit/v2 v2.1.2
@@ -29,10 +29,10 @@ require (
 	github.com/golusoris/goenvoy/mediaserver/jellyfin/v3 v3.3.1
 	github.com/golusoris/goenvoy/mediaserver/stash/v2 v2.1.1
 	github.com/golusoris/goenvoy/metadata v1.4.5
-	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.2
-	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.8
-	github.com/golusoris/golusoris v0.22.5
-	github.com/golusoris/golusoris/core v0.12.3
+	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3
+	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9
+	github.com/golusoris/golusoris v0.22.6
+	github.com/golusoris/golusoris/core v0.12.4
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0

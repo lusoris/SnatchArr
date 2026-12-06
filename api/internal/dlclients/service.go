@@ -377,6 +377,7 @@ func (s *Service) upsertDiscovered(ctx context.Context, d Discovered, res *Disco
 		return fmt.Errorf("dlclients: seal secret: %w", err)
 	}
 	remote := int32(d.RemoteID) // #nosec G115 -- *arr ids are small integers
+	// No single download category stores NULL, so rediscovery clears a stale category and attribution fails closed.
 	var category *string
 	if in.Category != "" {
 		category = &in.Category
