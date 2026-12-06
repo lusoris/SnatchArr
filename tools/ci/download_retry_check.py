@@ -1,10 +1,31 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Require retries on downloads and forbid implicit Docker pulls in tracked files.
+"""Require retries on downloads and enforce bounded, budgeted Docker pulls.
 
-Ignore tools/**/testdata/**, /dev/null polls and curl response captures.
-Exit 0 = clean, 1 = download or Docker policy findings, 2 = the check could not run.
+Rules enforced across tracked *.sh, Makefile, .github/workflows/*.{yml,yaml}
+and .github/actions/*/action.{yml,yaml} (excluding tools/**/testdata/**):
+- curl file downloads in .sh files require a positive --retry value;
+- docker pull / image pull requires pull_retry in command position followed by
+  timeout [options] N and docker;
+- docker run / create (and container run / create) requires --pull never before
+  the image operand;
+- Docker global options follow the Docker CLI allow-list and fail closed on an
+  unknown leading option;
+- docker and pull_retry count only in executed command positions (including one
+  nested $(...) or bash/sh -c level) after YAML run scalar extraction;
+- every pull_retry Docker command in any scanned file requires timeout N;
+- docker/setup-qemu-action is forbidden; docker/setup-buildx-action requires an
+  earlier pull_retry pre-pull in the same job (or composite action), and every
+  workflow caller of ./.github/actions/setup-buildx requires step
+  timeout-minutes >= 2 * one_pull_minutes + 5;
+- workflows and jobs may not set PULL_TRIES or PULL_WAIT;
+- every job with inline, local-action, tools/...sh or Makefile (up to
+  MAX_MAKE_TARGETS) pull_retry pulls requires an exact # pull budget: comment
+  directly above timeout-minutes naming discovered sources and counting every
+  invocation.
+
+Exit 0 = clean, 1 = policy findings, 2 = the check could not run.
 """
 
 from __future__ import annotations
@@ -14,36 +35,168 @@ import re
 import shlex
 import subprocess  # nosec B404  # runs only git with fixed arguments, never a shell
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 60
+MAX_MAKE_TARGETS = 64
+IMAGE_INSPECT_TIMEOUT_SECONDS = 30
+QEMU_INSTALL_TIMEOUT_SECONDS = 300
+SETUP_BUILDX_PREPULL_SECONDS = 120
+SETUP_BUILDX_EXTRA_MINUTES = (QEMU_INSTALL_TIMEOUT_SECONDS + 59) // 60
+SETUP_BUILDX_ACTION = "./.github/actions/setup-buildx"
+
 COMMAND_START = re.compile(r"\bcurl\b")
-COMMAND_WRAPPERS = {"env", "sudo", "exec", "time", "nice", "command"}
-COMMAND_PREFIXES = {"if", "elif", "while", "until", "then", "do", "!"}
-COMMAND_SEPARATORS = {";", "&&", "||", "|", "&"}
+COMMAND_PREFIXES = frozenset({"if", "elif", "while", "until", "then", "do", "!", "{"})
+COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+CONST_ASSIGNMENT = re.compile(
+    r"^(?:readonly\s+|declare\s+-r\s+)?([A-Za-z_][A-Za-z0-9_]*)=([1-9][0-9]*)$"
+)
+VAR_REF = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
 REDIRECT = re.compile(r"(?:[0-9]+|&)?>>?")
-STDOUT_REDIRECTS = {">", ">>", "1>", "1>>", "&>", "&>>"}
-SCRIPT_LIST = r"tools/[A-Za-z0-9_/-]+\.sh(?:, tools/[A-Za-z0-9_/-]+\.sh)*"
+STDOUT_REDIRECTS = frozenset({">", ">>", "1>", "1>>", "&>", "&>>"})
+RUN_KEY = re.compile(r"^(\s*)(-\s+)?run:(?:\s*(.*))?$")
+BLOCK_SCALAR = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
+ACTION_STEP = re.compile(
+    r"^\s*-?\s*uses:\s*(docker/setup-(?:buildx|qemu)-action)@[^\s#]+"
+)
+LOCAL_ACTION_USES = re.compile(
+    r"^\s*-?\s*uses:\s*['\"]?\./\.github/actions/([A-Za-z0-9_-]+)['\"]?(?:\s+#.*)?\s*$"
+)
+BUILDX_STEP_USES = re.compile(
+    r"uses:\s*['\"]?\./\.github/actions/setup-buildx['\"]?(?:\s+#.*)?"
+)
+SCRIPT_PATH = re.compile(r"tools/[A-Za-z0-9_./-]+\.sh")
+MAKE_TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+SOURCE_ITEM = r"(?:tools/[A-Za-z0-9_./-]+\.sh|make [A-Za-z0-9_][A-Za-z0-9_.-]*)"
+SOURCE_LIST = rf"{SOURCE_ITEM}(?:, {SOURCE_ITEM})*"
+BUDGET_COMMENT = re.compile(
+    rf"    # pull budget: ([0-9]+) min \+ pull_retry worst case ([0-9]+) min"
+    rf" = ([0-9]+) min(?: \(({SOURCE_LIST})\))?"
+)
+PULL_ENV_OVERRIDE = re.compile(r"\bPULL_(?:TRIES|WAIT)(?:\s*:|=)")
+
 # curl 8.23.0: value-taking short options derived from `curl --help all`.
 SHORT_VALUE_OPTIONS = frozenset("ACDEFHKPQTUXYbcdehmortuwxyz")
+
+# Docker CLI 29.10.1 global and run/create option sets.
+DOCKER_GLOBAL_VALUE_LONG = frozenset(
+    {
+        "--config",
+        "--context",
+        "--host",
+        "--log-level",
+        "--tlscacert",
+        "--tlscert",
+        "--tlskey",
+    }
+)
+DOCKER_GLOBAL_VALUE_SHORT = frozenset("Hcl")
+DOCKER_GLOBAL_FLAG_LONG = frozenset({"--debug", "--tls", "--tlsverify"})
+DOCKER_GLOBAL_FLAG_SHORT = frozenset("D")
+DOCKER_GLOBAL_END = frozenset({"--version", "-v", "--help", "-h"})
+DOCKER_RUN_FLAGS_LONG = frozenset(
+    {
+        "--detach",
+        "--help",
+        "--init",
+        "--interactive",
+        "--no-healthcheck",
+        "--oom-kill-disable",
+        "--privileged",
+        "--publish-all",
+        "--quiet",
+        "--read-only",
+        "--rm",
+        "--sig-proxy",
+        "--tty",
+        "--use-api-socket",
+    }
+)
+DOCKER_RUN_FLAGS_SHORT = frozenset("diPqt")
+
+ENV_VALUE_OPTS = frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"})
+ENV_EQ_PREFIXES = (
+    "--unset=",
+    "--chdir=",
+    "--split-string=",
+    "--block-signal=",
+    "--default-signal=",
+    "--ignore-signal=",
+)
+ENV_FLAGS = frozenset(
+    {
+        "-i",
+        "-0",
+        "-v",
+        "--ignore-environment",
+        "--null",
+        "--debug",
+        "--block-signal",
+        "--default-signal",
+        "--ignore-signal",
+    }
+)
+SUDO_VALUE_OPTS = frozenset(
+    {
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "-D",
+        "--chdir",
+        "-R",
+        "--chroot",
+        "-T",
+        "--command-timeout",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+    }
+)
+TIMEOUT_FLAGS = frozenset({"--foreground", "--preserve-status", "--verbose"})
+TIMEOUT_VALUE_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
+MAKE_SKIP_TWO = frozenset({"-I", "--include-dir", "-o", "-W"})
+YAML_DOUBLE_ESCAPES = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "n": ";\n",
+    "r": "\r",
+    "t": "\t",
+    "0": "\0",
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "f": "\f",
+    "v": "\v",
+    " ": " ",
+    "_": "\xa0",
+}
+
+MakefileData = tuple[dict[str, tuple[list[str], list[str]]], dict[str, int]]
 
 
 def git_tracked_files(root: Path) -> list[str]:
     """Return tracked files in scan scopes; fail closed if git cannot list them."""
+    pathspecs = [
+        "*.sh",
+        "Makefile",
+        ".github/workflows/*.yml",
+        ".github/workflows/*.yaml",
+        ".github/actions/*/action.yml",
+        ".github/actions/*/action.yaml",
+    ]
     try:
         proc = subprocess.run(  # nosec B603  # fixed git argv, no shell; fixed path pattern
-            [
-                "git",
-                "ls-files",
-                "-z",
-                "--",
-                "*.sh",
-                "Makefile",
-                ".github/workflows/*.yml",
-                ".github/actions/*/action.yml",
-            ],
+            ["git", "ls-files", "-z", "--", *pathspecs],
             cwd=root,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
@@ -73,29 +226,106 @@ def logical_lines(content: str) -> Iterator[tuple[int, str]]:
         yield start, pending
 
 
+def step_quote_state(char: str, quote: str, escaped: bool) -> tuple[str, bool, bool]:
+    """Advance shell quote/escape state; return (quote, escaped, handled)."""
+    if escaped:
+        return quote, False, True
+    if char == "\\" and quote != "'":
+        return quote, True, True
+    if quote:
+        return ("" if char == quote else quote), False, True
+    if char in {"'", '"'}:
+        return char, False, True
+    return "", False, False
+
+
 def strip_comment(line: str) -> str:
     """Remove only unquoted, unescaped comments at the start of shell words."""
     quote = ""
     escaped = False
     word_start = True
     for index, char in enumerate(line):
-        if escaped:
-            escaped = False
+        was_escaped = escaped
+        quote, escaped, handled = step_quote_state(char, quote, escaped)
+        if handled:
+            word_start = False if not was_escaped else (char in " \t\r\n;&|()<>")
             continue
-        if char == "\\" and quote != "'":
-            escaped = True
-            word_start = False
-            continue
-        if quote:
-            if char == quote:
-                quote = ""
-            continue
-        if char in {"'", '"'}:
-            quote = char
-        elif char == "#" and word_start:
+        if char == "#" and word_start:
             return line[:index]
         word_start = char in " \t\r\n;&|()<>"
     return line
+
+
+def unquote_yaml_single(raw: str) -> str | None:
+    """Unquote a single-quoted YAML flow scalar with doubled-quote escapes."""
+    out: list[str] = []
+    idx = 1
+    while idx < len(raw):
+        if raw[idx] == "'":
+            if raw[idx + 1 : idx + 2] == "'":
+                out.append("'")
+                idx += 2
+                continue
+            tail = raw[idx + 1 :].strip()
+            return None if (tail and not tail.startswith("#")) else "".join(out)
+        out.append(raw[idx])
+        idx += 1
+    return None
+
+
+def decode_yaml_escape(raw: str, idx: int) -> tuple[str, int] | None:
+    """Decode one backslash escape sequence inside a double-quoted YAML scalar."""
+    if idx >= len(raw):
+        return None
+    esc = raw[idx]
+    if esc in YAML_DOUBLE_ESCAPES:
+        return YAML_DOUBLE_ESCAPES[esc], idx + 1
+    widths = {"x": 2, "u": 4, "U": 8}
+    if esc not in widths:
+        return esc, idx + 1
+    end = idx + 1 + widths[esc]
+    digits = raw[idx + 1 : end]
+    try:
+        return (chr(int(digits, 16)), end) if len(digits) == widths[esc] else None
+    except ValueError:
+        return None
+
+
+def unquote_yaml_double(raw: str) -> str | None:
+    """Unquote a double-quoted YAML flow scalar."""
+    out: list[str] = []
+    idx = 1
+    while idx < len(raw):
+        if raw[idx] == "\\":
+            decoded = decode_yaml_escape(raw, idx + 1)
+            if decoded is None:
+                return None
+            text, idx = decoded
+            out.append(text)
+        elif raw[idx] == '"':
+            tail = raw[idx + 1 :].strip()
+            return None if (tail and not tail.startswith("#")) else "".join(out)
+        else:
+            out.append(raw[idx])
+            idx += 1
+    return None
+
+
+def shell_command_line(line: str) -> str:
+    """Extract and unquote a YAML run or - run scalar before shell parsing."""
+    match = RUN_KEY.match(line)
+    if match is None:
+        return line
+    raw = (match.group(3) or "").strip()
+    if not raw or BLOCK_SCALAR.match(raw):
+        return ""
+    if raw.startswith("'"):
+        unquoted = unquote_yaml_single(raw)
+        return raw if unquoted is None else unquoted
+    if raw.startswith('"'):
+        unquoted = unquote_yaml_double(raw)
+        return raw if unquoted is None else unquoted
+    return raw
 
 
 def shell_words(line: str) -> Iterator[str]:
@@ -105,24 +335,10 @@ def shell_words(line: str) -> Iterator[str]:
     lexer.whitespace_split = True
     lexer.commenters = ""
     for word in lexer:
-        # shlex reads one character ahead: only adjacent digits name a descriptor.
         position = lexer.instream.tell()
-        if re.fullmatch(r"[0-9]+", word) and line[position - 1:position] == ">":
+        if re.fullmatch(r"[0-9]+", word) and line[position - 1 : position] == ">":
             word += next(lexer)
         yield word
-
-
-def command_index(command: list[str], name: str, wrappers: set[str]) -> int | None:
-    """Find a command after control words, assignments and supported wrappers."""
-    wrapped = False
-    for index, word in enumerate(command):
-        if Path(word).name == name:
-            return index
-        if word in wrappers:
-            wrapped = True
-        elif not (wrapped or word in COMMAND_PREFIXES or ASSIGNMENT.match(word)):
-            return None
-    return None
 
 
 def command_segments(line: str) -> Iterator[list[str]]:
@@ -136,14 +352,197 @@ def command_segments(line: str) -> Iterator[list[str]]:
             command.append(word)
 
 
-def curl_arguments(command: list[str]) -> list[str] | None:
-    """Skip shell control words, assignments and command wrappers before curl.
+def skip_env_short(word: str, idx: int) -> int | None:
+    """Advance past a clustered short option word of env."""
+    for pos, ch in enumerate(word[1:], 1):
+        if ch in "i0v":
+            continue
+        if ch in "uCS":
+            return idx + (1 if pos + 1 < len(word) else 2)
+        return None
+    return idx + 1
 
-    After a wrapper word, its own options and their values (`sudo -u root`,
-    `nice -n 10`) come before the wrapped command, so the first `curl` word wins.
-    """
-    index = command_index(command, "curl", COMMAND_WRAPPERS)
-    return None if index is None else command[index + 1:]
+
+def step_env_token(word: str, idx: int) -> tuple[int | None, bool]:
+    """Classify one env argument; return (next_idx, done)."""
+    if word == "--":
+        return idx + 1, True
+    if ASSIGNMENT.match(word) or word in ENV_FLAGS or word.startswith(ENV_EQ_PREFIXES):
+        return idx + 1, False
+    if word in ENV_VALUE_OPTS:
+        return idx + 2, False
+    if word.startswith("--"):
+        return None, True
+    if word.startswith("-") and len(word) > 1:
+        nxt = skip_env_short(word, idx)
+        return nxt, nxt is None
+    return idx, True
+
+
+def skip_env_args(command: list[str], idx: int) -> int | None:
+    """Advance past env flags, option arguments and variable assignments."""
+    while idx < len(command):
+        nxt, done = step_env_token(command[idx], idx)
+        if done:
+            return nxt
+        if nxt is None:
+            return None
+        idx = nxt
+    return None
+
+
+def skip_simple_wrapper(
+    command: list[str], idx: int, value_opts: frozenset[str], allow_unknown_flags: bool
+) -> int | None:
+    """Advance past options of sudo, nice, exec, time or command."""
+    while idx < len(command):
+        word = command[idx]
+        if word == "--":
+            return idx + 1
+        if word in value_opts:
+            idx += 2
+        elif word.startswith("-"):
+            if not allow_unknown_flags:
+                return None
+            idx += 1
+        else:
+            return idx
+    return None
+
+
+def skip_nice_args(command: list[str], idx: int) -> int | None:
+    """Advance past nice adjustment flags and values."""
+    if idx < len(command):
+        first = command[idx]
+        if first.startswith("--adjustment=") or re.fullmatch(
+            r"-[n]?[+-]?[0-9]+|\+[0-9]+", first
+        ):
+            return idx + 1
+    return skip_simple_wrapper(command, idx, frozenset({"-n", "--adjustment"}), False)
+
+
+def skip_exec_args(command: list[str], idx: int) -> int | None:
+    """Advance past bash exec flags (-c, -l, -a name)."""
+    while idx < len(command) and command[idx] in {"-c", "-l", "-cl", "-lc"}:
+        idx += 1
+    return skip_simple_wrapper(command, idx, frozenset({"-a"}), False)
+
+
+def skip_command_builtin(command: list[str], idx: int) -> int | None:
+    """Advance past command -p while rejecting non-executing -v/-V lookups."""
+    while idx < len(command) and command[idx] == "-p":
+        idx += 1
+    return skip_simple_wrapper(command, idx, frozenset(), False)
+
+
+WRAPPER_SKIPPERS: dict[str, Callable[[list[str], int], int | None]] = {
+    "env": skip_env_args,
+    "sudo": lambda cmd, idx: skip_simple_wrapper(cmd, idx, SUDO_VALUE_OPTS, True),
+    "nice": skip_nice_args,
+    "exec": skip_exec_args,
+    "time": lambda cmd, idx: skip_simple_wrapper(
+        cmd, idx, frozenset({"-f", "-o"}), True
+    ),
+    "command": skip_command_builtin,
+}
+
+
+def advance_command_prefix(command: list[str], start: int = 0) -> int | None:
+    """Return the index of the executed command word after prefixes and wrappers."""
+    idx = start
+    while idx < len(command):
+        word = command[idx]
+        if word in COMMAND_PREFIXES or ASSIGNMENT.match(word):
+            idx += 1
+            continue
+        skipper = WRAPPER_SKIPPERS.get(Path(word).name)
+        if skipper is not None:
+            nxt = skipper(command, idx + 1)
+            if nxt is None or nxt >= len(command):
+                return None
+            idx = nxt
+            continue
+        return None if command[idx + 1 : idx + 3] == ["(", ")"] else idx
+    return None
+
+
+def file_constants(content: str) -> dict[str, int]:
+    """Collect unambiguous positive integer shell constants defined in content."""
+    values: dict[str, int] = {}
+    ambiguous: set[str] = set()
+    for _, line in logical_lines(content):
+        stripped = strip_comment(line).strip()
+        if not stripped:
+            continue
+        const_match = CONST_ASSIGNMENT.match(stripped)
+        if const_match:
+            name, raw_val = const_match.group(1), int(const_match.group(2))
+            if name in values and values[name] != raw_val:
+                ambiguous.add(name)
+            values[name] = raw_val
+            continue
+        for assign in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)=", stripped):
+            ambiguous.add(assign.group(1))
+    return {name: val for name, val in values.items() if name not in ambiguous}
+
+
+def skip_timeout_short(word: str, idx: int) -> int | None:
+    """Advance past a clustered short option word of GNU timeout."""
+    for pos, ch in enumerate(word[1:], 1):
+        if ch in "fpv":
+            continue
+        if ch in "ks":
+            return idx + (1 if pos + 1 < len(word) else 2)
+        return None
+    return idx + 1
+
+
+def step_timeout_option(word: str, idx: int) -> tuple[int | None, bool]:
+    """Classify one word after timeout; return (next_idx, reached_duration)."""
+    if word == "--":
+        return idx + 1, True
+    if word in TIMEOUT_VALUE_OPTS:
+        return idx + 2, False
+    if word in TIMEOUT_FLAGS or word.startswith(("--kill-after=", "--signal=")):
+        return idx + 1, False
+    if word.startswith("--"):
+        return None, True
+    if word.startswith("-") and len(word) > 1:
+        nxt = skip_timeout_short(word, idx)
+        return nxt, nxt is None
+    if word.startswith("-"):
+        return None, True
+    return idx, True
+
+
+def parse_timeout(
+    words: list[str], constants: dict[str, int]
+) -> tuple[int | None, int] | None:
+    """Parse timeout [options] DURATION CMD..., returning (seconds, cmd_offset)."""
+    idx = 1
+    while idx < len(words):
+        nxt, done = step_timeout_option(words[idx], idx)
+        if nxt is None:
+            return None
+        idx = nxt
+        if done:
+            break
+    if idx + 1 >= len(words):
+        return None
+    duration = words[idx]
+    if re.fullmatch(r"[1-9][0-9]*", duration):
+        return int(duration), idx + 1
+    var_match = VAR_REF.match(duration)
+    seconds = constants.get(var_match.group(1)) if var_match else None
+    return seconds, idx + 1
+
+
+def curl_arguments(command: list[str]) -> list[str] | None:
+    """Return arguments of an executed curl command, or None when curl is not executed."""
+    idx = advance_command_prefix(command, 0)
+    if idx is None or Path(command[idx]).name != "curl":
+        return None
+    return command[idx + 1 :]
 
 
 def curl_operations(arguments: list[str]) -> Iterator[list[str]]:
@@ -189,6 +588,19 @@ def without_substitutions(command: list[str]) -> list[str]:
     return words
 
 
+def find_dash_c_payload(command: list[str], shell_idx: int) -> str | None:
+    """Extract the script argument of bash/sh -c when present."""
+    for index in range(shell_idx + 1, len(command) - 1):
+        option = command[index]
+        if (
+            option.startswith("-")
+            and not option.startswith("--")
+            and option.endswith("c")
+        ):
+            return command[index + 1]
+    return None
+
+
 def nested_shell_lines(line: str) -> Iterator[str]:
     """Expose one shell -c string or command substitution level."""
     yield from command_substitutions(line)
@@ -197,16 +609,12 @@ def nested_shell_lines(line: str) -> Iterator[str]:
     except ValueError:
         return
     for command in commands:
-        shell = command_index(command, "bash", COMMAND_WRAPPERS)
-        if shell is None:
-            shell = command_index(command, "sh", COMMAND_WRAPPERS)
-        if shell is None:
+        shell = advance_command_prefix(command, 0)
+        if shell is None or Path(command[shell]).name not in {"bash", "sh"}:
             continue
-        for index in range(shell + 1, len(command) - 1):
-            option = command[index]
-            if option.startswith("-") and option.endswith("c") and not option.startswith("--"):
-                yield command[index + 1]
-                break
+        payload = find_dash_c_payload(command, shell)
+        if payload is not None:
+            yield payload
 
 
 def command_substitutions(line: str) -> Iterator[str]:
@@ -216,22 +624,16 @@ def command_substitutions(line: str) -> Iterator[str]:
     index = 0
     while index < len(line) - 1:
         char = line[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif char == quote and quote:
-            quote = ""
-        elif char in {"'", '"'} and not quote:
-            quote = char
-        elif char == "$" and quote != "'" and line[index + 1] == "(":
-            if line[index + 2:index + 3] == "(":
-                index += 2
-            else:
-                end = substitution_end(line, index + 2)
-                if end is not None:
-                    yield line[index + 2:end]
-                    index = end
+        if not escaped and quote != "'" and char == "$" and line[index + 1] == "(":
+            if line[index + 2 : index + 3] == "(":
+                index += 3
+                continue
+            end = substitution_end(line, index + 2)
+            if end is not None:
+                yield line[index + 2 : end]
+                index = end + 1
+                continue
+        quote, escaped, _ = step_quote_state(char, quote, escaped)
         index += 1
 
 
@@ -242,17 +644,12 @@ def substitution_end(line: str, start: int) -> int | None:
     escaped = False
     for index in range(start, len(line)):
         char = line[index]
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif char == quote and quote:
-            quote = ""
-        elif char in {"'", '"'} and not quote:
-            quote = char
-        elif not quote and char == "(":
+        quote, escaped, handled = step_quote_state(char, quote, escaped)
+        if handled:
+            continue
+        if char == "(":
             depth += 1
-        elif not quote and char == ")":
+        elif char == ")":
             depth -= 1
             if depth == 0:
                 return index
@@ -265,106 +662,278 @@ def closed_shell_prefix(line: str) -> str:
     opening = 0
     escaped = False
     for index, char in enumerate(line):
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif quote and char == quote:
-            quote = ""
-        elif not quote and char in {"'", '"'}:
-            quote = char
+        prev_quote = quote
+        quote, escaped, _ = step_quote_state(char, quote, escaped)
+        if not prev_quote and quote:
             opening = index
     return line[:opening] if quote else line
 
 
-def docker_operation(command: list[str], index: int) -> tuple[str, bool] | None:
-    """Classify one Docker word and the protection on its command."""
-    arguments = command[index + 1:]
-    if arguments[:1] == ["pull"] or arguments[:2] == ["image", "pull"]:
-        return "pull", any(Path(part).name == "pull_retry" for part in command[:index])
-    if not arguments:
-        return None
-    operation = arguments[1] if arguments[0] == "container" and len(arguments) > 1 else arguments[0]
-    if operation not in {"run", "create"}:
-        return None
-    protected = "--pull=never" in arguments or any(
-        part == "--pull" and arguments[pos + 1:pos + 2] == ["never"]
-        for pos, part in enumerate(arguments)
-    )
-    return operation, protected
+def skip_docker_short_global(word: str, idx: int, total: int) -> tuple[int, bool, bool]:
+    """Advance past a short Docker global option cluster; return (next_idx, ended, unknown)."""
+    for pos, ch in enumerate(word[1:], 1):
+        if ch in DOCKER_GLOBAL_FLAG_SHORT:
+            continue
+        if ch in {"v", "h"} and pos + 1 == len(word):
+            return total, True, False
+        if ch in DOCKER_GLOBAL_VALUE_SHORT:
+            if pos + 1 < len(word):
+                return idx + 1, False, False
+            return (total, False, True) if idx + 1 >= total else (idx + 2, False, False)
+        return total, False, True
+    return idx + 1, False, False
 
 
-def docker_commands(line: str, *, nested: bool = True) -> Iterator[tuple[str, bool]]:
-    """Yield Docker pull/run/create operations and their required protection."""
+def step_docker_long_global(word: str, idx: int, total: int) -> tuple[int, bool]:
+    """Advance past one long Docker global option; return (next_idx, unknown)."""
+    opt, has_eq, _ = word.partition("=")
+    if opt in DOCKER_GLOBAL_FLAG_LONG and not has_eq:
+        return idx + 1, False
+    if opt in DOCKER_GLOBAL_VALUE_LONG:
+        if has_eq:
+            return idx + 1, False
+        return (total, True) if idx + 1 >= total else (idx + 2, False)
+    return total, True
+
+
+def skip_docker_global_options(arguments: list[str]) -> tuple[list[str] | None, bool]:
+    """Skip Docker global options before the subcommand; fail closed on unknown options."""
+    idx = 0
+    total = len(arguments)
+    while idx < total:
+        word = arguments[idx]
+        if not word.startswith("-") or word == "-":
+            return arguments[idx:], False
+        if word == "--":
+            return arguments[idx + 1 :], False
+        if word in DOCKER_GLOBAL_END:
+            return None, False
+        if word.startswith("--"):
+            idx, unknown = step_docker_long_global(word, idx, total)
+            if unknown:
+                return None, True
+        else:
+            idx, ended, unknown = skip_docker_short_global(word, idx, total)
+            if unknown or ended:
+                return None, unknown
+    return [], False
+
+
+def skip_run_short_cluster(word: str) -> int:
+    """Return how many words a short docker run/create option cluster consumes."""
+    for pos, ch in enumerate(word[1:], 1):
+        if ch not in DOCKER_RUN_FLAGS_SHORT:
+            return 1 if pos + 1 < len(word) else 2
+    return 1
+
+
+def step_run_long_option(
+    word: str, run_args: list[str], idx: int, policy: str | None
+) -> tuple[int, str | None]:
+    """Advance past one long docker run/create option and update --pull policy."""
+    opt, has_eq, val = word.partition("=")
+    if opt in DOCKER_RUN_FLAGS_LONG:
+        return idx + 1, policy
+    if has_eq:
+        return idx + 1, (val if opt == "--pull" else policy)
+    next_val = run_args[idx + 1] if idx + 1 < len(run_args) else ""
+    return idx + 2, (next_val if opt == "--pull" else policy)
+
+
+def run_has_pull_never(run_args: list[str]) -> bool:
+    """Read --pull only from docker run/create options preceding the image operand."""
+    policy: str | None = None
+    idx = 0
+    while idx < len(run_args):
+        word = run_args[idx]
+        if word in {"--", "-"} or not word.startswith("-"):
+            break
+        if word.startswith("--"):
+            idx, policy = step_run_long_option(word, run_args, idx, policy)
+        else:
+            idx += skip_run_short_cluster(word)
+    return policy == "never"
+
+
+def docker_operation(
+    arguments: list[str], pull_protected: bool
+) -> tuple[str, bool] | None:
+    """Classify one executed Docker command and whether its policy holds."""
+    sub_args, unknown = skip_docker_global_options(arguments)
+    if unknown:
+        return "unknown", False
+    if not sub_args:
+        return None
+    if sub_args[:1] == ["pull"] or sub_args[:2] == ["image", "pull"]:
+        return "pull", pull_protected
+    if sub_args[0] in {"run", "create"}:
+        return sub_args[0], run_has_pull_never(sub_args[1:])
+    if sub_args[:2] in (["container", "run"], ["container", "create"]):
+        return sub_args[1], run_has_pull_never(sub_args[2:])
+    return None
+
+
+def docker_at_offset(command: list[str], start: int) -> int | None:
+    """Return index of docker when executed at start after prefixes/wrappers."""
+    nxt = advance_command_prefix(command, start)
+    if nxt is None or not docker_word(command[nxt]):
+        return None
+    return nxt
+
+
+def resolve_pull_retry_docker(
+    command: list[str], retry_idx: int, constants: dict[str, int]
+) -> tuple[int | None, bool]:
+    """Locate docker after an executed pull_retry and check timeout protection."""
+    after = advance_command_prefix(command, retry_idx + 1)
+    if after is None:
+        return None, False
+    if docker_word(command[after]):
+        return after, False
+    if Path(command[after]).name != "timeout":
+        return None, False
+    parsed = parse_timeout(command[after:], constants)
+    if parsed is None:
+        return None, False
+    seconds, rel_cmd = parsed
+    nxt = docker_at_offset(command, after + rel_cmd)
+    return (None, False) if nxt is None else (nxt, seconds is not None)
+
+
+def resolve_docker_target(
+    command: list[str], idx: int, constants: dict[str, int]
+) -> tuple[int | None, bool]:
+    """Find an executed docker word in command and whether pull_retry+timeout protects it."""
+    word = command[idx]
+    if docker_word(word):
+        return idx, False
+    name = Path(word).name
+    if name == "pull_retry":
+        return resolve_pull_retry_docker(command, idx, constants)
+    if name == "timeout":
+        parsed = parse_timeout(command[idx:], constants)
+        if parsed is None:
+            return None, False
+        return docker_at_offset(command, idx + parsed[1]), False
+    if word == "start" and idx + 2 < len(command):
+        return docker_at_offset(command, idx + 2), False
+    return None, False
+
+
+def segment_docker_operation(
+    segment: list[str], constants: dict[str, int]
+) -> tuple[str, bool] | None:
+    """Inspect one shell command segment for an executed Docker operation."""
+    command = without_substitutions(segment)
+    idx = advance_command_prefix(command, 0)
+    if idx is None:
+        return None
+    docker_idx, pull_ok = resolve_docker_target(command, idx, constants)
+    if docker_idx is None:
+        return None
+    return docker_operation(command[docker_idx + 1 :], pull_ok)
+
+
+def docker_commands(
+    line: str, *, nested: bool = True, constants: dict[str, int] | None = None
+) -> Iterator[tuple[str, bool]]:
+    """Yield executed Docker operations and their protection status."""
+    consts = constants or {}
     pending = [(shell_command_line(line), nested)]
     for current, include_nested in pending:
-        if "docker" not in current and "DOCKER" not in current:
-            continue
-        original = current
-        current = closed_shell_prefix(current)
-        for segment in command_segments(current):
-            command = without_substitutions(segment)
-            for index, word in enumerate(command):
-                if docker_word(word):
-                    operation = docker_operation(command, index)
-                    if operation is not None:
-                        yield operation
+        if "docker" in current or "DOCKER" in current:
+            for segment in command_segments(closed_shell_prefix(current)):
+                operation = segment_docker_operation(segment, consts)
+                if operation is not None:
+                    yield operation
         if include_nested:
-            pending.extend((inner, False) for inner in nested_shell_lines(original))
+            pending.extend((inner, False) for inner in nested_shell_lines(current))
 
 
-def has_pull_retry_command(line: str) -> bool:
-    """Return whether a shell command word runs pull_retry on this line."""
-    line = shell_command_line(line)
-    return any(
-        command_index(command, "pull_retry", COMMAND_WRAPPERS | {"timeout"}) is not None
-        for command in command_segments(line)
+def segment_pull_retry(
+    command: list[str], constants: dict[str, int]
+) -> tuple[bool, int | None]:
+    """Check one command segment for an executed pull_retry Docker command and deadline."""
+    idx = advance_command_prefix(command, 0)
+    if idx is None or Path(command[idx]).name != "pull_retry":
+        return False, None
+    if not any(docker_word(word) for word in command[idx + 1 :]):
+        return False, None
+    after = advance_command_prefix(command, idx + 1)
+    if after is None or Path(command[after]).name != "timeout":
+        return True, None
+    parsed = parse_timeout(command[after:], constants)
+    if parsed is None:
+        return True, None
+    seconds, rel_cmd = parsed
+    return (
+        (True, seconds)
+        if docker_at_offset(command, after + rel_cmd) is not None
+        else (True, None)
     )
 
 
-def pull_retry_deadline(line: str) -> tuple[bool, int | None]:
-    """Return the deadline of one retry command, rejecting missing or duplicate deadlines."""
-    found = False
-    seconds = None
-    for command in command_segments(shell_command_line(line)):
-        index = command_index(command, "pull_retry", COMMAND_WRAPPERS | {"timeout"})
-        if index is None:
-            continue
-        if found:
-            return True, None
-        found = True
-        arguments = command[index + 1:]
-        if len(arguments) >= 2 and arguments[0] == "timeout" and re.fullmatch(r"[1-9][0-9]*", arguments[1]):
-            seconds = int(arguments[1])
-    return found, seconds
+def pull_retry_deadlines(
+    line: str, constants: dict[str, int] | None = None
+) -> list[int | None]:
+    """Return deadlines of all executed pull_retry Docker commands on line (nested included)."""
+    consts = constants or {}
+    deadlines: list[int | None] = []
+    pending = [(shell_command_line(line), True)]
+    for current, include_nested in pending:
+        if "pull_retry" in current:
+            for segment in command_segments(closed_shell_prefix(current)):
+                found, seconds = segment_pull_retry(
+                    without_substitutions(segment), consts
+                )
+                if found:
+                    deadlines.append(seconds)
+        if include_nested:
+            pending.extend((inner, False) for inner in nested_shell_lines(current))
+    return deadlines
 
 
-def shell_command_line(line: str) -> str:
-    """Remove a YAML run key before scanning its inline shell command."""
-    run_value = re.match(r"^\s*run:\s*(.*)$", line)
-    return run_value.group(1) if run_value else line
+def has_pull_retry_command(line: str, constants: dict[str, int] | None = None) -> bool:
+    """Return whether line runs a pull_retry Docker command."""
+    return bool(pull_retry_deadlines(line, constants))
 
 
-ACTION_STEP = re.compile(
-    r"^\s*-?\s*uses:\s*(docker/setup-(?:buildx|qemu)-action)@[^\s#]+"
-)
-
-
-def action_step_findings(rel_path: str, content: str) -> list[str]:
-    """Find unprotected setup-buildx and all setup-qemu action steps."""
-    if not rel_path.startswith((".github/workflows/", ".github/actions/")):
-        return []
+def scan_action_scope(
+    rel_path: str, content: str, constants: dict[str, int]
+) -> list[str]:
+    """Scan one composite action or one workflow job block for action-step ordering."""
     findings: list[str] = []
     prepull = False
     for line_no, line in logical_lines(content):
         uncommented = strip_comment(line)
         match = ACTION_STEP.match(uncommented)
         if match and match.group(1) == "docker/setup-qemu-action":
-            findings.append(f"{rel_path}:{line_no}: docker/setup-qemu-action pulls its image again; run binfmt with --pull never after a pull_retry pre-pull")
+            findings.append(
+                f"{rel_path}:{line_no}: docker/setup-qemu-action pulls its image again;"
+                " run binfmt with --pull never after a pull_retry pre-pull"
+            )
         elif match and not prepull:
-            findings.append(f"{rel_path}:{line_no}: {match.group(1)} step without a pull_retry pre-pull")
-        prepull |= has_pull_retry_command(uncommented)
+            findings.append(
+                f"{rel_path}:{line_no}: {match.group(1)} step without a pull_retry pre-pull"
+            )
+        prepull |= has_pull_retry_command(line, constants)
     return findings
+
+
+def action_step_findings(
+    rel_path: str, content: str, constants: dict[str, int] | None = None
+) -> list[str]:
+    """Find unprotected setup-buildx and forbidden setup-qemu steps per job or action."""
+    consts = constants if constants is not None else file_constants(content)
+    if rel_path.startswith(".github/actions/"):
+        return scan_action_scope(rel_path, content, consts)
+    if rel_path.startswith(".github/workflows/"):
+        findings: list[str] = []
+        for _name, start, body in job_blocks(content):
+            scoped = "\n" * (start - 1) + "\n".join(body)
+            findings.extend(scan_action_scope(rel_path, scoped, consts))
+        return findings
+    return []
 
 
 def short_options(word: str, words: Iterator[str]) -> Iterator[str]:
@@ -434,10 +1003,13 @@ def is_download(arguments: list[str]) -> bool:
             redirected |= file_output
         else:
             outputs.append(file_output)
-    return bool(urls) and (redirected or any(
-        outputs[index] if index < len(outputs) else remote_all
-        for index in range(len(urls))
-    ))
+    return bool(urls) and (
+        redirected
+        or any(
+            outputs[index] if index < len(outputs) else remote_all
+            for index in range(len(urls))
+        )
+    )
 
 
 def has_positive_retry(arguments: list[str]) -> bool:
@@ -459,7 +1031,34 @@ def has_positive_retry(arguments: list[str]) -> bool:
         return False
 
 
-def scan_line(rel_path: str, line_no: int, line: str) -> tuple[int, int, int, list[str]]:
+def format_docker_finding(
+    rel_path: str, line_no: int, operation: str, protected: bool
+) -> tuple[int, int, str | None]:
+    """Convert one Docker operation outcome into (pulls_delta, runs_delta, finding)."""
+    if operation == "unknown":
+        return (
+            0,
+            0,
+            f"{rel_path}:{line_no}: docker command with an unknown global option",
+        )
+    if operation == "pull":
+        msg = (
+            None
+            if protected
+            else f"{rel_path}:{line_no}: docker pull without pull_retry"
+        )
+        return 1, 0, msg
+    msg = (
+        None
+        if protected
+        else f"{rel_path}:{line_no}: docker {operation} without --pull never"
+    )
+    return 0, 1, msg
+
+
+def scan_line(
+    rel_path: str, line_no: int, line: str, constants: dict[str, int] | None = None
+) -> tuple[int, int, int, list[str]]:
     """Count protected operations and report unprotected ones on one line."""
     downloads = 0
     pulls = 0
@@ -470,34 +1069,36 @@ def scan_line(rel_path: str, line_no: int, line: str) -> tuple[int, int, int, li
             if is_download(arguments):
                 downloads += 1
                 if not has_positive_retry(arguments):
-                    findings.append(f"{rel_path}:{line_no}: curl download without --retry")
+                    findings.append(
+                        f"{rel_path}:{line_no}: curl download without --retry"
+                    )
     try:
-        for operation, protected in docker_commands(strip_comment(line)):
-            if operation == "pull":
-                pulls += 1
-                if not protected:
-                    findings.append(f"{rel_path}:{line_no}: docker pull without pull_retry")
-            else:
-                runs += 1
-                if not protected:
-                    findings.append(f"{rel_path}:{line_no}: docker {operation} without --pull never")
+        for operation, protected in docker_commands(line, constants=constants):
+            dp, dr, err = format_docker_finding(rel_path, line_no, operation, protected)
+            pulls += dp
+            runs += dr
+            if err is not None:
+                findings.append(err)
     except ValueError as exc:
         raise ValueError(f"{rel_path}:{line_no}: {exc}") from exc
     return downloads, pulls, runs, findings
 
 
-def pull_retry_lines(rel_path: str, content: str) -> tuple[list[int | None], list[str]]:
-    """Find retry commands and require an integer timeout on each."""
+def pull_retry_lines(
+    rel_path: str, content: str, constants: dict[str, int] | None = None
+) -> tuple[list[int | None], list[str]]:
+    """Find retry commands and require a positive integer timeout on each."""
+    consts = constants if constants is not None else file_constants(content)
     lines: list[int | None] = []
     findings: list[str] = []
     for line_no, line in logical_lines(content):
-        if "pull_retry" not in line or not strip_comment(line).strip():
+        if "pull_retry" not in line:
             continue
-        found, seconds = pull_retry_deadline(line)
-        if not found:
+        deadlines = pull_retry_deadlines(line, consts)
+        if not deadlines:
             continue
-        lines.append(seconds)
-        if seconds is None:
+        lines.extend(deadlines)
+        if any(seconds is None for seconds in deadlines):
             findings.append(f"{rel_path}:{line_no}: pull_retry without timeout N")
     return lines, findings
 
@@ -507,10 +1108,16 @@ def retry_policy(path: Path) -> tuple[int, int]:
     content = path.read_text(encoding="utf-8")
     tries = re.findall(r"\btries=\$\{PULL_TRIES:-([0-9]+)\}", content)
     waits = re.findall(r"\bwait=\$\{PULL_WAIT:-([0-9]+)\}", content)
-    pauses = re.findall(r"^\s*local pause=\$\(\(wait \+ RANDOM % \(wait / 2 \+ 1\)\)\)$", content, re.MULTILINE)
+    pauses = re.findall(
+        r"^\s*local pause=\$\(\(wait \+ RANDOM % \(wait / 2 \+ 1\)\)\)$",
+        content,
+        re.MULTILINE,
+    )
     doubles = re.findall(r"^\s*wait=\$\(\(wait \* 2\)\)$", content, re.MULTILINE)
     if any(len(part) != 1 for part in (tries, waits, pauses, doubles)):
-        raise ValueError(f"{path}: pull_retry policy must define each bound exactly once")
+        raise ValueError(
+            f"{path}: pull_retry policy must define each bound exactly once"
+        )
     count, wait = int(tries[0]), int(waits[0])
     if count < 1 or wait < 1:
         raise ValueError(f"{path}: pull_retry bounds must be positive")
@@ -533,105 +1140,619 @@ def job_blocks(content: str) -> Iterator[tuple[str, int, list[str]]]:
     jobs = next((idx for idx, line in enumerate(lines) if line == "jobs:"), None)
     if jobs is None:
         return
-    starts = [(idx, match.group(1)) for idx in range(jobs + 1, len(lines))
-              if (match := re.fullmatch(r"  ([A-Za-z0-9_-]+):", lines[idx]))]
+    starts = [
+        (idx, match.group(1))
+        for idx in range(jobs + 1, len(lines))
+        if (match := re.fullmatch(r"  ([A-Za-z0-9_-]+):", lines[idx]))
+    ]
     for position, (start, name) in enumerate(starts):
         end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
         yield name, start + 1, lines[start:end]
 
 
-def budget_scripts(comment: str) -> list[str]:
-    """Read the optional comma-separated script paths in a budget comment."""
-    suffix = re.search(rf"\(({SCRIPT_LIST})\)$", comment)
-    return [part.strip() for part in suffix.group(1).split(",")] if suffix else []
+def collect_run_block(
+    body: list[str], idx: int, parent_indent: int
+) -> tuple[list[str], int]:
+    """Collect physical lines belonging to a YAML block scalar under run:."""
+    block: list[str] = []
+    block_indent: int | None = None
+    while idx < len(body):
+        bline = body[idx]
+        if not bline.strip():
+            block.append("")
+            idx += 1
+            continue
+        cur_indent = len(bline) - len(bline.lstrip(" "))
+        if block_indent is None:
+            if cur_indent <= parent_indent:
+                break
+            block_indent = cur_indent
+        elif cur_indent < block_indent:
+            break
+        block.append(bline)
+        idx += 1
+    return block, idx
 
 
-def job_pull_lines(root: Path, rel_path: str, start: int, body: list[str], comment: str) -> tuple[list[int | None], list[str]]:
-    """Count inline, local-action and named-script retry lines in a job."""
-    paths = [(rel_path, "\n" * (start - 1) + "\n".join(body))]
-    for line in body:
-        match = re.match(r"^\s*-?\s*uses:\s*\./\.github/actions/([A-Za-z0-9_-]+)(?:\s+#.*)?\s*$", line)
-        if match:
-            path = f".github/actions/{match.group(1)}/action.yml"
-            paths.append((path, (root / path).read_text(encoding="utf-8")))
-    findings: list[str] = []
-    for path in budget_scripts(comment):
-        content = (root / path).read_text(encoding="utf-8")
-        count, _ = pull_retry_lines(path, content)
-        if not count:
-            findings.append(f"{rel_path}: job pull budget script {path} has no pull_retry line")
-        paths.append((path, content))
+def job_run_lines(start: int, body: list[str]) -> list[tuple[int, str]]:
+    """Extract logical shell lines and 1-based line numbers from all run: steps in body."""
+    results: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(body):
+        match = RUN_KEY.match(body[idx])
+        if match is None:
+            idx += 1
+            continue
+        parent = len(match.group(1))
+        raw = (match.group(3) or "").strip()
+        if raw and not BLOCK_SCALAR.match(raw):
+            results.append((start + idx, shell_command_line(body[idx])))
+            idx += 1
+            continue
+        block_start = start + idx + 1
+        block, idx = collect_run_block(body, idx + 1, parent)
+        for rel_no, joined in logical_lines("\n".join(block)):
+            results.append((block_start + rel_no - 1, joined))
+    return results
+
+
+def check_make_scope_flag(args: list[str], idx: int) -> tuple[int, bool] | None:
+    """Handle -f/-C/--file/--makefile/--directory; return (next_idx, foreign) or None."""
+    arg = args[idx]
+    if arg in {"-f", "--file", "--makefile"}:
+        bad = idx + 1 >= len(args) or Path(args[idx + 1]).name != "Makefile"
+        return idx + 2, bad
+    if arg.startswith(("--file=", "--makefile=")):
+        return idx + 1, Path(arg.partition("=")[2]).name != "Makefile"
+    if arg in {"-C", "--directory"}:
+        bad = idx + 1 >= len(args) or args[idx + 1] not in {".", ".."}
+        return idx + 2, bad
+    if arg.startswith("--directory="):
+        return idx + 1, arg.partition("=")[2] not in {".", ".."}
+    return None
+
+
+def step_make_other_arg(args: list[str], idx: int) -> tuple[int, str | None]:
+    """Advance past one non-scope make argument and extract a literal target if present."""
+    arg = args[idx]
+    if arg in MAKE_SKIP_TWO or REDIRECT.fullmatch(arg):
+        return idx + 2, None
+    if arg in {"-j", "-l"} and idx + 1 < len(args) and args[idx + 1].isdigit():
+        return idx + 2, None
+    if arg.startswith("-") or ASSIGNMENT.match(arg):
+        return idx + 1, None
+    return idx + 1, (arg if MAKE_TARGET_NAME.fullmatch(arg) else None)
+
+
+def parse_make_arguments(args: list[str]) -> list[str]:
+    """Extract literal target names from one make command's argument list."""
+    targets: list[str] = []
+    idx = 0
+    while idx < len(args):
+        scoped = check_make_scope_flag(args, idx)
+        if scoped is not None:
+            nxt, foreign = scoped
+            if foreign:
+                return []
+            idx = nxt
+            continue
+        idx, target = step_make_other_arg(args, idx)
+        if target is not None:
+            targets.append(target)
+    return targets
+
+
+def line_invocations(line: str) -> list[tuple[str, str]]:
+    """Find tools/...sh script references and make target calls in one shell line."""
+    normalized = line.replace("$(MAKE)", "make").replace("${MAKE}", "make")
+    calls: list[tuple[str, str]] = []
+    pending = [(normalized, True)]
+    for current, include_nested in pending:
+        for segment in command_segments(closed_shell_prefix(current)):
+            words = without_substitutions(segment)
+            for word in words:
+                candidate = word.removeprefix("./")
+                if SCRIPT_PATH.fullmatch(candidate):
+                    calls.append(("script", candidate))
+            cmd_idx = advance_command_prefix(words, 0)
+            if cmd_idx is not None and Path(words[cmd_idx]).name == "make":
+                calls.extend(
+                    ("make", t) for t in parse_make_arguments(words[cmd_idx + 1 :])
+                )
+        if include_nested:
+            pending.extend((inner, False) for inner in nested_shell_lines(current))
+    return calls
+
+
+def join_makefile_entries(content: str) -> list[tuple[bool, str]]:
+    """Join Makefile backslash continuations while distinguishing recipe lines."""
+    entries: list[tuple[bool, str]] = []
+    raw_lines = content.splitlines()
+    idx = 0
+    while idx < len(raw_lines):
+        line = raw_lines[idx]
+        is_recipe = line.startswith("\t")
+        buf = line.lstrip("\t") if is_recipe else line
+        while buf.endswith("\\") and idx + 1 < len(raw_lines):
+            idx += 1
+            nxt = raw_lines[idx]
+            buf = buf[:-1] + (" " + nxt.strip() if not is_recipe else nxt.lstrip("\t"))
+        entries.append((is_recipe, buf))
+        idx += 1
+    return entries
+
+
+def parse_makefile_rule(text: str) -> tuple[list[str], list[str]] | None:
+    """Parse a non-recipe Makefile line into (targets, prerequisites), or None."""
+    head = text.split("#", 1)[0]
+    match = re.match(r"^([A-Za-z0-9_./ -]+?):(?![=]):?(.*)$", head)
+    if match is None:
+        return None
+    names = [n for n in match.group(1).split() if not n.startswith(".")]
+    rhs = match.group(2).strip()
+    if not names or "=" in rhs:
+        return None
+    return names, [p for p in rhs.split() if p != "|"]
+
+
+def parse_makefile(root: Path) -> MakefileData:
+    """Parse Makefile targets into (prerequisites, recipe_lines) and constants."""
+    makefile = root / "Makefile"
+    if not makefile.is_file():
+        return {}, {}
+    content = makefile.read_text(encoding="utf-8")
+    targets: dict[str, tuple[list[str], list[str]]] = {}
+    active: list[str] = []
+    for is_recipe, text in join_makefile_entries(content):
+        if is_recipe and active:
+            recipe = text.lstrip("@-+").replace("$$", "$")
+            for name in active:
+                targets[name][1].append(recipe)
+            continue
+        stripped = text.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        rule = parse_makefile_rule(text)
+        active = []
+        if rule is not None:
+            names, prereqs = rule
+            for name in names:
+                targets.setdefault(name, ([], []))[0].extend(prereqs)
+            active = names
+    return targets, file_constants(content)
+
+
+def resolve_local_action(root: Path, action_name: str) -> tuple[str, str]:
+    """Read a local composite action (.yml or .yaml) referenced by a workflow step."""
+    yml = f".github/actions/{action_name}/action.yml"
+    yaml_alt = f".github/actions/{action_name}/action.yaml"
+    chosen = (
+        yaml_alt if not (root / yml).is_file() and (root / yaml_alt).is_file() else yml
+    )
+    return chosen, (root / chosen).read_text(encoding="utf-8")
+
+
+def script_pull_deadlines(
+    root: Path, script_path: str
+) -> tuple[list[int | None], list[str]]:
+    """Return pull_retry deadlines and findings for a referenced tools/...sh file."""
+    full = root / script_path
+    if not full.is_file():
+        return [], []
+    return pull_retry_lines(script_path, full.read_text(encoding="utf-8"))
+
+
+def scan_target_recipes(
+    root: Path, target: str, recipes: list[str], make_consts: dict[str, int]
+) -> tuple[list[int | None], list[str], list[str], list[str]]:
+    """Inspect one Makefile target's recipes for pulls, scripts and sub-make calls."""
     timeouts: list[int | None] = []
-    for path, content in paths:
-        count, errors = pull_retry_lines(path, content)
-        timeouts.extend(count)
-        findings.extend(errors)
-    return timeouts, findings
+    sources: list[str] = []
+    findings: list[str] = []
+    sub_targets: list[str] = []
+    own_deadlines: list[int | None] = []
+    for recipe in recipes:
+        own_deadlines.extend(pull_retry_deadlines(recipe, make_consts))
+        for kind, ref in line_invocations(recipe):
+            if kind == "make":
+                sub_targets.append(ref)
+                continue
+            s_deadlines, s_errors = script_pull_deadlines(root, ref)
+            if s_deadlines:
+                timeouts.extend(s_deadlines)
+                sources.append(ref)
+                findings.extend(s_errors)
+    if own_deadlines:
+        timeouts.extend(own_deadlines)
+        sources.append(f"make {target}")
+    return timeouts, sources, findings, sub_targets
 
 
-def check_job_budget(root: Path, rel_path: str, name: str, start: int,
-                     body: list[str], policy: tuple[int, int]) -> tuple[bool, list[str]]:
-    """Validate one job's declared base, pull and total minutes."""
-    comments = [(idx, line) for idx, line in enumerate(body) if line.startswith("    # pull budget:")]
-    comment = comments[0][1] if len(comments) == 1 else ""
-    timeouts, findings = job_pull_lines(root, rel_path, start, body, comment)
-    count = len(timeouts)
-    if any(re.search(r"\bPULL_(?:TRIES|WAIT)(?:\s*:|=)", strip_comment(line)) for line in body):
+def expand_make_call(
+    root: Path, root_target: str, makefile_data: MakefileData, seen_budget: list[int]
+) -> tuple[list[int | None], list[str], list[str], bool]:
+    """Iteratively resolve one make target's prerequisites and recipes without recursion."""
+    targets, make_consts = makefile_data
+    timeouts: list[int | None] = []
+    sources: list[str] = []
+    findings: list[str] = []
+    visited: set[str] = set()
+    stack: list[tuple[str, bool]] = [(root_target, False)]
+    while stack:
+        target, expanded = stack.pop()
+        if not expanded:
+            if target in visited or target not in targets:
+                continue
+            visited.add(target)
+            seen_budget[0] += 1
+            if seen_budget[0] > MAX_MAKE_TARGETS:
+                return timeouts, sources, findings, True
+            stack.append((target, True))
+            stack.extend((p, False) for p in reversed(targets[target][0]))
+            continue
+        t_time, t_src, t_err, subs = scan_target_recipes(
+            root, target, targets[target][1], make_consts
+        )
+        timeouts.extend(t_time)
+        sources.extend(t_src)
+        findings.extend(t_err)
+        stack.extend((sub, False) for sub in reversed(subs))
+    return timeouts, sources, findings, False
+
+
+def discover_run_invocations(
+    root: Path,
+    rel_path: str,
+    name: str,
+    start: int,
+    run_entries: list[tuple[int, str]],
+    makefile_data: MakefileData,
+) -> tuple[list[int | None], list[str], list[str]]:
+    """Discover script and Makefile pull_retry deadlines referenced by job run steps."""
+    timeouts: list[int | None] = []
+    sources: list[str] = []
+    findings: list[str] = []
+    seen_budget = [0]
+    exceeded = False
+    for _, run_line in run_entries:
+        for kind, ref in line_invocations(run_line):
+            if kind == "script":
+                s_deadlines, s_errors = script_pull_deadlines(root, ref)
+                if s_deadlines:
+                    timeouts.extend(s_deadlines)
+                    sources.append(ref)
+                    findings.extend(s_errors)
+            elif not exceeded:
+                m_time, m_src, m_err, exceeded = expand_make_call(
+                    root, ref, makefile_data, seen_budget
+                )
+                timeouts.extend(m_time)
+                sources.extend(m_src)
+                findings.extend(m_err)
+                if exceeded:
+                    findings.append(
+                        f"{rel_path}:{start}: job {name} exceeds {MAX_MAKE_TARGETS} make targets"
+                    )
+    return timeouts, sources, findings
+
+
+def job_pull_lines(
+    root: Path,
+    rel_path: str,
+    name: str,
+    start: int,
+    body: list[str],
+    makefile_data: MakefileData,
+) -> tuple[list[int | None], list[str], list[str]]:
+    """Discover inline, local-action, script and Makefile pull_retry deadlines in a job."""
+    timeouts: list[int | None] = []
+    findings: list[str] = []
+    job_consts = file_constants("\n".join(body))
+    run_entries = job_run_lines(start, body)
+    for line_no, run_line in run_entries:
+        deadlines = pull_retry_deadlines(run_line, job_consts)
+        timeouts.extend(deadlines)
+        if any(sec is None for sec in deadlines):
+            findings.append(f"{rel_path}:{line_no}: pull_retry without timeout N")
+    for line in body:
+        match = LOCAL_ACTION_USES.match(line)
+        if match:
+            act_path, act_content = resolve_local_action(root, match.group(1))
+            act_deadlines, act_errors = pull_retry_lines(act_path, act_content)
+            timeouts.extend(act_deadlines)
+            findings.extend(act_errors)
+    inv_time, sources, inv_err = discover_run_invocations(
+        root, rel_path, name, start, run_entries, makefile_data
+    )
+    timeouts.extend(inv_time)
+    findings.extend(inv_err)
+    return timeouts, list(dict.fromkeys(sources)), findings
+
+
+def is_step_dash(stripped: str) -> bool:
+    """Return whether a stripped YAML line begins a sequence item."""
+    return stripped == "-" or stripped.startswith("- ")
+
+
+def find_steps_header(body: list[str]) -> int | None:
+    """Return the line index of a job's steps: header, or None."""
+    for idx, line in enumerate(body):
+        if re.fullmatch(r"\s+steps:\s*(?:#.*)?", line):
+            return idx
+    return None
+
+
+def non_comment_step_lines(
+    body: list[str], start_idx: int
+) -> Iterator[tuple[int, int, str, str]]:
+    """Yield (offset, indent, raw, stripped) for non-blank, non-comment lines."""
+    for idx in range(start_idx, len(body)):
+        line = body[idx]
+        stripped = line.lstrip(" ")
+        if stripped and not stripped.startswith("#"):
+            yield idx, len(line) - len(stripped), line, stripped
+
+
+def job_step_blocks(
+    start: int, body: list[str]
+) -> list[tuple[int, int, list[str], int]]:
+    """Split a job's steps section into (step_index, line_no, lines, key_indent)."""
+    steps_idx = find_steps_header(body)
+    if steps_idx is None:
+        return []
+    blocks: list[tuple[int, int, list[str], int]] = []
+    dash_indent: int | None = None
+    for idx, indent, line, stripped in non_comment_step_lines(body, steps_idx + 1):
+        if dash_indent is None and is_step_dash(stripped):
+            dash_indent = indent
+        if dash_indent is not None and indent < dash_indent:
+            break
+        if indent == dash_indent and is_step_dash(stripped):
+            blocks.append((len(blocks) + 1, start + idx, [line], indent + 2))
+        elif blocks:
+            blocks[-1][2].append(line)
+    return blocks
+
+
+def extract_step_key_line(raw: str, is_first: bool, key_indent: int) -> str | None:
+    """Return the mapping key/value text when raw sits at the step's top key indent."""
+    stripped = raw.lstrip(" ")
+    indent = len(raw) - len(stripped)
+    if is_first and stripped.startswith("-"):
+        after = stripped[1:]
+        content = after.lstrip(" ")
+        eff_indent = indent + 1 + len(after) - len(content)
+    else:
+        content = stripped
+        eff_indent = indent
+    return content if (eff_indent == key_indent and content) else None
+
+
+def inspect_buildx_step(
+    step_lines: list[str], key_indent: int
+) -> tuple[bool, str | None, list[int], bool]:
+    """Extract uses, name and timeout-minutes from one workflow step block."""
+    uses_buildx = False
+    step_name: str | None = None
+    timeouts: list[int] = []
+    invalid_timeout = False
+    for pos, raw in enumerate(step_lines):
+        content = extract_step_key_line(raw, pos == 0, key_indent)
+        if content is None:
+            continue
+        if BUILDX_STEP_USES.fullmatch(content):
+            uses_buildx = True
+        elif name_m := re.fullmatch(r"name:\s*(.+?)(?:\s+#.*)?", content):
+            step_name = name_m.group(1).strip().strip("'\"")
+        elif content.startswith("timeout-minutes:"):
+            tm_m = re.fullmatch(r"timeout-minutes:\s*([0-9]+)(?:\s+#.*)?", content)
+            if tm_m:
+                timeouts.append(int(tm_m.group(1)))
+            else:
+                invalid_timeout = True
+    return uses_buildx, step_name, timeouts, invalid_timeout
+
+
+def setup_buildx_caller_findings(
+    rel_path: str, name: str, start: int, body: list[str], policy: tuple[int, int]
+) -> list[str]:
+    """Require step timeout-minutes >= 2 * one_pull_minutes + 5 on setup-buildx callers."""
+    one_pull_minutes = (retry_seconds(SETUP_BUILDX_PREPULL_SECONDS, policy) + 59) // 60
+    required = 2 * one_pull_minutes + SETUP_BUILDX_EXTRA_MINUTES
+    findings: list[str] = []
+    for step_idx, line_no, step_lines, key_indent in job_step_blocks(start, body):
+        uses_buildx, step_name, timeouts, bad_timeout = inspect_buildx_step(
+            step_lines, key_indent
+        )
+        if not uses_buildx:
+            continue
+        label = f"step '{step_name}'" if step_name else f"job {name} step {step_idx}"
+        if bad_timeout or len(timeouts) != 1 or timeouts[0] < required:
+            findings.append(
+                f"{rel_path}:{line_no}: {label} using {SETUP_BUILDX_ACTION}"
+                f" needs timeout-minutes >= {required}"
+            )
+    return findings
+
+
+def budget_arithmetic_valid(
+    declared: re.Match[str] | None, pull_minutes: int, job_timeout: int
+) -> bool:
+    """Return whether a # pull budget: comment matches pull_minutes and job_timeout."""
+    if declared is None:
+        return False
+    base, pull_decl, total_decl = (int(declared.group(i)) for i in (1, 2, 3))
+    return (
+        pull_decl == pull_minutes
+        and total_decl == job_timeout
+        and base + pull_minutes == job_timeout
+    )
+
+
+def validate_budget_declaration(
+    rel_path: str,
+    name: str,
+    comment_line_no: int,
+    comment: str,
+    job_timeout: int,
+    pull_minutes: int,
+    expected_sources: list[str],
+) -> list[str]:
+    """Compare a job's # pull budget: comment arithmetic and source list with discovery."""
+    declared = BUDGET_COMMENT.fullmatch(comment)
+    base = int(declared.group(1)) if declared else 0
+    findings: list[str] = []
+    if not budget_arithmetic_valid(declared, pull_minutes, job_timeout):
+        findings.append(
+            f"{rel_path}:{comment_line_no}: job {name} pull budget expected"
+            f" {base} + {pull_minutes} = {base + pull_minutes} min, timeout-minutes {job_timeout}"
+        )
+    if declared is not None:
+        raw_list = declared.group(4)
+        declared_sources = (
+            [part.strip() for part in raw_list.split(",")] if raw_list else []
+        )
+        if declared_sources != expected_sources:
+            want = (
+                f"({', '.join(expected_sources)})"
+                if expected_sources
+                else "no source list"
+            )
+            findings.append(
+                f"{rel_path}:{comment_line_no}: job {name} pull budget sources must be {want}"
+            )
+    return findings
+
+
+def find_job_timeout(body: list[str]) -> tuple[int, int] | None:
+    """Locate a job's top-level timeout-minutes line index and integer value."""
+    for idx, line in enumerate(body):
+        match = re.fullmatch(r"    timeout-minutes: ([0-9]+)", line)
+        if match:
+            return idx, int(match.group(1))
+    return None
+
+
+def sum_pull_minutes(timeouts: list[int | None], policy: tuple[int, int]) -> int:
+    """Compute ceiling minutes across all valid per-pull timeouts in a job."""
+    total_sec = sum(retry_seconds(sec, policy) for sec in timeouts if sec is not None)
+    return (total_sec + 59) // 60
+
+
+def has_pull_env_override(body: list[str]) -> bool:
+    """Return whether any line in body sets PULL_TRIES or PULL_WAIT."""
+    return any(PULL_ENV_OVERRIDE.search(strip_comment(line)) for line in body)
+
+
+def check_job_budget(
+    root: Path,
+    rel_path: str,
+    name: str,
+    start: int,
+    body: list[str],
+    policy: tuple[int, int],
+    makefile_data: MakefileData,
+) -> tuple[bool, list[str]]:
+    """Validate one job's declared base, pull, total minutes, sources and caller steps."""
+    comments = [
+        (idx, line)
+        for idx, line in enumerate(body)
+        if line.startswith("    # pull budget:")
+    ]
+    timeouts, expected_sources, findings = job_pull_lines(
+        root, rel_path, name, start, body, makefile_data
+    )
+    findings.extend(setup_buildx_caller_findings(rel_path, name, start, body, policy))
+    if has_pull_env_override(body):
         findings.append(f"{rel_path}:{start}: job {name} sets PULL_TRIES or PULL_WAIT")
+    count = len(timeouts)
     if not count and not comments:
         return False, findings
     if not count or len(comments) != 1:
-        findings.append(f"{rel_path}:{start}: job {name} pull budget needs exactly one comment for {count} lines")
+        findings.append(
+            f"{rel_path}:{start}: job {name} pull budget needs exactly one comment for {count} lines"
+        )
         return False, findings
-    timeout = next(((idx, int(match.group(1))) for idx, line in enumerate(body)
-                    if (match := re.fullmatch(r"    timeout-minutes: ([0-9]+)", line))), None)
+    timeout = find_job_timeout(body)
     if timeout is None or comments[0][0] != timeout[0] - 1:
-        findings.append(f"{rel_path}:{start}: job {name} pull budget must precede timeout-minutes")
+        findings.append(
+            f"{rel_path}:{start}: job {name} pull budget must precede timeout-minutes"
+        )
         return False, findings
-    pull_minutes = (sum(retry_seconds(seconds, policy) for seconds in timeouts if seconds is not None) + 59) // 60
-    declared = re.fullmatch(
-        rf"    # pull budget: ([0-9]+) min \+ pull_retry worst case ([0-9]+) min = ([0-9]+) min(?: \({SCRIPT_LIST}\))?",
-        comment,
+    findings.extend(
+        validate_budget_declaration(
+            rel_path,
+            name,
+            start + comments[0][0],
+            comments[0][1],
+            timeout[1],
+            sum_pull_minutes(timeouts, policy),
+            expected_sources,
+        )
     )
-    base = int(declared.group(1)) if declared else 0
-    if not declared or int(declared.group(2)) != pull_minutes or int(declared.group(3)) != timeout[1] or base + pull_minutes != timeout[1]:
-        findings.append(f"{rel_path}:{start + comments[0][0]}: job {name} pull budget expected {base} + {pull_minutes} = {base + pull_minutes} min, timeout-minutes {timeout[1]}")
     return True, findings
 
 
-def workflow_budget(root: Path, rel_path: str, content: str, policy: tuple[int, int]) -> tuple[int, list[str]]:
-    """Check every job budget and count jobs with retry pulls."""
+def workflow_budget(
+    root: Path,
+    rel_path: str,
+    content: str,
+    policy: tuple[int, int],
+    makefile_data: MakefileData,
+) -> tuple[int, list[str]]:
+    """Check workflow-level env overrides and every job budget in a workflow file."""
     budgeted = 0
     findings: list[str] = []
+    lines = content.splitlines()
+    jobs_idx = next(
+        (idx for idx, line in enumerate(lines) if line == "jobs:"), len(lines)
+    )
+    for idx in range(jobs_idx):
+        if PULL_ENV_OVERRIDE.search(strip_comment(lines[idx])):
+            findings.append(
+                f"{rel_path}:{idx + 1}: workflow sets PULL_TRIES or PULL_WAIT"
+            )
     for name, start, body in job_blocks(content):
-        counted, errors = check_job_budget(root, rel_path, name, start, body, policy)
+        counted, errors = check_job_budget(
+            root, rel_path, name, start, body, policy, makefile_data
+        )
         budgeted += counted
         findings.extend(errors)
     return budgeted, findings
 
 
-def scan_repository(root: Path, policy_path: Path) -> tuple[int, int, int, int, list[str]]:
-    """Scan tracked files and validate workflow pull budgets."""
+def scan_repository(
+    root: Path, policy_path: Path
+) -> tuple[int, int, int, int, list[str]]:
+    """Scan tracked files for download/Docker rules, deadlines and workflow pull budgets."""
     downloads = 0
     pulls = 0
     runs = 0
     budgeted = 0
     findings: list[str] = []
     policy = retry_policy(policy_path)
+    makefile_data = parse_makefile(root)
     for rel_path in git_tracked_files(root):
         path = Path(rel_path)
         if path.parts[0] == "tools" and "testdata" in path.parts[1:-1]:
             continue
         content = (root / path).read_text(encoding="utf-8")
-        findings.extend(action_step_findings(rel_path, content))
+        consts = file_constants(content)
+        findings.extend(action_step_findings(rel_path, content, consts))
+        _, deadline_errors = pull_retry_lines(rel_path, content, consts)
+        findings.extend(deadline_errors)
         for line_no, line in logical_lines(content):
-            count_downloads, count_pulls, count_runs, errors = scan_line(rel_path, line_no, line)
+            count_downloads, count_pulls, count_runs, errors = scan_line(
+                rel_path, line_no, line, consts
+            )
             downloads += count_downloads
             pulls += count_pulls
             runs += count_runs
             findings.extend(errors)
         if rel_path.startswith(".github/workflows/"):
-            count, errors = workflow_budget(root, rel_path, content, policy)
+            count, errors = workflow_budget(
+                root, rel_path, content, policy, makefile_data
+            )
             budgeted += count
             findings.extend(errors)
     return downloads, pulls, runs, budgeted, findings
@@ -640,13 +1761,19 @@ def scan_repository(root: Path, policy_path: Path) -> tuple[int, int, int, int, 
 def main() -> int:
     """Run the download retry check and report findings or an operational error."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path("."), help="Repository root directory")
-    parser.add_argument("--pull-retry-source", type=Path,
-                        default=Path(__file__).resolve().parents[1] / "e2e/pull_retry.sh")
+    parser.add_argument(
+        "--root", type=Path, default=Path("."), help="Repository root directory"
+    )
+    parser.add_argument(
+        "--pull-retry-source",
+        type=Path,
+        default=Path(__file__).resolve().parents[1] / "e2e/pull_retry.sh",
+    )
     args = parser.parse_args()
     try:
         downloads, pulls, runs, budgeted, findings = scan_repository(
-            args.root.resolve(), args.pull_retry_source.resolve())
+            args.root.resolve(), args.pull_retry_source.resolve()
+        )
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"download_retry_check: cannot run: {exc}", file=sys.stderr)
         return 2
@@ -654,9 +1781,15 @@ def main() -> int:
     if distinct_findings:
         for finding in distinct_findings:
             print(finding, file=sys.stderr)
-        print(f"download_retry_check: {len(distinct_findings)} retry finding(s)", file=sys.stderr)
+        print(
+            f"download_retry_check: {len(distinct_findings)} retry finding(s)",
+            file=sys.stderr,
+        )
         return 1
-    print(f"download_retry_check: ok ({downloads} downloads, {pulls} pulls, {runs} runs) ({budgeted} budgeted jobs)")
+    print(
+        f"download_retry_check: ok ({downloads} downloads, {pulls} pulls, {runs} runs)"
+        f" ({budgeted} budgeted jobs)"
+    )
     return 0
 
 

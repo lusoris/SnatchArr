@@ -12,7 +12,7 @@ set -euo pipefail
 if [ -z "${SMOKE_DSN:-}" ]; then
     # shellcheck source=tools/e2e/pull_retry.sh
     . "$(dirname "$0")/pull_retry.sh"
-    docker image inspect "$E2E_POSTGRES" >/dev/null 2>&1 || pull_retry timeout 120 docker pull --quiet "$E2E_POSTGRES"
+    timeout 30 docker image inspect "$E2E_POSTGRES" >/dev/null 2>&1 || pull_retry timeout 120 docker pull --quiet "$E2E_POSTGRES"
     cid=$(docker run --pull never -d --rm -e POSTGRES_PASSWORD=smoke -p 127.0.0.1::5432 "$E2E_POSTGRES")
     cleanup() {
         if ! docker rm -f "$cid" >/dev/null 2>&1; then

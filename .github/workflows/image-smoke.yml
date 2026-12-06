@@ -76,7 +76,9 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-go
+      # setup-buildx-action re-pulls the BuildKit image on boot with no deadline; this step timeout bounds it.
       - uses: ./.github/actions/setup-buildx
+        timeout-minutes: 27
         with:
           qemu: ${{ inputs.arm64 && 'true' || 'false' }}
       - uses: ./.github/actions/build-e2e-images

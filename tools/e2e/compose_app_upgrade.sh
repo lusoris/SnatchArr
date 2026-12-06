@@ -76,9 +76,10 @@ digest_of() {
     printf '%s\n' "$d"
 }
 
+# pull_old_images pulls the previous release images through pull_retry, each try capped at 120 s, and prints their digests.
 pull_old_images() {
-    pull_retry docker pull "$old_api_image" || fail "pulling $old_api_image failed"
-    pull_retry docker pull "$old_worker_image" || fail "pulling $old_worker_image failed"
+    pull_retry timeout 120 docker pull "$old_api_image" || fail "pulling $old_api_image failed"
+    pull_retry timeout 120 docker pull "$old_worker_image" || fail "pulling $old_worker_image failed"
     local api_dig worker_dig
     api_dig=$(digest_of "$old_api_image")
     worker_dig=$(digest_of "$old_worker_image")

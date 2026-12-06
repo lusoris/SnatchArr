@@ -673,6 +673,10 @@ semgrep-scan: ## Own Semgrep rules (.semgrep.yml) in the pinned image, rule fixt
 	  echo "semgrep-scan: skipped: docker is not on PATH"
 	  exit 0
 	fi
+	if ! command -v timeout >/dev/null 2>&1; then
+	  echo "semgrep-scan: skipped: timeout is not on PATH (the image pull needs a deadline)"
+	  exit 0
+	fi
 	bash -c '. tools/e2e/pull_retry.sh && pull_retry timeout 300 docker pull --quiet "$$1"' semgrep-pull "$$SEMGREP_IMAGE"
 	python3 -I tools/ci/semgrep_scan.py --image "$$SEMGREP_IMAGE"
 

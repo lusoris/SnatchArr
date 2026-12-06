@@ -35,7 +35,7 @@ kc() {
     kubeconform "$@"
   else
     if [ "${kc_pulled:-0}" -eq 0 ]; then
-      docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+      timeout 30 docker image inspect "$IMAGE" >/dev/null 2>&1 ||
         bash -c '. "$1" && pull_retry timeout 120 docker pull --quiet "$2"' kc-pull "$(dirname "$0")/../e2e/pull_retry.sh" "$IMAGE"
       kc_pulled=1
     fi

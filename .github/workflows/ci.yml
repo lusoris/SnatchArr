@@ -35,8 +35,8 @@ jobs:
     name: Workflows (actionlint, pinned actions)
     runs-on: ubuntu-26.04
     # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
-    # pull budget: 51 min + pull_retry worst case 11 min = 62 min (tools/ci/workflow-check.sh)
-    timeout-minutes: 62
+    # pull budget: 51 min + pull_retry worst case 20 min = 71 min (tools/ci/workflow-check.sh, tools/ci/renovate_image_pull.sh)
+    timeout-minutes: 71
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -592,7 +592,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/e2e/postgres.sh)
+    timeout-minutes: 31
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: &postgres
@@ -625,8 +626,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    # pull budget: 30 min + pull_retry worst case 22 min = 52 min
-    timeout-minutes: 52
+    # pull budget: 30 min + pull_retry worst case 75 min = 105 min (tools/e2e/postgres.sh, tools/e2e/compose_app_upgrade.sh)
+    timeout-minutes: 105
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -634,7 +635,9 @@ jobs:
       - *stop-draft
       - *checkout
       - uses: ./.github/actions/setup-go
+      # setup-buildx-action re-pulls the BuildKit image on boot with no deadline; this step timeout bounds it.
       - uses: ./.github/actions/setup-buildx
+        timeout-minutes: 27
       - name: Build api image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -798,7 +801,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.web == 'true' || startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/e2e/postgres.sh)
+    timeout-minutes: 31
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -842,7 +846,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 43 min = 63 min (tools/e2e/web_visual.sh)
+    timeout-minutes: 63
     steps:
       - *stop-draft
       - *checkout
@@ -882,8 +887,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    # pull budget: 50 min + pull_retry worst case 22 min = 72 min
-    timeout-minutes: 72
+    # pull budget: 50 min + pull_retry worst case 32 min = 82 min (tools/deploy/kubeconform.sh)
+    timeout-minutes: 82
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -965,7 +970,9 @@ jobs:
       # The upgrade test runs the chart on the images of this checkout: on a release pull request
       # the chart already pins the new appVersion, whose images are not published yet. Read-only
       # use of the image-smoke build cache.
+      # setup-buildx-action re-pulls the BuildKit image on boot with no deadline; this step timeout bounds it.
       - uses: ./.github/actions/setup-buildx
+        timeout-minutes: 27
       - uses: ./.github/actions/build-e2e-images
       - name: Load the images into kind
         run: kind load docker-image snatcharr-api:e2e snatcharr-worker:e2e --name chart-check

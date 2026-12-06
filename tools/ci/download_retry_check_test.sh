@@ -7,7 +7,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-check=$HERE/download_retry_check.py
+check=${DOWNLOAD_RETRY_CHECK:-$HERE/download_retry_check.py}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -306,7 +306,10 @@ setup_budget_no_timeout() { setup_budget_job '    # pull budget: 20 min + pull_r
 # setup_budget_sets_tries ARGS: override the checked retry policy.
 setup_budget_sets_tries() {
     setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 'pull_retry timeout 120 docker pull x'
-    sed -i '/    steps:/i\    env:\n      PULL_TRIES: 9' .github/workflows/x.yml
+    awk '/^    steps:$/ { print "    env:"; print "      PULL_TRIES: 9" } { print }' \
+        .github/workflows/x.yml > .github/workflows/x.yml.tmp
+    mv .github/workflows/x.yml.tmp .github/workflows/x.yml
+    git add .github/workflows/x.yml
 }
 # setup_budget_ok ARGS: declare the exact one-pull budget.
 setup_budget_ok() { setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 'pull_retry timeout 120 docker pull x'; }
@@ -462,7 +465,7 @@ test_budget_action_finding_once() {
     (cd "$repo" && setup_budget_action_finding_once)
     out=$(cd "$repo" && python3 -I "$check" 2>&1) || status=$?
     check_case budget-action-finding-once 1 "$status" "$finding" "$out"
-    check_case budget-action-finding-once 1 "$status" 'download_retry_check: 1 retry finding(s)' "$out"
+    check_case budget-action-finding-once 1 "$status" 'download_retry_check: 2 retry finding(s)' "$out"
     count=$(printf '%s\n' "$out" | awk -v needle="$finding" '$0 == needle { count++ } END { print count+0 }')
     if [ "$count" -ne 1 ]; then
         printf 'FAIL budget-action-finding-once: finding appears %s times, want 1\n%s\n' "$count" "$out" >&2
@@ -583,5 +586,307 @@ expect_command cluster-silent-output 1 'curl -sSo f https://x'
 expect_command cluster-silent-stdout 0 'curl -fsSLo - https://x' 0
 expect_command referer-only 0 'curl -e https://ref -o out' 0
 expect_command referer-before-stdout 0 'curl -e https://ref -o - https://x -o out' 0
+
+# test_self_no_sed_i: forbid non-portable GNU sed in-place or multiline one-liners in this test.
+test_self_no_sed_i() {
+    if grep -En 'sed[[:space:]]+-[i]|\\[n]' "$HERE/download_retry_check_test.sh" | grep -v 'printf ' >/dev/null; then
+        printf 'FAIL self-portable-no-sed-i: non-portable sed edit found\n' >&2
+        exit 1
+    fi
+    echo 'ok   self-portable-no-sed-i'
+}
+test_self_no_sed_i
+
+# setup_pull_retry_no_timeout_sh: tracked shell script running pull_retry without timeout N.
+setup_pull_retry_no_timeout_sh() {
+    printf '%s\n' 'pull_retry docker pull x' > pull.sh
+    git add pull.sh
+}
+
+# setup_workflow_yaml: tracked .yaml workflow with an unwrapped docker pull.
+setup_workflow_yaml() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    steps:' '      - run: |' '          docker pull x' > .github/workflows/x.yaml
+    git add .github/workflows/x.yaml
+}
+
+# setup_action_yaml: tracked action.yaml composite action with an unwrapped docker pull.
+setup_action_yaml() {
+    mkdir -p .github/actions/x
+    printf '%s\n' 'runs:' '  using: composite' '  steps:' '    - shell: bash' '      run: docker pull x' > .github/actions/x/action.yaml
+    git add .github/actions/x/action.yaml
+}
+
+# setup_global_context_pull: unwrapped pull behind a Docker --context global option.
+setup_global_context_pull() { setup_command 'docker --context ci pull x'; }
+# setup_global_host_pull_ok: protected pull with a Docker --host global option.
+setup_global_host_pull_ok() { setup_command 'pull_retry timeout 120 docker --host unix:///x pull x'; }
+# setup_global_short_context_run: unprotected run behind a Docker -c global option.
+setup_global_short_context_run() { setup_command 'docker -c ci run x'; }
+# setup_global_unknown_opt: unknown leading Docker option fails closed.
+setup_global_unknown_opt() { setup_command 'docker --unknown-opt pull x'; }
+
+# setup_env_unset_pull_retry: pull_retry passed as env -u value does not protect docker pull.
+setup_env_unset_pull_retry() { setup_command 'env -u pull_retry docker pull x'; }
+# setup_env_unset_eq_pull_retry: pull_retry passed via --unset= does not protect docker pull.
+setup_env_unset_eq_pull_retry() { setup_command 'env --unset=pull_retry docker pull x'; }
+# setup_env_unset_timeout_pull_retry: env -u pull_retry before timeout does not protect docker pull.
+setup_env_unset_timeout_pull_retry() { setup_command 'env -u pull_retry timeout 60 docker pull x'; }
+# setup_env_unset_space_timeout_pull_retry: env --unset pull_retry before timeout does not protect docker pull.
+setup_env_unset_space_timeout_pull_retry() { setup_command 'env --unset pull_retry timeout 60 docker pull x'; }
+# setup_env_unset_eq_timeout_pull_retry: env --unset=pull_retry before timeout does not protect docker pull.
+setup_env_unset_eq_timeout_pull_retry() { setup_command 'env --unset=pull_retry timeout 60 docker pull x'; }
+# setup_pull_retry_env_assign_ok: pull_retry in command position directly and after env assignment.
+setup_pull_retry_env_assign_ok() {
+    printf '%s\n' 'pull_retry timeout 120 docker pull x' 'env A=1 pull_retry timeout 120 docker pull x' > download.sh
+    git add download.sh
+}
+# setup_pull_retry_timeout_flag_ok: timeout flag before duration in a budgeted workflow pull.
+setup_pull_retry_timeout_flag_ok() {
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        'pull_retry timeout --foreground 120 docker pull x'
+}
+
+# setup_run_after_image: --pull never in the container command after the image does not protect run.
+setup_run_after_image() { setup_command 'docker run x echo --pull never'; }
+# setup_run_before_image_ok: --pull never variants placed in run/create options before the image.
+setup_run_before_image_ok() {
+    printf '%s\n' 'docker run --pull never x' 'docker run --pull=never -it x sh' \
+        'docker create --rm --pull never x' > download.sh
+    git add download.sh
+}
+
+# setup_echo_docker_clean: non-executed docker words passed to echo and printf stay clean.
+setup_echo_docker_clean() {
+    printf '%s\n' 'echo docker pull x' 'printf "%s\n" docker run x' > download.sh
+    git add download.sh
+}
+# setup_timeout_unwrapped_pull: timeout without pull_retry remains an unwrapped pull finding.
+setup_timeout_unwrapped_pull() { setup_command 'timeout 120 docker pull x'; }
+
+# setup_subst_retry_no_timeout: workflow command substitution holding pull_retry without timeout.
+setup_subst_retry_no_timeout() {
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 0 min = 20 min' 20 \
+        'out="$(pull_retry docker pull x)"'
+}
+# setup_subst_retry_no_budget: workflow command substitution holding bounded pull_retry without budget.
+setup_subst_retry_no_budget() { setup_budget_job '' 20 'out="$(pull_retry timeout 120 docker pull x)"'; }
+# setup_subst_retry_budget_ok: workflow command substitution counted into an exact one-pull budget.
+setup_subst_retry_budget_ok() {
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        'out="$(pull_retry timeout 120 docker pull x)"'
+}
+
+# setup_dash_run_no_budget: inline - run: step with pull_retry requires a job pull budget.
+setup_dash_run_no_budget() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 20' '    steps:' \
+        '      - run: pull_retry timeout 120 docker pull x' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_dash_run_single_quoted: single-quoted - run: scalar holding pull_retry without timeout.
+setup_dash_run_single_quoted() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 20' '    steps:' \
+        "      - run: 'pull_retry docker pull x'" > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_dash_run_double_quoted: double-quoted - run: scalar holding pull_retry without timeout.
+setup_dash_run_double_quoted() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 20' '    steps:' \
+        '      - run: "pull_retry docker pull x"' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+
+# setup_buildx_second_job: pre-pull in job first must not satisfy setup-buildx in job second.
+setup_buildx_second_job() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' \
+        '  first:' \
+        '    # pull budget: 10 min + pull_retry worst case 11 min = 21 min' \
+        '    timeout-minutes: 21' \
+        '    steps:' \
+        '      - shell: bash' \
+        '        run: pull_retry timeout 120 docker pull x' \
+        '      - uses: docker/setup-buildx-action@v1' \
+        '  second:' \
+        '    timeout-minutes: 10' \
+        '    steps:' \
+        '      - uses: docker/setup-buildx-action@v1' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+
+# setup_budget_unlisted_script: calling tools/ci/pull.sh without a budget comment is refused.
+setup_budget_unlisted_script() {
+    mkdir -p tools/ci .github/workflows
+    printf '%s\n' 'pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 31' '    steps:' \
+        '      - run: bash tools/ci/pull.sh' > .github/workflows/x.yml
+    git add tools/ci/pull.sh .github/workflows/x.yml
+}
+# setup_budget_missing_source: omitting the discovered script from the budget comment is refused.
+setup_budget_missing_source() {
+    setup_budget_script_base '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min'
+}
+# setup_budget_stale_source: naming an uncalled script in the budget comment is refused.
+setup_budget_stale_source() {
+    mkdir -p tools/ci .github/workflows
+    printf '%s\n' 'pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    printf '%s\n' 'pull_retry timeout 120 docker pull y' > tools/ci/other.sh
+    printf '%s\n' 'jobs:' '  pull:' \
+        '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull.sh, tools/ci/other.sh)' \
+        '    timeout-minutes: 31' '    steps:' '      - run: bash tools/ci/pull.sh' > .github/workflows/x.yml
+    git add tools/ci/pull.sh tools/ci/other.sh .github/workflows/x.yml
+}
+
+# write_make_script_fixture COMMENT: track a Makefile target calling tools/ci/pull.sh and a workflow job.
+write_make_script_fixture() {
+    mkdir -p tools/ci .github/workflows
+    printf '%s\n' 'pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    printf 'pull-target:\n\tbash tools/ci/pull.sh\n' > Makefile
+    printf '%s\n' 'jobs:' '  pull:' > .github/workflows/x.yml
+    if [ -n "$1" ]; then printf '%s\n' "$1" >> .github/workflows/x.yml; fi
+    printf '%s\n' '    timeout-minutes: 31' '    steps:' '      - run: make pull-target' >> .github/workflows/x.yml
+    git add tools/ci/pull.sh Makefile .github/workflows/x.yml
+}
+# setup_make_script_missing: make target calling pulling script without budget comment is refused.
+setup_make_script_missing() { write_make_script_fixture ''; }
+# setup_make_script_ok: make target calling pulling script with exact script budget passes.
+setup_make_script_ok() {
+    write_make_script_fixture '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull.sh)'
+}
+
+# write_make_chain_fixture COMMENT: track prerequisite chain a -> b -> c where c pulls directly.
+write_make_chain_fixture() {
+    mkdir -p .github/workflows
+    printf 'a: b\nb: c\nc:\n\tpull_retry timeout 120 docker pull x\n' > Makefile
+    printf '%s\n' 'jobs:' '  pull:' > .github/workflows/x.yml
+    if [ -n "$1" ]; then printf '%s\n' "$1" >> .github/workflows/x.yml; fi
+    printf '%s\n' '    timeout-minutes: 31' '    steps:' '      - run: make a' >> .github/workflows/x.yml
+    git add Makefile .github/workflows/x.yml
+}
+# setup_make_chain_missing: prerequisite chain pull without budget comment is refused.
+setup_make_chain_missing() { write_make_chain_fixture ''; }
+# setup_make_chain_ok: prerequisite chain pull with exact make c budget passes.
+setup_make_chain_ok() {
+    write_make_chain_fixture '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (make c)'
+}
+
+# setup_make_target_cap: 65 chained Makefile targets exceed MAX_MAKE_TARGETS (64).
+setup_make_target_cap() {
+    local idx=0
+    mkdir -p .github/workflows
+    : > Makefile
+    while [ "$idx" -lt 65 ]; do
+        printf 't%s: t%s\n' "$idx" "$((idx + 1))" >> Makefile
+        idx=$((idx + 1))
+    done
+    printf 't65:\n\techo done\n' >> Makefile
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 10' '    steps:' '      - run: make t0' > .github/workflows/x.yml
+    git add Makefile .github/workflows/x.yml
+}
+
+# write_script_twice_fixture COMMENT TIMEOUT: call tools/ci/pull.sh twice in one job.
+write_script_twice_fixture() {
+    mkdir -p tools/ci .github/workflows
+    printf '%s\n' 'pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    printf '%s\n' 'jobs:' '  pull:' "$1" "    timeout-minutes: $2" '    steps:' \
+        '      - run: |' '          bash tools/ci/pull.sh a' '          bash tools/ci/pull.sh b' > .github/workflows/x.yml
+    git add tools/ci/pull.sh .github/workflows/x.yml
+}
+# setup_script_twice_low: calling tools/ci/pull.sh twice with a one-pull budget is refused.
+setup_script_twice_low() {
+    write_script_twice_fixture '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull.sh)' 31
+}
+# setup_script_twice_ok: calling tools/ci/pull.sh twice with a two-pull budget passes.
+setup_script_twice_ok() {
+    write_script_twice_fixture '    # pull budget: 20 min + pull_retry worst case 22 min = 42 min (tools/ci/pull.sh)' 42
+}
+
+# setup_workflow_env_tries: workflow-level env setting PULL_TRIES above jobs: is refused.
+setup_workflow_env_tries() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'env:' '  PULL_TRIES: 9' 'jobs:' '  pull:' \
+        '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' \
+        '    timeout-minutes: 31' '    steps:' \
+        '      - run: pull_retry timeout 120 docker pull x' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+
+# write_buildx_caller_fixture STEP_TIMEOUT: track setup-buildx action and one caller workflow job.
+write_buildx_caller_fixture() {
+    mkdir -p .github/actions/setup-buildx .github/workflows
+    printf '%s\n' 'runs:' '  using: composite' '  steps:' \
+        '    - shell: bash' '      run: |' \
+        '        pull_retry timeout 120 docker pull a' \
+        '        pull_retry timeout 120 docker pull b' \
+        '    - uses: docker/setup-buildx-action@v1' > .github/actions/setup-buildx/action.yml
+    printf '%s\n' 'jobs:' '  build:' \
+        '    # pull budget: 20 min + pull_retry worst case 22 min = 42 min' \
+        '    timeout-minutes: 42' '    steps:' \
+        '      - uses: ./.github/actions/setup-buildx' > .github/workflows/x.yml
+    if [ -n "$1" ]; then
+        printf '        timeout-minutes: %s\n' "$1" >> .github/workflows/x.yml
+    fi
+    git add .github/actions/setup-buildx/action.yml .github/workflows/x.yml
+}
+# setup_buildx_caller_no_timeout: caller of ./.github/actions/setup-buildx without step timeout-minutes.
+setup_buildx_caller_no_timeout() { write_buildx_caller_fixture ''; }
+# setup_buildx_caller_low_timeout: caller of ./.github/actions/setup-buildx with timeout-minutes 26 (< 27).
+setup_buildx_caller_low_timeout() { write_buildx_caller_fixture '26'; }
+# setup_buildx_caller_ok: caller of ./.github/actions/setup-buildx with timeout-minutes 27.
+setup_buildx_caller_ok() { write_buildx_caller_fixture '27'; }
+
+expect pull-retry-no-timeout-sh 1 'pull.sh:1: pull_retry without timeout N' setup_pull_retry_no_timeout_sh
+expect workflow-yaml 1 '.github/workflows/x.yaml:5: docker pull without pull_retry' setup_workflow_yaml
+expect action-yaml 1 '.github/actions/x/action.yaml:5: docker pull without pull_retry' setup_action_yaml
+
+expect docker-global-context-pull 1 'download.sh:1: docker pull without pull_retry' setup_global_context_pull
+expect docker-global-host-pull-ok 0 'download_retry_check: ok (0 downloads, 1 pulls, 0 runs)' setup_global_host_pull_ok
+expect docker-global-short-context-run 1 'download.sh:1: docker run without --pull never' setup_global_short_context_run
+expect docker-global-unknown-option 1 'download.sh:1: docker command with an unknown global option' setup_global_unknown_opt
+
+expect pull-env-unset-pull-retry 1 'download.sh:1: docker pull without pull_retry' setup_env_unset_pull_retry
+expect pull-env-unset-eq-pull-retry 1 'download.sh:1: docker pull without pull_retry' setup_env_unset_eq_pull_retry
+expect pull-env-unset-timeout-pull-retry 1 'download.sh:1: docker pull without pull_retry' setup_env_unset_timeout_pull_retry
+expect pull-env-unset-space-timeout-pull-retry 1 'download.sh:1: docker pull without pull_retry' setup_env_unset_space_timeout_pull_retry
+expect pull-env-unset-eq-timeout-pull-retry 1 'download.sh:1: docker pull without pull_retry' setup_env_unset_eq_timeout_pull_retry
+expect pull-retry-env-assign-ok 0 'download_retry_check: ok (0 downloads, 2 pulls, 0 runs)' setup_pull_retry_env_assign_ok
+expect pull-retry-timeout-flag-ok 0 '1 budgeted jobs' setup_pull_retry_timeout_flag_ok
+
+expect run-pull-never-after-image 1 'download.sh:1: docker run without --pull never' setup_run_after_image
+expect run-pull-never-before-image-ok 0 'download_retry_check: ok (0 downloads, 0 pulls, 3 runs)' setup_run_before_image_ok
+
+expect echo-docker-clean 0 'download_retry_check: ok (0 downloads, 0 pulls, 0 runs)' setup_echo_docker_clean
+expect timeout-unwrapped-pull 1 'download.sh:1: docker pull without pull_retry' setup_timeout_unwrapped_pull
+
+expect subst-pull-retry-no-timeout 1 'pull_retry without timeout N' setup_subst_retry_no_timeout
+expect subst-pull-retry-no-budget 1 'job pull pull budget needs exactly one comment' setup_subst_retry_no_budget
+expect subst-pull-retry-budget-ok 0 '1 budgeted jobs' setup_subst_retry_budget_ok
+
+expect dash-run-no-budget 1 'job pull pull budget needs exactly one comment' setup_dash_run_no_budget
+expect dash-run-single-quoted-no-timeout 1 'pull_retry without timeout N' setup_dash_run_single_quoted
+expect dash-run-double-quoted-no-timeout 1 'pull_retry without timeout N' setup_dash_run_double_quoted
+
+expect buildx-prepull-second-job 1 '.github/workflows/x.yml:12: docker/setup-buildx-action step without a pull_retry pre-pull' setup_buildx_second_job
+
+expect budget-unlisted-script 1 'job pull pull budget needs exactly one comment' setup_budget_unlisted_script
+expect budget-script-missing-source 1 'job pull pull budget sources must be (tools/ci/pull.sh)' setup_budget_missing_source
+expect budget-script-stale-source 1 'job pull pull budget sources must be (tools/ci/pull.sh)' setup_budget_stale_source
+expect budget-make-script-missing 1 'job pull pull budget needs exactly one comment' setup_make_script_missing
+expect budget-make-script-ok 0 '1 budgeted jobs' setup_make_script_ok
+expect budget-make-prereq-chain-missing 1 'job pull pull budget needs exactly one comment' setup_make_chain_missing
+expect budget-make-prereq-chain-ok 0 '1 budgeted jobs' setup_make_chain_ok
+expect budget-make-target-cap 1 'job pull exceeds 64 make targets' setup_make_target_cap
+
+expect budget-script-twice-low 1 'job pull pull budget expected 20 + 22 = 42 min' setup_script_twice_low
+expect budget-script-twice-ok 0 '1 budgeted jobs' setup_script_twice_ok
+
+expect budget-workflow-env-sets-tries 1 'workflow sets PULL_TRIES or PULL_WAIT' setup_workflow_env_tries
+
+expect buildx-caller-no-step-timeout 1 'job build step 1 using ./.github/actions/setup-buildx needs timeout-minutes >= 27' setup_buildx_caller_no_timeout
+expect buildx-caller-low-step-timeout 1 'job build step 1 using ./.github/actions/setup-buildx needs timeout-minutes >= 27' setup_buildx_caller_low_timeout
+expect buildx-caller-step-timeout-ok 0 '1 budgeted jobs' setup_buildx_caller_ok
 
 echo "download_retry_check: all cases passed"

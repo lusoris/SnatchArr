@@ -15,6 +15,10 @@
 
 # pull_retry COMMAND...: runs COMMAND (a pull) until it succeeds or PULL_TRIES tries failed.
 pull_retry() {
+    if [ "${1:-}" = timeout ] && ! command -v timeout >/dev/null 2>&1; then
+        echo "pull_retry: timeout is not on PATH; a pull needs a deadline (install GNU coreutils)" >&2
+        return 127
+    fi
     local tries=${PULL_TRIES:-4} wait=${PULL_WAIT:-15} try
     for ((try = 1; try <= tries; try++)); do
         if "$@"; then
