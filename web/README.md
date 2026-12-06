@@ -54,10 +54,12 @@ in `pnpm-lock.yaml`; Renovate moves both in one pull request (group `playwright`
 
 ## Dependency overrides and patches
 
-[pnpm-workspace.yaml](pnpm-workspace.yaml) overrides `minimatch@<11.0.1` with `11.0.3`
+[pnpm-workspace.yaml](pnpm-workspace.yaml) overrides `minimatch@<11.0.1` with `11.0.9`
 for GHSA-g3hv-75wg-m249 (Dependabot alert #5). The dependency chain in
 [pnpm-lock.yaml](pnpm-lock.yaml) is `openapi-typescript@7.13.0` →
 `@redocly/openapi-core@1.34.20`; that Redocly release pins minimatch to `5.1.9` exactly.
+The patch key is `@redocly/openapi-core@^1.34.20`; an exact key stops a lockfile refresh with
+`ERR_PNPM_UNUSED_PATCH`, which `tools/ci/pnpm_patch_keys_check.py` refuses.
 The [compatibility patch](patches/@redocly__openapi-core@1.34.20.patch) changes
 `lib/utils.js` from `require("minimatch")` to `const { minimatch } = require("minimatch")`
 because minimatch 11 has no CommonJS default export.
