@@ -227,6 +227,32 @@ rules:
       - pattern: http.ListenAndServe(...)
       - pattern: http.ListenAndServeTLS(...)
 
+  # ── HISS-02 · fx start hooks run under the start deadline ──────────────────
+  # fx bounds start with the app's start deadline (fx.DefaultTimeout, 15 s,
+  # unless fx.StartTimeout sets one) and passes it to every start hook. A
+  # shorter fixed deadline on the hook's context fails start on a loaded host
+  # while the start deadline still has time left (issue 1499).
+  - id: fx-start-hook-fixed-timeout
+    languages: [go]
+    severity: ERROR
+    message: >-
+      an fx start hook wraps its start context in a fixed deadline. fx already
+      bounds start with the app's start deadline; a shorter fixed one fails
+      start on a loaded host while the start deadline still has time left.
+      Pass the hook's context on as it comes.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              fx.Hook{..., OnStart: func($CTX context.Context) error { ... }, ...}
+          - pattern-inside: |
+              fx.StartHook(func($CTX context.Context) error { ... })
+          - pattern-inside: |
+              fx.StartStopHook(func($CTX context.Context) error { ... }, ...)
+      - pattern: context.$WITH($CTX, ...)
+      - metavariable-regex:
+          metavariable: $WITH
+          regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+
   # ── HISS-02 · no sub-second run deadline in tests ──────────────────────────
   # A sub-second deadline over a whole test run flakes under host load; bound
   # the operation under test after the handler holds the request and give the
