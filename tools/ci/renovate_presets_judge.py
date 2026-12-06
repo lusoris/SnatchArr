@@ -29,9 +29,11 @@ MAX_CONFIG_NODES = 1 << 20
 
 MAX_RULE_STEPS = MAX_PRESETS * 8
 
+MAX_IGNORE_SEGMENTS = 8
+
 LITERAL_MATCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-IGNORE_SEGMENT_RE = re.compile(r"^\*\*/([A-Za-z0-9._-]+)/\*\*$")
+IGNORE_SEGMENT_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 NON_DOCKER_DEP_TYPES = frozenset({"github-runner", "php2shell-runtime"})
 
@@ -483,22 +485,45 @@ def judge_preset_custom_managers(preset_ref: str, raw_managers: object) -> None:
             )
 
 
-def path_has_segment(rel_path: str, seg_lower: str) -> bool:
-    """Report whether `/`-delimited REL_PATH contains ASCII-lowercased segment SEG_LOWER."""
-    for part in rel_path.split("/"):
-        if ascii_lower(part) == seg_lower:
+def path_has_segments(rel_path: str, segs_lower: tuple[str, ...]) -> bool:
+    """Report whether REL_PATH contains consecutive ASCII-lowercased segments SEGS_LOWER."""
+    parts_lower = tuple(ascii_lower(part) for part in rel_path.split("/"))
+    window_count = len(parts_lower) - len(segs_lower) + 1
+    for start in range(max(0, window_count)):
+        if parts_lower[start : start + len(segs_lower)] == segs_lower:
             return True
     return False
 
 
+def parse_ignore_segments(pat: str) -> tuple[str, ...] | None:
+    """Parse PAT when it is a bounded `ignorePaths` segment path."""
+    prefix = "**/"
+    suffix = "/**"
+    if not pat.startswith(prefix):
+        return None
+    if not pat.endswith(suffix):
+        return None
+    middle = pat[len(prefix) : -len(suffix)]
+    if not middle:
+        return None
+    segments = middle.split("/")
+    if len(segments) > MAX_IGNORE_SEGMENTS:
+        return None
+    for segment in segments:
+        if segment in (".", "..") or IGNORE_SEGMENT_RE.fullmatch(segment) is None:
+            return None
+    return tuple(ascii_lower(segment) for segment in segments)
+
+
 def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
-    """Validate one `ignorePaths` entry against `**/<segment>/**` and repo paths."""
-    match = IGNORE_SEGMENT_RE.fullmatch(pat)
-    if match is None or match.group(1) in (".", ".."):
-        raise RefusedError(f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>/**'")
-    seg = ascii_lower(match.group(1))
+    """Validate one `ignorePaths` entry against `**/<segment>[/<segment>...]/**` and repo paths."""
+    segs_lower = parse_ignore_segments(pat)
+    if segs_lower is None:
+        raise RefusedError(
+            f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>[/<segment>...]/**'"
+        )
     for pin_path in repo.pin_paths:
-        if path_has_segment(pin_path, seg):
+        if path_has_segments(pin_path, segs_lower):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches image pin path {pin_path!r}"
             )
@@ -507,14 +532,14 @@ def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
             raise RefusedError(
                 f"{where}: repo Docker customManager pattern {mfp!r} is not an exact path"
             )
-        if path_has_segment(mfp, seg):
+        if path_has_segments(mfp, segs_lower):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches manager path {mfp!r}"
             )
 
 
 def judge_ignore_paths(preset_ref: str, raw_paths: object, repo: RepoContext) -> None:
-    """Enforce `**/<literal-segment>/**` form and check pin / manager path segments (rule 3f)."""
+    """Enforce `**/<segment>[/<segment>...]/**` form and check pin / manager paths (rule 3f)."""
     if not is_str_list(raw_paths):
         raise ConfigError(f"{preset_ref}: ignorePaths must be a list of strings")
     for idx, pat in enumerate(raw_paths):  # type: ignore[arg-type]
