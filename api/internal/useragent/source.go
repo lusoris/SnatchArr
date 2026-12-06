@@ -82,14 +82,17 @@ func New(reader Reader, info buildinfo.Info, clk clock.Clock, logger *slog.Logge
 }
 
 // Current returns the cached identity, logging read failures and using the default.
-// A caller whose ctx ends before the shared read returns gets the default and leaves no goroutine behind.
+// The caller that starts the shared read (the starter) waits for that read, bounded by
+// readTimeout, even when its own ctx ends first, and gets the default when its ctx ended;
+// every other caller stops waiting at its own deadline or cancellation, gets the default,
+// and leaves no goroutine behind.
 // Reads are shared per generation: a caller that arrives after Invalidate never joins an older read.
 func (s *Source) Current(ctx context.Context) string {
 	val, gen, ok := s.cached()
 	if ok {
 		return val
 	}
-	// Each caller stops waiting at its own deadline; the shared read keeps its own timeout.
+	// The starter waits for the shared read (bounded by readTimeout); other callers stop when their ctx ends.
 	val, _, err := s.flight.DoCancelable(ctx, gen, func(flightCtx context.Context) (string, error) {
 		return s.load(flightCtx, gen)
 	})
