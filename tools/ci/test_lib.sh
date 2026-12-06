@@ -8,10 +8,12 @@
 #   . "$HERE/test_lib.sh"
 #
 # Provides check_case for exit code and needle assertions, run_bounded for a
-# deadline on one command, new_repo for initializing throwaway test git
-# repositories, track and run_repo_case for staged-fixture checker cases,
-# assert_wired for holding CI and the Makefile to both readers of a checker, and
-# ensure_pyyaml_python for the PyYAML-capable interpreter the workflow checks need.
+# deadline on one command, abs_command for a command path that stays valid
+# after cd, file_sha256 for a file digest with sha256sum or shasum (also used
+# by tools/ci/shell_parser_venv.sh), new_repo for initializing throwaway test git repositories, track
+# and run_repo_case for staged-fixture checker cases, assert_wired for holding
+# CI and the Makefile to both readers of a checker, and ensure_pyyaml_python
+# for the PyYAML-capable interpreter the workflow checks need.
 #
 # Callers run under set -eu already; the lib states it for its own lines.
 set -eu
@@ -48,6 +50,74 @@ run_bounded() {
   python3 -I "$HERE/run_bounded.py" "$@"
 }
 
+# abs_command NAME: prints the absolute path of the file `command -v NAME`
+# finds, so a caller that later runs cd still reaches it. Rejects any NAME
+# containing `/` with 1 (resolves command names, never paths), returns 127 when
+# NAME is not found, and rejects builtins, functions and aliases with 1 by
+# re-probing `command -v` under `PATH=/dev/null` before path normalization.
+# `command -v` prints a PATH entry as given: bash prints ./tool for an empty
+# entry and b/tool for the entry b, zsh prints a bare tool for an empty entry;
+# each resolves against PWD here, and returns 0 only for an executable file.
+abs_command() {
+  case "$1" in
+    */*) return 1 ;;
+  esac
+  abs_command_found="$(command -v "$1")" || return 127
+  if (PATH=/dev/null command -v "$1") >/dev/null 2>&1; then return 1; fi
+  case "$abs_command_found" in
+    /*) ;;
+    ./*) abs_command_found="$PWD/${abs_command_found#./}" ;;
+    *) abs_command_found="$PWD/$abs_command_found" ;;
+  esac
+  if [ -f "$abs_command_found" ] && [ -x "$abs_command_found" ]; then
+    printf '%s\n' "$abs_command_found"
+    return 0
+  fi
+  return 1
+}
+
+# file_sha256 FILE [SECONDS]: prints the lowercase hex SHA-256 of FILE with
+# sha256sum when abs_command finds it (Linux, Git Bash), else shasum -a 256
+# (macOS). The tool reads FILE on stdin, so no file name (and no escaping of
+# one) reaches its output, and runs under run_bounded with a deadline of
+# SECONDS (default 30). Prints an error to stderr and returns 1 when neither
+# tool exists, the deadline passes, the tool fails, or its first word is not 64
+# lowercase hex digits, so no caller compares an empty digest.
+file_sha256() {
+  file_sha256_secs="${2:-30}"
+  if file_sha256_tool="$(abs_command sha256sum)"; then
+    file_sha256_name=sha256sum
+  elif file_sha256_tool="$(abs_command shasum)"; then
+    file_sha256_name=shasum
+  else
+    echo 'error: file_sha256 needs sha256sum or shasum' >&2
+    return 1
+  fi
+  file_sha256_rc=0
+  if [ "$file_sha256_name" = shasum ]; then
+    file_sha256_out="$(run_bounded "$file_sha256_secs" "$file_sha256_tool" -a 256 < "$1")" || file_sha256_rc=$?
+  else
+    file_sha256_out="$(run_bounded "$file_sha256_secs" "$file_sha256_tool" < "$1")" || file_sha256_rc=$?
+  fi
+  if [ "$file_sha256_rc" -eq 124 ]; then
+    echo "error: file_sha256: $file_sha256_name passed its $file_sha256_secs s deadline on $1" >&2
+    return 1
+  fi
+  if [ "$file_sha256_rc" -ne 0 ]; then
+    echo "error: file_sha256: $file_sha256_name failed on $1" >&2
+    return 1
+  fi
+  file_sha256_out="${file_sha256_out%% *}"
+  case "$file_sha256_out" in
+    '' | *[!0-9a-f]*) file_sha256_out='' ;;
+  esac
+  if [ "${#file_sha256_out}" -ne 64 ]; then
+    echo "error: file_sha256: unexpected digest for $1" >&2
+    return 1
+  fi
+  printf '%s\n' "$file_sha256_out"
+}
+
 # ensure_pyyaml_python: export PYTHON_BIN as a PyYAML-capable python. An
 # explicit PYTHON_BIN is kept as given; with none, host python3 serves when it
 # imports yaml, else the venv under .cache/pyyaml-venv of the repository above
@@ -72,6 +142,45 @@ ensure_pyyaml_python() {
   fi
   PYTHON_BIN="$pyyaml_venv/bin/python"
   export PYTHON_BIN
+}
+
+# ensure_shell_parser_python: export SHELL_PARSER_PYTHON_BIN as the pinned
+# tree-sitter-bash python. An explicit SHELL_PARSER_PYTHON_BIN is kept as
+# given; with none, the venv under .cache/shell-parser-venv of the repository
+# above HERE is used (no host python3 fallback, since parse behaviour is pinned
+# by version). Rebuild via tools/ci/shell_parser_venv.sh when absent, broken,
+# or when the requirements fingerprint or installed versions differ from the pins.
+# Exits 1 when that build fails or file_sha256 cannot fingerprint the requirements.
+ensure_shell_parser_python() {
+  if [ -n "${SHELL_PARSER_PYTHON_BIN:-}" ]; then
+    export SHELL_PARSER_PYTHON_BIN
+    return 0
+  fi
+  shell_parser_venv="$(cd "$HERE/../.." && pwd)/.cache/shell-parser-venv"
+  shell_parser_req="$(cd "$HERE/../.." && pwd)/tools/ci/shell-parser-requirements.txt"
+  if ! shell_parser_fingerprint="$(file_sha256 "$shell_parser_req")"; then
+    exit 1
+  fi
+  if [ ! -x "$shell_parser_venv/bin/python" ] || \
+    [ ! -f "$shell_parser_venv/.requirements.sha256" ] || \
+    [ "$(cat "$shell_parser_venv/.requirements.sha256")" != "$shell_parser_fingerprint" ] || \
+    ! "$shell_parser_venv/bin/python" -I -c '
+import importlib.metadata as m
+import re
+import sys
+from pathlib import Path
+import tree_sitter, tree_sitter_bash
+req = Path(sys.argv[1]).read_text()
+pins = dict(re.findall(r"^(tree-sitter(?:-bash)?)==(\S+)", req, re.M))
+assert pins == {"tree-sitter": m.version("tree-sitter"), "tree-sitter-bash": m.version("tree-sitter-bash")}
+' "$shell_parser_req" > /dev/null 2>&1; then
+    if ! bash "$HERE/shell_parser_venv.sh" "$shell_parser_venv"; then
+      echo "error: failed to install tree-sitter via tools/ci/shell_parser_venv.sh" >&2
+      exit 1
+    fi
+  fi
+  SHELL_PARSER_PYTHON_BIN="$shell_parser_venv/bin/python"
+  export SHELL_PARSER_PYTHON_BIN
 }
 
 # assert_wired CHECK FILE...: checks that each FILE, relative to the repository
