@@ -32,6 +32,7 @@ export PY3
 ensure_pyyaml_python
 SCAN="$HERE/semgrep_scan.py"
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
+unset SEMGREP_WIRING_ROOT
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # Refuse accidental host Docker execution while cases select their own stubs.
@@ -68,6 +69,7 @@ sed_file() {
 sed_file "$@"
 EOF
 chmod +x "$SED_HELPER"
+export SED_HELPER
 
 # read_semgrep_image FILE: print the SEMGREP_IMAGE value from FILE without sourcing shell text.
 read_semgrep_image() {
@@ -151,6 +153,13 @@ if [ "$1" != run ]; then
   check_state_var SEMGREP_SETTINGS_FILE "${SEMGREP_SETTINGS_FILE:-}"
   check_state_var SEMGREP_LOG_FILE "${SEMGREP_LOG_FILE:-}"
   check_state_var SEMGREP_VERSION_CACHE_PATH "${SEMGREP_VERSION_CACHE_PATH:-}"
+  python3 -I -c 'import os, sys
+allowed = {"SEMGREP_SETTINGS_FILE", "SEMGREP_LOG_FILE", "SEMGREP_VERSION_CACHE_PATH"}
+extra = sorted(k for k in os.environ if k.startswith("SEMGREP_") and k not in allowed)
+if extra:
+    sys.stderr.write("unexpected SEMGREP_ variables: " + ", ".join(extra) + "\n")
+    sys.exit(3)
+'
 fi
 if [ "$1" = --version ]; then echo "semgrep stub"; echo "9.9.9"; exit 0; fi
 for arg in "$@"; do
@@ -166,7 +175,13 @@ for arg in "$@"; do
   fi
 done
 # Drop every argument up to "--"; what is left are the files to scan.
-while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+stub_snapshot="."
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+  if [ "$1" = "--volume" ] && [ "$#" -ge 2 ]; then
+    stub_snapshot="${2%:/src:ro}"
+  fi
+  shift
+done
 shift
 case "$STUB_MODE" in
   clean | edits-rules-in-test | edits-fixture-in-test | adds-fixture-in-test)
@@ -195,6 +210,18 @@ case "$STUB_MODE" in
     ;;
   finding) jq -n '{results: [{path: "main.go", start: {line: 1}, check_id: "demo-rule",
                    extra: {message: "planted"}}], errors: [], paths: {scanned: $ARGS.positional}}' --args "$@" ;;
+  finding-py-which)
+    has_py_target=no
+    for scanned_arg in "$@"; do
+      if [ "$scanned_arg" = script.py ]; then has_py_target=yes; fi
+    done
+    if [ "$has_py_target" != yes ] || [ ! -f "$stub_snapshot/script.py" ] || ! grep -q 'shutil\.which' "$stub_snapshot/script.py"; then
+      echo "expected script.py with shutil.which in snapshot" >&2
+      exit 3
+    fi
+    jq -n '{results: [{path: "script.py", start: {line: 1}, check_id: "py-rule",
+      extra: {message: "planted python"}}], errors: [], paths: {scanned: $ARGS.positional}}' --args "$@"
+    ;;
   finding-ansi-long)
     long_msg="$(python3 -I -c 'import sys; sys.stdout.write("\x1b[31m" + "x" * 995)')"
     jq -n --arg msg "$long_msg" '{results: [{path: "main.go", start: {line: 1}, check_id: "demo-rule",
@@ -512,6 +539,154 @@ PY
 check_regression "Git child holding stdout is killed at the deadline" 1 "$got" \
   "timed out" "$out"
 
+group_root="$WORK/group-false-root"
+fresh "$group_root"
+mkdir -p "$WORK/git-group-stub"
+: > "$WORK/git-group-calls"
+cat > "$WORK/git-group-stub/git" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$GIT_GROUP_LOG"
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x "$WORK/git-group-stub/git"
+got=0
+out="$(run_bounded 30 env PATH="$WORK/git-group-stub:$PATH" \
+  GIT_GROUP_LOG="$WORK/git-group-calls" \
+  python3 -I - "$HERE" "$group_root" "$WORK/git-group-calls" 2>&1 <<'PY'
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import run_bounded
+import semgrep_scan
+
+run_bounded.GROUP = False
+try:
+    semgrep_scan.list_git_targets(Path(sys.argv[2]))
+except semgrep_scan.ScanError as err:
+    if Path(sys.argv[3]).stat().st_size > 0:
+        sys.exit("git stub ran despite run_bounded.GROUP=False")
+    print(err)
+    sys.exit(1)
+sys.exit(0)
+PY
+)" || got=$?
+check_regression "list_git_targets refuses run_bounded.GROUP=False before git starts" 1 "$got" \
+  "run_bounded.GROUP" "$out"
+check_case "list_git_targets GROUP=False states process groups" 1 "$got" \
+  "process groups" "$out"
+
+batch_root="$WORK/multi-batch-root"
+fresh "$batch_root"
+python3 -I - "$batch_root" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+nested = root / ("a" * 120) / ("b" * 120) / ("c" * 120) / ("d" * 120)
+nested.mkdir(parents=True, exist_ok=True)
+pad = "x" * 110
+for idx in range(450):
+    (nested / f"target-{idx:04d}-{pad}.go").write_text("package p\n", encoding="utf-8")
+PY
+: > "$WORK/batch-calls"
+got=0
+out="$(run_bounded 60 env STUB_MODE=clean STUB_LOG="$WORK/batch-calls" \
+  STUB_LIVE_ROOT="$batch_root" \
+  "$PY3" -I "$SCAN" --root "$batch_root" --semgrep "$STUB" 2>&1)" || got=$?
+batch_verify_rc=0
+batch_verify_out="$(run_bounded 30 python3 -I - "$batch_root" "$WORK/batch-calls" 2>&1 <<'PY'
+import os
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+calls = Path(sys.argv[2]).read_text(encoding="utf-8").splitlines()[:64]
+budget = 30000 if os.name == "nt" else 262144
+scan_lines = [line for line in calls if " -- " in line]
+if len(scan_lines) < 2:
+    sys.exit(f"expected at least 2 scan batches, got {len(scan_lines)}")
+seen = []
+for idx, line in enumerate(scan_lines):
+    line_bytes = len(("semgrep " + line).encode("utf-8")) + 1
+    if line_bytes > budget:
+        sys.exit(f"batch {idx} used {line_bytes} argv bytes, above {budget}")
+    _, _, rest = line.partition(" -- ")
+    seen.extend(item for item in rest.split(" ") if item)
+all_go = [p.relative_to(root).as_posix() for p in root.rglob("*.go")]
+want = sorted(rel for rel in all_go if not rel.startswith("tools/ci/semgrep/testdata/"))
+if len(seen) != len(set(seen)) or sorted(seen) != want:
+    sys.exit(f"scanned targets mismatch: got {len(seen)} ({len(set(seen))} unique), want {len(want)}")
+print(f"batched scan verified: {len(scan_lines)} batches, {len(seen)} targets")
+PY
+)" || batch_verify_rc=$?
+if [ "$got" -eq 0 ] && [ "$batch_verify_rc" -ne 0 ]; then
+  got="$batch_verify_rc"
+fi
+out="$out
+$batch_verify_out"
+check_regression "long nested targets split across bounded scan batches" 0 "$got" \
+  "Semgrep: 451 files scanned (snapshot sha256:" "$out"
+check_case "long nested targets batch verification" 0 "$got" \
+  "batched scan verified:" "$out"
+
+got=0
+out="$(run_bounded 30 python3 -I - "$HERE" 2>&1 <<'PY'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import semgrep_scan
+
+semgrep_scan.ARGV_BUDGET_BYTES = 200
+names = [f"pkg/file_{idx:02d}_{'x' * 40}.go" for idx in range(17)]
+try:
+    semgrep_scan.plan_scan_batches(names, ["semgrep"])
+except semgrep_scan.ScanError as err:
+    text = str(err)
+    if "16" not in text or "200" not in text:
+        sys.exit(f"missing bounds in error: {text}")
+    print(text)
+    sys.exit(1)
+sys.exit(0)
+PY
+)" || got=$?
+check_regression "more than 16 scan batches refused naming both bounds" 1 "$got" \
+  "16 scan batches at 200 argv bytes" "$out"
+
+got=0
+out="$(run_bounded 30 python3 -I - "$HERE" 2>&1 <<'PY'
+import json
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import semgrep_scan
+
+semgrep_scan.ARGV_BUDGET_BYTES = 220
+targets = [f"pkg/one_{'a' * 50}.go", f"pkg/two_{'b' * 50}.go"]
+
+def fake_semgrep(args, timeout=0):
+    batch = args[args.index("--") + 1 :]
+    results = []
+    errors = []
+    if batch == [targets[1]]:
+        results.append({"path": batch[0], "start": {"line": 3}, "check_id": "demo-rule", "extra": {"message": "late"}})
+        errors.append({"type": "SyntaxError", "message": "bad token"})
+    body = json.dumps({"results": results, "errors": errors, "paths": {"scanned": batch}})
+    return subprocess.CompletedProcess(args, 1 if results else 0, stdout=body, stderr="")
+
+try:
+    merged, rc = semgrep_scan.run_scan_batches(fake_semgrep, targets)
+    semgrep_scan.check_scan_report(merged, targets, rc)
+except semgrep_scan.ScanError as err:
+    print(err)
+    sys.exit(1)
+sys.exit(0)
+PY
+)" || got=$?
+check_regression "later scan batch findings and errors merge into one report" 1 "$got" \
+  "1 finding(s), 1 error(s)" "$out"
+
 checkout_root="$WORK/image-cwd-root"
 fresh "$checkout_root"
 checkout_pwd="$(cd "$checkout_root" && pwd -P)"
@@ -673,49 +848,49 @@ expect 1 "rule id declared twice" clean no "declares a rule id twice" \
 expect 1 "no fixture" clean no "0 fixtures, expected 1 to 64" "rm $FX/demo-rule.go"
 expect 1 "65 fixtures" clean no "65 fixtures, expected 1 to 64" \
   "i=0; while [ \$i -lt 64 ]; do cp $FX/demo-rule.go $FX/copy-\$i.go; i=\$((i + 1)); done"
-  expect 1 "fixture without the build constraint" clean no "does not start with '//go:build semgrep_fixture'" \
-  "$SED_HELPER '1d' $FX/demo-rule.go"
+expect 1 "fixture without the build constraint" clean no "does not start with '//go:build semgrep_fixture'" \
+  "\"\$SED_HELPER\" '1d' $FX/demo-rule.go"
 expect 1 "constraint not on the first line" clean no "does not start with" \
-  "$SED_HELPER '1i\\
+  "\"\$SED_HELPER\" '1i\\
 // leading comment' $FX/demo-rule.go"
 expect 1 "annotation names an unknown rule" clean no "annotation names unknown rule 'other-rule'" \
   "printf '// ok: other-rule\n' >> $FX/demo-rule.go"
 # shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
 expect 1 "rule without a ruleid line" clean no 'no `ruleid:` fixture line for rule(s): demo-rule' \
-  "$SED_HELPER '/ruleid:/d' $FX/demo-rule.go"
+  "\"\$SED_HELPER\" '/ruleid:/d' $FX/demo-rule.go"
 # shellcheck disable=SC2016 # same: literal backticks in semgrep_scan.py's diagnostic
 expect 1 "rule without an ok line" clean no 'no `ok:` fixture line for rule(s): demo-rule' \
-  "$SED_HELPER '/ok:/d' $FX/demo-rule.go"
+  "\"\$SED_HELPER\" '/ok:/d' $FX/demo-rule.go"
 expect 1 "second rule without a fixture" clean no "fixture line for rule(s): second-rule" \
   'printf "  - id: second-rule\n    pattern: x\n" >> .semgrep.yml'
 FRESH_FN=fresh_go_and_py expect 1 "Python fixture without its first line" clean no \
   "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
-  "$SED_HELPER '1d' $FX/py-rule.py"
+  "\"\$SED_HELPER\" '1d' $FX/py-rule.py"
 NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
   "native binary, Python fixture without its first line" clean no \
   "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
-  "$SED_HELPER '1d' $FX/py-rule.py"
+  "\"\$SED_HELPER\" '1d' $FX/py-rule.py"
 FRESH_FN=fresh_go_and_py expect 1 "Python fixture with the Go build constraint" clean no \
   "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
-  "$SED_HELPER '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
+  "\"\$SED_HELPER\" '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
 NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
   "native binary, Python fixture with the Go build constraint" clean no \
   "py-rule.py: does not start with '# semgrep_fixture: parsed by Semgrep only, never imported or run'" \
-  "$SED_HELPER '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
+  "\"\$SED_HELPER\" '1s|.*|//go:build semgrep_fixture|' $FX/py-rule.py"
 FRESH_FN=fresh_go_and_py expect 1 "# annotation in a Go fixture does not count" clean no \
   "no \`ruleid:\` fixture line for rule(s): demo-rule" \
-  "$SED_HELPER 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
+  "\"\$SED_HELPER\" 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
 NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
   "native binary, # annotation in a Go fixture does not count" clean no \
   "no \`ruleid:\` fixture line for rule(s): demo-rule" \
-  "$SED_HELPER 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
+  "\"\$SED_HELPER\" 's|// ruleid:|# ruleid:|' $FX/demo-rule.go"
 FRESH_FN=fresh_go_and_py expect 1 "// annotation in a Python fixture does not count" clean no \
   "no \`ruleid:\` fixture line for rule(s): py-rule" \
-  "$SED_HELPER 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
+  "\"\$SED_HELPER\" 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
 NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
   "native binary, // annotation in a Python fixture does not count" clean no \
   "no \`ruleid:\` fixture line for rule(s): py-rule" \
-  "$SED_HELPER 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
+  "\"\$SED_HELPER\" 's|# ruleid:|// ruleid:|' $FX/py-rule.py"
 expect 1 "no Go file to scan" clean no "0 files to scan, expected 1 to 4096" \
   'git rm --quiet --cached main.go && rm main.go'
 FRESH_FN=fresh_go_and_py expect 1 ".py fixture is not scanned as a target" clean no \
@@ -728,6 +903,15 @@ expect 1 "FIFO rules file" clean no "not a regular file" \
   'rm .semgrep.yml && mkfifo .semgrep.yml'
 expect 1 "FIFO fixture" clean no "not a regular file" \
   "rm $FX/demo-rule.go && mkfifo $FX/demo-rule.go"
+mkdir -p "$WORK/outside-testdata"
+printf '%s' "$FIXTURE" > "$WORK/outside-testdata/demo-rule.go"
+expect 1 "fixtures directory is a symlink outside repository root" clean no "$FX" \
+  "rm -rf $FX && ln -s \"\$WORK/outside-testdata\" $FX"
+printf '%s' "$FIXTURE" > "$WORK/outside-demo-rule.go"
+expect 1 "fixture file is a symlink" clean no "fixture must not be a symlink" \
+  "rm $FX/demo-rule.go && ln -s \"\$WORK/outside-demo-rule.go\" $FX/demo-rule.go"
+expect 1 "fixtures directory with 257 .txt entries plus demo-rule.go" clean no "256" \
+  "i=0; while [ \$i -lt 257 ]; do : > $FX/extra-\$i.txt; i=\$((i + 1)); done"
 expect 0 "rules file at the 65536-byte limit" clean yes \
   "Semgrep: 1 files scanned (snapshot sha256:" \
   'python3 -I -c '\''from pathlib import Path; p = Path(".semgrep.yml"); b = p.read_bytes(); p.write_bytes(b + b"#" * (65536 - len(b) - 1) + b"\n")'\'''
@@ -789,12 +973,14 @@ NATIVE="$STUB" expect 0 "native binary, CRLF fixture" clean yes \
   'python3 -I -c "from pathlib import Path; p=Path(\"tools/ci/semgrep/testdata/demo-rule.go\"); p.write_bytes(p.read_bytes().replace(bytes([10]), bytes([13, 10])))"'
 
 FRESH_FN=fresh_go_and_py expect 1 "Python target with a shutil.which call is a finding" \
-  finding yes "1 finding(s), 0 error(s)" \
+  finding-py-which yes "script.py:1: py-rule:" \
   'printf "import shutil\nshutil.which(chr(120))\n" > script.py'
+check_case "Python target finding summary" 1 "$got" "1 finding(s), 0 error(s)" "$out"
 NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 1 \
   "native binary, Python target with a shutil.which call is a finding" \
-  finding yes "1 finding(s), 0 error(s)" \
+  finding-py-which yes "script.py:1: py-rule:" \
   'printf "import shutil\nshutil.which(chr(120))\n" > script.py'
+check_case "native Python target finding summary" 1 "$got" "1 finding(s), 0 error(s)" "$out"
 
 root="$WORK/git-env-first"
 second="$WORK/git-env-second"
@@ -865,7 +1051,12 @@ fi
 NATIVE="$STUB" expect 0 "native without CI pin" clean yes "CI pin unknown" \
   'rm tools/ci/tool-versions.env'
 NATIVE="$STUB" expect 0 "native with missing CI tag" clean yes "CI pin unknown" \
-  "$SED_HELPER 's/:[^:@]*@/@/' tools/ci/tool-versions.env"
+  "\"\$SED_HELPER\" 's/:[^:@]*@/@/' tools/ci/tool-versions.env"
+SEMGREP_BASELINE_COMMIT=deadbeef SEMGREP_RULES=planted NATIVE="$STUB" expect 0 \
+  "native binary strips inherited SEMGREP_ variables" clean yes \
+  "Semgrep: 1 files scanned (snapshot sha256:"
+unset SEMGREP_BASELINE_COMMIT SEMGREP_RULES
+check_case "native binary clean success line" 0 "$got" ", 0 findings" "$out"
 NATIVE="$STUB" expect 0 "native with FIFO tool-versions.env" clean yes "CI pin unknown" \
   'rm tools/ci/tool-versions.env && mkfifo tools/ci/tool-versions.env'
 NATIVE="$STUB" expect 0 "native version differs from a CRLF CI pin" clean yes \
@@ -879,7 +1070,7 @@ NATIVE="$STUB" expect 1 "native binary, scan skips a file" skipped yes \
 NATIVE="$STUB" expect 1 "native binary, scan reports a finding" finding yes "1 finding(s), 0 error(s)"
 # shellcheck disable=SC2016 # literal backticks in semgrep_scan.py's diagnostic
 NATIVE="$STUB" expect 1 "native binary, rule without an ok line" clean no 'no `ok:` fixture line for rule(s): demo-rule' \
-  "$SED_HELPER '/ok:/d' $FX/demo-rule.go"
+  "\"\$SED_HELPER\" '/ok:/d' $FX/demo-rule.go"
 NATIVE="$WORK/no-such-semgrep" expect 1 "native binary missing" clean no "is not an executable file"
 
 SEMGREP_JOB="$WORK/ci-semgrep-job.yml"

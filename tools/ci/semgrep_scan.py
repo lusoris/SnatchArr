@@ -2,18 +2,24 @@
 
 Each Go or Python rule in .semgrep.yml needs a matching fixture annotation for
 both `ruleid:` and `ok:`. Go fixtures use a build constraint; Python fixtures
-are parsed by Semgrep only. The scanner snapshots rules, fixtures and targets,
-replays every fixture, and verifies the report and live inputs before success.
+are parsed by Semgrep only. Fixture enumeration refuses symlinks and outside-root
+paths and caps directory entries at MAX_FIXTURE_DIR_ENTRIES (256). The scanner
+snapshots rules, fixtures and targets, replays every fixture, scans targets in at
+most MAX_SCAN_BATCHES (16) batches within ARGV_BUDGET_BYTES (30000 on Windows,
+262144 elsewhere) under one TIMEOUT_SECONDS deadline, and re-checks live inputs.
 
-`--image` runs the pinned container; `--semgrep PATH` runs a local binary and
-stores its state in a temporary directory. Both modes use bounded reads, a
-bounded Git listing, and checked executable paths. Git-local environment
-variables are removed from Git children so a different checkout cannot change
-the target list.
+`--image` runs the pinned container; `--semgrep PATH` runs a local binary with
+inherited `SEMGREP_*` variables stripped and state stored in a temporary directory.
+Both modes use bounded reads, a bounded Git listing, and checked executable paths.
+Git-local environment variables are removed from Git children, and Git discovery
+stops when `run_bounded.GROUP` is false (on Windows, without process groups for the
+listing deadline).
 
 Copied from tekmora/discord-bot tools/ci/semgrep_scan.py (EUPL-1.2, same author)
 at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph,
-the `--docker` and `--root` checks, Python fixtures and targets, and `exe_lookup`.
+`--docker` and `--root` checks, Python fixtures and targets, `exe_lookup`, native
+`SEMGREP_*` isolation, fixture directory/symlink bounds, `run_bounded.GROUP`, and
+bounded scan batches.
 
 Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
        python3 -I tools/ci/semgrep_scan.py --semgrep semgrep
@@ -46,7 +52,10 @@ FIXTURE_HEADERS = {
     ".py": "# semgrep_fixture: parsed by Semgrep only, never imported or run\n",
 }
 MAX_FIXTURES = 64
+MAX_FIXTURE_DIR_ENTRIES = 4 * MAX_FIXTURES
 MAX_TARGETS = 4096
+ARGV_BUDGET_BYTES = 30000 if os.name == "nt" else 262144
+MAX_SCAN_BATCHES = 16
 TIMEOUT_SECONDS = 600
 MAX_CONFIG_BYTES = 64 * 1024
 MAX_TARGET_BYTES = 8 * 1024 * 1024
@@ -71,6 +80,16 @@ SEMGREP_FLAGS = [
     "--oss-only",
     "--jobs",
     "1",
+]
+SCAN_PREFIX_ARGS = [
+    "scan",
+    "--config",
+    RULES,
+    "--error",
+    "--strict",
+    "--json",
+    *SEMGREP_FLAGS,
+    "--",
 ]
 
 
@@ -123,7 +142,7 @@ def checked_root(value) -> pathlib.Path:
     return resolved
 
 
-def run_docker(docker, args, root):
+def run_docker(docker, args, root, timeout=TIMEOUT_SECONDS):
     """Run docker at its resolved path in root with a bound, raising ScanError on failure."""
     try:
         return subprocess.run(  # nosec B603  # fixed docker argv list, no shell; executable is checked
@@ -132,23 +151,24 @@ def run_docker(docker, args, root):
             cwd=root,
             capture_output=True,
             text=True,
-            timeout=TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as err:
         raise ScanError(f"{docker} did not complete: {err}") from err
 
 
-def run_semgrep(binary, args, root):
-    """Run semgrep at its resolved path in root with a bound, raising ScanError on failure."""
+def run_semgrep(binary, args, root, env, timeout=TIMEOUT_SECONDS):
+    """Run semgrep at its resolved path in root with env, raising ScanError on failure."""
     try:
         return subprocess.run(  # nosec B603  # fixed semgrep argv list, no shell; executable is checked
             ["semgrep", *args],
             executable=binary,
             cwd=root,
+            env=env,
             capture_output=True,
             text=True,
-            timeout=TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as err:
@@ -157,32 +177,34 @@ def run_semgrep(binary, args, root):
 
 def image_runner(docker, image, root, snapshot):
     """Return a call that runs Semgrep in the pinned image, mounting snapshot read-only from root."""
+    docker_prefix = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--volume",
+        f"{snapshot}:/src:ro",
+        "--workdir",
+        "/src",
+        "--entrypoint",
+        "semgrep",
+        image,
+    ]
 
-    def call(args):
+    def call(args, timeout=TIMEOUT_SECONDS):
         """Run Semgrep with args in a fresh container without network."""
-        docker_args = [
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--volume",
-            f"{snapshot}:/src:ro",
-            "--workdir",
-            "/src",
-            "--entrypoint",
-            "semgrep",
-            image,
-            *args,
-        ]
-        return run_docker(docker, docker_args, root)
+        return run_docker(docker, [*docker_prefix, *args], root, timeout=timeout)
 
+    call.prefix = ["docker", *docker_prefix]
     return call
 
 
 def native_runner(binary, root, state):
     """Return a call that runs a local Semgrep binary, its state files kept under state.
 
-    The variable names are the ones semgrep/env.py reads (checked on 1.183.0)."""
+    Inherited SEMGREP_* variables are dropped before adding the four state variables
+    that semgrep/env.py reads (checked on 1.183.0).
+    """
     state_env = {
         "XDG_CONFIG_HOME": state,
         "SEMGREP_SETTINGS_FILE": os.path.join(state, "settings.yml"),
@@ -190,19 +212,13 @@ def native_runner(binary, root, state):
         "SEMGREP_VERSION_CACHE_PATH": os.path.join(state, "version"),
     }
 
-    def call(args):
-        """Run the local binary with args and the state environment."""
-        previous = {key: os.environ.get(key) for key in state_env}
-        try:
-            os.environ.update(state_env)
-            return run_semgrep(binary, args, root)
-        finally:
-            for key, value in previous.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
+    def call(args, timeout=TIMEOUT_SECONDS):
+        """Run the local binary with args and a sanitized state environment."""
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SEMGREP_")}
+        env.update(state_env)
+        return run_semgrep(binary, args, root, env, timeout=timeout)
 
+    call.prefix = ["semgrep"]
     return call
 
 
@@ -231,14 +247,74 @@ def rule_ids(root):
     return set(ids)
 
 
+def resolve_fixtures_dir(resolved_root):
+    """Verify FIXTURES traverses no symlink, stays inside root, and is a directory."""
+    if has_symlink_component(resolved_root, FIXTURES):
+        raise ScanError(f"{FIXTURES}: fixtures path must not traverse a symlink")
+    fixtures_dir = resolved_root / FIXTURES
+    try:
+        info = os.lstat(fixtures_dir)
+    except FileNotFoundError:
+        return None
+    except OSError as err:
+        raise ScanError(f"cannot stat {FIXTURES}: {err}") from err
+    if not stat.S_ISDIR(info.st_mode):
+        raise ScanError(f"{FIXTURES}: not a directory")
+    try:
+        resolved = fixtures_dir.resolve()
+    except OSError as err:
+        raise ScanError(f"cannot resolve {FIXTURES}: {err}") from err
+    if resolved == resolved_root or not resolved.is_relative_to(resolved_root):
+        raise ScanError(f"{FIXTURES}: resolves outside repository root")
+    return fixtures_dir
+
+
+def is_fixture_entry(entry):
+    """Return True for a regular .go/.py fixture, refusing symlinks or specials."""
+    if pathlib.PurePosixPath(entry.name).suffix not in FIXTURE_HEADERS:
+        return False
+    try:
+        info = entry.stat(follow_symlinks=False)
+    except OSError as err:
+        raise ScanError(f"{FIXTURES}/{entry.name}: {err}") from err
+    if stat.S_ISLNK(info.st_mode):
+        raise ScanError(f"{FIXTURES}/{entry.name}: fixture must not be a symlink")
+    if not stat.S_ISREG(info.st_mode):
+        raise ScanError(f"{FIXTURES}/{entry.name}: not a regular file")
+    return True
+
+
+def list_fixture_names(root):
+    """List sorted Go/Python fixtures in FIXTURES under entry and type bounds."""
+    resolved_root = pathlib.Path(root).resolve()
+    fixtures_dir = resolve_fixtures_dir(resolved_root)
+    if fixtures_dir is None:
+        return []
+    limit_msg = f"{FIXTURES}: exceeds {MAX_FIXTURE_DIR_ENTRIES} directory entries"
+    names = []
+    try:
+        with os.scandir(fixtures_dir) as entries:
+            for count in range(1, MAX_FIXTURE_DIR_ENTRIES + 2):
+                entry = next(entries, None)
+                if entry is None:
+                    break
+                if count > MAX_FIXTURE_DIR_ENTRIES:
+                    raise ScanError(limit_msg)
+                if is_fixture_entry(entry):
+                    names.append(f"{FIXTURES}/{entry.name}")
+    except OSError as err:
+        raise ScanError(f"cannot list {FIXTURES}: {err}") from err
+    return sorted(names)
+
+
 def fixture_paths(root):
     """Return sorted Go and Python fixtures; require 1..MAX_FIXTURES."""
-    files = sorted([*(root / FIXTURES).glob("*.go"), *(root / FIXTURES).glob("*.py")])
+    files = list_fixture_names(root)
     if not files or len(files) > MAX_FIXTURES:
         raise ScanError(
             f"{FIXTURES}: {len(files)} fixtures, expected 1 to {MAX_FIXTURES}"
         )
-    return [path.relative_to(root).as_posix() for path in files]
+    return files
 
 
 def read_fixture(root, name, ids, seen):
@@ -369,8 +445,18 @@ def collect_nul_names(carry, names):
     return carry[pos:]
 
 
+def require_process_groups():
+    """Refuse Git target discovery when run_bounded.GROUP is false."""
+    if not run_bounded.GROUP:
+        raise ScanError(
+            "the git listing deadline needs process groups "
+            "(for example on Windows, where run_bounded.GROUP is false)"
+        )
+
+
 def git_environment(git, root):
     """Return the inherited environment without Git's repository-local variables."""
+    require_process_groups()
     try:
         result = subprocess.run(  # nosec B603  # fixed git rev-parse argv, no shell; executable is checked
             ["git", "rev-parse", "--local-env-vars"],
@@ -470,6 +556,7 @@ def finish_git_listing(proc, reader, deadline):
 
 def list_git_targets(root, git=None, git_env=None):
     """Read both Git pipes under one deadline, refusing incomplete discovery."""
+    require_process_groups()
     if git is None:
         git = resolve_git()
     if git_env is None:
@@ -662,13 +749,84 @@ def report_findings(report):
         raise ScanError(f"{len(results)} finding(s), {len(errors)} error(s)")
 
 
-def check_scan_report(result, names):
-    """Require a clean JSON report covering every snapshot target."""
+def argv_bytes(args):
+    """Return the UTF-8 byte count plus terminator byte for each argument."""
+    return sum(len(arg.encode("utf-8")) + 1 for arg in args)
+
+
+def plan_scan_batches(target_names, runner_prefix=()):
+    """Split target_names into <= MAX_SCAN_BATCHES batches within ARGV_BUDGET_BYTES."""
+    base_bytes = argv_bytes([*runner_prefix, *SCAN_PREFIX_ARGS])
+    batches = []
+    current = []
+    current_bytes = base_bytes
+    for name in target_names:
+        item_bytes = len(name.encode("utf-8")) + 1
+        if base_bytes + item_bytes > ARGV_BUDGET_BYTES:
+            raise ScanError(
+                f"target exceeds {ARGV_BUDGET_BYTES} argv bytes "
+                f"(max {MAX_SCAN_BATCHES} batches): {name[:80]}"
+            )
+        if current and current_bytes + item_bytes > ARGV_BUDGET_BYTES:
+            if len(batches) + 1 >= MAX_SCAN_BATCHES:
+                raise ScanError(
+                    f"targets exceed {MAX_SCAN_BATCHES} scan batches "
+                    f"at {ARGV_BUDGET_BYTES} argv bytes per batch"
+                )
+            batches.append(current)
+            current = [name]
+            current_bytes = base_bytes + item_bytes
+        else:
+            current.append(name)
+            current_bytes += item_bytes
+    if current:
+        batches.append(current)
+    return batches
+
+
+def parse_batch_report(result):
+    """Decode one batch's JSON stdout, raising ScanError if missing or malformed."""
     try:
         report = json.loads(result.stdout)
     except json.JSONDecodeError as err:
         sys.stderr.write(result.stderr[-4000:])
         raise ScanError(f"no JSON report (exit {result.returncode}): {err}") from err
+    if not isinstance(report, dict):
+        raise ScanError(f"no JSON report (exit {result.returncode}): expected object")
+    return report
+
+
+def merge_batch_reports(batch_runs):
+    """Merge (report, returncode) pairs into one report and first failing status."""
+    merged = {"results": [], "errors": [], "paths": {"scanned": []}}
+    nonzero_rc = 0
+    for report, returncode in batch_runs:
+        merged["results"].extend(report.get("results") or [])
+        merged["errors"].extend(report.get("errors") or [])
+        paths = report.get("paths") or {}
+        merged["paths"]["scanned"].extend(paths.get("scanned") or [])
+        if nonzero_rc == 0 and returncode != 0:
+            nonzero_rc = returncode
+    return merged, nonzero_rc
+
+
+def run_scan_batches(semgrep, target_names):
+    """Scan target batches under one TIMEOUT_SECONDS deadline and merge reports."""
+    prefix = getattr(semgrep, "prefix", ["semgrep"])
+    batches = plan_scan_batches(target_names, prefix)
+    deadline = time.monotonic() + TIMEOUT_SECONDS
+    batch_runs = []
+    for batch in batches:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ScanError(f"semgrep scan timed out after {TIMEOUT_SECONDS}s")
+        result = semgrep([*SCAN_PREFIX_ARGS, *batch], timeout=remaining)
+        batch_runs.append((parse_batch_report(result), result.returncode))
+    return merge_batch_reports(batch_runs)
+
+
+def check_scan_report(report, names, returncode=0):
+    """Require a clean JSON report covering every snapshot target."""
     report_findings(report)
     scanned = set(report.get("paths", {}).get("scanned", []))
     if scanned != set(names):
@@ -676,8 +834,8 @@ def check_scan_report(result, names):
         raise ScanError(
             f"report scanned {len(scanned)} of {len(names)} files; not scanned: {skipped}"
         )
-    if result.returncode != 0:
-        raise ScanError(f"semgrep exited {result.returncode} with a clean report")
+    if returncode != 0:
+        raise ScanError(f"semgrep exited {returncode} with a clean report")
 
 
 def check_target_set(root, names, git, git_env):
@@ -696,8 +854,7 @@ def check_target_set(root, names, git, git_env):
 
 def check_fixture_set(root, names):
     """Require the live Go/Python fixture names to match the snapshot fixture names."""
-    current = sorted([*(root / FIXTURES).glob("*.go"), *(root / FIXTURES).glob("*.py")])
-    current_names = [path.relative_to(root).as_posix() for path in current]
+    current_names = list_fixture_names(root)
     added = sorted(set(current_names) - set(names))
     removed = sorted(set(names) - set(current_names))
     if added or removed:
@@ -728,20 +885,8 @@ def scan(runner_factory, root, git, git_env, on_ready=None):
         if on_ready is not None:
             on_ready(semgrep)
         self_test(semgrep, fixture_names, ids)
-        result = semgrep(
-            [
-                "scan",
-                "--config",
-                RULES,
-                "--error",
-                "--strict",
-                "--json",
-                *SEMGREP_FLAGS,
-                "--",
-                *target_names,
-            ]
-        )
-        check_scan_report(result, target_names)
+        merged_report, returncode = run_scan_batches(semgrep, target_names)
+        check_scan_report(merged_report, target_names, returncode)
     fingerprint = snapshot_fingerprint(before)
     changed = changed_targets(root, before)
     if changed:
