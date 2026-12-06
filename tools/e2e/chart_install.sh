@@ -255,6 +255,8 @@ upgrade_leg() {
     helm rollback "$release" 1 -n "$ns" >/dev/null
     kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
         scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
+    kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
+        fail "API rollout after the rollback to chart $previous did not finish"
     wait_ready
     kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
     pf=""

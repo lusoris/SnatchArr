@@ -16,14 +16,17 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"testing/synctest"
 	"time"
 )
 
@@ -360,10 +363,137 @@ func TestLoadIPv6Host(t *testing.T) {
 	t.Parallel()
 	srv := apiServer(t, reply{200, `{}`})
 	env := map[string]string{"KUBERNETES_SERVICE_HOST": "fd00::1", "KUBERNETES_SERVICE_PORT": "443"}
-	got, err := Load(testName, func(k string) string { return env[k] }, secretsFor(srv))
+	ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+	defer cancel()
+	got, err := Load(ctx, testName, func(k string) string { return env[k] }, secretsFor(srv))
 	if err != nil || got.BaseURL != "https://[fd00::1]:443" || got.Namespace != testNS || got.Token != testToken {
 		t.Fatalf("Load = %+v, %v; want https://[fd00::1]:443, %s, %s", got, err, testNS, testToken)
 	}
+}
+
+// gatedFS wraps fstest.MapFS, counting Open calls and blocking until release closes.
+type gatedFS struct {
+	files   fstest.MapFS
+	release <-chan struct{}
+	opens   atomic.Int32
+}
+
+// Open counts the call, waits for release to close, and delegates to files.
+func (g *gatedFS) Open(name string) (fs.File, error) {
+	g.opens.Add(1)
+	<-g.release
+	return g.files.Open(name)
+}
+
+// newGatedFS builds a gatedFS populated with valid service account files and ca.
+func newGatedFS(ca []byte, release <-chan struct{}) *gatedFS {
+	return &gatedFS{
+		files: fstest.MapFS{
+			"token":     {Data: []byte(testToken + "\n")},
+			"namespace": {Data: []byte(testNS)},
+			"ca.crt":    {Data: ca},
+		},
+		release: release,
+	}
+}
+
+// TestLoadContext exercises Load's deadline precondition, expired context, and immediate read.
+func TestLoadContext(t *testing.T) {
+	t.Parallel()
+	ca := otherCA(t)
+	env := map[string]string{"KUBERNETES_SERVICE_HOST": "10.96.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+	getenv := func(k string) string { return env[k] }
+	cases := []struct {
+		name      string
+		makeCtx   func(t *testing.T) context.Context
+		wantErr   error
+		wantOpens int32
+	}{
+		{
+			name: "immediate read with deadline",
+			makeCtx: func(t *testing.T) context.Context {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantOpens: 3,
+		},
+		{
+			name:      "context without deadline",
+			makeCtx:   func(t *testing.T) context.Context { t.Helper(); return t.Context() },
+			wantErr:   ErrRefused,
+			wantOpens: 0,
+		},
+		{
+			name: "context already expired",
+			makeCtx: func(t *testing.T) context.Context {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(t.Context(), -time.Second)
+				t.Cleanup(cancel)
+				return ctx
+			},
+			wantErr:   context.DeadlineExceeded,
+			wantOpens: 0,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			close(release)
+			fsys := newGatedFS(ca, release)
+			got, err := Load(tc.makeCtx(t), testName, getenv, fsys)
+			assertLoadResult(t, got, err, tc.wantErr, fsys.opens.Load(), tc.wantOpens)
+		})
+	}
+}
+
+// assertLoadResult verifies the Target, error target and Open count of a Load call.
+func assertLoadResult(t *testing.T, got Target, err, wantErr error, opens, wantOpens int32) {
+	t.Helper()
+	if opens != wantOpens {
+		t.Fatalf("Open calls = %d, want %d (err = %v)", opens, wantOpens, err)
+	}
+	if wantErr != nil {
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("Load error = %v, want %v", err, wantErr)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("Load unexpected error: %v", err)
+	}
+	roots := got.RootCAs
+	got.RootCAs = nil
+	want := Target{BaseURL: "https://10.96.0.1:443", Namespace: testNS, Name: testName, Token: testToken}
+	if got != want || roots == nil {
+		t.Fatalf("Load = %+v (roots=%v); want %+v with RootCAs", got, roots != nil, want)
+	}
+}
+
+// TestLoadDelayedFilesystem verifies Load stops waiting at ctx deadline and opens no further file.
+func TestLoadDelayedFilesystem(t *testing.T) {
+	t.Parallel()
+	ca := otherCA(t)
+	env := map[string]string{"KUBERNETES_SERVICE_HOST": "10.96.0.1", "KUBERNETES_SERVICE_PORT": "443"}
+	getenv := func(k string) string { return env[k] }
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		fsys := newGatedFS(ca, release)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := Load(ctx, testName, getenv, fsys)
+		if !errors.Is(err, context.DeadlineExceeded) ||
+			!strings.Contains(err.Error(), "strategymigrate: read service account files:") {
+			t.Fatalf("Load error = %v; want wrapped %v", err, context.DeadlineExceeded)
+		}
+		close(release)
+		synctest.Wait()
+		if got := fsys.opens.Load(); got != 1 {
+			t.Fatalf("Open calls = %d, want 1", got)
+		}
+	})
 }
 
 // TestPatchBody pins the patch: a JSON merge patch (RFC 7396) removes a member only through an
@@ -387,7 +517,9 @@ func TestPatchBody(t *testing.T) {
 func TestErrRefusedWraps(t *testing.T) {
 	t.Parallel()
 	srv := apiServer(t, reply{403, `{}`})
-	target, err := Load(testName, envFor(t, srv), secretsFor(srv))
+	ctx, cancel := context.WithTimeout(t.Context(), Timeout)
+	defer cancel()
+	target, err := Load(ctx, testName, envFor(t, srv), secretsFor(srv))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}

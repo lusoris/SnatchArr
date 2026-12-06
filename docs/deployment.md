@@ -318,7 +318,10 @@ merge patch with field manager `snatcharr-strategy-migration`:
   apply from API image 0.9.0 (`snatcharr.apiStrategyMigration` in `templates/_helpers.tpl`) or a
   pinned non-release build tag; while `Chart.yaml` still carries `appVersion: 0.8.1` and
   `image.api.tag` is empty, the chart omits both and keeps the default `RollingUpdate` strategy. A
-  pinned release `image.api.tag` older than 0.9.0 fails the render.
+  pinned release `image.api.tag` whose version number is older than 0.9.0 fails the render; the
+  check compares only the version number, so it accepts 0.9.0 prereleases such as `0.9.0-rc.1` and
+  turns on the strategy and the hook for them. Operators must not rely on the check to reject such
+  a prerelease, and should pin one only if it ships the `migrate-deployment-strategy` subcommand.
 - Scheduling: the hook Job takes `nodeSelector`, `tolerations` and only `nodeAffinity` from
   `api.affinity`; `podAffinity` and `podAntiAffinity` stay on the API Deployment so a required pod
   affinity cannot hold the hook pod `Pending` before any API pod exists.

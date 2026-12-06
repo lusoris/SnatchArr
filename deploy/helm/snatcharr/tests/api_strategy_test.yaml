@@ -28,6 +28,8 @@ tests:
   # the Recreate strategy nor the migration hook renders, so main-tracking installs do not run the
   # hook on the 0.8.1 image.
   - it: boundary - default values (appVersion 0.8.1, empty tag) render neither the strategy block nor any hook object
+    chart:
+      appVersion: 0.8.1
     asserts:
       - template: api-deployment.yaml
         notExists:

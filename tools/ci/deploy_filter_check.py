@@ -8,7 +8,9 @@ Checks .github/workflows/ci.yml (--workflow) and Makefile (--makefile):
   Makefile targets deploy-verify and e2e-chart-install, plus every file those
   shell scripts source with `. "$(dirname "$0")/<file>"` or
   `source "$(dirname "$0")/<file>"` transitively (bounded to at most 64 files),
-  must match a deploy filter pattern via fnmatch.fnmatchcase.
+  must match a deploy filter pattern via fnmatch.fnmatchcase. Each recipe or
+  script line may hold at most 64 matches; past that per-line bound the check
+  fails.
 Exit 0 = all required paths match (or --self-test passed), 1 = unmatched path,
 bound exceeded, or failed self-test, 2 = an input file could not be read.
 """
@@ -22,6 +24,7 @@ import posixpath
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 DEFAULT_WORKFLOW = Path(".github/workflows/ci.yml")
@@ -211,6 +214,18 @@ def add_bounded(items: list[str], seen: set[str], path: str, label: str) -> None
     items.append(path)
 
 
+def bounded_line_matches(
+    pattern: re.Pattern[str], line: str, label: str
+) -> list[re.Match[str]]:
+    """Return regex matches in line, failing past MAX_LINE_MATCHES (64)."""
+    matches = list(itertools.islice(pattern.finditer(line), MAX_LINE_MATCHES + 1))
+    if len(matches) > MAX_LINE_MATCHES:
+        raise FilterCheckError(
+            f"{label}: line exceeds scalar bound of {MAX_LINE_MATCHES} matches"
+        )
+    return matches
+
+
 def recipe_tool_paths(lines: list[str], label: str) -> list[str]:
     """Collect unique tools/ .sh, .py and .sql paths named in recipe lines."""
     found: list[str] = []
@@ -219,7 +234,7 @@ def recipe_tool_paths(lines: list[str], label: str) -> list[str]:
         clean = strip_shell_comment(line).strip()
         if not clean:
             continue
-        for match in itertools.islice(RAW_TOOL_RE.finditer(clean), MAX_LINE_MATCHES):
+        for match in bounded_line_matches(RAW_TOOL_RE, clean, label)[:MAX_LINE_MATCHES]:
             if not valid_tool_prefix(clean, match.start()):
                 continue
             path = normalize_rel_path(match.group(0), label)
@@ -236,7 +251,9 @@ def sourced_paths(script_path: str, source: str) -> list[str]:
         clean = strip_shell_comment(line).strip()
         if not clean:
             continue
-        for match in itertools.islice(SOURCE_RE.finditer(clean), MAX_LINE_MATCHES):
+        for match in bounded_line_matches(SOURCE_RE, clean, script_path)[
+            :MAX_LINE_MATCHES
+        ]:
             rel = match.group(1)
             if posixpath.isabs(rel):
                 raise FilterCheckError(
@@ -351,6 +368,113 @@ def check_unlisted_recipe_plant(patterns: list[str]) -> bool:
     return True
 
 
+def raises_match_bound(call: Callable[[], object], label: str) -> bool:
+    """Report whether call() raises FilterCheckError naming label and MAX_LINE_MATCHES."""
+    try:
+        call()
+    except FilterCheckError as error:
+        msg = str(error)
+        return label in msg and str(MAX_LINE_MATCHES) in msg
+    return False
+
+
+def check_line_match_bound() -> bool:
+    """Verify per-line 64-match boundary and >64 refusal for recipes and sourcings."""
+    distinct_64 = " ".join(
+        f"tools/deploy/p{idx:02d}.sh" for idx in range(MAX_LINE_MATCHES)
+    )
+    if len(recipe_tool_paths([distinct_64], "recipe-64")) != MAX_LINE_MATCHES:
+        print("deploy filter self-test: 64 recipe paths miscounted", file=sys.stderr)
+        return False
+    repeated_65 = " ".join(
+        [*(["tools/deploy/render.sh"] * MAX_LINE_MATCHES), "tools/e2e/hidden.sh"]
+    )
+    distinct_65 = f"{distinct_64} tools/deploy/p{MAX_LINE_MATCHES:02d}.sh"
+    source_64 = "; ".join('. "$(dirname "$0")/a.sh"' for _ in range(MAX_LINE_MATCHES))
+    source_65 = f'{source_64}; . "$(dirname "$0")/hidden.sh"'
+    if len(sourced_paths(DRAIN_SCRIPT, source_64)) != MAX_LINE_MATCHES:
+        print("deploy filter self-test: 64 sourcings miscounted", file=sys.stderr)
+        return False
+    refused = (
+        raises_match_bound(
+            lambda: recipe_tool_paths([repeated_65], "recipe-repeat-65"),
+            "recipe-repeat-65",
+        )
+        and raises_match_bound(
+            lambda: recipe_tool_paths([distinct_65], "recipe-distinct-65"),
+            "recipe-distinct-65",
+        )
+        and raises_match_bound(
+            lambda: sourced_paths("tools/e2e/planted.sh", source_65),
+            "tools/e2e/planted.sh",
+        )
+    )
+    if not refused:
+        print(
+            "deploy filter self-test: >64 per-line matches was not refused",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"deploy filter self-test: per-line match bound ({MAX_LINE_MATCHES}) verified"
+    )
+    return True
+
+
+def check_manifest_plant(required: list[str], patterns: list[str]) -> bool:
+    """Verify plant 1: dropping Go manifests reports go.mod and go.sum."""
+    plant1 = [pat for pat in patterns[:MAX_PATTERNS] if pat not in MANIFESTS]
+    miss1 = unmatched_paths(required, plant1)
+    if miss1 != list(MANIFESTS):
+        print(f"deploy filter self-test: plant 1 yielded {miss1!r}", file=sys.stderr)
+        return False
+    print(f"deploy filter self-test: plant 1 rejected: {', '.join(miss1)}")
+    return True
+
+
+def check_drain_plant(
+    required: list[str], patterns: list[str], label: str = "plant 2"
+) -> bool:
+    """Drop patterns matching DRAIN_SCRIPT and require DRAIN_SCRIPT and only covered misses."""
+    dropped: list[str] = []
+    kept: list[str] = []
+    for pat in patterns[:MAX_PATTERNS]:
+        (dropped if fnmatch.fnmatchcase(DRAIN_SCRIPT, pat) else kept).append(pat)
+    miss = unmatched_paths(required, kept)
+    only_dropped = all(
+        any(fnmatch.fnmatchcase(path, pat) for pat in dropped[:MAX_PATTERNS])
+        for path in miss[:MAX_REQUIRED]
+    )
+    if DRAIN_SCRIPT not in miss or not only_dropped:
+        print(f"deploy filter self-test: {label} yielded {miss!r}", file=sys.stderr)
+        return False
+    print(f"deploy filter self-test: {label} rejected: {', '.join(miss)}")
+    return True
+
+
+def replace_drain_patterns(patterns: list[str], replacement: str) -> list[str]:
+    """Replace every pattern matching DRAIN_SCRIPT with replacement."""
+    return [
+        replacement if fnmatch.fnmatchcase(DRAIN_SCRIPT, pat) else pat
+        for pat in patterns[:MAX_PATTERNS]
+    ]
+
+
+def check_e2e_glob_plant(required: list[str], patterns: list[str]) -> bool:
+    """Verify plant 3: replacing tools/e2e entries with tools/e2e/** still covers all."""
+    plant3 = [
+        pat
+        for pat in patterns[:MAX_PATTERNS]
+        if pat != "tools/e2e" and not pat.startswith("tools/e2e/")
+    ] + ["tools/e2e/**"]
+    miss3 = unmatched_paths(required, plant3)
+    if miss3:
+        print(f"deploy filter self-test: plant 3 yielded {miss3!r}", file=sys.stderr)
+        return False
+    print("deploy filter self-test: plant 3 (tools/e2e/** boundary) accepted")
+    return True
+
+
 def self_test(workflow_source: str, makefile_source: str, root: Path) -> bool:
     """Run planted positive, negative and boundary cases against the check."""
     patterns = deploy_patterns(workflow_source)
@@ -362,29 +486,16 @@ def self_test(workflow_source: str, makefile_source: str, root: Path) -> bool:
             file=sys.stderr,
         )
         return False
-    plant1 = [pat for pat in patterns[:MAX_PATTERNS] if pat not in MANIFESTS]
-    miss1 = unmatched_paths(required, plant1)
-    if miss1 != list(MANIFESTS):
-        print(f"deploy filter self-test: plant 1 yielded {miss1!r}", file=sys.stderr)
-        return False
-    print(f"deploy filter self-test: plant 1 rejected: {', '.join(miss1)}")
-    plant2 = [pat for pat in patterns[:MAX_PATTERNS] if pat != DRAIN_SCRIPT]
-    miss2 = unmatched_paths(required, plant2)
-    if miss2 != [DRAIN_SCRIPT]:
-        print(f"deploy filter self-test: plant 2 yielded {miss2!r}", file=sys.stderr)
-        return False
-    print(f"deploy filter self-test: plant 2 rejected: {', '.join(miss2)}")
-    plant3 = [
-        pat
-        for pat in patterns[:MAX_PATTERNS]
-        if pat != "tools/e2e" and not pat.startswith("tools/e2e/")
-    ] + ["tools/e2e/**"]
-    miss3 = unmatched_paths(required, plant3)
-    if miss3 or not check_transitive_bound():
-        print(f"deploy filter self-test: plant 3 yielded {miss3!r}", file=sys.stderr)
-        return False
-    print("deploy filter self-test: plant 3 (tools/e2e/** boundary) accepted")
-    return check_unlisted_recipe_plant(patterns)
+    glob_drain = replace_drain_patterns(patterns, "tools/e2e/chart_*.sh")
+    return (
+        check_manifest_plant(required, patterns)
+        and check_drain_plant(required, patterns)
+        and check_drain_plant(required, glob_drain, "plant 2 (chart_*.sh)")
+        and check_e2e_glob_plant(required, patterns)
+        and check_transitive_bound()
+        and check_line_match_bound()
+        and check_unlisted_recipe_plant(patterns)
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:

@@ -78,7 +78,7 @@ func Run(ctx context.Context, args []string, getenv func(string) string, secrets
 	}
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
-	target, err := Load(args[0], getenv, secrets)
+	target, err := Load(ctx, args[0], getenv, secrets)
 	if err != nil {
 		return report(stderr, 1, err.Error())
 	}
@@ -135,35 +135,81 @@ func nameByte(c byte, edge bool) bool {
 }
 
 // Load builds the Target for name from the service account files (token, ca.crt, namespace) and
-// KUBERNETES_SERVICE_HOST / KUBERNETES_SERVICE_PORT.
-func Load(name string, getenv func(string) string, secrets fs.FS) (Target, error) {
+// KUBERNETES_SERVICE_HOST / KUBERNETES_SERVICE_PORT. ctx must carry a deadline; a context without
+// one is refused with ErrRefused before any file is opened. When ctx ends while a read is blocked
+// in secrets, Load returns ctx.Err() at once; the blocked read ends when the filesystem call
+// returns, and no further file is opened.
+func Load(ctx context.Context, name string, getenv func(string) string, secrets fs.FS) (Target, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		return Target{}, fmt.Errorf("%w: context must carry a deadline", ErrRefused)
+	}
+	if err := ctx.Err(); err != nil {
+		return Target{}, fmt.Errorf("strategymigrate: read service account files: %w", err)
+	}
 	host, port := getenv("KUBERNETES_SERVICE_HOST"), getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" || port == "" {
 		return Target{}, fmt.Errorf("%w: KUBERNETES_SERVICE_HOST and KUBERNETES_SERVICE_PORT must be set", ErrRefused)
 	}
-	token, err := readSecret(secrets, "token")
-	if err != nil {
-		return Target{}, err
-	}
-	namespace, err := readSecret(secrets, "namespace")
-	if err != nil {
-		return Target{}, err
-	}
-	if !ValidName(namespace) {
-		return Target{}, fmt.Errorf("%w: namespace %q is not a valid name", ErrRefused, namespace)
-	}
-	ca, err := readSecret(secrets, "ca.crt")
+	files, err := awaitSecrets(ctx, secrets)
 	if err != nil {
 		return Target{}, err
 	}
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM([]byte(ca)) {
+	if !pool.AppendCertsFromPEM([]byte(files.ca)) {
 		return Target{}, fmt.Errorf("%w: ca.crt holds no PEM certificate", ErrRefused)
 	}
 	return Target{
-		BaseURL: "https://" + net.JoinHostPort(host, port), Namespace: namespace, Name: name,
-		Token: token, RootCAs: pool,
+		BaseURL: "https://" + net.JoinHostPort(host, port), Namespace: files.namespace, Name: name,
+		Token: files.token, RootCAs: pool,
 	}, nil
+}
+
+// secretRead holds the service account values read by readSecrets.
+type secretRead struct {
+	token     string
+	namespace string
+	ca        string
+	err       error
+}
+
+// awaitSecrets reads the service account files in a goroutine and waits for them or ctx.Done().
+func awaitSecrets(ctx context.Context, secrets fs.FS) (secretRead, error) {
+	ch := make(chan secretRead, 1)
+	go func() {
+		ch <- readSecrets(ctx, secrets)
+	}()
+	select {
+	case files := <-ch:
+		return files, files.err
+	case <-ctx.Done():
+		return secretRead{}, fmt.Errorf("strategymigrate: read service account files: %w", ctx.Err())
+	}
+}
+
+// readSecrets reads token, namespace and ca.crt, checking ctx.Err() before each Open.
+func readSecrets(ctx context.Context, secrets fs.FS) secretRead {
+	read := func(name string) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("strategymigrate: read service account files: %w", err)
+		}
+		return readSecret(secrets, name)
+	}
+	token, err := read("token")
+	if err != nil {
+		return secretRead{err: err}
+	}
+	namespace, err := read("namespace")
+	if err != nil {
+		return secretRead{err: err}
+	}
+	if !ValidName(namespace) {
+		return secretRead{err: fmt.Errorf("%w: namespace %q is not a valid name", ErrRefused, namespace)}
+	}
+	ca, err := read("ca.crt")
+	if err != nil {
+		return secretRead{err: err}
+	}
+	return secretRead{token: token, namespace: namespace, ca: ca}
 }
 
 // readSecret reads one service account file, refusing an empty file or one over maxSecretFile.
