@@ -6,6 +6,7 @@ package store_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"regexp"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/golusoris/golusoris/core/clock"
 	dbmigrate "github.com/golusoris/golusoris/db/migrate"
@@ -1980,6 +1982,65 @@ func TestMigration000063UnblocksCapsSave(t *testing.T) {
 	}
 	if saved.GlobalHourlyCap != 100 || saved.UserAgent != "" {
 		t.Errorf("saved cap %d, user_agent %q; want 100 and empty", saved.GlobalHourlyCap, saved.UserAgent)
+	}
+}
+
+// TestMigration000063RefusesHeaderControlWrites checks the user_agent check 000063 adds: a write
+// that bypasses the settings service, such as a replica still on the old validation during a
+// rolling upgrade, fails with a check violation for a header control and still saves a tab. Down
+// drops the check, so the same write succeeds again.
+func TestMigration000063RefusesHeaderControlWrites(t *testing.T) {
+	t.Parallel()
+	st := storetest.New(t)
+	m := storetest.Migrator(t, st)
+	stepDownToVersion(t, m, 62)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.Q().EnsureSettings(ctx, clock.NewFake().Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, value string
+		refused     bool
+	}{
+		{"escape refused", "Custom\x1b[0m/2", true},
+		{"lowest control refused", "\x01Custom/2", true},
+		{"unit separator refused", "Custom/2\x1f", true},
+		{"delete refused", "Custom\x7f/2", true},
+		{"line feed refused", "Custom/2\nX", true},
+		{"tab saved", "Custom\t/2", false},
+		{"c1 next line saved", "Custom\u0085/2", false},
+		{"empty saved", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := st.Pool().Exec(ctx, "UPDATE settings SET user_agent = $1", tc.value)
+			assertCheckViolation(t, err, tc.refused)
+		})
+	}
+	if err := m.Steps(-1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool().Exec(ctx, "UPDATE settings SET user_agent = $1", "Custom\x1b[0m/2"); err != nil {
+		t.Fatalf("write after 000063 down: %v", err)
+	}
+}
+
+// assertCheckViolation fails unless err is a check violation (SQLSTATE 23514) when want is set,
+// or nil when it is not.
+func assertCheckViolation(t *testing.T, err error, want bool) {
+	t.Helper()
+	if !want {
+		if err != nil {
+			t.Fatalf("write refused: %v", err)
+		}
+		return
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+		t.Fatalf("write error = %v, want a check violation (SQLSTATE 23514)", err)
 	}
 }
 

@@ -11087,7 +11087,9 @@ func (s *SessionHeaders) SetResponse(val Session) {
 // Ref: #/components/schemas/Settings
 type Settings struct {
 	HistoryRetentionDays int `json:"history_retention_days"`
-	// Empty sends the built-in default SnatchArr/<version>.
+	// Empty sends the built-in default SnatchArr/<version>. The server is stricter than this schema: it
+	// trims surrounding white space and refuses a value holding an ASCII control character other than
+	// tab, or DEL, with 400.
 	UserAgent string `json:"user_agent"`
 	// Shared stamina across every instance for setups where several *arr apps hit the same indexers (0 =
 	// off).
