@@ -780,6 +780,65 @@ rules:
         - "api/internal/build/**"
     pattern: io.ReadAll($X.Body)
 
+  # ── HTTP · a wrapper RoundTripper forwards CloseIdleConnections ─────────────
+  # http.Client.CloseIdleConnections stops at a transport that lacks the method.
+  # Semgrep matches one file, so keep the forwarder beside RoundTrip.
+  # Match the receiver form: a value with a value-receiver RoundTrip still lacks
+  # CloseIdleConnections if that method has a pointer receiver.
+  - id: roundtripper-forwards-close-idle
+    languages: [go]
+    severity: ERROR
+    message: >-
+      A RoundTripper that delegates to another RoundTripper must define, in the
+      same file and with the same receiver, CloseIdleConnections whose body calls
+      idleconn.Close, and Unwrap() http.RoundTripper returning the delegate.
+      http.Client.CloseIdleConnections then reaches the underlying pool, and
+      idleconn.Close walks the chain without calling back into a wrapper.
+    paths:
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern: |
+          func ($R $T) RoundTrip($Q *http.Request) (*http.Response, error) {
+            $...BODY
+          }
+      - metavariable-pattern:
+          metavariable: $...BODY
+          pattern: $X.RoundTrip(...)
+      - pattern-either:
+          # No same-receiver CloseIdleConnections that calls idleconn.Close.
+          - patterns:
+              - pattern: |
+                  func ($R $T) RoundTrip($Q *http.Request) (*http.Response, error) { ... }
+              - pattern-not-inside: |
+                  func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+                  ...
+                  func ($R3 $T) CloseIdleConnections() {
+                    ...
+                    idleconn.Close(...)
+                    ...
+                  }
+              - pattern-not-inside: |
+                  func ($R3 $T) CloseIdleConnections() {
+                    ...
+                    idleconn.Close(...)
+                    ...
+                  }
+                  ...
+                  func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+          # No same-receiver Unwrap for idleconn.Close to walk.
+          - patterns:
+              - pattern: |
+                  func ($R $T) RoundTrip($Q *http.Request) (*http.Response, error) { ... }
+              - pattern-not-inside: |
+                  func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+                  ...
+                  func ($R3 $T) Unwrap() http.RoundTripper { ... }
+              - pattern-not-inside: |
+                  func ($R3 $T) Unwrap() http.RoundTripper { ... }
+                  ...
+                  func ($R2 $T) RoundTrip($Q2 *http.Request) (*http.Response, error) { ... }
+
   # ── PATH lookup · no bare shutil.which ─────────────────────────────────────
   # A relative or empty entry in PATH makes shutil.which return a relative
   # path or bare name, which names a different file once a caller or child
