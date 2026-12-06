@@ -18,6 +18,7 @@ import (
 	dbmigrate "github.com/golusoris/golusoris/db/migrate"
 
 	"github.com/lusoris/SnatchArr/api/internal/queue"
+	"github.com/lusoris/SnatchArr/api/internal/settings"
 	"github.com/lusoris/SnatchArr/api/internal/store"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
@@ -341,9 +342,9 @@ func assertSchedulesAndSettings(t *testing.T, q *sqlcgen.Queries, ctx context.Co
 		t.Errorf("GetSchedule = %+v, err %v", sched, err)
 	}
 
-	settings, err := q.GetSettings(ctx)
-	if err != nil || settings.HistoryRetentionDays != 90 || settings.GlobalHourlyCap != 100 {
-		t.Errorf("GetSettings = %+v, err %v", settings, err)
+	settingsRow, err := q.GetSettings(ctx)
+	if err != nil || settingsRow.HistoryRetentionDays != 90 || settingsRow.GlobalHourlyCap != 100 {
+		t.Errorf("GetSettings = %+v, err %v", settingsRow, err)
 	}
 }
 
@@ -1901,6 +1902,84 @@ func assertUserAgentValue(t *testing.T, st *store.Store, want string) {
 	}
 	if row.UserAgent != want {
 		t.Errorf("user_agent = %q, want %q", row.UserAgent, want)
+	}
+}
+
+func TestMigration000063UserAgentHeaderControls(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, before, after string }{
+		{"escape", "Custom\x1b[0m/2", ""},
+		{"lowest control", "\x01Custom/2", ""},
+		{"unit separator", "Custom/2\x1f", ""},
+		{"delete", "Custom\x7f/2", ""},
+		{"line feed", "Custom/2\nX", ""},
+		{"carriage return", "Custom/2\rX", ""},
+		{"tab kept", "Custom\t/2", "Custom\t/2"},
+		{"space kept", "Custom /2", "Custom /2"},
+		{"tilde kept", "Custom~/2", "Custom~/2"},
+		{"c1 next line kept", "Custom\u0085/2", "Custom\u0085/2"},
+		{"plain kept", "Custom/2", "Custom/2"},
+		{"empty kept", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := storetest.New(t)
+			m := storetest.Migrator(t, st)
+			// Step to the version before 000063 by number, so a later migration cannot move the start point.
+			stepDownToVersion(t, m, 62)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := st.Q().EnsureSettings(ctx, clock.NewFake().Now()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.Pool().Exec(ctx, "UPDATE settings SET user_agent = $1", tc.before); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Steps(1); err != nil {
+				t.Fatal(err)
+			}
+			assertUserAgentValue(t, st, tc.after)
+			// Down keeps the current value: the reset one was never sendable as a header.
+			if err := m.Steps(-1); err != nil {
+				t.Fatal(err)
+			}
+			assertUserAgentValue(t, st, tc.after)
+		})
+	}
+}
+
+// TestMigration000063UnblocksCapsSave seeds a user_agent with an escape before 000063 and saves
+// the global hourly cap the way the caps form does: it sends the stored settings back with one
+// field changed. The settings service validates the whole row, so the save fails while the
+// stored value holds the control character.
+func TestMigration000063UnblocksCapsSave(t *testing.T) {
+	t.Parallel()
+	st := storetest.New(t)
+	m := storetest.Migrator(t, st)
+	stepDownToVersion(t, m, 62)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := st.Q().EnsureSettings(ctx, clock.NewFake().Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Pool().Exec(ctx, "UPDATE settings SET user_agent = $1", "Custom\x1b[0m/2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Up(); err != nil {
+		t.Fatal(err)
+	}
+	svc := settings.New(st, clock.NewFake())
+	stored, err := svc.Get(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored.GlobalHourlyCap = 100
+	saved, err := svc.Update(ctx, stored)
+	if err != nil {
+		t.Fatalf("caps save after 000063: %v", err)
+	}
+	if saved.GlobalHourlyCap != 100 || saved.UserAgent != "" {
+		t.Errorf("saved cap %d, user_agent %q; want 100 and empty", saved.GlobalHourlyCap, saved.UserAgent)
 	}
 }
 
