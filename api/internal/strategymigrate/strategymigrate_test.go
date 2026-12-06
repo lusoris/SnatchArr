@@ -429,7 +429,7 @@ func TestLoadContext(t *testing.T) {
 			name: "context already expired",
 			makeCtx: func(t *testing.T) context.Context {
 				t.Helper()
-				ctx, cancel := context.WithTimeout(t.Context(), -time.Second)
+				ctx, cancel := context.WithDeadline(t.Context(), time.Time{})
 				t.Cleanup(cancel)
 				return ctx
 			},
