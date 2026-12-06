@@ -11,6 +11,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/auth"
 	"github.com/lusoris/SnatchArr/api/internal/snatch"
@@ -46,7 +47,7 @@ func TestSystemStatusWorkerContact(t *testing.T) {
 				}
 			}
 			if tc.broken {
-				if _, dropErr := st.Pool().Exec(t.Context(), `DROP TABLE workers`); dropErr != nil {
+				if _, dropErr := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DROP TABLE workers`); dropErr != nil {
 					t.Fatalf("drop workers: %v", dropErr)
 				}
 			}
