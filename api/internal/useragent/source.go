@@ -82,14 +82,19 @@ func New(reader Reader, info buildinfo.Info, clk clock.Clock, logger *slog.Logge
 }
 
 // Current returns the cached identity, logging read failures and using the default.
-// A caller whose ctx ends before the shared read returns gets the default and leaves no goroutine behind.
+// The shared read runs detached from every caller's ctx and is bounded by readTimeout, so a
+// canceled caller never cancels it for the others. A caller that joined a running read stops
+// waiting at its own deadline or cancellation, gets the default, and leaves no goroutine behind.
+// The caller whose ctx the read started under (the starter) follows golusoris cache/singleflight
+// DoCancelable: on v0.22.3 a canceled starter returns the default at once like any joiner;
+// from v0.22.4 it waits for the read it started, bounded by readTimeout, then gets the default.
 // Reads are shared per generation: a caller that arrives after Invalidate never joins an older read.
 func (s *Source) Current(ctx context.Context) string {
 	val, gen, ok := s.cached()
 	if ok {
 		return val
 	}
-	// Each caller stops waiting at its own deadline; the shared read keeps its own timeout.
+	// Joiners stop when their ctx ends; from golusoris v0.22.4 a canceled starter waits for its read (readTimeout).
 	val, _, err := s.flight.DoCancelable(ctx, gen, func(flightCtx context.Context) (string, error) {
 		return s.load(flightCtx, gen)
 	})

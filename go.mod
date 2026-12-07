@@ -17,8 +17,8 @@ require (
 	github.com/golusoris/goenvoy/arr/readarr v1.5.5
 	github.com/golusoris/goenvoy/arr/seerr v1.6.4
 	github.com/golusoris/goenvoy/arr/sonarr v1.6.2
-	github.com/golusoris/goenvoy/arr/v2 v2.6.3
-	github.com/golusoris/goenvoy/arr/whisparr v1.6.2
+	github.com/golusoris/goenvoy/arr/v2 v2.7.0
+	github.com/golusoris/goenvoy/arr/whisparr v1.8.0
 	github.com/golusoris/goenvoy/downloadclient/deluge/v2 v2.0.6
 	github.com/golusoris/goenvoy/downloadclient/nzbget/v2 v2.0.5
 	github.com/golusoris/goenvoy/downloadclient/qbit/v2 v2.1.2
@@ -29,10 +29,10 @@ require (
 	github.com/golusoris/goenvoy/mediaserver/jellyfin/v3 v3.3.1
 	github.com/golusoris/goenvoy/mediaserver/stash/v2 v2.1.1
 	github.com/golusoris/goenvoy/metadata v1.4.5
-	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.2
-	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.8
-	github.com/golusoris/golusoris v0.22.3
-	github.com/golusoris/golusoris/core v0.12.3
+	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3
+	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9
+	github.com/golusoris/golusoris v0.22.6
+	github.com/golusoris/golusoris/core v0.12.4
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -51,7 +51,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.uber.org/fx v1.24.0
 	golang.org/x/image v0.48.0
-	golang.org/x/net v0.62.0
+	golang.org/x/net v0.63.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.44.0
 	golang.org/x/time v0.16.0
@@ -136,17 +136,17 @@ require (
 	github.com/prometheus/common v0.72.1 // indirect
 	github.com/prometheus/otlptranslator v1.0.0 // indirect
 	github.com/prometheus/procfs v0.22.0 // indirect
-	github.com/redis/rueidis v1.0.79 // indirect
+	github.com/redis/rueidis v1.0.80 // indirect
 	github.com/segmentio/asm v1.2.1 // indirect
 	github.com/segmentio/ksuid v1.0.4 // indirect
 	github.com/shirou/gopsutil/v4 v4.26.8 // indirect
-	github.com/shopspring/decimal v1.4.0 // indirect
+	github.com/shopspring/decimal v1.6.0 // indirect
 	github.com/sirupsen/logrus v1.10.2 // indirect
 	github.com/sony/gobreaker/v2 v2.4.0 // indirect
 	github.com/stretchr/testify v1.12.1 // indirect
 	github.com/tklauser/go-sysconf v0.4.0 // indirect
 	github.com/tklauser/numcpus v0.12.0 // indirect
-	github.com/wneessen/go-mail v0.8.1 // indirect
+	github.com/wneessen/go-mail v0.8.2 // indirect
 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
 	github.com/yusufpapurcu/wmi v1.2.4 // indirect
 	github.com/zeebo/blake3 v0.2.4 // indirect
@@ -167,9 +167,9 @@ require (
 	go.uber.org/dig v1.19.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
-	go.yaml.in/yaml/v3 v3.0.5 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
-	golang.org/x/exp v0.0.0-20261014143641-f0251eb4aa3e // indirect
+	golang.org/x/exp v0.0.0-20261119141654-b15d094f3610 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20261012220534-4341edf3f941 // indirect
