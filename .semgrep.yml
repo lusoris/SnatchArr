@@ -248,6 +248,12 @@ rules:
               fx.StartHook(func($CTX context.Context) error { ... })
           - pattern-inside: |
               fx.StartStopHook(func($CTX context.Context) error { ... }, ...)
+          # fx.StartHook and fx.StartStopHook also take a start function
+          # without a result (fx.HookFunc); fx.Hook's OnStart needs the error.
+          - pattern-inside: |
+              fx.StartHook(func($CTX context.Context) { ... })
+          - pattern-inside: |
+              fx.StartStopHook(func($CTX context.Context) { ... }, ...)
       - pattern: context.$WITH($CTX, ...)
       - metavariable-regex:
           metavariable: $WITH
