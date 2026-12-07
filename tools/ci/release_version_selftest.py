@@ -400,12 +400,16 @@ def _quoted_scalar_unmarked_cases(
         )
     ]
     image = quoted[images[0 if quote == "'" else 1]].lstrip()
+    # Trailing blank lines are trimmed, so the image line number comes from
+    # the built prefix, not from the length of the quoted chart.
+    prefix = "".join(quoted).rstrip() + "\n"
+    image_line = prefix.count("\n") + 1
     cases.append(
         case(
             f"unmarked image quoted with {quote}",
-            {chart: "".join(quoted).rstrip() + "\n" + image},
+            {chart: prefix + image},
             1,
-            f"{chart}:{len(quoted) + 1}: {missing}",
+            f"{chart}:{image_line}: {missing}",
         )
     )
     return cases
