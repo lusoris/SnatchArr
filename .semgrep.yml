@@ -362,8 +362,13 @@ rules:
   # same-named context made inside the subtest is a new variable, and uses
   # before its declaration still reach the parent deadline. Uses before
   # t.Parallel() run while the deadline is fresh and stay allowed. Function
-  # results are not tainted, so a derived context is reported where the
-  # parent deadline is passed in. Deadlines made after a t.Parallel() call
+  # results are not tainted, with one exception: a context derived from the
+  # deadline context outside a t.Parallel() region (context.WithCancel,
+  # WithValue and the other With* functions except WithoutCancel, which
+  # drops the deadline) carries it, so the parent cannot hand the deadline
+  # to the subtest through a derived context. Inside a parallel subtest a
+  # derived context is reported where the parent deadline is passed in.
+  # Deadlines made after a t.Parallel() call
   # and deadlines assigned after t.Run are the job of
   # test-parallel-subtest-deadline-order, because taint follows statement
   # order.
@@ -394,6 +399,19 @@ rules:
           - pattern-not-inside: |
               $T.Parallel()
               ...
+    pattern-propagators:
+      - patterns:
+          - pattern-either:
+              - pattern: $TO, $STOP = context.$DERIVE($FROM, ...)
+              - pattern: $TO = context.$DERIVE($FROM, ...)
+          - metavariable-regex:
+              metavariable: $DERIVE
+              regex: ^(WithCancel|WithCancelCause|WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause|WithValue)$
+          - pattern-not-inside: |
+              $T.Parallel()
+              ...
+        from: $FROM
+        to: $TO
     pattern-sinks:
       - patterns:
           - pattern-inside: |

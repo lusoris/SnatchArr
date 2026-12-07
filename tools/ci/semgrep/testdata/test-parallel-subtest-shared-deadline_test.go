@@ -11,6 +11,8 @@ import (
 
 func useSharedDeadline(context.Context) error { return nil }
 
+type deadlineKey struct{}
+
 // testParallelSubtestSharedDeadline holds the shapes the
 // test-parallel-subtest-shared-deadline rule must refuse: a deadline context
 // made before t.Run and used inside a subtest that calls t.Parallel. It must
@@ -235,5 +237,44 @@ func testParallelSubtestSequentialBeforeParallel(t *testing.T) {
 		t.Parallel()
 		// ruleid: test-parallel-subtest-shared-deadline
 		_ = useSharedDeadline(ctx)
+	})
+}
+
+// testParallelSubtestParentDerivedDeadline: a context the parent derives from
+// its deadline context before t.Run carries the same deadline, also through a
+// chain of derivations; WithoutCancel drops the deadline and a context derived
+// from one without a deadline has none.
+func testParallelSubtestParentDerivedDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	derived, stop := context.WithCancel(ctx)
+	defer stop()
+	valued := ctxpkg.WithValue(derived, deadlineKey{}, "v")
+	detached := context.WithoutCancel(ctx)
+	plain, stopPlain := context.WithCancel(t.Context())
+	defer stopPlain()
+
+	t.Run("derived", func(t *testing.T) {
+		t.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(derived)
+	})
+
+	t.Run("derived chain", func(t *testing.T) {
+		t.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(valued)
+	})
+
+	t.Run("without cancel", func(t *testing.T) {
+		t.Parallel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(detached)
+	})
+
+	t.Run("no deadline", func(t *testing.T) {
+		t.Parallel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(plain)
 	})
 }
