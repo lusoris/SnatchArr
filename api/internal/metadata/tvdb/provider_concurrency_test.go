@@ -101,6 +101,32 @@ func TestEarlyWaiterLeavesSharedLookupRunning(t *testing.T) {
 	}
 }
 
+// readDetachedFill joins the detached flight, or reads its cached result, without
+// allowing a new load. golusoris v0.22.6 cache/twotier/twotier.go:167-179 fills L1
+// only after the flight has left its group, so a read in that gap starts a new flight
+// and fails on the no-load loader; the next read, within ctx, sees the fill.
+func readDetachedFill(t *testing.T, ctx context.Context, p *Provider, key string) {
+	t.Helper()
+	noLoad := func(context.Context) (entry, error) {
+		return entry{}, errors.New("detached lookup did not fill the cache")
+	}
+	var (
+		got entry
+		err error
+	)
+	for range 200 {
+		if got, err = p.cached(ctx, key, noLoad); err == nil && len(got.Titles) == 2 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("detached result = %v, %v, want both titles within the test bound", got, err)
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+	t.Fatalf("detached result = %v, %v, want both titles", got, err)
+}
+
 func TestEarlyWaiterLeavesSharedLookupCached(t *testing.T) {
 	t.Parallel()
 	s := newStub(t)
@@ -124,13 +150,7 @@ func TestEarlyWaiterLeavesSharedLookupCached(t *testing.T) {
 		t.Fatalf("sole waiter = %v, want ErrUnavailable", err)
 	}
 	unblock()
-	// Join the detached flight, or read its cached result, without allowing a new load.
-	got, err := p.cached(ctx, "series:81189:deu", func(context.Context) (entry, error) {
-		return entry{}, errors.New("detached lookup did not fill the cache")
-	})
-	if err != nil || len(got.Titles) != 2 {
-		t.Fatalf("detached result = %v, %v, want both titles", got, err)
-	}
+	readDetachedFill(t, ctx, p, "series:81189:deu")
 	if err := receiveLookup(t, ctx, startSeriesLookup(ctx, p)); err != nil {
 		t.Fatal(err)
 	}
