@@ -85,6 +85,13 @@ that could restore replicas during the drain.
 3. Restore the target replica count for each release, verify the API rollout completes,
    and resume reconciliation against the intended revision.
 
+A rollback across a database migration does not complete this way. When the upgrade applied
+a migration, the older API refuses to start on the newer schema (its log names
+`no migration found for version <N>`) and changes nothing, so its rollout never finishes.
+Restore the database from a backup taken before the upgrade
+([Backup and restore](deployment.md#backup-and-restore)) before step 3, or upgrade to the
+newer chart again.
+
 A rollback to an earlier chart keeps `Recreate` when the release uses server-side apply and
 returns to `RollingUpdate` when it uses client-side apply. Either way the drain above keeps
 older and newer API processes apart, and the next upgrade's hook migrates the Deployment again.

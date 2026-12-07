@@ -15,8 +15,12 @@
 #      unchanged. Helm 4 installs with server-side apply and upgrades with the method of the
 #      previous release, so the upgrade takes the server-side path that rejected the inherited
 #      rollingUpdate (#1359); a second identical upgrade checks the hook is idempotent;
-#   4. rolls that release back to the published chart after draining the API (docs/seerr.md),
-#      restores the replicas, and upgrades to this checkout once more.
+#   4. rolls that release back to the published chart after draining the API (docs/seerr.md)
+#      and restores the replicas. When the upgrade moved the schema version, the older API must
+#      refuse the newer schema with golang-migrate's "no migration found" error and leave the
+#      version unchanged (a rollback across a migration needs the pre-upgrade backup restored,
+#      docs/deployment.md "Backup and restore"); without a schema move it must become Ready.
+#      Then it upgrades to this checkout once more.
 # Steps 3 and 4 run from CHART_ROLLING_VERSION (default 0.8.1, the last published chart whose
 # API Deployment used RollingUpdate), which must persist a rollingUpdate for the hook to clear,
 # and again from CHART_PREVIOUS_VERSION (default: the newest version in the OCI repository) when
@@ -181,6 +185,53 @@ secret_keys() {
         -o go-template='{{range $k, $v := .data}}{{$k}}={{$v}}{{"\n"}}{{end}}'
 }
 
+# schema_version prints the migration version and dirty flag of the release database as
+# "VERSION DIRTY" (for example "62 f"), read with psql in the primary instance of the chart's
+# CloudNativePG cluster.
+schema_version() {
+    local cluster="$release-db" primary db out
+    primary=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get cluster "$cluster" -o jsonpath='{.status.currentPrimary}')
+    db=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get cluster "$cluster" -o jsonpath='{.spec.bootstrap.initdb.database}')
+    if [ -z "$primary" ] || [ -z "$db" ]; then
+        fail "cluster $cluster in $ns names no primary instance or database"
+    fi
+    out=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" exec "$primary" -c postgres -- \
+        psql -d "$db" -X -A -t -q -F ' ' -c 'SELECT version, dirty FROM schema_migrations') ||
+        fail "could not read schema_migrations in cluster $cluster"
+    case "$out" in
+    *$'\n'*) fail "schema_migrations in cluster $cluster holds more than one row: $out" ;;
+    [0-9]*' '[tf]) printf '%s\n' "$out" ;;
+    *) fail "unexpected schema_migrations row in cluster $cluster: $out" ;;
+    esac
+}
+
+# refused waits up to ready_secs for the API of the rolled-back chart $1 to crash-loop on the
+# schema "VERSION DIRTY" $2 that the upgrade left, with golang-migrate's "no migration found for
+# version" error in its log. It fails when an API pod is ready, when the API stops for another
+# reason, and when the schema version or dirty flag changed.
+refused() {
+    local start=$SECONDS log="" ready
+    while ((SECONDS - start < ready_secs)); do
+        if log=$(crashing); then
+            break
+        fi
+        log=""
+        sleep 5
+    done
+    case "$log" in
+    "") fail "the API of chart $1 did not crash-loop on schema version ${2%% *} within ${ready_secs}s" ;;
+    *"no migration found for version ${2%% *}"*) ;;
+    *) fail "the API of chart $1 stopped on schema version ${2%% *} for another reason: $log" ;;
+    esac
+    ready=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        get deploy "$release-api" -o jsonpath='{.status.readyReplicas}')
+    [ "${ready:-0}" -eq 0 ] || fail "the API of chart $1 has $ready ready pods on schema version ${2%% *}"
+    [ "$(schema_version)" = "$2" ] || fail "the API of chart $1 changed schema version and dirty flag $2"
+    echo "ok   rollback to chart $1 refused schema version ${2%% *}: no ready API pod, schema unchanged"
+}
+
 add_image api "${CHART_API_IMAGE:-}"
 add_image worker "${CHART_WORKER_IMAGE:-}"
 echo "chart-install: api image ${CHART_API_IMAGE:-released appVersion}, worker image ${CHART_WORKER_IMAGE:-released appVersion}"
@@ -211,12 +262,49 @@ helm install "$release" "$chart" -n "$ns" "${images[@]}" "${small[@]}" >/dev/nul
 wait_ready
 migrated "fresh install"
 
+# rollback_leg VERSION REPLICAS SCHEMA: step 4 after the upgrade from published chart VERSION in
+# the current namespace. REPLICAS is the API replica count of the published install, SCHEMA the
+# "VERSION DIRTY" of its database before the upgrade.
+rollback_leg() {
+    local previous=$1 replicas=$2 schema_from=$3 schema_to
+    schema_to=$(schema_version)
+    case "$schema_to" in
+    *' f') ;;
+    *) fail "the upgrade from chart $previous left the schema dirty: $schema_to" ;;
+    esac
+    echo "ok   schema version ${schema_from%% *} on chart $previous, ${schema_to%% *} after the upgrade"
+
+    # 4. Roll back to the published chart with the API drained first (docs/seerr.md), then upgrade
+    # again. Revision 1 is the published install; its replica count comes back after the rollback.
+    # An older API cannot start on a schema the upgrade migrated: that rollback needs the
+    # pre-upgrade backup restored (docs/deployment.md), so here the older API must refuse it.
+    drained
+    helm rollback "$release" 1 -n "$ns" >/dev/null
+    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
+        scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
+    if [ "$schema_to" = "$schema_from" ]; then
+        kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
+            fail "API rollout after the rollback to chart $previous did not finish"
+        wait_ready
+        kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
+        pf=""
+        echo "ok   rollback to chart $previous after draining: Ready, API strategy $(strategy)"
+    else
+        refused "$previous" "$schema_to"
+    fi
+    helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
+    kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
+        fail "API rollout after the upgrade following the rollback did not finish"
+    wait_ready
+    migrated "upgrade after the rollback to chart $previous"
+}
+
 # upgrade_leg VERSION STEP NEED: steps 3 and 4 from published chart VERSION in namespace
 # snatcharr-STEP. NEED=rolling fails unless that chart persisted a rollingUpdate, so the strategy
 # hook has a field to clear and the checks below cannot pass without it.
 upgrade_leg() {
     # 3. Upgrade from the published chart.
-    local previous=$1 need=$3 before replicas round
+    local previous=$1 need=$3 before replicas round schema_from
     new_namespace "$2"
     helm install "$release" "$oci" --version "$previous" -n "$ns" "${small[@]}" >/dev/null
     wait_ready
@@ -234,6 +322,7 @@ upgrade_leg() {
     applied "chart $previous install"
     replicas=$(kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
         get deploy "$release-api" -o jsonpath='{.spec.replicas}')
+    schema_from=$(schema_version)
     for round in first second; do
         helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
         kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
@@ -248,24 +337,7 @@ upgrade_leg() {
     cmp -s "$work/secret-before.txt" "$work/secret-after.txt" ||
         fail "the generated Secret changed in the upgrade from $previous"
     echo "ok   upgrade from chart $previous to this checkout: Ready, Secret unchanged"
-
-    # 4. Roll back to the published chart with the API drained first (docs/seerr.md), then upgrade
-    # again. Revision 1 is the published install; its replica count comes back after the rollback.
-    drained
-    helm rollback "$release" 1 -n "$ns" >/dev/null
-    kubectl -n "$ns" --request-timeout="${KUBE_REQUEST_SECS}s" \
-        scale "deploy/$release-api" --replicas="${replicas:-1}" >/dev/null
-    kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
-        fail "API rollout after the rollback to chart $previous did not finish"
-    wait_ready
-    kill "$pf" 2>/dev/null || echo "chart-install: port-forward already gone" >&2
-    pf=""
-    echo "ok   rollback to chart $previous after draining: Ready, API strategy $(strategy)"
-    helm upgrade "$release" "$chart" -n "$ns" --reuse-values "${images[@]}" >/dev/null
-    kubectl -n "$ns" rollout status "deploy/$release-api" --timeout="${ready_secs}s" >/dev/null ||
-        fail "API rollout after the upgrade following the rollback did not finish"
-    wait_ready
-    migrated "upgrade after the rollback to chart $previous"
+    rollback_leg "$previous" "$replicas" "$schema_from"
 }
 
 rolling="${CHART_ROLLING_VERSION:-0.8.1}"

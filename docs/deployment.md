@@ -343,7 +343,10 @@ A rollback to an earlier chart keeps `Recreate` under server-side apply, because
 field manager still owns `spec.strategy.type`, and returns to `RollingUpdate` under client-side
 apply. Drain the API before every rollback as the
 [Seerr rollback procedure](seerr.md#upgrading-and-rolling-back) describes; the next upgrade's
-hook migrates the Deployment again.
+hook migrates the Deployment again. A rollback across a database migration also needs the
+database restored from a backup taken before the upgrade
+([Backup and restore](#backup-and-restore)): the older API refuses the newer schema at start and
+writes nothing.
 
 Checks: `tests/api_strategy_test.yaml` and `tests/api_strategy_migration_test.yaml` in the chart
 hold the image version gate, the rendered hook, its RBAC, the `nodeAffinity`-only rule and the
@@ -354,8 +357,11 @@ request-timeout bounds. `tools/e2e/chart_install.sh` (CI job `e2e-chart-install`
 0.8.1, the last published chart on `RollingUpdate`, fails unless its Deployment persisted
 `rollingUpdate`, upgrades with that original Deployment, then drains, rolls back, restores
 replicas and upgrades again, and requires the strategy to be exactly `{"type":"Recreate"}` after
-each upgrade. It repeats the same steps from the newest published chart when that is another
-version.
+each upgrade. It reads the schema version before and after the upgrade: when the upgrade moved
+it, the rolled-back API must crash-loop with golang-migrate's `no migration found for version`
+error, no API pod may be ready, and the version and dirty flag must stay unchanged; without a
+move the rollback must become Ready. It repeats the same steps from the newest published chart
+when that is another version.
 
 ### Worker autoscaling
 
