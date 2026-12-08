@@ -474,6 +474,8 @@ jobs:
         run: make tools-test
       - name: Coverage ratchet (non-generated packages)
         run: make api-cover
+      - name: Serial latency step (wall-clock bounds, #1297)
+        run: make api-latency
 
   api-security:
     name: api / security (gosec + govulncheck)
