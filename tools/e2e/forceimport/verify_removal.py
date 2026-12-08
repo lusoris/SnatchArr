@@ -4,6 +4,7 @@
 
     python3 -I verify_removal.py WORK
 
+The *arr API keys come from the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR).
 For each case of WORK/stalled.json, qBittorrent no longer holds the torrent and the *arr
 blocklist holds the release. Prints one ok line per check; exits non-zero on the first miss.
 """
@@ -72,10 +73,20 @@ def check_qbit_gone(cookie, case):
     )
 
 
+def arr_key(kind):
+    """Return the API key of kind from the environment; raise CheckError when it is not set."""
+    name = f"SNATCHARR_LIVE_KEY_{kind.upper()}"
+    key = os.environ.get(name, "")
+    if not key:
+        raise CheckError(f"forceimport-live: {name} is not set")
+    return key
+
+
 def check_blocklisted(case):
     """Require that the *arr blocklist holds the case's release; raise CheckError otherwise."""
     body = get(
-        f"{case['url']}/api/v3/blocklist?pageSize=100", {"X-Api-Key": case["api_key"]}
+        f"{case['url']}/api/v3/blocklist?pageSize=100",
+        {"X-Api-Key": arr_key(case["kind"])},
     )
     for rec in json.loads(body).get("records", []):
         held = (rec.get("torrentInfoHash") or "").lower() == case["download_id"]

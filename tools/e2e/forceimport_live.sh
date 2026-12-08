@@ -13,18 +13,22 @@
 # The second stage covers stalled handling and removal; rule failed is not driven here. Each
 # app also grabs a parseable release whose data qBittorrent never finds, so the torrent stays
 # downloading without progress. TestLiveStalledRemoval sweeps twice in act mode (rule
-# stalled), removes the item through the production client with the decision's flags and
-# reads the queue back; verify_removal.py then checks that qBittorrent dropped the torrent
-# and the *arr blocklist holds the release.
+# stalled) through queue.Service.SweepAll: the second sweep removes the item with the rule's
+# flags; the test reads the queue back, and verify_removal.py then checks that qBittorrent
+# dropped the torrent and the *arr blocklist holds the release.
+#
+# The *arr API keys are read from the apps' config.xml into shell variables and pass only
+# through the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR); no file
+# the harness writes holds one.
 #
 # SNATCHARR_FORCEIMPORT_PLANT plants a case the rule must refuse:
 #   audio        the videos carry no audio track, so the *arr rejects every candidate
 #   unmapped     the Sonarr torrent holds two unmapped files and no episode file
 #   second-line  the test adds a second problem to each item's status lines
 #   skip         the test never sends the import, so the read-back finds the item queued
-#   keep         the stalled-removal test never sends the removal, so the item stays queued
+#   keep         the stalled rule runs in observe mode, so no removal is sent and the item stays queued
 #   seeded       the stalled release's data sits in the save path, so it completes
-#   noblock      the stalled-removal test removes without the blocklist flag
+#   noblock      the stalled rule removes without the blocklist flag
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -116,7 +120,7 @@ stalled() {
     for app in sonarr radarr; do
         case "$app" in
         sonarr) title="Breaking Bad S01E03 1080p WEB-DL x264-SNATCH" ;;
-        *) title="The Matrix Reloaded 2003 1080p WEB-DL x264-SNATCH" ;;
+        *) title="Fight Club 1999 1080p WEB-DL x264-SNATCH" ;;
         esac
         mkdir -p "$work/stalled/$title"
         head -c 2097152 /dev/urandom >"$work/stalled/$title/$title.mkv"
@@ -140,10 +144,11 @@ for url in "$sonarr" "$radarr" "$qbit"; do
 done
 (
     umask 077
-    api_key sonarr >"$work/sonarr.key"
-    api_key radarr >"$work/radarr.key"
     qbit_password >"$work/qbit.pass"
 )
+SNATCHARR_LIVE_KEY_SONARR=$(api_key sonarr)
+SNATCHARR_LIVE_KEY_RADARR=$(api_key radarr)
+export SNATCHARR_LIVE_KEY_SONARR SNATCHARR_LIVE_KEY_RADARR
 media
 python3 -I "$root/tools/e2e/forceimport/arr_setup.py" "$work" "$plant"
 

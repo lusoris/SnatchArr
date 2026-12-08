@@ -4,17 +4,20 @@
 
     python3 -I arr_setup.py WORK PLANT
 
-WORK holds the API keys (sonarr.key, radarr.key) and the qBittorrent password (qbit.pass),
-and the .torrent files under WORK/dl/torrents. Each app gets a root folder, qBittorrent as
+The API keys come from the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR),
+never from a file. WORK holds the qBittorrent password (qbit.pass) and the .torrent files under
+WORK/dl/torrents. Each app gets a root folder, qBittorrent as
 download client and one library entry (Breaking Bad, tvdb 81189; The Matrix, tmdb 603). The
 release push names the item by ID under a title the parser cannot match, so grab history is
-the only link: the queue item blocks with the ID-match note. Writes WORK/live.json, the input
+the only link: the queue item blocks with the ID-match note. Writes WORK/live.json (no key), the input
 of TestLiveForceImport, with the planted case of PLANT (second-line, skip) applied.
 
 A second release per app has a parseable title and torrent data qBittorrent never finds
 (WORK/<app>-stalled.hash holds the hashes), so it stays downloading without progress: Sonarr
-gets a missing episode of the same series, Radarr a second movie (The Matrix Reloaded, tmdb
-604), since a second release for 603 is refused while its first is queued. WORK/stalled.json
+gets a missing episode of the same series, Radarr a second movie (Fight Club, tmdb
+550, in no collection), since a second release for 603 is refused while its first is queued, and
+a movie of the Matrix collection would race the collection refresh that adding 603
+starts. WORK/stalled.json
 is the input of TestLiveStalledRemoval and verify_removal.py, with the planted case of PLANT
 (keep, noblock) applied; the seeded plant puts the data in the save path, so the item
 completes.
@@ -33,7 +36,7 @@ QBIT_PORT = int(os.environ.get("QBITTORRENT_PORT", "18203"))
 SONARR_TITLE = "Totally Unrelated Show S01E02 1080p WEB-DL x264-SNATCH"
 RADARR_TITLE = "Ganz Anderer Film 1999 1080p WEB-DL x264-SNATCH"
 SONARR_STALLED_TITLE = "Breaking Bad S01E03 1080p WEB-DL x264-SNATCH"
-RADARR_STALLED_TITLE = "The Matrix Reloaded 2003 1080p WEB-DL x264-SNATCH"
+RADARR_STALLED_TITLE = "Fight Club 1999 1080p WEB-DL x264-SNATCH"
 EXTRA_LINE = "Not an upgrade for existing episode file(s)"
 
 
@@ -121,7 +124,7 @@ def setup_sonarr(key, qbit_pass):
 
 
 def setup_radarr(key, qbit_pass):
-    """Give Radarr a root folder, the qBittorrent client and the movies tmdb 603 and 604."""
+    """Give Radarr a root folder, the qBittorrent client and the movies tmdb 603 and 550."""
     call(
         RADARR, key, "POST", "/api/v3/rootfolder", {"path": "/downloads/library/movies"}
     )
@@ -141,7 +144,11 @@ def setup_radarr(key, qbit_pass):
         addOptions={"searchForMovie": False},
     )
     call(RADARR, key, "POST", "/api/v3/movie", movie)
-    stalled = call(RADARR, key, "GET", "/api/v3/movie/lookup/tmdb?tmdbId=604")
+    stalled = call(RADARR, key, "GET", "/api/v3/movie/lookup/tmdb?tmdbId=550")
+    if stalled.get("collection"):
+        raise SetupError(
+            f"forceimport-live: tmdb 550 belongs to a collection: {stalled['collection']}"
+        )
     stalled.update(
         qualityProfileId=1,
         rootFolderPath="/downloads/library/movies",
@@ -215,8 +222,19 @@ def write_json(path, value):
         json.dump(value, f)
 
 
+def read_keys():
+    """Return the *arr API keys from the environment; raise SetupError when one is missing."""
+    keys = {}
+    for kind in ("sonarr", "radarr"):
+        name = f"SNATCHARR_LIVE_KEY_{kind.upper()}"
+        keys[kind] = os.environ.get(name, "")
+        if not keys[kind]:
+            raise SetupError(f"forceimport-live: {name} is not set")
+    return keys
+
+
 def read_state(work):
-    """Read the API keys, qBittorrent password and torrent hashes the harness left in work."""
+    """Read the API keys (environment), qBittorrent password and torrent hashes of the run."""
 
     def read(name):
         """Return the stripped content of a file in work."""
@@ -224,7 +242,7 @@ def read_state(work):
             return f.read().strip()
 
     return {
-        "keys": {"sonarr": read("sonarr.key"), "radarr": read("radarr.key")},
+        "keys": read_keys(),
         "qbit_pass": read("qbit.pass"),
         "hashes": {"sonarr": read("sonarr.hash"), "radarr": read("radarr.hash")},
         "stalled": {
@@ -250,7 +268,7 @@ def push_releases(keys):
         keys["radarr"],
         RADARR_STALLED_TITLE,
         "radarr-stalled.torrent",
-        {"tmdbId": 604},
+        {"tmdbId": 550},
     )
 
 
@@ -272,7 +290,6 @@ def live_cases(state, plant):
         case = {
             "kind": kind,
             "url": base,
-            "api_key": state["keys"][kind],
             "download_id": state["hashes"][kind],
             "files": 1,
         }
@@ -290,7 +307,6 @@ def stalled_cases(state, plant):
         {
             "kind": kind,
             "url": base,
-            "api_key": state["keys"][kind],
             "download_id": state["stalled"][kind],
             "skip_removal": plant == "keep",
             "no_blocklist": plant == "noblock",

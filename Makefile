@@ -381,8 +381,9 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 # release by ID under a title it cannot parse, and the production client force-imports it and
 # reads the queue back. A second release per app whose data qBittorrent never finds stays
 # downloading without progress: the stalled rule removes it with the blocklist through the
-# production client (queue read, two sweeps, removal, read-back; qBittorrent dropped the
-# torrent, the *arr blocklist holds the release). Rule failed is not driven here. The planted
+# queue service (queue.Service.SweepAll twice: queue read, strike, removal with the rule's
+# flags; then read-back; qBittorrent dropped the torrent, the *arr blocklist holds the
+# release). Rule failed is not driven here. The planted
 # cases (no audio track, only unmapped files, a second status line, no import sent, no
 # removal sent, stalled data that completes, removal without blocklist) must each fail. Not
 # in verify-all (slow, needs Docker and the metadata lookups of both apps).
