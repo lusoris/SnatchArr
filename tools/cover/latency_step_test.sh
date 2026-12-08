@@ -72,6 +72,10 @@ expect 0 both_pass "$pass1$nl$pass2"
 expect 1 second_skipped "$pass1$nl$skip2" "TestLeaseLatencyUnderLoad did not pass" "$skip2"
 expect 1 first_skipped "$skip1$nl$pass2" "TestIdleLongPollLatencyUnderLoad did not pass" "$skip1"
 expect 1 second_missing "$pass1" "TestLeaseLatencyUnderLoad did not pass" "(no line names it)"
+# A t.Log line holding the marker before the skip, and an indented subtest result, are no pass.
+logged="    latency_test.go:40: --- PASS: TestLeaseLatencyUnderLoad (1.00s)"
+expect 1 marker_in_log_line "$pass1$nl$logged$nl$skip2" "TestLeaseLatencyUnderLoad did not pass" "$skip2"
+expect 1 indented_pass "$pass1$nl    $pass2" "TestLeaseLatencyUnderLoad did not pass"
 
 got=0
 out=$(sh "$HERE/latency_step.sh" "$tmp/fail.log" -- sh -c 'exit 3' 2>&1) || got=$?

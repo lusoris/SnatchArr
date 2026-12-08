@@ -4,7 +4,8 @@
 #
 # Run the wall-clock latency tests alone and require that both of them passed. The tests skip
 # under -race and under -cover, and a skip exits 0, so the exit status cannot tell a skip from a
-# pass (issue 1297). The step checks the go test -v log for a "--- PASS:" line per test.
+# pass (issue 1297). The step checks the go test -v log for go test's own result line per test,
+# "--- PASS: NAME (1.23s)" as a whole line.
 #
 #   tools/cover/latency_step.sh LOG -- go test -v -run '^(TestA|TestB)$' ./pkg/
 #
@@ -19,9 +20,11 @@ usage_error() {
   exit 2
 }
 
-# require_pass NAME: succeed when the log holds a PASS line for NAME, else say what the log shows.
+# require_pass NAME: succeed when the log holds the result line "--- PASS: NAME (1.23s)" as a whole
+# line, else say what the log shows. A test's own log line that merely contains that text does not
+# count, nor does an indented subtest result.
 require_pass() {
-  if grep -q -F -e "--- PASS: $1 (" "$log"; then
+  if grep -q -x -E -e "--- PASS: $1 \([0-9]+(\.[0-9]+)?s\)" "$log"; then
     return 0
   fi
   echo "latency step: $1 did not pass (skipped or not run)" >&2
