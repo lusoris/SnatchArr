@@ -753,7 +753,8 @@ jobs:
       - *checkout
       - uses: ./.github/actions/setup-go
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
-      # force-imports an ID-matched release after four planted cases it must refuse.
+      # force-imports an ID-matched release and removes a stalled torrent with the
+      # blocklist, after seven planted cases it must refuse.
       - name: make arr-forceimport-live
         run: make arr-forceimport-live
 

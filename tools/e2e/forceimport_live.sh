@@ -10,11 +10,21 @@
 # sends the ManualImport through the production client and reads the queue back. The run
 # must pass and must not skip, and each library must hold exactly the one imported file.
 #
+# The second stage covers stalled handling and removal; rule failed is not driven here. Each
+# app also grabs a parseable release whose data qBittorrent never finds, so the torrent stays
+# downloading without progress. TestLiveStalledRemoval sweeps twice in act mode (rule
+# stalled), removes the item through the production client with the decision's flags and
+# reads the queue back; verify_removal.py then checks that qBittorrent dropped the torrent
+# and the *arr blocklist holds the release.
+#
 # SNATCHARR_FORCEIMPORT_PLANT plants a case the rule must refuse:
 #   audio        the videos carry no audio track, so the *arr rejects every candidate
 #   unmapped     the Sonarr torrent holds two unmapped files and no episode file
 #   second-line  the test adds a second problem to each item's status lines
 #   skip         the test never sends the import, so the read-back finds the item queued
+#   keep         the stalled-removal test never sends the removal, so the item stays queued
+#   seeded       the stalled release's data sits in the save path, so it completes
+#   noblock      the stalled-removal test removes without the blocklist flag
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
@@ -31,7 +41,7 @@ FORCEIMPORT_GID=$(id -g)
 export FORCEIMPORT_DOWNLOADS FORCEIMPORT_UID FORCEIMPORT_GID
 
 case "$plant" in
-'' | audio | unmapped | second-line | skip) ;;
+'' | audio | unmapped | second-line | skip | keep | seeded | noblock) ;;
 *) echo "forceimport-live: unknown SNATCHARR_FORCEIMPORT_PLANT '$plant'" >&2; exit 1 ;;
 esac
 
@@ -94,6 +104,25 @@ media() {
     fi
     python3 -I "$root/tools/e2e/forceimport/mktorrent.py" "$dl/$show" "$dl/torrents/sonarr.torrent" >"$work/sonarr.hash"
     python3 -I "$root/tools/e2e/forceimport/mktorrent.py" "$dl/$movie" "$dl/torrents/radarr.torrent" >"$work/radarr.hash"
+    stalled
+}
+
+# stalled: one torrent per app whose data is not under qBittorrent's save path (it sits
+# under WORK/stalled), so qBittorrent never finds data or peers; plant=seeded copies it into
+# the save path, so the download completes.
+stalled() {
+    local app title
+    mkdir -p "$work/stalled"
+    for app in sonarr radarr; do
+        case "$app" in
+        sonarr) title="Breaking Bad S01E03 1080p WEB-DL x264-SNATCH" ;;
+        *) title="The Matrix Reloaded 2003 1080p WEB-DL x264-SNATCH" ;;
+        esac
+        mkdir -p "$work/stalled/$title"
+        head -c 2097152 /dev/urandom >"$work/stalled/$title/$title.mkv"
+        python3 -I "$root/tools/e2e/forceimport/mktorrent.py" "$work/stalled/$title" "$dl/torrents/$app-stalled.torrent" >"$work/$app-stalled.hash"
+        if [ "$plant" = seeded ]; then cp -R "$work/stalled/$title" "$dl/$title"; fi
+    done
 }
 
 # library DIR: the imported files; exactly one, so the unmapped file stayed behind.
@@ -128,6 +157,19 @@ case "$out" in
 *"--- PASS: TestLiveForceImport "*) ;;
 *) printf '%s\n' "$out" >&2; fail "TestLiveForceImport did not run" ;;
 esac
+
+if ! out=$(cd "$root" && SNATCHARR_STALLED_LIVE="$work/stalled.json" \
+    go test -count=1 -run '^TestLiveStalledRemoval$' -v ./api/internal/arrclient/ 2>&1); then
+    printf '%s\n' "$out" >&2
+    fail "TestLiveStalledRemoval failed"
+fi
+case "$out" in
+*"--- SKIP"*) printf '%s\n' "$out" >&2; fail "TestLiveStalledRemoval skipped" ;;
+*"--- PASS: TestLiveStalledRemoval "*) ;;
+*) printf '%s\n' "$out" >&2; fail "TestLiveStalledRemoval did not run" ;;
+esac
+python3 -I "$root/tools/e2e/forceimport/verify_removal.py" "$work"
+echo "ok   Sonarr and Radarr removed the stalled torrent through the production client, blocklisted"
 library tv
 library movies
 echo "ok   Sonarr and Radarr force-imported the ID-matched download, the unmapped file left behind"

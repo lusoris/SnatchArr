@@ -379,16 +379,21 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 
 # Rule id_matched (ADR-0013) on real Sonarr and Radarr (tools/e2e/forceimport): each grabs a
 # release by ID under a title it cannot parse, and the production client force-imports it and
-# reads the queue back. The planted cases (no audio track, only unmapped files, a second
-# status line, no import sent) must each fail. Not in verify-all (slow, needs Docker and the
-# metadata lookups of both apps).
-arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, planted cases refused (needs Docker)
+# reads the queue back. A second release per app whose data qBittorrent never finds stays
+# downloading without progress: the stalled rule removes it with the blocklist through the
+# production client (queue read, two sweeps, removal, read-back; qBittorrent dropped the
+# torrent, the *arr blocklist holds the release). Rule failed is not driven here. The planted
+# cases (no audio track, only unmapped files, a second status line, no import sent, no
+# removal sent, stalled data that completes, removal without blocklist) must each fail. Not
+# in verify-all (slow, needs Docker and the metadata lookups of both apps).
+arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, stalled torrent removed and blocklisted, planted cases refused (needs Docker)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
 	bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
 	  "audio:no clean, mapped manual-import candidate" "unmapped:no clean, mapped manual-import candidate" \
-	  "second-line:is not id-matched" "skip:is still in the queue"
+	  "second-line:is not id-matched" "skip:is still in the queue" \
+	  "keep:was not removed from the queue" "seeded:is not stalled" "noblock:is not on the blocklist"
 
 SNATCHARR_PUSHTITLE_EVIDENCE_DIR ?= .cache/pushtitle-evidence
 

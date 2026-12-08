@@ -10,6 +10,14 @@ download client and one library entry (Breaking Bad, tvdb 81189; The Matrix, tmd
 release push names the item by ID under a title the parser cannot match, so grab history is
 the only link: the queue item blocks with the ID-match note. Writes WORK/live.json, the input
 of TestLiveForceImport, with the planted case of PLANT (second-line, skip) applied.
+
+A second release per app has a parseable title and torrent data qBittorrent never finds
+(WORK/<app>-stalled.hash holds the hashes), so it stays downloading without progress: Sonarr
+gets a missing episode of the same series, Radarr a second movie (The Matrix Reloaded, tmdb
+604), since a second release for 603 is refused while its first is queued. WORK/stalled.json
+is the input of TestLiveStalledRemoval and verify_removal.py, with the planted case of PLANT
+(keep, noblock) applied; the seeded plant puts the data in the save path, so the item
+completes.
 """
 
 import json
@@ -24,6 +32,8 @@ RADARR = f"http://127.0.0.1:{os.environ.get('RADARR_PORT', '18202')}"
 QBIT_PORT = int(os.environ.get("QBITTORRENT_PORT", "18203"))
 SONARR_TITLE = "Totally Unrelated Show S01E02 1080p WEB-DL x264-SNATCH"
 RADARR_TITLE = "Ganz Anderer Film 1999 1080p WEB-DL x264-SNATCH"
+SONARR_STALLED_TITLE = "Breaking Bad S01E03 1080p WEB-DL x264-SNATCH"
+RADARR_STALLED_TITLE = "The Matrix Reloaded 2003 1080p WEB-DL x264-SNATCH"
 EXTRA_LINE = "Not an upgrade for existing episode file(s)"
 
 
@@ -32,6 +42,7 @@ class SetupError(Exception):
 
 
 def call(base, key, method, path, body=None):
+    """Send one JSON request to an *arr and return the decoded body; raise SetupError on an HTTP error."""
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(
         base + path,
@@ -49,6 +60,7 @@ def call(base, key, method, path, body=None):
 
 
 def wait_ready(base, key):
+    """Wait up to 90 s until the app answers its status API; raise SetupError otherwise."""
     req = urllib.request.Request(
         base + "/api/v3/system/status", headers={"X-Api-Key": key}
     )
@@ -62,6 +74,7 @@ def wait_ready(base, key):
 
 
 def download_client(qbit_pass, category_field, category):
+    """Return the qBittorrent download-client payload for an *arr with the given category field."""
     fields = [
         {"name": "host", "value": "qbittorrent"},
         {"name": "port", "value": QBIT_PORT},
@@ -83,6 +96,7 @@ def download_client(qbit_pass, category_field, category):
 
 
 def setup_sonarr(key, qbit_pass):
+    """Give Sonarr a root folder, the qBittorrent client and the Breaking Bad series (tvdb 81189)."""
     call(SONARR, key, "POST", "/api/v3/rootfolder", {"path": "/downloads/library/tv"})
     call(
         SONARR,
@@ -107,6 +121,7 @@ def setup_sonarr(key, qbit_pass):
 
 
 def setup_radarr(key, qbit_pass):
+    """Give Radarr a root folder, the qBittorrent client and the movies tmdb 603 and 604."""
     call(
         RADARR, key, "POST", "/api/v3/rootfolder", {"path": "/downloads/library/movies"}
     )
@@ -126,10 +141,20 @@ def setup_radarr(key, qbit_pass):
         addOptions={"searchForMovie": False},
     )
     call(RADARR, key, "POST", "/api/v3/movie", movie)
+    stalled = call(RADARR, key, "GET", "/api/v3/movie/lookup/tmdb?tmdbId=604")
+    stalled.update(
+        qualityProfileId=1,
+        rootFolderPath="/downloads/library/movies",
+        monitored=True,
+        minimumAvailability="released",
+        addOptions={"searchForMovie": False},
+    )
+    call(RADARR, key, "POST", "/api/v3/movie", stalled)
 
 
 def push(base, key, title, torrent, ids):
     # No size: the push would be refused as smaller than the quality's minimum.
+    """Push a release by ID and wait until the app approves it; raise SetupError when it never does."""
     release = {
         "title": title,
         "downloadUrl": f"http://files:8080/torrents/{torrent}",
@@ -150,6 +175,7 @@ def push(base, key, title, torrent, ids):
 
 
 def wait_blocked(base, key, download_id):
+    """Wait until the download is queued as importBlocked; raise SetupError after the bound."""
     lines = []
     for _ in range(60):
         for rec in call(base, key, "GET", "/api/v3/queue?pageSize=50")["records"]:
@@ -166,31 +192,88 @@ def wait_blocked(base, key, download_id):
     )
 
 
-def main():
-    work, plant = sys.argv[1], sys.argv[2]
+def wait_queued(base, key, download_id, state):
+    """Wait until the item is queued; with state, until it also has that tracked state."""
+    seen = []
+    for _ in range(60):
+        for rec in call(base, key, "GET", "/api/v3/queue?pageSize=50")["records"]:
+            if rec.get("downloadId", "").lower() != download_id:
+                continue
+            seen = [rec.get("trackedDownloadState")]
+            if state is None or rec.get("trackedDownloadState") == state:
+                return
+        time.sleep(2)
+    raise SetupError(
+        f"forceimport-live: {base} queue shows no {state} item for {download_id}: {seen}"
+    )
+
+
+def write_json(path, value):
+    """Write value as JSON to path, readable by the owner only."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f)
+
+
+def read_state(work):
+    """Read the API keys, qBittorrent password and torrent hashes the harness left in work."""
 
     def read(name):
+        """Return the stripped content of a file in work."""
         with open(os.path.join(work, name), encoding="utf-8") as f:
             return f.read().strip()
 
-    keys = {"sonarr": read("sonarr.key"), "radarr": read("radarr.key")}
-    qbit_pass = read("qbit.pass")
-    hashes = {"sonarr": read("sonarr.hash"), "radarr": read("radarr.hash")}
-    wait_ready(SONARR, keys["sonarr"])
-    wait_ready(RADARR, keys["radarr"])
-    setup_sonarr(keys["sonarr"], qbit_pass)
-    setup_radarr(keys["radarr"], qbit_pass)
+    return {
+        "keys": {"sonarr": read("sonarr.key"), "radarr": read("radarr.key")},
+        "qbit_pass": read("qbit.pass"),
+        "hashes": {"sonarr": read("sonarr.hash"), "radarr": read("radarr.hash")},
+        "stalled": {
+            "sonarr": read("sonarr-stalled.hash"),
+            "radarr": read("radarr-stalled.hash"),
+        },
+    }
+
+
+def push_releases(keys):
+    """Push the ID-matched release and the stalled release to Sonarr and Radarr."""
     push(SONARR, keys["sonarr"], SONARR_TITLE, "sonarr.torrent", {"tvdbId": 81189})
     push(RADARR, keys["radarr"], RADARR_TITLE, "radarr.torrent", {"tmdbId": 603})
-    wait_blocked(SONARR, keys["sonarr"], hashes["sonarr"])
-    wait_blocked(RADARR, keys["radarr"], hashes["radarr"])
+    push(
+        SONARR,
+        keys["sonarr"],
+        SONARR_STALLED_TITLE,
+        "sonarr-stalled.torrent",
+        {"tvdbId": 81189},
+    )
+    push(
+        RADARR,
+        keys["radarr"],
+        RADARR_STALLED_TITLE,
+        "radarr-stalled.torrent",
+        {"tmdbId": 604},
+    )
+
+
+def wait_queues(state, plant):
+    """Wait until each ID-matched item is blocked and each stalled item is queued (downloading unless seeded)."""
+    keys = state["keys"]
+    wait_blocked(SONARR, keys["sonarr"], state["hashes"]["sonarr"])
+    wait_blocked(RADARR, keys["radarr"], state["hashes"]["radarr"])
+    # The seeded plant completes the item, so it only has to be queued.
+    want = None if plant == "seeded" else "downloading"
+    wait_queued(SONARR, keys["sonarr"], state["stalled"]["sonarr"], want)
+    wait_queued(RADARR, keys["radarr"], state["stalled"]["radarr"], want)
+
+
+def live_cases(state, plant):
+    """Return the TestLiveForceImport cases, with the second-line or skip plant applied."""
     cases = []
     for kind, base in (("sonarr", SONARR), ("radarr", RADARR)):
         case = {
             "kind": kind,
             "url": base,
-            "api_key": keys[kind],
-            "download_id": hashes[kind],
+            "api_key": state["keys"][kind],
+            "download_id": state["hashes"][kind],
             "files": 1,
         }
         if plant == "second-line":
@@ -198,11 +281,41 @@ def main():
         if plant == "skip":
             case["skip_import"] = True
         cases.append(case)
-    fd = os.open(
-        os.path.join(work, "live.json"), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-    )
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(cases, f)
+    return cases
+
+
+def stalled_cases(state, plant):
+    """Return the TestLiveStalledRemoval cases, with the keep or noblock plant applied."""
+    return [
+        {
+            "kind": kind,
+            "url": base,
+            "api_key": state["keys"][kind],
+            "download_id": state["stalled"][kind],
+            "skip_removal": plant == "keep",
+            "no_blocklist": plant == "noblock",
+            "title": title,
+        }
+        for kind, base, title in (
+            ("sonarr", SONARR, SONARR_STALLED_TITLE),
+            ("radarr", RADARR, RADARR_STALLED_TITLE),
+        )
+    ]
+
+
+def main():
+    """Set up both apps, push the releases and write live.json and stalled.json into work."""
+    work, plant = sys.argv[1], sys.argv[2]
+    state = read_state(work)
+    keys = state["keys"]
+    wait_ready(SONARR, keys["sonarr"])
+    wait_ready(RADARR, keys["radarr"])
+    setup_sonarr(keys["sonarr"], state["qbit_pass"])
+    setup_radarr(keys["radarr"], state["qbit_pass"])
+    push_releases(keys)
+    wait_queues(state, plant)
+    write_json(os.path.join(work, "live.json"), live_cases(state, plant))
+    write_json(os.path.join(work, "stalled.json"), stalled_cases(state, plant))
 
 
 if __name__ == "__main__":
