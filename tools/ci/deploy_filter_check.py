@@ -41,6 +41,12 @@ MAX_REQUIRED = MAX_FILES + len(MANIFESTS)
 MAX_LINES = 16384
 MAX_LINE_CHARS = 4096
 MAX_LINE_MATCHES = 64
+# sourced_paths returns at most this many entries: bounded_lines refuses more lines and
+# bounded_line_matches more matches per line. Repeats count; MAX_FILES bounds unique paths.
+MAX_SOURCINGS = MAX_LINES * MAX_LINE_MATCHES
+# Plant 4 checks discovery against a filter of its own, so a valid wildcard in the real
+# filter (tools/e2e/**) cannot cover the planted script.
+PLANT4_PATTERNS = (*MANIFESTS, "tools/deploy/**")
 
 FILTER_HEADER = re.compile(r"^(\s{12})deploy:\s*$")
 PATTERN = re.compile(r"^\s+-\s+['\"]([^'\"]+)['\"]\s*$")
@@ -287,7 +293,7 @@ def required_paths(
         current = queue[cursor]
         cursor += 1
         text = read_contained_script(root, current)
-        for sourced in sourced_paths(current, text)[:MAX_FILES]:
+        for sourced in sourced_paths(current, text)[:MAX_SOURCINGS]:
             if sourced not in seen:
                 add_bounded(discovered, seen, sourced, label)
                 queue.append(sourced)
@@ -340,7 +346,39 @@ def check_transitive_bound() -> bool:
     return False
 
 
-def check_unlisted_recipe_plant(patterns: list[str]) -> bool:
+def check_repeated_source_plant() -> bool:
+    """Verify a script sourced after 64 repeats of another on an earlier line is required."""
+    want = "tools/deploy/b.sh"
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        deploy_dir = tmp / "tools" / "deploy"
+        deploy_dir.mkdir(parents=True)
+        repeated = "; ".join(
+            '. "$(dirname "$0")/a.sh"' for _ in range(MAX_LINE_MATCHES)
+        )
+        (deploy_dir / "main.sh").write_text(
+            f'{repeated}\n. "$(dirname "$0")/b.sh"\n', encoding="utf-8"
+        )
+        (deploy_dir / "a.sh").write_text("# a\n", encoding="utf-8")
+        (deploy_dir / "b.sh").write_text("# b\n", encoding="utf-8")
+        mk = (
+            "deploy-verify:\n\tbash tools/deploy/main.sh\n"
+            "e2e-chart-install:\n\tbash tools/deploy/main.sh\n"
+        )
+        required = required_paths(mk, tmp, "planted-repeat")
+    if want not in required:
+        print(
+            f"deploy filter self-test: repeated sourcings hid {want}: {required!r}",
+            file=sys.stderr,
+        )
+        return False
+    print(
+        f"deploy filter self-test: {want} after {MAX_LINE_MATCHES} repeated sourcings required"
+    )
+    return True
+
+
+def check_unlisted_recipe_plant() -> bool:
     """Verify plant 4: a recipe naming an unlisted tools/e2e script is reported."""
     with tempfile.TemporaryDirectory() as tmp_name:
         tmp = Path(tmp_name)
@@ -356,7 +394,7 @@ def check_unlisted_recipe_plant(patterns: list[str]) -> bool:
             f"\tbash {PLANTED_RECIPE_SCRIPT}\n"
         )
         missing = unmatched_paths(
-            required_paths(planted_mk, tmp, "planted-Makefile"), patterns
+            required_paths(planted_mk, tmp, "planted-Makefile"), list(PLANT4_PATTERNS)
         )
     if missing != [PLANTED_RECIPE_SCRIPT]:
         print(
@@ -452,22 +490,45 @@ def check_drain_plant(
     return True
 
 
-def replace_drain_patterns(patterns: list[str], replacement: str) -> list[str]:
-    """Replace every pattern matching DRAIN_SCRIPT with replacement."""
+def replace_drain_patterns(
+    patterns: list[str], replacement: str, required: list[str]
+) -> list[str]:
+    """Replace every pattern matching DRAIN_SCRIPT with replacement.
+
+    A replaced wildcard (tools/e2e/**) may cover other required files that replacement
+    does not; those stay listed by name, so only DRAIN_SCRIPT moves to the glob.
+    """
+    out: list[str] = []
+    for pat in patterns[:MAX_PATTERNS]:
+        if not fnmatch.fnmatchcase(DRAIN_SCRIPT, pat):
+            out.append(pat)
+            continue
+        out.append(replacement)
+        out.extend(
+            path
+            for path in required[:MAX_REQUIRED]
+            if fnmatch.fnmatchcase(path, pat)
+            and not fnmatch.fnmatchcase(path, replacement)
+        )
+    if len(out) > MAX_PATTERNS:
+        raise FilterCheckError(
+            f"plant 2 patterns exceed scalar bound of {MAX_PATTERNS} patterns"
+        )
+    return out
+
+
+def e2e_wildcard_patterns(patterns: list[str]) -> list[str]:
+    """Return patterns with every tools/e2e entry replaced by one tools/e2e/** pattern."""
     return [
-        replacement if fnmatch.fnmatchcase(DRAIN_SCRIPT, pat) else pat
-        for pat in patterns[:MAX_PATTERNS]
-    ]
-
-
-def check_e2e_glob_plant(required: list[str], patterns: list[str]) -> bool:
-    """Verify plant 3: replacing tools/e2e entries with tools/e2e/** still covers all."""
-    plant3 = [
         pat
         for pat in patterns[:MAX_PATTERNS]
         if pat != "tools/e2e" and not pat.startswith("tools/e2e/")
     ] + ["tools/e2e/**"]
-    miss3 = unmatched_paths(required, plant3)
+
+
+def check_e2e_glob_plant(required: list[str], patterns: list[str]) -> bool:
+    """Verify plant 3: replacing tools/e2e entries with tools/e2e/** still covers all."""
+    miss3 = unmatched_paths(required, e2e_wildcard_patterns(patterns))
     if miss3:
         print(f"deploy filter self-test: plant 3 yielded {miss3!r}", file=sys.stderr)
         return False
@@ -486,15 +547,19 @@ def self_test(workflow_source: str, makefile_source: str, root: Path) -> bool:
             file=sys.stderr,
         )
         return False
-    glob_drain = replace_drain_patterns(patterns, "tools/e2e/chart_*.sh")
+    glob_drain = replace_drain_patterns(patterns, "tools/e2e/chart_*.sh", required)
     return (
         check_manifest_plant(required, patterns)
         and check_drain_plant(required, patterns)
         and check_drain_plant(required, glob_drain, "plant 2 (chart_*.sh)")
+        and check_drain_plant(
+            required, e2e_wildcard_patterns(patterns), "plant 2 (tools/e2e/**)"
+        )
         and check_e2e_glob_plant(required, patterns)
         and check_transitive_bound()
+        and check_repeated_source_plant()
         and check_line_match_bound()
-        and check_unlisted_recipe_plant(patterns)
+        and check_unlisted_recipe_plant()
     )
 
 
