@@ -23,11 +23,20 @@ class CheckError(Exception):
     """A check failed; the __main__ entry point prints it and exits non-zero."""
 
 
+def open_http(req, timeout):
+    """Open req after checking that its URL scheme is http or https; raise CheckError otherwise."""
+    raw_url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    scheme = urllib.parse.urlsplit(raw_url).scheme.lower()
+    if scheme not in ("http", "https"):
+        raise CheckError(f"refusing non-http URL scheme {scheme!r}: {raw_url}")
+    return urllib.request.urlopen(req, timeout=timeout)  # nosec B310  # the scheme check above allows only http and https
+
+
 def get(url, headers):
     """GET url with headers and return the body bytes; raise CheckError on a network error."""
     req = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_http(req, 30) as resp:
             return resp.read()
     except (urllib.error.URLError, OSError) as err:
         raise CheckError(f"forceimport-live: GET {url}: {err}")
@@ -40,7 +49,7 @@ def qbit_cookie(password):
         QBIT + "/api/v2/auth/login", data=data, headers={"Referer": QBIT}
     )
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
+        with open_http(req, 30) as resp:
             cookie = resp.headers.get("Set-Cookie", "").split(";")[0]
     except (urllib.error.URLError, OSError) as err:
         raise CheckError(f"forceimport-live: qBittorrent login: {err}")
