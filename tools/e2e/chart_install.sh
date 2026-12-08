@@ -31,7 +31,10 @@
 # workstation only inside a VM), helm, kubectl and curl. CHART_API_IMAGE and CHART_WORKER_IMAGE
 # (repository:tag, already present on the nodes, for example through kind load) run the chart of
 # this checkout on those images with pullPolicy Never; unset, it runs the released images of its
-# appVersion.
+# appVersion. Every install and upgrade below requires the Recreate strategy, which the chart sets
+# only for an API image of 0.9.0 or later or a pinned non-release tag, so before any install the
+# script renders the API Deployment with these images and stops unless it is Recreate: while the
+# appVersion is older, set CHART_API_IMAGE.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -232,9 +235,22 @@ refused() {
     echo "ok   rollback to chart $1 refused schema version ${2%% *}: no ready API pod, schema unchanged"
 }
 
+# require_recreate_api stops the run before any install unless the chart, rendered with the images
+# of this run, gives the API Deployment the Recreate strategy that every check below requires. The
+# chart's own image gate decides, so the script holds no copy of the version rule.
+require_recreate_api() {
+    local rendered
+    rendered=$(helm template "$release" "$chart" "${images[@]}" \
+        --show-only templates/api-deployment.yaml) || fail "helm template of the API Deployment failed"
+    grep -qE '^[[:space:]]+type: Recreate$' <<<"$rendered" ||
+        fail "the API image ${CHART_API_IMAGE:-of the released appVersion} gets no Recreate strategy from" \
+            "the chart: set CHART_API_IMAGE to an API image of 0.9.0 or later"
+}
+
 add_image api "${CHART_API_IMAGE:-}"
 add_image worker "${CHART_WORKER_IMAGE:-}"
 echo "chart-install: api image ${CHART_API_IMAGE:-released appVersion}, worker image ${CHART_WORKER_IMAGE:-released appVersion}"
+require_recreate_api
 small=(--set postgres.cnpg.storage.size=1Gi)
 
 # 1. Planted: the chart renders an install the API refuses; wait_ready must say so.

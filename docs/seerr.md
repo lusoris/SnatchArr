@@ -70,6 +70,10 @@ the corrected sync against the same database. Both scheduled and manual syncs wr
   [API Deployment strategy migration](deployment.md#api-deployment-strategy-migration).
 - For Compose or other deployments, stop every old API process and wait for its database
   sessions to close before starting the new API.
+- The corrected sync ships with API 0.9.0. A released chart runs the API image of its own
+  version, but a chart from a checkout before that release still says `appVersion: 0.8.1`
+  and runs the older API, whose sync keeps the incorrect associations. On such a checkout,
+  set `image.api.tag` to 0.9.0 or later before the sync.
 - After the upgrade, sync each Seerr link using `POST /api/v1/seerr/{linkId}/sync`.
   A successful sync removes the incorrect association while preserving the request.
 
@@ -88,9 +92,11 @@ that could restore replicas during the drain.
 A rollback across a database migration does not complete this way. When the upgrade applied
 a migration, the older API refuses to start on the newer schema (its log names
 `no migration found for version <N>`) and changes nothing, so its rollout never finishes.
-Restore the database from a backup taken before the upgrade
-([Backup and restore](deployment.md#backup-and-restore)) before step 3, or upgrade to the
-newer chart again.
+Either upgrade to the newer chart again, or restore the database to a point before the upgrade
+and install the older chart on it, as
+[Restore to a point before an upgrade](deployment.md#restore-to-a-point-before-an-upgrade)
+describes. A restore without a recovery target replays the upgrade's migration too, and the
+older API still refuses the schema.
 
 A rollback to an earlier chart keeps `Recreate` when the release uses server-side apply and
 returns to `RollingUpdate` when it uses client-side apply. Either way the drain above keeps

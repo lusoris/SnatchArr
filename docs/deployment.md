@@ -309,7 +309,9 @@ merge patch with field manager `snatcharr-strategy-migration`:
 - Names: the hook objects take the chart's full name plus `-api-strategy-migration`. A full
   name longer than 40 characters becomes its first 31 characters, a hyphen and 8 hex digits
   of its SHA-256, so the Job name stays within the 63-character label limit and two releases
-  in one namespace whose long full names share a prefix keep separate hook objects.
+  in one namespace whose long full names share a prefix keep separate hook objects. When the
+  31st character is a hyphen, it is dropped, so the prefix has 30 characters and the name
+  carries one hyphen before the digits.
 - Deadline: the Job has 240 seconds, image pull included, and retries twice.
 - Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
   Job exits 0 without a change.
@@ -344,9 +346,9 @@ field manager still owns `spec.strategy.type`, and returns to `RollingUpdate` un
 apply. Drain the API before every rollback as the
 [Seerr rollback procedure](seerr.md#upgrading-and-rolling-back) describes; the next upgrade's
 hook migrates the Deployment again. A rollback across a database migration also needs the
-database restored from a backup taken before the upgrade
-([Backup and restore](#backup-and-restore)): the older API refuses the newer schema at start and
-writes nothing.
+database restored to a point before the upgrade
+([Restore to a point before an upgrade](#restore-to-a-point-before-an-upgrade)): the older API
+refuses the newer schema at start and writes nothing.
 
 Checks: `tests/api_strategy_test.yaml` and `tests/api_strategy_migration_test.yaml` in the chart
 hold the image version gate, the rendered hook, its RBAC, the `nodeAffinity`-only rule and the
@@ -602,6 +604,39 @@ the setup, takes a base backup, uninstalls the release and its database, and res
 checks that every table reads back unchanged, that archiving runs again under the new
 `serverName`, and that the API starts with the setup complete and the old password. A planted
 reinstall without the recovery bootstrap must be refused first.
+
+##### Restore to a point before an upgrade
+
+To return to the database as it was before an upgrade, for example to roll back across a
+migration, stop the recovery before the upgrade with a `recoveryTarget`. Without one the
+operator replays the archived WAL to its end, the upgrade's migration included, and the older
+API still refuses the schema. CloudNativePG offers two targets for this (upstream
+`docs/src/recovery.md`, "Recovery targets"):
+
+- `targetTime`: a time after the pre-upgrade base backup and before the upgrade started, with an
+  explicit zone (RFC 3339). The operator picks the closest base backup before that time.
+- `backupID` of the pre-upgrade backup with `targetImmediate: true`: the recovery stops where
+  that backup ended.
+
+```yaml
+postgres:
+  cnpg:
+    bootstrap:
+      recovery:
+        source: backup
+        database: snatcharr
+        owner: snatcharr
+        recoveryTarget:
+          targetTime: "2026-12-08T09:00:00Z"
+```
+
+The operator runs a bootstrap only when it creates the cluster, so the restore replaces the
+database. Uninstall the release with `helm uninstall <release> --wait` (the chart keeps the
+`<release>-secrets` Secret), wait until no pod or PersistentVolumeClaim labelled
+`cnpg.io/cluster=<release>-db` is left, then install the older chart version under the same
+release name with this bootstrap and the `externalClusters` entry above. Give archiving a new
+`serverName` as above. `make e2e-cnpg-backup-restore` runs the uninstall and the restore
+without a recovery target.
 
 #### Postgres major upgrade
 

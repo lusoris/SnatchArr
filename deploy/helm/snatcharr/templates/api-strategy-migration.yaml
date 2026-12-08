@@ -9,9 +9,9 @@ Rendered only when api.strategyMigration.enabled is true (`dig` default true so 
 --reuse-values` keeps it on) and snatcharr.apiStrategyMigration is true (API >=0.9.0 or a pinned
 non-release tag); copies only nodeAffinity from api.affinity so podAffinity cannot stall a fresh install.
 Hook object names keep the job-name label within 63 characters (at most 40 + "-api-strategy-migration"):
-a full name of up to 40 characters stays whole; a longer one becomes its first 31 characters plus
-"-" and 8 hex digits of its sha256, so two long full names that share a prefix still get distinct
-hook objects. The Deployment name stays the full name.
+a full name of up to 40 characters stays whole; a longer one becomes its first 31 characters, less
+a trailing "-", plus "-" and 8 hex digits of its sha256, so two long full names that share a
+prefix still get distinct hook objects. The Deployment name stays the full name.
 */ -}}
 {{- if and (dig "strategyMigration" "enabled" true .Values.api) (eq (include "snatcharr.apiStrategyMigration" .) "true") }}
 {{- $full := include "snatcharr.fullname" . }}
