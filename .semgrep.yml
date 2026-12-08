@@ -240,24 +240,34 @@ rules:
       bounds start with the app's start deadline; a shorter fixed one fails
       start on a loaded host while the start deadline still has time left.
       Pass the hook's context on as it comes.
-    patterns:
-      - pattern-either:
-          - pattern-inside: |
-              fx.Hook{..., OnStart: func($CTX context.Context) error { ... }, ...}
-          - pattern-inside: |
-              fx.StartHook(func($CTX context.Context) error { ... })
-          - pattern-inside: |
-              fx.StartStopHook(func($CTX context.Context) error { ... }, ...)
-          # fx.StartHook and fx.StartStopHook also take a start function
-          # without a result (fx.HookFunc); fx.Hook's OnStart needs the error.
-          - pattern-inside: |
-              fx.StartHook(func($CTX context.Context) { ... })
-          - pattern-inside: |
-              fx.StartStopHook(func($CTX context.Context) { ... }, ...)
-      - pattern: context.$WITH($CTX, ...)
-      - metavariable-regex:
-          metavariable: $WITH
-          regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+    # Taint mode follows the start context through assignments and calls
+    # inside the hook (an alias, or a context derived from it); Semgrep CE
+    # taint is intraprocedural, so a helper called from the hook is outside
+    # its reach.
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  fx.Hook{..., OnStart: func($CTX context.Context) error { ... }, ...}
+              - pattern-inside: |
+                  fx.StartHook(func($CTX context.Context) error { ... })
+              - pattern-inside: |
+                  fx.StartStopHook(func($CTX context.Context) error { ... }, ...)
+              # fx.StartHook and fx.StartStopHook also take a start function
+              # without a result (fx.HookFunc); fx.Hook's OnStart needs the error.
+              - pattern-inside: |
+                  fx.StartHook(func($CTX context.Context) { ... })
+              - pattern-inside: |
+                  fx.StartStopHook(func($CTX context.Context) { ... }, ...)
+          - pattern: $CTX
+    pattern-sinks:
+      - patterns:
+          - pattern: context.$WITH($PARENT, ...)
+          - metavariable-regex:
+              metavariable: $WITH
+              regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+          - focus-metavariable: $PARENT
 
   # ── HISS-02 · no sub-second run deadline in tests ──────────────────────────
   # A sub-second deadline over a whole test run flakes under host load; bound

@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/gen2brain/webp"
 	"go.uber.org/fx"
@@ -49,14 +48,14 @@ func loadAdultSettings(ctx context.Context, mod ModuleChecker) (adultSettings, b
 
 // CheckBoot verifies that if the adult module is enabled and image_set_dir is set,
 // image_set_dir exists and is a directory. It also creates the thumbnail cache directory.
+// The module reads run under ctx as it comes: the boot hook passes the fx start context,
+// which the app's start deadline bounds, so a shorter fixed deadline here would fail
+// start on a loaded host while that deadline still has time left (#1499).
 func CheckBoot(ctx context.Context, mod ModuleChecker, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	ctxTimeout, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-
-	cfg, ok, err := loadAdultSettings(ctxTimeout, mod)
+	cfg, ok, err := loadAdultSettings(ctx, mod)
 	if err != nil {
 		return err
 	}

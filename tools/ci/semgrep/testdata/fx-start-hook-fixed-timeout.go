@@ -58,6 +58,31 @@ func fxStartHookFixedTimeout(lc fx.Lifecycle) {
 		defer cancel()
 		_ = ensure(bCtx)
 	}, func(context.Context) {}))
+	// A copy of the start context, or a context derived from it, is the same start context.
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			startCtx := ctx
+			// ruleid: fx-start-hook-fixed-timeout
+			bCtx, cancel := context.WithTimeout(startCtx, bootTimeout)
+			defer cancel()
+			return ensure(bCtx)
+		},
+	})
+	lc.Append(fx.StartHook(func(ctx context.Context) error {
+		dCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		// ruleid: fx-start-hook-fixed-timeout
+		bCtx, cancel := context.WithTimeout(dCtx, bootTimeout)
+		defer cancel()
+		return ensure(bCtx)
+	}))
+	lc.Append(fx.Hook{
+		OnStart: func(ctx context.Context) error {
+			startCtx := ctx
+			// ok: fx-start-hook-fixed-timeout
+			return ensure(startCtx)
+		},
+	})
 	lc.Append(fx.Hook{
 		OnStart: func(ctx context.Context) error {
 			// ok: fx-start-hook-fixed-timeout
