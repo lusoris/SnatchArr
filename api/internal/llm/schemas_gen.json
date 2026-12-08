@@ -4500,7 +4500,7 @@
             "type": "string"
           },
           "user_agent": {
-            "description": "Empty sends the built-in default SnatchArr/\u003cversion\u003e. The server is stricter than this schema: it trims surrounding white space and refuses a value holding an ASCII control character other than tab, or DEL, with 400.",
+            "description": "Empty sends the built-in default SnatchArr/\u003cversion\u003e. The server is stricter than this schema: it trims surrounding white space and refuses a value holding an ASCII control character other than tab, or DEL, with 422.",
             "maxLength": 200,
             "minLength": 0,
             "type": "string"
