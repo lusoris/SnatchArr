@@ -22,8 +22,8 @@ import (
 
 // stalledLiveEnv names the file tools/e2e/forceimport_live.sh writes for the stalled
 // removal stage: the real Sonarr and Radarr and the torrent each holds in its queue whose
-// data qBittorrent never finds. The file holds no API key; liveKey reads it from the
-// environment.
+// data the download client never finds (qBittorrent or Transmission, per the harness run).
+// The file holds no API key; liveKey reads it from the environment.
 const stalledLiveEnv = "SNATCHARR_STALLED_LIVE"
 
 // liveStalled is one stalled torrent on a real *arr. SkipRemoval and NoBlocklist are the
@@ -44,8 +44,8 @@ const stalledGap = 5 * time.Second
 
 // TestLiveStalledRemoval drives the production removal path of rule stalled against real
 // Sonarr and Radarr through queue.Service.SweepAll: queue read, strike and removal with the
-// rule's flags, two sweeps in act mode, read-back. The harness then checks that qBittorrent
-// dropped the torrent and the *arr blocklisted the release. It runs in
+// rule's flags, two sweeps in act mode, read-back. The harness then checks that the download
+// client dropped the torrent and the *arr blocklisted the release. It runs in
 // `make arr-forceimport-live`, which fails when this test skipped.
 func TestLiveStalledRemoval(t *testing.T) {
 	t.Parallel()

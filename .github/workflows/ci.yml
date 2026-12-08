@@ -743,20 +743,25 @@ jobs:
         run: make dlclients-live
 
   arr-forceimport-live:
-    name: force import (real Sonarr and Radarr)
+    name: force import (real Sonarr and Radarr, ${{ matrix.client }})
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [qbittorrent, transmission]
     steps:
       - *stop-draft
       - *checkout
       - uses: ./.github/actions/setup-go
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
       # force-imports an ID-matched release and removes a stalled torrent with the
-      # blocklist, after seven planted cases it must refuse.
+      # blocklist; one leg per download client, qBittorrent after seven planted cases it must
+      # refuse, Transmission after one.
       - name: make arr-forceimport-live
-        run: make arr-forceimport-live
+        run: make arr-forceimport-live-${{ matrix.client }}
 
   arr-pushtitle-live:
     name: push-title import (real Sonarr v3 and v4)
