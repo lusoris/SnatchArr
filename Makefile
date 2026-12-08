@@ -195,11 +195,12 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 
 # The latency tests bound wall-clock time, so they skip under -race and under -cover: the coverage
 # run shares the host with every Postgres-backed package. This target runs them alone. A skip exits
-# 0, so latency_step.sh also checks the log for a PASS line per test (#1297).
+# 0, so latency_step.sh also checks the log for a PASS line per test (#1297). Both tests call
+# t.Parallel(), so -parallel=1 runs them one after the other: neither load skews the other's bound.
 api-latency: ## Wall-clock latency tests alone: no race, no coverage, no other package (#1297)
 	sh tools/cover/latency_step_test.sh
 	mkdir -p api/tmp
-	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
+	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
 
 # ── tools/ (Go, root module) ─────────────────────────────────────────────────
 # The gate code under tools/ gets the gate it applies to api/: the same .golangci.yml, go vet,

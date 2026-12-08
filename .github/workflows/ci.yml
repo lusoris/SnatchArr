@@ -474,6 +474,9 @@ jobs:
         run: make tools-test
       - name: Coverage ratchet (non-generated packages)
         run: make api-cover
+      # Linux only (HISS-21), as the rest of this job: the two latency tests run on Postgres Linux
+      # containers that testcontainers starts through Docker; the macOS runners have no Docker and
+      # the Windows runners run no Linux containers.
       - name: Serial latency step (wall-clock bounds, #1297)
         run: make api-latency
 
