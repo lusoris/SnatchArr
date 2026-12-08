@@ -52,7 +52,7 @@ GOLUSORIS_SHARED = $(GOMODCACHE)/github.com/golusoris/golusoris@$(GOLUSORIS_VER)
 
 .PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
 	images kind-up kind-deploy kind-keda-proof kind-down \
-        api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
+        api-latency api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -95,6 +95,7 @@ api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + ge
 	go run ./tools/gennosec check
 	$(MAKE) tools-verify
 	$(MAKE) api-cover
+	$(MAKE) api-latency
 	sh tools/spectral/lint_test.sh
 	sh tools/spectral/lint.sh api/openapi/openapi.yaml
 	$(MAKE) api-openapi-breaking
@@ -191,6 +192,15 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 	pct=$$(go tool cover -func=tmp/cover.filtered.out | awk '/^total:/ {gsub("%","",$$3); print $$3}')
 	echo "coverage (non-generated): $${pct}% (min $(API_COVER_MIN)%)"
 	sh ../tools/cover/floor.sh "$$pct" "$(API_COVER_MIN)"
+
+# The latency tests bound wall-clock time, so they skip under -race and under -cover: the coverage
+# run shares the host with every Postgres-backed package. This target runs them alone. A skip exits
+# 0, so latency_step.sh also checks the log for a PASS line per test (#1297). Both tests call
+# t.Parallel(), so -parallel=1 runs them one after the other: neither load skews the other's bound.
+api-latency: ## Wall-clock latency tests alone: no race, no coverage, no other package (#1297)
+	sh tools/cover/latency_step_test.sh
+	mkdir -p api/tmp
+	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
 
 # ── tools/ (Go, root module) ─────────────────────────────────────────────────
 # The gate code under tools/ gets the gate it applies to api/: the same .golangci.yml, go vet,
