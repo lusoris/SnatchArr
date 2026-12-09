@@ -936,21 +936,30 @@ check_digest_case venv-digest-none none 1 'error: file_sha256 needs sha256sum or
 check_digest_case venv-digest-short short-sha256sum 1 'error: file_sha256: unexpected digest for'
 check_digest_case venv-digest-fail fail-sha256sum 1 'error: file_sha256: sha256sum failed on'
 
-# check_venv_digest_budget_case NAME: shell_parser_venv.sh with a 3 s deadline and a stalling
-# sha256sum must end the requirements fingerprint on the seconds the setup steps left (1 to 3), not
-# on the 30 s file_sha256 default, inside a 20 s outer bound, and write no stamp.
+# check_venv_digest_budget_case NAME: shell_parser_venv.sh with a 12 s deadline and a stalling
+# sha256sum must end the requirements fingerprint on the seconds the setup steps left (1 to 12),
+# not on the 30 s file_sha256 default, and write no stamp. The setup steps before the
+# fingerprint start real Python processes, so a loaded host spends seconds of the budget there:
+# 12 s leaves the fingerprint at least one second, while the 20 s outer bound still ends a run
+# that wrongly waited for the 30 s default.
 check_venv_digest_budget_case() {
-    local name=$1 dir="$work/$1" rc=0 out setup bash_bin
+    local name=$1 dir="$work/$1" rc=0 out setup bash_bin hits left
     setup="$(cd "$(dirname "$test_lib")" && pwd)/shell_parser_venv.sh"
     bash_bin=$(abs_command bash)
     prepare_interpreter_fixture "$dir" stall-sha256sum
     out=$(PATH="$dir/bin" FIXTURE_VERSION=3.12 FIXTURE_ALT_VERSION='' \
         FIXTURE_IMPLEMENTATION=cpython FIXTURE_CALLS="$dir/calls" \
-        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" SHELL_PARSER_VENV_DEADLINE_SECONDS=3 \
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" SHELL_PARSER_VENV_DEADLINE_SECONDS=12 \
         run_bounded 20 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
     check_case "$name" 1 "$rc" 'error: file_sha256: sha256sum passed its ' "$out"
-    if ! grep -Eq 'passed its [1-3] s deadline on ' <<< "$out"; then
-        printf 'FAIL %s: fingerprint deadline is not the remaining setup budget\n%s\n' "$name" "$out" >&2
+    left=none
+    if hits=$(grep -Eo 'passed its [0-9]+ s deadline on ' <<< "$out") && [ "$(grep -c . <<< "$hits")" -eq 1 ]; then
+        left=${hits#passed its }
+        left=${left%% *}
+    fi
+    if [ "$left" = none ] || [ "$left" -lt 1 ] || [ "$left" -gt 12 ]; then
+        printf 'FAIL %s: fingerprint deadline %s s is not the remaining setup budget (one line, 1 to 12 s)\n%s\n' \
+            "$name" "$left" "$out" >&2
         exit 1
     fi
     if [ -e "$dir/venv/.requirements.sha256" ]; then
