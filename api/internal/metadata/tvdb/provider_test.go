@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -2132,18 +2133,170 @@ func TestCloseBoundsRedisTeardown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-	closed := make(chan error, 1)
-	go func() { closed <- p.Close() }()
-	select {
-	case err := <-closed:
-		if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "tvdb: close redis") {
-			t.Fatalf("Close() error = %v, want the close redis deadline", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Close() did not return after the Redis close deadline")
+	start, closed := startClose(p)
+	err = waitClose(t, closed)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "tvdb: close redis") {
+		t.Fatalf("Close() error = %v, want the close redis deadline", err)
 	}
+	assertCloseWaitElapsed(t, time.Since(start))
 	if err := p.Close(); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second Close() error = %v, want the first Close error", err)
+	}
+}
+
+// startClose runs p.Close in a goroutine; it returns the start time and the Close result.
+func startClose(p *Provider) (time.Time, <-chan error) {
+	done := make(chan error, 1)
+	start := time.Now()
+	go func() { done <- p.Close() }()
+	return start, done
+}
+
+// waitClose returns the result of a Close started by startClose; the 5 s backstop only turns a
+// hang into a failure.
+func waitClose(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not return before the backstop")
+		return nil
+	}
+}
+
+// assertCloseWaitElapsed checks that a Close which ran out its Redis budget took closeWaitTimeout:
+// not less (it returned early), and well under 3 s (scheduler tolerance, not a second budget).
+func assertCloseWaitElapsed(t *testing.T, elapsed time.Duration) {
+	t.Helper()
+	if elapsed < closeWaitTimeout-100*time.Millisecond || elapsed >= 3*time.Second {
+		t.Fatalf("Close() elapsed = %v, want the close wait bound %v", elapsed, closeWaitTimeout)
+	}
+}
+
+// signalCloseRedisClient is a rueidis.Client whose Close returns at once and closes closing, so a
+// test knows that boundRedis.Close has expired the provider's connection set.
+type signalCloseRedisClient struct {
+	rueidis.Client
+	closing chan struct{}
+}
+
+func (c signalCloseRedisClient) Close() { close(c.closing) }
+
+// newDrainProvider builds a Redis L2 provider over a signalCloseRedisClient; the returned channel
+// closes once Close reaches the client.
+func newDrainProvider(t *testing.T) (*Provider, <-chan struct{}) {
+	t.Helper()
+	s := newStub(t)
+	closing := make(chan struct{})
+	p, err := New(plantedKey, plantedPIN, testPool(t), clock.NewFake(), slog.New(slog.DiscardHandler),
+		WithBaseURL(s.srv.URL), WithRetryWait(time.Millisecond), WithRate(""),
+		WithL2("redis", rediscache.Options{Addr: "dragonfly.test:6379"}),
+		withRedisClient(signalCloseRedisClient{closing: closing}))
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return p, closing
+}
+
+// awaitClosing fails the test unless Close reached the Redis client before the backstop.
+func awaitClosing(t *testing.T, closing <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close() did not reach the Redis client")
+	}
+}
+
+// TestCloseWaitsForRedisConns covers the drain in closeRedis: rueidis clusterClient.Close only
+// starts the node closes, so Close must wait for the tracked connections themselves.
+func TestCloseWaitsForRedisConns(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "positive Close returns once the tracked connection closes", run: testCloseDrainsTracked},
+		{name: "negative Close reports a connection that stays open past the budget", run: testCloseDrainOverrun},
+		{name: "boundary Close waits for a connection dialled during shutdown", run: testCloseDrainsLateTrack},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.run(t)
+		})
+	}
+}
+
+// testCloseDrainsTracked: the client Close returns at once, the connection closes about 200 ms
+// later, and Close returns nil only then.
+func testCloseDrainsTracked(t *testing.T) {
+	t.Helper()
+	p, closing := newDrainProvider(t)
+	conn := trackedPipe(t, p.redisConns)
+	start, done := startClose(p)
+	awaitClosing(t, closing)
+	select {
+	case err := <-done:
+		t.Fatalf("Close() = %v before the tracked connection closed", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatalf("close tracked connection: %v", err)
+	}
+	if err := waitClose(t, done); err != nil {
+		t.Fatalf("Close() error = %v, want nil once the connection closed", err)
+	}
+	if elapsed := time.Since(start); elapsed < 150*time.Millisecond || elapsed >= closeWaitTimeout {
+		t.Fatalf("Close() elapsed = %v, want at least 150ms and below %v", elapsed, closeWaitTimeout)
+	}
+	if got := p.redisConns.liveCount(); got != 0 {
+		t.Fatalf("liveCount after Close = %d, want 0", got)
+	}
+}
+
+// testCloseDrainOverrun: a connection that never closes runs out the budget; Close names it and a
+// second Close returns the same error.
+func testCloseDrainOverrun(t *testing.T) {
+	t.Helper()
+	p, _ := newDrainProvider(t)
+	trackedPipe(t, p.redisConns)
+	start, done := startClose(p)
+	err := waitClose(t, done)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "tvdb: close redis: 1 connections still open") {
+		t.Fatalf("Close() error = %v, want the close redis deadline naming 1 open connection", err)
+	}
+	assertCloseWaitElapsed(t, time.Since(start))
+	if again := p.Close(); !errors.Is(again, context.DeadlineExceeded) || again.Error() != err.Error() {
+		t.Fatalf("second Close() error = %v, want the first Close error %v", again, err)
+	}
+}
+
+// testCloseDrainsLateTrack: a connection tracked after the set was expired gets the past deadline,
+// and Close waits for it after the first connection closed.
+func testCloseDrainsLateTrack(t *testing.T) {
+	t.Helper()
+	p, closing := newDrainProvider(t)
+	first := trackedPipe(t, p.redisConns)
+	_, done := startClose(p)
+	awaitClosing(t, closing)
+	late := trackedPipe(t, p.redisConns)
+	if err := waitDone(t, pipeIO(late, true)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read on the connection dialled during shutdown: err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first connection: %v", err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Close() = %v while the connection dialled during shutdown was open", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := late.Close(); err != nil {
+		t.Fatalf("close late connection: %v", err)
+	}
+	if err := waitClose(t, done); err != nil {
+		t.Fatalf("Close() error = %v, want nil once both connections closed", err)
 	}
 }
 

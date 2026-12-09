@@ -166,9 +166,11 @@ type Provider struct {
 	logger    *slog.Logger
 	cache     *httpcache.Cache
 	redis     rueidis.Client
-	loginGate chan struct{}
-	loggedIn  bool
-	detached  chan struct{}
+	// redisConns tracks every connection the Redis client dials; closeRedis waits for it to drain.
+	redisConns *redisConns
+	loginGate  chan struct{}
+	loggedIn   bool
+	detached   chan struct{}
 	// lookup is lookupTimeout; a field so a test can wait on it without the full bound.
 	lookup time.Duration
 	// lookupBegun, admitted, fetchStart and loginWait are test hooks; they are nil in production.
@@ -242,7 +244,7 @@ func New(apiKey, pin string, l1 *memory.Cache, clk clock.Clock, logger *slog.Log
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return errRedirect }
 	client := newTVDBClient(apiKey, pin, cfg, hc)
 	p.enabled, p.client, p.http, p.transport, p.logger = true, client, hc, ownedTransport, logger
-	p.cache, p.redis = cache, redisClient
+	p.cache, p.redis, p.redisConns = cache, redisClient, bounds.conns
 	return p, nil
 }
 
@@ -510,7 +512,8 @@ func (r *boundRedis) bound(ctx context.Context) (context.Context, context.Cancel
 // singleflight joins a running fetch before a canceled caller returns. The lookup wait and the
 // Redis teardown each stop after closeWaitTimeout, and Close reports either overrun, so
 // shutdown remains bounded. Redis teardown I/O has its own deadline: boundRedis.Close expires the
-// connections first, so closeWaitTimeout is a backstop.
+// connections first. The Redis teardown ends only once every connection the client dialled is
+// closed (closeRedis).
 func (p *Provider) Close() error {
 	if p == nil {
 		return nil
@@ -536,24 +539,32 @@ func (p *Provider) Close() error {
 	return p.closeErr
 }
 
-// closeRedis closes the Redis client and waits at most closeWaitTimeout for it. rueidis v1.0.80
-// Client.Close takes no context and can block on connection teardown (singleClient.Close in
-// client.go), so Close reports a teardown that overruns instead of blocking shutdown on it.
-// boundRedis.Close expires every connection first, so the teardown I/O fails at once; this wait
-// is the backstop.
+// closeRedis closes the Redis client, then waits until every connection it dialled is closed;
+// one closeWaitTimeout bounds both steps. rueidis v1.0.80 Client.Close takes no context and can
+// block on connection teardown (singleClient.Close in client.go), while clusterClient.Close
+// (cluster.go) only starts each node close in a goroutine and returns at once, so the drain of
+// the tracked set is what bounds a cluster teardown. boundRedis.Close expires every connection
+// first, so the teardown I/O fails at once; a connection dialled during the wait is waited for,
+// and one dialled after the drain is closed at once (redisConns.track). Close reports an overrun,
+// with the connections still open, instead of blocking shutdown on it.
 func (p *Provider) closeRedis() error {
+	wait, cancel := context.WithTimeout(context.Background(), closeWaitTimeout)
+	defer cancel()
 	closed := make(chan struct{})
 	go func() {
 		p.redis.Close()
 		close(closed)
 	}()
-	wait, cancel := context.WithTimeout(context.Background(), closeWaitTimeout)
-	defer cancel()
 	select {
 	case <-closed:
-		return nil
 	case <-wait.Done():
 		return fmt.Errorf("tvdb: close redis: %w", wait.Err())
+	}
+	select {
+	case <-p.redisConns.drain():
+		return nil
+	case <-wait.Done():
+		return fmt.Errorf("tvdb: close redis: %d connections still open: %w", p.redisConns.liveCount(), wait.Err())
 	}
 }
 

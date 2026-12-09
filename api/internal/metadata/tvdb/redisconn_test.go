@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -58,11 +59,12 @@ func waitDone(t *testing.T, done <-chan error) error {
 func trackedPipe(t *testing.T, set *redisConns) net.Conn {
 	t.Helper()
 	a, b := net.Pipe()
-	c := set.track(a)
-	t.Cleanup(func() {
-		_ = c.Close()
-		_ = b.Close()
-	})
+	t.Cleanup(func() { _ = b.Close() })
+	c, err := set.track(a)
+	if err != nil {
+		t.Fatalf("track: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
@@ -149,9 +151,11 @@ func TestRedisConnsExpireLogsDeadlineFailure(t *testing.T) {
 			conn := deadlineErrConn{Conn: a, err: tc.err}
 			if tc.late {
 				set.expire()
-				set.track(conn)
-			} else {
-				set.track(conn)
+			}
+			if _, err := set.track(conn); err != nil {
+				t.Fatalf("track: %v", err)
+			}
+			if !tc.late {
 				set.expire()
 			}
 			if got := strings.Count(buf.String(), "tvdb: expire redis connection"); got != tc.want {
@@ -183,6 +187,111 @@ func TestRedisConnsNilSet(t *testing.T) {
 	if got := set.liveCount(); got != 0 {
 		t.Fatalf("nil set liveCount = %d, want 0", got)
 	}
+	if !signalled(set.drain()) {
+		t.Fatal("nil set drain did not signal at once")
+	}
+}
+
+// signalled reports whether ch is closed, without waiting.
+func signalled(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// assertTrackRefused checks that set, once drained, closes and refuses a new connection.
+func assertTrackRefused(t *testing.T, set *redisConns) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = b.Close() })
+	if c, err := set.track(a); c != nil || !errors.Is(err, errRedisConnsDrained) {
+		t.Fatalf("track after drain = %v, %v, want errRedisConnsDrained", c, err)
+	}
+	if err := waitDone(t, pipeIO(b, true)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer read after the refused track: err = %v, want io.EOF (connection closed)", err)
+	}
+	if got := set.liveCount(); got != 0 {
+		t.Fatalf("liveCount after the refused track = %d, want 0", got)
+	}
+}
+
+func TestRedisConnsDrain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "positive drains after the last close and refuses later dials", run: testDrainAfterLastClose},
+		{name: "negative set never expired drains at once and keeps tracking", run: testDrainNeverExpired},
+		{name: "boundary waits for a connection tracked while draining", run: testDrainWaitsForLateTrack},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tc.run(t)
+		})
+	}
+}
+
+// testDrainAfterLastClose: an expired set drains when its last connection closes, then refuses
+// later dials.
+func testDrainAfterLastClose(t *testing.T) {
+	t.Helper()
+	set := newRedisConns(nil)
+	c := trackedPipe(t, set)
+	set.expire()
+	drained := set.drain()
+	if signalled(drained) {
+		t.Fatal("drain signalled with a connection open")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !signalled(drained) {
+		t.Fatal("drain did not signal after the last connection closed")
+	}
+	assertTrackRefused(t, set)
+}
+
+// testDrainNeverExpired: a set that was never expired drains at once and keeps tracking.
+func testDrainNeverExpired(t *testing.T) {
+	t.Helper()
+	set := newRedisConns(nil)
+	if !signalled(set.drain()) {
+		t.Fatal("drain of a set that was never expired did not signal at once")
+	}
+	trackedPipe(t, set)
+	if got := set.liveCount(); got != 1 {
+		t.Fatalf("liveCount after a track on the unexpired set = %d, want 1", got)
+	}
+}
+
+// testDrainWaitsForLateTrack: a connection tracked while draining gets the past deadline and is
+// waited for.
+func testDrainWaitsForLateTrack(t *testing.T) {
+	t.Helper()
+	set := newRedisConns(nil)
+	first := trackedPipe(t, set)
+	set.expire()
+	drained := set.drain()
+	late := trackedPipe(t, set)
+	if err := waitDone(t, pipeIO(late, true)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("read on the connection tracked while draining: err = %v, want os.ErrDeadlineExceeded", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("Close first: %v", err)
+	}
+	if signalled(drained) {
+		t.Fatal("drain signalled while the connection tracked during the drain was open")
+	}
+	if err := late.Close(); err != nil {
+		t.Fatalf("Close late: %v", err)
+	}
+	if !signalled(drained) {
+		t.Fatal("drain did not signal after the late connection closed")
+	}
 }
 
 func TestRedisConnsDialPlain(t *testing.T) {
@@ -212,23 +321,23 @@ func TestRedisConnsDialTLS(t *testing.T) {
 	pool := x509.NewCertPool()
 	pool.AddCert(srv.Certificate())
 	for _, tc := range []struct {
-		name   string
-		cfg    *tls.Config
-		dialer *net.Dialer
-		live   int
+		name              string
+		cfg               *tls.Config
+		timeout, deadline time.Duration
+		live              int
 	}{
 		{
-			name: "positive trusted server", live: 1, dialer: &net.Dialer{},
+			name: "positive trusted server", live: 1,
 			cfg: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
 		},
 		{
 			name: "positive trusted server within the dialer timeout and deadline", live: 1,
-			dialer: &net.Dialer{Timeout: redisTestBackstop, Deadline: time.Now().Add(redisTestBackstop)},
-			cfg:    &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+			timeout: redisTestBackstop, deadline: redisTestBackstop,
+			cfg: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
 		},
 		{
-			name: "negative untrusted server", dialer: &net.Dialer{},
-			cfg: &tls.Config{MinVersion: tls.VersionTLS12},
+			name: "negative untrusted server",
+			cfg:  &tls.Config{MinVersion: tls.VersionTLS12},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -236,7 +345,8 @@ func TestRedisConnsDialTLS(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), redisTestBackstop)
 			defer cancel()
 			set := newRedisConns(nil)
-			c, err := set.dial(nil)(ctx, srv.Listener.Addr().String(), tc.dialer, tc.cfg)
+			dialer := newTestDialer(tc.timeout, tc.deadline)
+			c, err := set.dial(nil)(ctx, srv.Listener.Addr().String(), dialer, tc.cfg)
 			if (err == nil) != (tc.live == 1) {
 				t.Fatalf("dial: err = %v, want success %t", err, tc.live == 1)
 			}
@@ -253,19 +363,39 @@ func TestRedisConnsDialTLS(t *testing.T) {
 	}
 }
 
+// newTestDialer builds a dialer with timeout and, when deadline is non-zero, the absolute
+// deadline that far from now. Call it right before the dial: a deadline built in a test table
+// starts running before a parallel subtest gets its turn.
+func newTestDialer(timeout, deadline time.Duration) *net.Dialer {
+	d := &net.Dialer{Timeout: timeout}
+	if deadline != 0 {
+		d.Deadline = time.Now().Add(deadline)
+	}
+	return d
+}
+
 // silentPeer listens on loopback and accepts one connection that never writes, as a Redis host
-// that accepts TCP but never answers TLS; the listener and the connection close at test end.
-func silentPeer(t *testing.T) string {
+// that accepts TCP but never answers TLS. hello closes once the first byte (the TLS ClientHello)
+// arrives; the listener and the connection close at test end, which also ends the read.
+func silentPeer(t *testing.T) (addr string, hello <-chan struct{}) {
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	held := make(chan net.Conn, 1)
+	seen := make(chan struct{})
 	go func() {
 		defer close(held)
-		if c, acceptErr := ln.Accept(); acceptErr == nil {
-			held <- c
+		c, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		held <- c
+		if n, readErr := c.Read(make([]byte, 1)); n > 0 {
+			close(seen)
+		} else if readErr != nil {
+			return
 		}
 	}()
 	t.Cleanup(func() {
@@ -274,22 +404,35 @@ func silentPeer(t *testing.T) string {
 			_ = c.Close()
 		}
 	})
-	return ln.Addr().String()
+	return ln.Addr().String(), seen
+}
+
+// waitHello fails the test unless the silent peer received the TLS ClientHello before the
+// backstop, so a dial that timed out before the handshake started cannot pass as a bounded
+// handshake.
+func waitHello(t *testing.T, hello <-chan struct{}) {
+	t.Helper()
+	timer := time.NewTimer(redisTestBackstop)
+	defer timer.Stop()
+	select {
+	case <-hello:
+	case <-timer.C:
+		t.Fatal("dial returned before the peer saw a TLS ClientHello")
+	}
 }
 
 func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
 	t.Parallel()
 	const bound = 200 * time.Millisecond
 	for _, tc := range []struct {
-		name          string
-		dialer        *net.Dialer
-		callerTimeout time.Duration
+		name                             string
+		timeout, deadline, callerTimeout time.Duration
 	}{
-		{name: "negative dialer timeout bounds the handshake", dialer: &net.Dialer{Timeout: bound}},
-		{name: "negative dialer deadline bounds the handshake", dialer: &net.Dialer{Deadline: time.Now().Add(bound)}},
+		{name: "negative dialer timeout bounds the handshake", timeout: bound},
+		{name: "negative dialer deadline bounds the handshake", deadline: bound},
 		{
-			name:   "boundary earlier caller deadline wins over a long dialer timeout",
-			dialer: &net.Dialer{Timeout: time.Hour}, callerTimeout: bound,
+			name:    "boundary earlier caller deadline wins over a long dialer timeout",
+			timeout: time.Hour, callerTimeout: bound,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -301,10 +444,11 @@ func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
 				defer cancel()
 			}
 			set := newRedisConns(nil)
-			addr := silentPeer(t)
+			addr, hello := silentPeer(t)
+			dialer := newTestDialer(tc.timeout, tc.deadline)
 			done := make(chan error, 1)
 			go func() {
-				c, err := set.dial(nil)(ctx, addr, tc.dialer, &tls.Config{MinVersion: tls.VersionTLS12})
+				c, err := set.dial(nil)(ctx, addr, dialer, &tls.Config{MinVersion: tls.VersionTLS12})
 				if c != nil {
 					_ = c.Close()
 				}
@@ -313,6 +457,7 @@ func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
 			if err := waitDone(t, done); !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("dial: err = %v, want context.DeadlineExceeded", err)
 			}
+			waitHello(t, hello)
 			if got := set.liveCount(); got != 0 {
 				t.Fatalf("liveCount after the failed handshake = %d, want 0", got)
 			}

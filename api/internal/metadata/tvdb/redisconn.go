@@ -23,13 +23,22 @@ var expiredDeadline = time.Unix(1, 0)
 // dialCtxFn has the type of rueidis ClientOption.DialCtxFn.
 type dialCtxFn = func(context.Context, string, *net.Dialer, *tls.Config) (net.Conn, error)
 
+// errRedisConnsDrained refuses a connection dialled after the set drained during Provider.Close.
+var errRedisConnsDrained = errors.New("tvdb: redis connection dialled after close")
+
 // redisConns tracks the open connections of one Redis client, so Close can expire them before
-// rueidis runs its teardown I/O (a PING, then the TLS close_notify write).
+// rueidis runs its teardown I/O (a PING, then the TLS close_notify write), then wait until they
+// are closed (drain).
 type redisConns struct {
 	mu      sync.Mutex
 	live    map[*trackedConn]struct{}
 	expired bool
-	logger  *slog.Logger
+	// draining is set by drain; sealed is set once draining finds no live connection, and drained
+	// closes at that moment.
+	draining bool
+	sealed   bool
+	drained  chan struct{}
+	logger   *slog.Logger
 }
 
 // newRedisConns returns an empty set that logs deadline failures to logger; a nil logger discards
@@ -38,20 +47,66 @@ func newRedisConns(logger *slog.Logger) *redisConns {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &redisConns{live: make(map[*trackedConn]struct{}), logger: logger}
+	return &redisConns{live: make(map[*trackedConn]struct{}), drained: make(chan struct{}), logger: logger}
 }
 
 // track wraps c and adds it to the set. A connection dialled after expire gets the past deadline
-// at once.
-func (s *redisConns) track(c net.Conn) *trackedConn {
+// at once. A connection dialled after the set drained is closed at once and refused with
+// errRedisConnsDrained, so no socket outlives a drained set.
+func (s *redisConns) track(c net.Conn) (*trackedConn, error) {
 	t := &trackedConn{Conn: c, set: s}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.live[t] = struct{}{}
-	if s.expired {
-		s.expireLocked(t)
+	sealed := s.sealed
+	if !sealed {
+		s.live[t] = struct{}{}
+		if s.expired {
+			s.expireLocked(t)
+		}
 	}
-	return t
+	s.mu.Unlock()
+	if !sealed {
+		return t, nil
+	}
+	if err := c.Close(); err != nil {
+		return nil, errors.Join(errRedisConnsDrained, fmt.Errorf("close redis conn: %w", err))
+	}
+	return nil, errRedisConnsDrained
+}
+
+// drain returns a channel that closes once no tracked connection is open; from then on the set is
+// sealed and track refuses new connections. Connections tracked before that, including ones
+// dialled after drain was called, are waited for. A nil set, or one that was never expired, gives
+// a closed channel and stays unsealed: only boundRedis.Close expires a set, and without it no
+// teardown is running to wait for.
+func (s *redisConns) drain() <-chan struct{} {
+	if s == nil {
+		return closedSignal()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.expired {
+		return closedSignal()
+	}
+	s.draining = true
+	s.signalDrainedLocked()
+	return s.drained
+}
+
+// signalDrainedLocked seals the set and closes drained, exactly once, when drain has been called
+// and no tracked connection is open; the caller holds s.mu.
+func (s *redisConns) signalDrainedLocked() {
+	if !s.draining || s.sealed || len(s.live) > 0 {
+		return
+	}
+	s.sealed = true
+	close(s.drained)
+}
+
+// closedSignal returns a channel that is already closed.
+func closedSignal() <-chan struct{} {
+	done := make(chan struct{})
+	close(done)
+	return done
 }
 
 // expire gives every open connection the past deadline and marks the set, so later deadlines
@@ -103,11 +158,12 @@ func (s *redisConns) setDeadline(d time.Time, set func(time.Time) error) error {
 	return nil
 }
 
-// remove drops t from the set.
+// remove drops t from the set and signals drain when t was the last open connection.
 func (s *redisConns) remove(t *trackedConn) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.live, t)
+	s.signalDrainedLocked()
 }
 
 // trackedConn is one connection of a redisConns set. Once the set is expired, every deadline it
@@ -199,7 +255,10 @@ func (s *redisConns) dialTracked(
 	if err != nil {
 		return nil, fmt.Errorf("dial redis %s: %w", dst, err)
 	}
-	tracked := s.track(raw)
+	tracked, err := s.track(raw)
+	if err != nil {
+		return nil, fmt.Errorf("dial redis %s: %w", dst, err)
+	}
 	if tlsConfig == nil {
 		return tracked, nil
 	}
