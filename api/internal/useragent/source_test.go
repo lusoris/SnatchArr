@@ -896,3 +896,57 @@ func TestHTTPClient(t *testing.T) {
 		})
 	}
 }
+
+type countingIdleTransport struct {
+	recordingTripper
+	calls int
+}
+
+func (t *countingIdleTransport) CloseIdleConnections() { t.calls++ }
+
+func TestHTTPClientCloseIdleConnections(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		base func(*countingIdleTransport) http.RoundTripper
+		want int
+	}{
+		{"with closer", func(t *countingIdleTransport) http.RoundTripper { return t }, 1},
+		{"without closer", func(*countingIdleTransport) http.RoundTripper { return &recordingTripper{} }, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inner := &countingIdleTransport{}
+			client := HTTPClient(readTimeout, &sequenceProvider{values: []string{"client/1"}})
+			transport, ok := client.Transport.(Transport)
+			if !ok {
+				t.Fatalf("Transport = %T, want useragent.Transport", client.Transport)
+			}
+			transport.Base = tc.base(inner)
+			client.Transport = transport
+			client.CloseIdleConnections()
+			if inner.calls != tc.want {
+				t.Errorf("CloseIdleConnections calls = %d, want %d", inner.calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestTransportUnwrap(t *testing.T) {
+	t.Parallel()
+
+	base := &countingIdleTransport{}
+	for _, tc := range []struct {
+		name string
+		got  http.RoundTripper
+		want http.RoundTripper
+	}{
+		{"with base", Transport{Base: base}.Unwrap(), base},
+		{"without base", Transport{}.Unwrap(), nil},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: Unwrap() = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+}
