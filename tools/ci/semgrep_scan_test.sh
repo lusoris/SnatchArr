@@ -563,10 +563,11 @@ proc = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell input
 holder = int(proc.stdout.readline())
 proc.wait(timeout=5)
 excerpt, failures = bytearray(), []
-reader = threading.Thread(
+# One expression: func_headers_check.py reads a bare call such as name() at the start of a line
+# as a shell function definition, heredoc bodies included.
+(reader := threading.Thread(
     target=module["drain_git_stderr"], args=(proc, excerpt, failures), daemon=True
-)
-reader.start()
+)).start()
 
 
 def gone(pid):
@@ -682,7 +683,7 @@ if not module.get("beneath_supported", lambda: True)():
 with tempfile.TemporaryDirectory() as base:
     root, outside = Path(base, "root"), Path(base, "outside")
     (root / "real").mkdir(parents=True)
-    outside.mkdir()
+    outside.mkdir(parents=True)
     (outside / "a.go").write_bytes(b"outside")
     (root / "real" / "b.go").write_bytes(b"inside")
     (root / "sub").symlink_to(outside, target_is_directory=True)
