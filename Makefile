@@ -50,7 +50,7 @@ GOMODCACHE       = $(subst \,/,$(shell go env GOMODCACHE))
 GOLUSORIS_VER    = $(shell go list -m -f '{{.Version}}' github.com/golusoris/golusoris)
 GOLUSORIS_SHARED = $(GOMODCACHE)/github.com/golusoris/golusoris@$(GOLUSORIS_VER)/tools/Makefile.shared
 
-.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
+.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-forceimport-live-selftest arr-forceimport-live-qbittorrent arr-forceimport-live-transmission arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
 	images kind-up kind-deploy kind-keda-proof kind-down \
         api-latency api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
 
@@ -395,16 +395,33 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 # flags; then read-back; qBittorrent dropped the torrent, the *arr blocklist holds the
 # release). Rule failed is not driven here. The planted
 # cases (no audio track, only unmapped files, a second status line, no import sent, no
-# removal sent, stalled data that completes, removal without blocklist) must each fail. Not
-# in verify-all (slow, needs Docker and the metadata lookups of both apps).
-arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, stalled torrent removed and blocklisted, planted cases refused (needs Docker)
+# removal sent, stalled data that completes, removal without blocklist) must each fail. A
+# run per download client (CI: one job leg each) repeats the import and removal with
+# Transmission (SNATCHARR_FORCEIMPORT_CLIENT=transmission) and one planted case (the removed
+# torrent back in Transmission) that must fail. Not in verify-all (slow, needs Docker and the
+# metadata lookups of both apps).
+# Serial prerequisites: make -j would start both client stacks at once on the fixed ports 18201-18204.
+.NOTPARALLEL: arr-forceimport-live
+arr-forceimport-live: arr-forceimport-live-qbittorrent arr-forceimport-live-transmission ## Real Sonarr and Radarr, every download client: force import, stalled removal, planted cases refused (needs Docker)
+
+arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, client of each target, host lock)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
-	bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
+	bash tools/e2e/forceimport_targets_test.sh
+	bash tools/e2e/forceimport_lock_test.sh
+
+# Each client target sets SNATCHARR_FORCEIMPORT_CLIENT itself, so a value the caller exported
+# cannot swap the client of a leg (tools/e2e/forceimport_targets_test.sh checks this).
+arr-forceimport-live-qbittorrent: arr-forceimport-live-selftest ## Real Sonarr and Radarr with qBittorrent: the seven planted cases, then the clean run (needs Docker)
+	SNATCHARR_FORCEIMPORT_CLIENT=qbittorrent bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
 	  "audio:no clean, mapped manual-import candidate" "unmapped:no clean, mapped manual-import candidate" \
 	  "second-line:is not id-matched" "skip:is still in the queue" \
 	  "keep:was not removed from the queue" "seeded:is not stalled" "noblock:is not on the blocklist"
+
+arr-forceimport-live-transmission: arr-forceimport-live-selftest ## Real Sonarr and Radarr with Transmission: the planted case held, then the clean run (needs Docker)
+	SNATCHARR_FORCEIMPORT_CLIENT=transmission bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT \
+	  tools/e2e/forceimport_live.sh "held:Transmission still holds"
 
 SNATCHARR_PUSHTITLE_EVIDENCE_DIR ?= .cache/pushtitle-evidence
 
@@ -702,7 +719,8 @@ py-lint: ## ruff over every tracked Python file, pinned, config shared with Coda
 	bash tools/ci/ruff_check_test.sh
 	sh tools/ci/ruff_check.sh .cache/ruff
 
-docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases
+docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases, and the lock it shares (tools/ci/file_lock.sh)
+	bash tools/ci/file_lock_test.sh
 	bash tools/ci/docs_check_test.sh .cache/docs
 	sh tools/ci/docs_check.sh .cache/docs
 
