@@ -11,7 +11,7 @@
 # must pass and must not skip, and each library must hold exactly the one imported file.
 #
 # The second stage covers stalled handling and removal; rule failed is not driven here. Each
-# app also grabs a parseable release whose data qBittorrent never finds, so the torrent stays
+# app also grabs a parseable release whose data the download client never finds, so the torrent stays
 # downloading without progress. TestLiveStalledRemoval sweeps twice in act mode (rule
 # stalled) through queue.Service.SweepAll: the second sweep removes the item with the rule's
 # flags; the test reads the queue back, and verify_removal.py then checks that the download
@@ -25,6 +25,11 @@
 # qbittorrent (default) or transmission. One run starts one client; Transmission gets the
 # shared /downloads folder as its download directory, so it seeds and the apps import
 # like with qBittorrent.
+#
+# Runs take a host lock (tools/ci/mkdir_lock.sh) before they start a container, so client
+# targets started at once run one after the other: SNATCHARR_FORCEIMPORT_LOCK names it (default
+# snatcharr-forceimport-live.lock in the temp folder), SNATCHARR_FORCEIMPORT_LOCK_SECONDS bounds
+# the wait (default 3600).
 #
 # SNATCHARR_FORCEIMPORT_PLANT plants a case the rule must refuse:
 #   audio        the videos carry no audio track, so the *arr rejects every candidate
@@ -75,7 +80,8 @@ esac
 # dc ARGS...: docker compose of this run's project, with the profile of the chosen client.
 dc() { compose -p "$project" -f "$root/tools/e2e/forceimport/compose.yaml" "${cprof[@]}" "$@"; }
 
-# cleanup: on exit, print the app logs of a failed run, remove the compose project and the work dir.
+# cleanup: on exit, print the app logs of a failed run, remove the compose project and the work
+# dir, and release the host lock.
 cleanup() {
     status=$?
     if [ "$status" -ne 0 ] && ! dc logs --no-color --tail 30 sonarr radarr "$client"; then
@@ -85,8 +91,21 @@ cleanup() {
         echo "forceimport-live: could not remove project $project" >&2
     fi
     rm -rf "$work"
+    mkdir_unlock "$lock"
     exit "$status"
 }
+
+# One run per host: every run publishes the same fixed ports, so a second run, such as
+# another client target started by make -j, waits here until the first has removed its stack.
+# The wait comes before the first docker call; a refused run leaves the holder's stack alone.
+# shellcheck source=tools/ci/mkdir_lock.sh
+. "$root/tools/ci/mkdir_lock.sh"
+lock=${SNATCHARR_FORCEIMPORT_LOCK:-${TMPDIR:-/tmp}/snatcharr-forceimport-live.lock}
+if ! mkdir_lock "$lock" "${SNATCHARR_FORCEIMPORT_LOCK_SECONDS:-3600}"; then
+    rm -rf "$work"
+    echo "forceimport-live: another run holds the host lock $lock" >&2
+    exit 1
+fi
 trap cleanup EXIT
 
 label="forceimport-live"

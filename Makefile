@@ -394,11 +394,12 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 .NOTPARALLEL: arr-forceimport-live
 arr-forceimport-live: arr-forceimport-live-qbittorrent arr-forceimport-live-transmission ## Real Sonarr and Radarr, every download client: force import, stalled removal, planted cases refused (needs Docker)
 
-arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, client of each target)
+arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, client of each target, host lock)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
 	bash tools/e2e/forceimport_targets_test.sh
+	bash tools/e2e/forceimport_lock_test.sh
 
 # Each client target sets SNATCHARR_FORCEIMPORT_CLIENT itself, so a value the caller exported
 # cannot swap the client of a leg (tools/e2e/forceimport_targets_test.sh checks this).
