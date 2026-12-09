@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Real Sonarr, Radarr and qBittorrent, each pinned by digest, for
-# tools/e2e/forceimport_live.sh. All three mount the harness's downloads folder at
-# /downloads, so the *arr sees the files qBittorrent seeds and imports them into
-# /downloads/library. files serves the .torrent files the release push names; ffmpeg
-# writes the test videos. Every port is published on loopback only. Renovate's
-# docker-compose manager keeps the pins current.
+# Real Sonarr, Radarr, qBittorrent and Transmission, each pinned by digest, for
+# tools/e2e/forceimport_live.sh. A run starts one of the two clients
+# (SNATCHARR_FORCEIMPORT_CLIENT, default qbittorrent; the transmission service sits in its own
+# profile). All of them mount the harness's downloads folder at /downloads, so the *arr sees
+# the files the chosen client seeds and imports them into /downloads/library. files serves
+# the .torrent files the release push names; ffmpeg writes the test videos. Every port is
+# published on loopback only. Renovate's docker-compose manager keeps the pins current.
 
 x-linuxserver: &linuxserver
   environment: &env
@@ -35,6 +36,18 @@ services:
       <<: *env
       WEBUI_PORT: ${QBITTORRENT_PORT:-18203}
     ports: ["127.0.0.1:${QBITTORRENT_PORT:-18203}:${QBITTORRENT_PORT:-18203}"]
+
+  # The RPC login is the one the *arr download client carries; the harness generates the
+  # password. The *arr names the download directory (/downloads), not Transmission's default.
+  transmission:
+    <<: *linuxserver
+    profiles: [transmission]
+    image: lscr.io/linuxserver/transmission:4.1.3@sha256:d6caecad406774a18511be7bfa99ba5070c17a3bdd7a5d73091651841603273c
+    environment:
+      <<: *env
+      USER: snatch
+      PASS: ${FORCEIMPORT_TRANSMISSION_PASS:-unused}
+    ports: ["127.0.0.1:${TRANSMISSION_PORT:-18204}:9091"]
 
   files:
     image: busybox:1.38.0@sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4
