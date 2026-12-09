@@ -56,6 +56,7 @@ export PATH
 PATH="$WORK/refuse-docker:$PATH"
 export PATH
 REAL_GIT="$(command -v git)"
+case "$REAL_GIT" in /*) ;; *) REAL_GIT="$PWD/$REAL_GIT" ;; esac
 export REAL_GIT
 SED_HELPER="$WORK/sed-file"
 cat > "$SED_HELPER" <<'EOF'
@@ -230,6 +231,8 @@ case "$STUB_MODE" in
   skipped) jq -n '{results: [], errors: [], paths: {scanned: []}}' ;;
   no-json) echo "not a report" ;;
   exit-2) jq -n '{results: [], errors: [], paths: {scanned: $ARGS.positional}}' --args "$@"; exit 2 ;;
+  results-false) jq -n '{results: false, errors: [], paths: {scanned: $ARGS.positional}}' --args "$@" ;;
+  errors-object) jq -n '{results: [], errors: {}, paths: {scanned: $ARGS.positional}}' --args "$@" ;;
 esac
 EOF
 chmod +x "$STUB"
@@ -538,6 +541,65 @@ PY
 )" || got=$?
 check_regression "Git child holding stdout is killed at the deadline" 1 "$got" \
   "timed out" "$out"
+
+# finish_git_listing alone (no listing timer): the leader has exited, a descendant keeps
+# stderr open, and the deadline is 1 s away; the group must be stopped before the timeout.
+got=0
+out="$(run_bounded 30 python3 -I - "$SCAN" 2>&1 <<'PY'
+import os
+import runpy
+import subprocess
+import sys
+import threading
+import time
+
+module = runpy.run_path(sys.argv[1])
+proc = subprocess.Popen(  # noqa: S603 -- fixed argv, no shell input
+    ["sh", "-c", 'sleep 25 >/dev/null & echo "$!"'],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+holder = int(proc.stdout.readline())
+proc.wait(timeout=5)
+excerpt, failures = bytearray(), []
+reader = threading.Thread(
+    target=module["drain_git_stderr"], args=(proc, excerpt, failures), daemon=True
+)
+reader.start()
+
+
+def gone(pid):
+    """Report whether pid has exited (a zombie waiting for its reaper counts)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii") as stat:
+            return stat.read().rsplit(") ", 1)[1].startswith("Z")
+    except OSError:
+        return False
+
+
+try:
+    module["finish_git_listing"](proc, reader, time.monotonic() + 1)
+except module["ScanError"] as err:
+    print(err)
+else:
+    os.kill(holder, 9)
+    sys.exit("finish_git_listing returned while a descendant held stderr")
+for _ in range(50):
+    if gone(holder):
+        print("stderr holder stopped")
+        sys.exit(0)
+    time.sleep(0.1)
+os.kill(holder, 9)
+sys.exit(f"descendant {holder} holding stderr outlived the listing timeout")
+PY
+)" || got=$?
+check_regression "Git descendant holding stderr is stopped at the deadline" 0 "$got" \
+  "stderr holder stopped" "$out"
 
 group_root="$WORK/group-false-root"
 fresh "$group_root"
@@ -936,6 +998,10 @@ echo "ok   finding message cut marker and escaped control bytes"
 expect 1 "scan skips a file" skipped yes "report scanned 0 of 1 files; not scanned: ['main.go']"
 expect 1 "scan prints no report" no-json yes "no JSON report"
 expect 1 "clean report, failing exit" exit-2 yes "semgrep exited 2 with a clean report"
+expect 1 "report results field is false" results-false yes \
+  "batch report field results is bool, expected a list"
+expect 1 "report errors field is an object" errors-object yes \
+  "batch report field errors is dict, expected a list"
 
 # Targets: what a working tree holds, not only what the index lists.
 expect 0 "untracked Go file is scanned" clean yes "Semgrep: 2 files scanned (snapshot sha256:" \

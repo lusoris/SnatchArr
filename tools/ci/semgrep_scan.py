@@ -544,13 +544,19 @@ def drain_git_stderr(proc, excerpt, failures):
 
 
 def finish_git_listing(proc, reader, deadline):
-    """Stop Git and join its stderr reader within the original deadline."""
+    """Stop Git and join its stderr reader within the original deadline.
+
+    A descendant that keeps stderr open past the deadline keeps the reader alive after
+    Git itself has exited, so the process group is stopped again before the timeout is
+    raised, whatever Git's exit status.
+    """
     if proc.returncode is None:
         run_bounded.stop(proc, KILL_SIGNAL)
     proc.stdout.close()
     reader.join(max(0.0, deadline - time.monotonic()))
     proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     if reader.is_alive():
+        run_bounded.stop(proc, KILL_SIGNAL)
         raise ScanError(f"git ls-files timed out after {TIMEOUT_SECONDS}s")
 
 
@@ -796,13 +802,26 @@ def parse_batch_report(result):
     return report
 
 
+def report_list(report, field):
+    """Return a batch report's list field (absent: empty); any other JSON value is a ScanError.
+
+    A report with "results": false and exit 0 would otherwise merge as zero findings.
+    """
+    value = report.get(field, [])
+    if not isinstance(value, list):
+        raise ScanError(
+            f"batch report field {field} is {type(value).__name__}, expected a list"
+        )
+    return value
+
+
 def merge_batch_reports(batch_runs):
     """Merge (report, returncode) pairs into one report and first failing status."""
     merged = {"results": [], "errors": [], "paths": {"scanned": []}}
     nonzero_rc = 0
     for report, returncode in batch_runs:
-        merged["results"].extend(report.get("results") or [])
-        merged["errors"].extend(report.get("errors") or [])
+        merged["results"].extend(report_list(report, "results"))
+        merged["errors"].extend(report_list(report, "errors"))
         paths = report.get("paths") or {}
         merged["paths"]["scanned"].extend(paths.get("scanned") or [])
         if nonzero_rc == 0 and returncode != 0:
