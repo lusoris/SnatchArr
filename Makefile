@@ -52,7 +52,7 @@ GOLUSORIS_SHARED = $(GOMODCACHE)/github.com/golusoris/golusoris@$(GOLUSORIS_VER)
 
 .PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
 	images kind-up kind-deploy kind-keda-proof kind-down \
-        api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
+        api-latency api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -95,6 +95,7 @@ api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + ge
 	go run ./tools/gennosec check
 	$(MAKE) tools-verify
 	$(MAKE) api-cover
+	$(MAKE) api-latency
 	sh tools/spectral/lint_test.sh
 	sh tools/spectral/lint.sh api/openapi/openapi.yaml
 	$(MAKE) api-openapi-breaking
@@ -191,6 +192,15 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 	pct=$$(go tool cover -func=tmp/cover.filtered.out | awk '/^total:/ {gsub("%","",$$3); print $$3}')
 	echo "coverage (non-generated): $${pct}% (min $(API_COVER_MIN)%)"
 	sh ../tools/cover/floor.sh "$$pct" "$(API_COVER_MIN)"
+
+# The latency tests bound wall-clock time, so they skip under -race and under -cover: the coverage
+# run shares the host with every Postgres-backed package. This target runs them alone. A skip exits
+# 0, so latency_step.sh also checks the log for a PASS line per test (#1297). Both tests call
+# t.Parallel(), so -parallel=1 runs them one after the other: neither load skews the other's bound.
+api-latency: ## Wall-clock latency tests alone: no race, no coverage, no other package (#1297)
+	sh tools/cover/latency_step_test.sh
+	mkdir -p api/tmp
+	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
 
 # ── tools/ (Go, root module) ─────────────────────────────────────────────────
 # The gate code under tools/ gets the gate it applies to api/: the same .golangci.yml, go vet,
@@ -379,16 +389,22 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 
 # Rule id_matched (ADR-0013) on real Sonarr and Radarr (tools/e2e/forceimport): each grabs a
 # release by ID under a title it cannot parse, and the production client force-imports it and
-# reads the queue back. The planted cases (no audio track, only unmapped files, a second
-# status line, no import sent) must each fail. Not in verify-all (slow, needs Docker and the
-# metadata lookups of both apps).
-arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, planted cases refused (needs Docker)
+# reads the queue back. A second release per app whose data qBittorrent never finds stays
+# downloading without progress: the stalled rule removes it with the blocklist through the
+# queue service (queue.Service.SweepAll twice: queue read, strike, removal with the rule's
+# flags; then read-back; qBittorrent dropped the torrent, the *arr blocklist holds the
+# release). Rule failed is not driven here. The planted
+# cases (no audio track, only unmapped files, a second status line, no import sent, no
+# removal sent, stalled data that completes, removal without blocklist) must each fail. Not
+# in verify-all (slow, needs Docker and the metadata lookups of both apps).
+arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, stalled torrent removed and blocklisted, planted cases refused (needs Docker)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
 	bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
 	  "audio:no clean, mapped manual-import candidate" "unmapped:no clean, mapped manual-import candidate" \
-	  "second-line:is not id-matched" "skip:is still in the queue"
+	  "second-line:is not id-matched" "skip:is still in the queue" \
+	  "keep:was not removed from the queue" "seeded:is not stalled" "noblock:is not on the blocklist"
 
 SNATCHARR_PUSHTITLE_EVIDENCE_DIR ?= .cache/pushtitle-evidence
 
@@ -438,6 +454,7 @@ e2e-cnpg-backup-restore: ## Chart on CloudNativePG: base backup, database lost, 
 # on until the API and worker are Available and /readyz answers, after a planted install the API
 # refuses (#144). Needs a cluster with the CloudNativePG operator, like e2e-cnpg-pg-upgrade.
 e2e-chart-install: ## Chart install + upgrade from the last published chart until Ready (needs a cluster with the operator)
+	bash tools/e2e/chart_drain_test.sh
 	bash tools/e2e/chart_install.sh
 
 # ── web/ (SvelteKit + sveltesentio) ───────────────────────────────────────────
@@ -531,6 +548,7 @@ deploy-verify: ## helm unittest + render.sh + chart_checks.sh planted cases + he
 	python3 -I tools/deploy/unittest_lint.py
 	helm unittest deploy/helm/snatcharr
 	sh tools/deploy/render_test.sh
+	bash tools/e2e/chart_drain_test.sh
 	helm lint --strict deploy/helm/snatcharr
 	render=$$(mktemp -d)
 	trap 'rm -rf "$$render"' EXIT
@@ -705,6 +723,10 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 	python3 -I tools/ci/roadmap_render.py --check-shape
 	sh tools/ci/roadmap_test.sh
 
+# The ref the Opengrep baseline shrink check in workflows-verify compares against. CI passes the
+# event base commit, since origin/main can move on while a run is in progress.
+OPENGREP_BASE_REF ?= origin/main
+
 workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
 	sh tools/ci/status_test.sh
@@ -714,7 +736,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/exe_lookup_test.py
 	sh tools/ci/codacy_opengrep_scan_test.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py --self-test
-	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref origin/main
+	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref "$(OPENGREP_BASE_REF)"
 	bash tools/ci/generated_files_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/schema_check_test.sh
@@ -732,6 +754,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	esac
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
+	bash tools/ci/pnpm_patch_keys_check_test.sh
+	python3 -I tools/ci/pnpm_patch_keys_check.py
 	bash tools/ci/lane_judge_guard_test.sh
 	bash tools/ci/image_pin_check_test.sh
 	python3 -I tools/ci/image_pin_check.py
@@ -753,12 +777,17 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/release_closes_check.py --self-test
 	python3 -I tools/jellyfin/naming_census.py --self-test
 
-# Not part of verify-all: needs Docker, the network and a forge token (GH_TOKEN, read access).
-# The CI job "workflows" runs it on every pull request.
+# Not part of verify-all: needs Docker, cosign, the network and a forge token (GH_TOKEN, read access).
+# The CI job "workflows" runs these checks on every pull request.
 workflows-lint: ## actionlint + pinned actions (zizmor) on every workflow file, with planted cases, and live Renovate preset-closure coverage
 	bash tools/ci/workflow-check_test.sh
 	bash tools/ci/workflow-check.sh
-	python3 -I tools/ci/renovate_presets.py
+	bash tools/ci/renovate_image_pull_test.sh
+	BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh
+	. tools/ci/tool-versions.env
+	export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
+	ref="$$(bash tools/ci/renovate_image_pull.sh)"
+	python3 -I tools/ci/renovate_presets.py --image "$$ref"
 
 hooks: ## Install git hooks
 	lefthook install

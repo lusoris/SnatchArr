@@ -6,5 +6,5 @@
 
 package workergrpc
 
-// raceDetector reports whether the tests run with the race detector (see skipLatencyUnderRace).
+// raceDetector reports whether the tests run with the race detector (see skipLatencyOutsideSerialStep).
 const raceDetector = false
