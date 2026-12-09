@@ -11,6 +11,10 @@
 #          docker and leaves the holder's lock in place
 #   stale  the lock names a finished process: the run takes it over, reaches docker and
 #          releases the lock on exit
+#   bare   the lock has no pid file (its holder was killed between mkdir and the pid write):
+#          the run takes it over after MKDIR_LOCK_BARE_SECONDS, reaches docker and releases it
+#   stuck  the lock names a finished process but sits in read-only directories, as another
+#          user's lock under a sticky /tmp: the run gives up after the bound instead of spinning
 #   free   no lock: the run reaches docker and releases the lock on exit
 #
 #   tools/e2e/forceimport_lock_test.sh
@@ -22,7 +26,7 @@ set -euo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 harness=${SNATCHARR_FORCEIMPORT_HARNESS:-$root/tools/e2e/forceimport_live.sh}
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 cat >"$tmp/bin/docker" <<'EOF'
 #!/usr/bin/env bash
@@ -33,13 +37,14 @@ chmod +x "$tmp/bin/docker"
 lock="$tmp/forceimport.lock"
 failed=0
 
-# run CASE: run the harness against the lock; sets out (its output), rc and calls (docker calls).
+# run CASE: run the harness against the lock, ended after 30 s; sets out (its output), rc (124
+# when it was ended) and calls (docker calls).
 run() {
     : >"$tmp/$1.docker"
     rc=0
     out=$(PATH="$tmp/bin:$PATH" STUB_DOCKER_LOG="$tmp/$1.docker" PULL_TRIES=1 \
-        SNATCHARR_FORCEIMPORT_LOCK="$lock" SNATCHARR_FORCEIMPORT_LOCK_SECONDS=1 \
-        bash "$harness" 2>&1) || rc=$?
+        SNATCHARR_FORCEIMPORT_LOCK="$lock" SNATCHARR_FORCEIMPORT_LOCK_SECONDS=1 MKDIR_LOCK_BARE_SECONDS=1 \
+        timeout 30 bash "$harness" 2>&1) || rc=$?
     calls=$(wc -l <"$tmp/$1.docker")
 }
 
@@ -77,6 +82,34 @@ if [ -z "$why" ] && [ "$calls" -eq 0 ]; then why="docker never called"; fi
 if [ -z "$why" ] && [ -d "$lock" ]; then why="lock left after the run"; fi
 verdict stale "$why"
 rm -rf "$lock"
+
+mkdir "$lock"
+run bare
+why=""
+if ! grep -q -F -e "left without a pid file" <<<"$out"; then why="no takeover note for the lock without a pid file"; fi
+if [ -z "$why" ] && [ "$calls" -eq 0 ]; then why="docker never called"; fi
+if [ -z "$why" ] && [ -d "$lock" ]; then why="lock left after the run"; fi
+verdict bare "$why"
+rm -rf "$lock"
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "skip stuck: root writes into read-only directories, so the lock cannot be made unremovable"
+else
+    free_lock=$lock
+    lock="$tmp/ro/forceimport.lock"
+    mkdir -p "$lock"
+    printf '%s\n' "$dead" >"$lock/pid"
+    chmod 555 "$lock" "$tmp/ro"
+    run stuck
+    why=""
+    if [ "$rc" -eq 124 ]; then why="the run still waited after 30 s, past its 1 s bound"; fi
+    if [ -z "$why" ] && [ "$rc" -eq 0 ]; then why="the run passed"; fi
+    if [ -z "$why" ] && [ "$calls" -ne 0 ]; then why="docker called $calls times without the lock"; fi
+    if [ -z "$why" ] && ! grep -q -F -e "held for 1s" <<<"$out"; then why="no held-for-1s message"; fi
+    verdict stuck "$why"
+    chmod 755 "$tmp/ro" "$lock"
+    lock=$free_lock
+fi
 
 run free
 why=""
