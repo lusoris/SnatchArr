@@ -4224,7 +4224,7 @@ components:
           maximum: 3650
         user_agent:
           type: string
-          description: "Empty sends the built-in default SnatchArr/<version>."
+          description: "Empty sends the built-in default SnatchArr/<version>. The server is stricter than this schema: it trims surrounding white space and refuses a value holding an ASCII control character other than tab, or DEL, with 422."
           minLength: 0
           maxLength: 200
         global_hourly_cap:

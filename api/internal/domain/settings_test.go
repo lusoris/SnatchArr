@@ -191,6 +191,13 @@ func TestSettingsUserAgent(t *testing.T) {
 		{"too long", strings.Repeat("a", 201), true},
 		{"newline", "a\nb", true},
 		{"trailing newline", "Foo/1\n", false},
+		{"tab", "Foo/1\tbar", false},
+		{"non-ascii", "Foo/1 café", false},
+		{"vertical tab", "Foo/1\vbar", true},
+		{"nul", "Foo/1\x00bar", true},
+		{"escape", "Foo/1\x1bbar", true},
+		{"del", "Foo/1\x7fbar", true},
+		{"unit separator", "Foo/1\x1fbar", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

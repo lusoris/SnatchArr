@@ -330,6 +330,10 @@ jobs:
               - 'tools/e2e/cnpg_backup_restore.sh'
               - 'tools/e2e/cnpg_lib.sh'
               - 'tools/e2e/chart_install.sh'
+              # The deploy job runs these through deploy-verify and e2e-chart-install.
+              - 'tools/e2e/chart_drain.sh'
+              - 'tools/e2e/chart_drain_test.sh'
+              - 'tools/e2e/live_lib.sh'
               - 'tools/e2e/fingerprint.sql'
               - 'tools/e2e/dev_compose_smoke.sh'
               - 'tools/e2e/planted.sh'
@@ -470,6 +474,11 @@ jobs:
         run: make tools-test
       - name: Coverage ratchet (non-generated packages)
         run: make api-cover
+      # Linux only (HISS-21), as the rest of this job: the two latency tests run on Postgres Linux
+      # containers that testcontainers starts through Docker; the macOS runners have no Docker and
+      # the Windows runners run no Linux containers.
+      - name: Serial latency step (wall-clock bounds, #1297)
+        run: make api-latency
 
   api-security:
     name: api / security (gosec + govulncheck)
@@ -749,7 +758,8 @@ jobs:
       - *checkout
       - uses: ./.github/actions/setup-go
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
-      # force-imports an ID-matched release after four planted cases it must refuse.
+      # force-imports an ID-matched release and removes a stalled torrent with the
+      # blocklist, after seven planted cases it must refuse.
       - name: make arr-forceimport-live
         run: make arr-forceimport-live
 

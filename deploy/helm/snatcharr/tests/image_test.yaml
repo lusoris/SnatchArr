@@ -79,10 +79,26 @@ tests:
     asserts:
       - notFailedTemplate: {}
 
-  - it: boundary - api 0.1.0 renders
+  # API: the migrate-deployment-strategy hook subcommand ships from 0.9.0 (#1359).
+  - it: negative - api 0.8.1 lacks the strategy migration subcommand and fails the render
     template: api-deployment.yaml
     set:
-      image.api.tag: 0.1.0
+      image.api.tag: 0.8.1
+    asserts:
+      - failedTemplate:
+          errorPattern: "image.api.tag: 0.8.1 is older than this chart supports"
+
+  - it: boundary - api 0.9.0 renders
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.9.0
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: boundary - api 0.9.0-rc.1 renders
+    template: api-deployment.yaml
+    set:
+      image.api.tag: 0.9.0-rc.1
     asserts:
       - notFailedTemplate: {}
 
@@ -98,16 +114,15 @@ tests:
           value: ghcr.io/lusoris/snatcharr-worker:sha-1a2b3c4
 
   # Migration off `latest` (docs/deployment.md, "Migrate off latest"): `latest` stopped at 0.8.1.
-  # Positive: the version and digest that `latest` resolves to render unchanged, for both images.
-  - it: positive - api pinned to 0.8.1 by digest renders the pin
+  # The 0.8.1 api image works only with the 0.8.1 chart: these templates need 0.9.0 (#1359), so
+  # its pin fails the render. Positive: the worker version and digest render unchanged.
+  - it: negative - api pinned to 0.8.1 by digest fails the render
     template: api-deployment.yaml
     set:
       image.api.tag: 0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49
     asserts:
-      - notFailedTemplate: {}
-      - equal:
-          path: spec.template.spec.containers[0].image
-          value: ghcr.io/lusoris/snatcharr-api:0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49
+      - failedTemplate:
+          errorPattern: "image.api.tag: 0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49 is older than this chart supports"
 
   - it: positive - worker pinned to 0.8.1 by digest renders the pin
     template: worker-deployment.yaml
