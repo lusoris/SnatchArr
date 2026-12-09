@@ -601,6 +601,106 @@ PY
 check_regression "Git descendant holding stderr is stopped at the deadline" 0 "$got" \
   "stderr holder stopped" "$out"
 
+# A batch the host refuses with E2BIG is split in two and retried, within the batch cap.
+got=0
+out="$(run_bounded 60 python3 -I - "$SCAN" 2>&1 <<'PY'
+import json
+import os
+import runpy
+import sys
+import types
+
+module = runpy.run_path(sys.argv[1])
+argv_too_long, scan_error = module["ArgvTooLong"], module["ScanError"]
+prefix_len = len(module["SCAN_PREFIX_ARGS"])
+if os.uname().sysname == "Linux":
+    true = module["which_absolute"]("true")
+    try:
+        module["run_semgrep"](true, ["x" * 200000], "/", dict(os.environ), timeout=10)
+    except argv_too_long as err:
+        print(f"one 200000-byte argument: {err}")
+    else:
+        sys.exit("a 200000-byte argument started")
+else:
+    print(f"skip the E2BIG launch: {os.uname().sysname} has other argv limits")
+
+
+def fake(limit, ran):
+    """Return a Semgrep stand-in that refuses batches over limit targets with ArgvTooLong."""
+
+    def call(args, timeout):
+        batch = args[prefix_len:]
+        if timeout <= 0:
+            raise AssertionError("launch without time left")
+        if len(batch) > limit:
+            raise argv_too_long("fake E2BIG")
+        ran.append(batch)
+        report = {"results": [], "errors": [], "paths": {"scanned": batch}}
+        return types.SimpleNamespace(stdout=json.dumps(report), stderr="", returncode=0)
+
+    call.prefix = ["semgrep"]
+    return call
+
+
+names = [f"t{i}.go" for i in range(7)]
+ran = []
+merged, rc = module["run_scan_batches"](fake(2, ran), names)
+if merged["paths"]["scanned"] != names or rc != 0 or max(len(b) for b in ran) > 2:
+    raise AssertionError(f"split scan: {merged['paths']['scanned']} rc {rc} batches {ran}")
+print(f"7 targets in {len(ran)} batches of at most 2")
+for limit, count, needle in ((0, 7, "E2BIG"), (1, 17, "targets exceed 16 scan batches")):
+    ran = []
+    try:
+        module["run_scan_batches"](fake(limit, ran), [f"t{i}.go" for i in range(count)])
+    except argv_too_long as err:
+        sys.exit(f"limit {limit}: ArgvTooLong escaped: {err}")
+    except scan_error as err:
+        if needle not in str(err):
+            sys.exit(f"limit {limit}: {err}")
+        print(f"limit {limit}, {count} targets: {err}")
+    else:
+        sys.exit(f"limit {limit}: scan passed")
+print("argv split cases passed")
+PY
+)" || got=$?
+check_regression "batch refused with E2BIG is split within the batch cap" 0 "$got" \
+  "argv split cases passed" "$out"
+
+# Snapshot reads walk below the root and follow no symlink in any component.
+got=0
+out="$(run_bounded 30 python3 -I - "$SCAN" 2>&1 <<'PY'
+import runpy
+import sys
+import tempfile
+from pathlib import Path
+
+module = runpy.run_path(sys.argv[1])
+if not module.get("beneath_supported", lambda: True)():
+    print("skip: os.open takes no dir_fd here")
+    print("snapshot reads stay below the root")
+    sys.exit(0)
+with tempfile.TemporaryDirectory() as base:
+    root, outside = Path(base, "root"), Path(base, "outside")
+    (root / "real").mkdir(parents=True)
+    outside.mkdir()
+    (outside / "a.go").write_bytes(b"outside")
+    (root / "real" / "b.go").write_bytes(b"inside")
+    (root / "sub").symlink_to(outside, target_is_directory=True)
+    read = module["read_scan_input"]
+    if read(root, "real/b.go") != b"inside":
+        raise AssertionError("real/b.go bytes differ")
+    for name in ("sub/a.go", "../outside/a.go", str(outside / "a.go"), "real//b.go", "./real/b.go"):
+        try:
+            got = read(root, name)
+        except module["BoundedReadError"]:
+            continue
+        sys.exit(f"{name} read {got!r}")
+print("snapshot reads stay below the root")
+PY
+)" || got=$?
+check_regression "snapshot read refuses a parent symlink, .. and an absolute name" 0 "$got" \
+  "snapshot reads stay below the root" "$out"
+
 group_root="$WORK/group-false-root"
 fresh "$group_root"
 mkdir -p "$WORK/git-group-stub"

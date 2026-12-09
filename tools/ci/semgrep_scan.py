@@ -6,7 +6,8 @@ are parsed by Semgrep only. Fixture enumeration refuses symlinks and outside-roo
 paths and caps directory entries at MAX_FIXTURE_DIR_ENTRIES (256). The scanner
 snapshots rules, fixtures and targets, replays every fixture, scans targets in at
 most MAX_SCAN_BATCHES (16) batches within ARGV_BUDGET_BYTES (30000 on Windows,
-262144 elsewhere) under one TIMEOUT_SECONDS deadline, and re-checks live inputs.
+262144 elsewhere) under one TIMEOUT_SECONDS deadline, splitting a batch the host
+still refuses with E2BIG, and re-checks live inputs.
 
 `--image` runs the pinned container; `--semgrep PATH` runs a local binary with
 inherited `SEMGREP_*` variables stripped and state stored in a temporary directory.
@@ -26,6 +27,7 @@ Usage: python3 -I tools/ci/semgrep_scan.py --image NAME:TAG@sha256:DIGEST
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -97,6 +99,18 @@ class ScanError(Exception):
     """A scan that cannot be trusted or that found a violation."""
 
 
+class ArgvTooLong(ScanError):
+    """The host refused a launch with E2BIG: the effective argv limit depends on the stack
+    limit and the environment, so a batch within ARGV_BUDGET_BYTES can still be too long."""
+
+
+def launch_error(program, err):
+    """Return the error for a failed launch of program: ArgvTooLong for E2BIG, else ScanError."""
+    if isinstance(err, OSError) and err.errno == errno.E2BIG:
+        return ArgvTooLong(f"{program} did not start: argument list too long (E2BIG)")
+    return ScanError(f"{program} did not complete: {err}")
+
+
 def resolve_docker(value) -> str:
     """Resolve --docker on PATH when allowed by name, else require an executable '/.../docker' file."""
     if value in ALLOWED_DOCKER:
@@ -155,7 +169,7 @@ def run_docker(docker, args, root, timeout=TIMEOUT_SECONDS):
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as err:
-        raise ScanError(f"{docker} did not complete: {err}") from err
+        raise launch_error(docker, err) from err
 
 
 def run_semgrep(binary, args, root, env, timeout=TIMEOUT_SECONDS):
@@ -172,7 +186,7 @@ def run_semgrep(binary, args, root, env, timeout=TIMEOUT_SECONDS):
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as err:
-        raise ScanError(f"{binary} did not complete: {err}") from err
+        raise launch_error(binary, err) from err
 
 
 def image_runner(docker, image, root, snapshot):
@@ -678,9 +692,67 @@ def is_config_input(name):
     return name == RULES or name.startswith(FIXTURES + "/")
 
 
+def beneath_supported():
+    """Report whether os.open takes dir_fd and O_DIRECTORY and O_NOFOLLOW exist (not on Windows)."""
+    return (
+        os.open in os.supports_dir_fd
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+    )
+
+
+def plain_parts(name):
+    """Split a repository-relative name, refusing an absolute name and empty, . or .. parts."""
+    parts = name.split("/")
+    if name.startswith("/") or any(part in ("", ".", "..") for part in parts):
+        raise BoundedReadError(f"{name}: not a plain relative path")
+    return parts
+
+
+def read_beneath(root, name, limit):
+    """Read name below root one component at a time without following any symlink.
+
+    root opens as a directory, each parent with O_DIRECTORY | O_NOFOLLOW relative to the
+    one before, and the file with O_NOFOLLOW | O_NONBLOCK, so a parent directory replaced
+    by a symlink after discovery is refused instead of read outside root.
+    """
+    parts = plain_parts(name)
+    path = root / name
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    dir_fds = []
+    try:
+        dir_fds.append(os.open(root, flags))
+        for part in parts[:-1]:
+            dir_fds.append(os.open(part, flags | os.O_NOFOLLOW, dir_fd=dir_fds[-1]))
+        fd = os.open(
+            parts[-1], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=dir_fds[-1]
+        )
+        try:
+            data = _read_regular_fd(fd, path, limit, None)
+        finally:
+            os.close(fd)
+    except BoundedReadError:
+        raise
+    except OSError as err:
+        raise BoundedReadError(f"{path}: {err}") from err
+    finally:
+        for dir_fd in dir_fds:
+            os.close(dir_fd)
+    if len(data) > limit:
+        raise BoundedReadError(f"{path}: content exceeds {limit} bytes")
+    return data
+
+
 def read_scan_input(root, name):
-    """Read a rule configuration, fixture, or Go target using its byte limit."""
+    """Read a rule configuration, fixture, or Go target using its byte limit.
+
+    Where os.open takes dir_fd (POSIX), the read walks name below root and follows no
+    symlink in any component; elsewhere (Windows) read_bounded_bytes refuses a symlink
+    in the final component only.
+    """
     limit = MAX_CONFIG_BYTES if is_config_input(name) else MAX_TARGET_BYTES
+    if beneath_supported():
+        return read_beneath(root, name, limit)
     return read_bounded_bytes(root / name, limit)
 
 
@@ -760,6 +832,14 @@ def argv_bytes(args):
     return sum(len(arg.encode("utf-8")) + 1 for arg in args)
 
 
+def batch_cap_error():
+    """Return the ScanError for more than MAX_SCAN_BATCHES batches, naming both bounds."""
+    return ScanError(
+        f"targets exceed {MAX_SCAN_BATCHES} scan batches "
+        f"at {ARGV_BUDGET_BYTES} argv bytes per batch"
+    )
+
+
 def plan_scan_batches(target_names, runner_prefix=()):
     """Split target_names into <= MAX_SCAN_BATCHES batches within ARGV_BUDGET_BYTES."""
     base_bytes = argv_bytes([*runner_prefix, *SCAN_PREFIX_ARGS])
@@ -775,10 +855,7 @@ def plan_scan_batches(target_names, runner_prefix=()):
             )
         if current and current_bytes + item_bytes > ARGV_BUDGET_BYTES:
             if len(batches) + 1 >= MAX_SCAN_BATCHES:
-                raise ScanError(
-                    f"targets exceed {MAX_SCAN_BATCHES} scan batches "
-                    f"at {ARGV_BUDGET_BYTES} argv bytes per batch"
-                )
+                raise batch_cap_error()
             batches.append(current)
             current = [name]
             current_bytes = base_bytes + item_bytes
@@ -829,18 +906,48 @@ def merge_batch_reports(batch_runs):
     return merged, nonzero_rc
 
 
+def split_refused_batch(pending, batch, done, err):
+    """Put both halves of a batch refused with E2BIG at the front of pending, order kept.
+
+    done batches ran already; the halves must keep done + pending within MAX_SCAN_BATCHES.
+    A single target that the host still refuses cannot be split.
+    """
+    if len(batch) < 2:
+        raise ScanError(
+            f"target refused with E2BIG even alone: {batch[0][:80]}"
+        ) from err
+    if done + len(pending) + 2 > MAX_SCAN_BATCHES:
+        raise batch_cap_error() from err
+    half = len(batch) // 2
+    pending[:0] = [batch[:half], batch[half:]]
+
+
 def run_scan_batches(semgrep, target_names):
-    """Scan target batches under one TIMEOUT_SECONDS deadline and merge reports."""
+    """Scan target batches under one TIMEOUT_SECONDS deadline and merge reports.
+
+    A batch the host refuses with E2BIG (ArgvTooLong) is split in two and retried, with
+    at most MAX_SCAN_BATCHES batches in all; every launch gets the time left of the
+    shared deadline.
+    """
     prefix = getattr(semgrep, "prefix", ["semgrep"])
-    batches = plan_scan_batches(target_names, prefix)
+    pending = plan_scan_batches(target_names, prefix)
     deadline = time.monotonic() + TIMEOUT_SECONDS
     batch_runs = []
-    for batch in batches:
+    for _ in range(2 * MAX_SCAN_BATCHES):
+        if not pending:
+            break
+        batch = pending.pop(0)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise ScanError(f"semgrep scan timed out after {TIMEOUT_SECONDS}s")
-        result = semgrep([*SCAN_PREFIX_ARGS, *batch], timeout=remaining)
+        try:
+            result = semgrep([*SCAN_PREFIX_ARGS, *batch], timeout=remaining)
+        except ArgvTooLong as err:
+            split_refused_batch(pending, batch, len(batch_runs), err)
+            continue
         batch_runs.append((parse_batch_report(result), result.returncode))
+    if pending:
+        raise batch_cap_error()
     return merge_batch_reports(batch_runs)
 
 
