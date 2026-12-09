@@ -26,7 +26,7 @@
 # shared /downloads folder as its download directory, so it seeds and the apps import
 # like with qBittorrent.
 #
-# Runs take a host lock (tools/ci/mkdir_lock.sh) before they start a container, so client
+# Runs take a host lock (tools/ci/file_lock.sh) before they start a container, so client
 # targets started at once run one after the other: SNATCHARR_FORCEIMPORT_LOCK names it (default
 # snatcharr-forceimport-live.lock in the temp folder), SNATCHARR_FORCEIMPORT_LOCK_SECONDS bounds
 # the wait (default 3600).
@@ -91,17 +91,17 @@ cleanup() {
         echo "forceimport-live: could not remove project $project" >&2
     fi
     rm -rf "$work"
-    mkdir_unlock "$lock"
+    file_unlock
     exit "$status"
 }
 
 # One run per host: every run publishes the same fixed ports, so a second run, such as
 # another client target started by make -j, waits here until the first has removed its stack.
 # The wait comes before the first docker call; a refused run leaves the holder's stack alone.
-# shellcheck source=tools/ci/mkdir_lock.sh
-. "$root/tools/ci/mkdir_lock.sh"
-lock=${SNATCHARR_FORCEIMPORT_LOCK:-${TMPDIR:-/tmp}/snatcharr-forceimport-live.lock}
-if ! mkdir_lock "$lock" "${SNATCHARR_FORCEIMPORT_LOCK_SECONDS:-3600}"; then
+# shellcheck source=tools/ci/file_lock.sh
+. "$root/tools/ci/file_lock.sh"
+lock=${SNATCHARR_FORCEIMPORT_LOCK:-${TMPDIR:-/tmp}/snatcharr-forceimport-live.flock}
+if ! file_lock "$lock" "${SNATCHARR_FORCEIMPORT_LOCK_SECONDS:-3600}"; then
     rm -rf "$work"
     echo "forceimport-live: another run holds the host lock $lock" >&2
     exit 1

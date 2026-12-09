@@ -36,16 +36,17 @@ cache="$(cd "$cache" && pwd)"
 req_hash="$(sha256sum "$requirements" | cut -c1-12)"
 venv="$cache/docs-$req_hash"
 # One check at a time per environment: a second check on a cold cache would otherwise
-# clear the environment while the first installs into it (tools/ci/mkdir_lock.sh).
-# shellcheck source=tools/ci/mkdir_lock.sh
-. "$HERE/mkdir_lock.sh"
-lock="$venv.lock"
-mkdir_lock "$lock" "${DOCS_LOCK_SECONDS:-900}" || exit 1
+# clear the environment while the first installs into it (tools/ci/file_lock.sh; the
+# kernel releases the lock of a killed check).
+# shellcheck source=tools/ci/file_lock.sh
+. "$HERE/file_lock.sh"
+lock="$venv.flock"
+file_lock "$lock" "${DOCS_LOCK_SECONDS:-900}" || exit 1
 tmp=""
 # cleanup releases the environment lock and removes the build output.
 cleanup() {
   [ -z "$tmp" ] || rm -rf "$tmp"
-  mkdir_unlock "$lock"
+  file_unlock
 }
 trap cleanup 0
 trap 'exit 1' HUP INT TERM

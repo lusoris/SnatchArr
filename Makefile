@@ -719,7 +719,8 @@ py-lint: ## ruff over every tracked Python file, pinned, config shared with Coda
 	bash tools/ci/ruff_check_test.sh
 	sh tools/ci/ruff_check.sh .cache/ruff
 
-docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases
+docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases, and the lock it shares (tools/ci/file_lock.sh)
+	bash tools/ci/file_lock_test.sh
 	bash tools/ci/docs_check_test.sh .cache/docs
 	sh tools/ci/docs_check.sh .cache/docs
 
