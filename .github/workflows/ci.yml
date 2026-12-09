@@ -764,9 +764,12 @@ jobs:
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
       # force-imports an ID-matched release and removes a stalled torrent with the
       # blocklist; one leg per download client, qBittorrent after seven planted cases it must
-      # refuse, Transmission after one.
+      # refuse, Transmission after one. The client reaches the run script through env, never
+      # as an expression inside it (zizmor template-injection, tools/ci/workflow-check.sh).
       - name: make arr-forceimport-live
-        run: make arr-forceimport-live-${{ matrix.client }}
+        env:
+          FORCEIMPORT_CLIENT: ${{ matrix.client }}
+        run: make "arr-forceimport-live-$FORCEIMPORT_CLIENT"
 
   arr-pushtitle-live:
     name: push-title import (real Sonarr v3 and v4)
