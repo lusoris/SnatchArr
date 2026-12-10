@@ -53,17 +53,16 @@ interface Layering {
 	covered: string[];
 }
 
-/** Distance of the corner probes from the edges of an option's visible part, clear of rounded corners. */
-const CORNER_INSET = 8;
-
 /**
  * Probes each option at five points of its visible part (the option box clipped to the list's
  * padding box and the viewport; options scrolled out of the list are skipped): the centre and the
- * four corners, inset by up to CORNER_INSET px. `document.elementFromPoint` at every point must
- * return the option or a descendant of it. Hit testing skips elements with `pointer-events: none`
- * and inert content, so the negative case counts painted pixels instead.
+ * four corners, inset by up to 8 px. `document.elementFromPoint` at every point must return the
+ * option or a descendant of it. Hit testing skips elements with `pointer-events: none` and inert
+ * content, so the negative case counts painted pixels instead.
  */
 async function optionLayering(page: Page): Promise<Layering> {
+	/** Distance of the corner probes from the edges of an option's visible part, clear of rounded corners. */
+	const cornerInset = 8;
 	return commandList(page)
 		.getByRole('option')
 		.evaluateAll((options, inset) => {
@@ -98,23 +97,22 @@ async function optionLayering(page: Page): Promise<Layering> {
 				)
 				.map(({ option }) => option.textContent.trim());
 			return { probed: probes.length, covered };
-		}, CORNER_INSET);
+		}, cornerInset);
 }
-
-/** The cover's colour, sRGB magenta (#f0f): no palette surface, text or accent uses it. */
-const COVER_COLOUR = 'oklch(70.17% 0.3225 328.36)';
 
 /**
  * Opaque page content at the highest z-index over the whole viewport, as issue 1295 reported.
  * `pointer-events: none` keeps it out of hit testing, so only paint order keeps it under the list.
  */
 async function coverPage(page: Page): Promise<void> {
+	/** The cover's colour, sRGB magenta (#f0f): no palette surface, text or accent uses it. */
+	const coverColour = 'oklch(70.17% 0.3225 328.36)';
 	await page.evaluate((colour) => {
 		const cover = document.createElement('div');
 		cover.dataset.testid = 'page-cover';
 		cover.style.cssText = `position:fixed;inset:0;z-index:2147483647;pointer-events:none;background:${colour}`;
 		document.body.append(cover);
-	}, COVER_COLOUR);
+	}, coverColour);
 }
 
 interface Clip {
@@ -123,9 +121,6 @@ interface Clip {
 	width: number;
 	height: number;
 }
-
-/** The page's top-left corner, outside the centred palette panel. */
-const PAGE_CORNER: Clip = { x: 0, y: 0, width: 16, height: 16 };
 
 /**
  * The list's box less a band at each side as wide as the panel's corner radius. The list fills
@@ -151,30 +146,38 @@ interface CoverShare {
 
 /**
  * Screenshots the clip (animations finished, caret hidden) and counts its cover-coloured pixels.
- * The screenshot shows what is painted on top, so hit testing plays no part.
+ * The screenshot shows what is painted on top, so hit testing plays no part. A screenshot of more
+ * than maxPixels pixels is refused, not counted in part: every clip here lies inside one viewport.
  */
 async function coverShare(page: Page, clip: Clip): Promise<CoverShare> {
+	/** Upper bound of the pixel loop: a 1920 × 1080 viewport is about 2.1 million pixels. */
+	const maxPixels = 4_000_000;
 	const png = await page.screenshot({ animations: 'disabled', caret: 'hide', clip });
-	return page.evaluate(async (base64) => {
-		const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
-		const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
-		const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-		const context = canvas.getContext('2d');
-		if (context === null) throw new Error('no 2d context to read the screenshot');
-		context.drawImage(bitmap, 0, 0);
-		const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height);
-		let cover = 0;
-		for (let i = 0; i < data.length; i += 4) {
-			const [red, green, blue] = [data[i], data[i + 1], data[i + 2]];
-			const magenta =
-				red >= 100 &&
-				blue >= 100 &&
-				green * 5 <= Math.min(red, blue) &&
-				Math.abs(red - blue) * 6 <= Math.max(red, blue);
-			if (magenta) cover += 1;
-		}
-		return { cover, total: data.length / 4 };
-	}, png.toString('base64'));
+	return page.evaluate(
+		async ({ base64, limit }) => {
+			const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+			const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
+			const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+			const context = canvas.getContext('2d');
+			if (context === null) throw new Error('no 2d context to read the screenshot');
+			context.drawImage(bitmap, 0, 0);
+			const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height);
+			const total = data.length / 4;
+			if (total > limit) throw new Error(`the screenshot has ${total} pixels, at most ${limit}`);
+			let cover = 0;
+			for (let pixel = 0; pixel < total; pixel += 1) {
+				const [red, green, blue] = data.subarray(pixel * 4, pixel * 4 + 3);
+				const magenta =
+					red >= 100 &&
+					blue >= 100 &&
+					green * 5 <= Math.min(red, blue) &&
+					Math.abs(red - blue) * 6 <= Math.max(red, blue);
+				if (magenta) cover += 1;
+			}
+			return { cover, total };
+		},
+		{ base64: png.toString('base64'), limit: maxPixels }
+	);
 }
 
 for (const target of pages) {
@@ -215,7 +218,8 @@ for (const target of pages) {
 			);
 			await coverPage(page);
 			await expect(page.getByTestId('page-cover')).toBeVisible();
-			const corner = await coverShare(page, PAGE_CORNER);
+			// The page's top-left corner, outside the centred palette panel.
+			const corner = await coverShare(page, { x: 0, y: 0, width: 16, height: 16 });
 			expect(corner.cover, 'the cover paints the whole page corner').toBe(corner.total);
 			expect((await coverShare(page, list)).cover, 'no cover pixel reaches the list').toBe(0);
 		});
