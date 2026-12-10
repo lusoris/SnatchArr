@@ -50,7 +50,7 @@ GOMODCACHE       = $(subst \,/,$(shell go env GOMODCACHE))
 GOLUSORIS_VER    = $(shell go list -m -f '{{.Version}}' github.com/golusoris/golusoris)
 GOLUSORIS_SHARED = $(GOMODCACHE)/github.com/golusoris/golusoris@$(GOLUSORIS_VER)/tools/Makefile.shared
 
-.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-forceimport-live-selftest arr-forceimport-live-qbittorrent arr-forceimport-live-transmission arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep web-codacy-eslint release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
+.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-forceimport-live-selftest arr-forceimport-live-qbittorrent arr-forceimport-live-transmission arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep codacy-cli web-codacy-eslint release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
 	images kind-up kind-deploy kind-keda-proof kind-down \
         api-latency api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
 
@@ -242,27 +242,34 @@ tools-gosec: ## gosec over tools/ built with the apicompatgate tag
 # pinned by tools/ci/codacy_opengrep/package-lock.json, ratcheted by the committed baseline; the
 # scanner downloads the pinned Opengrep release (network). That binary is Linux x86_64 only, so
 # other hosts skip with that reason; CI runs the scan in the semgrep job.
-tools-opengrep: ## Codacy Opengrep Python rules over tracked Python files, against tools/ci/codacy_opengrep/baseline.json
+tools-opengrep: codacy-cli ## Codacy Opengrep Python rules over tracked Python files, against tools/ci/codacy_opengrep/baseline.json
 	case "$$(uname -s)-$$(uname -m)" in
 	  Linux-x86_64) ;;
 	  *) echo "tools-opengrep: skipped on $$(uname -s)-$$(uname -m): the pinned Opengrep binary is Linux x86_64 only"; exit 0 ;;
 	esac
-	(cd tools/ci/codacy_opengrep && npm ci --ignore-scripts --no-audit)
 	python3 -I tools/ci/codacy_opengrep_scan.py
+
+# The @codacy/analysis-cli both Codacy mirrors run (tools-opengrep, web-codacy-eslint), installed
+# from tools/ci/codacy_opengrep/package-lock.json within 10 minutes (tools/ci/run_bounded.py). One
+# prerequisite of both, so make runs it once per invocation and make -j never runs two npm ci into
+# one node_modules.
+codacy-cli: ## Install the pinned @codacy/analysis-cli into tools/ci/codacy_opengrep (network)
+	python3 -I tools/ci/run_bounded.py 600 npm ci --ignore-scripts --no-audit --prefix tools/ci/codacy_opengrep
 
 # The ref the Codacy ESLint8 delta compares against: the merge base of it and HEAD. CI passes the
 # event base commit with --base-commit instead (.github/workflows/ci.yml, semgrep job).
 CODACY_ESLINT_BASE_REF ?= origin/main
 
 # Codacy's ESLint8 patterns (tools/ci/codacy_eslint/eslint8.config.json) over the JavaScript and
-# TypeScript files changed against the merge base with CODACY_ESLINT_BASE_REF, linted at that base
-# and at HEAD through the @codacy/analysis-cli pinned in tools/ci/codacy_opengrep; a finding the
-# change adds fails, one already on the base line passes (tools/ci/codacy_eslint_delta.py). The CLI
+# TypeScript files (.js .jsx .mjs .cjs .ts .tsx) changed against the merge base with
+# CODACY_ESLINT_BASE_REF, linted at that base and at HEAD through the @codacy/analysis-cli pinned in
+# tools/ci/codacy_opengrep; a finding the change adds fails, one already on the base line passes
+# (tools/ci/codacy_eslint_delta.py). The planted canary is linted on every run. The CLI
 # installs the pinned ESLint8 payload into .cache/codacy-eslint (network, once). HEAD is linted, not
 # the working tree: commit first. Type information is off, so the 25 type-aware rules Codacy runs in
-# the cloud do not run here. workflows-verify replays its planted cases offline.
-web-codacy-eslint: ## Codacy ESLint8 patterns: no finding a change adds against CODACY_ESLINT_BASE_REF (lints HEAD: commit first)
-	(cd tools/ci/codacy_opengrep && npm ci --ignore-scripts --no-audit)
+# the cloud do not run here. workflows-verify replays its planted cases offline. It needs node, npm,
+# git and python3 only, no platform binary, so no host skips it; CI runs it on Linux, as every job.
+web-codacy-eslint: codacy-cli ## Codacy ESLint8 patterns: no finding a change adds against CODACY_ESLINT_BASE_REF (lints HEAD: commit first)
 	python3 -I tools/ci/codacy_eslint_delta.py --base-ref "$(CODACY_ESLINT_BASE_REF)"
 
 # ── worker/ (Rust) ────────────────────────────────────────────────────────────

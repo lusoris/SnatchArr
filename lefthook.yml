@@ -124,8 +124,11 @@ pre-push:
       glob:
         - "*.js"
         - "*.jsx"
+        - "*.mjs"
+        - "*.cjs"
         - "*.ts"
         - "*.tsx"
+        - ".codacy.yml"
         - "tools/ci/codacy_eslint/**"
         - "tools/ci/codacy_eslint_delta.py"
         - "tools/ci/codacy_opengrep/package*.json"
