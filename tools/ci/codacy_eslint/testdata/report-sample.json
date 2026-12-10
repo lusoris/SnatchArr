@@ -1,0 +1,94 @@
+{
+  "metadata": {
+    "startedAt": "2026-12-10T06:32:02.995Z",
+    "completedAt": "2026-12-10T06:32:03.835Z",
+    "durationMs": 840,
+    "repositoryRoot": "/scan/head",
+    "executionMode": "strict",
+    "phaseTimings": {
+      "availabilityMs": 148,
+      "fileDiscoveryMs": 12,
+      "fileRoutingMs": 0,
+      "toolExecutionMs": 656,
+      "installMs": 0,
+      "toolUpdateMs": 0
+    }
+  },
+  "capability": {
+    "ready": [
+      {
+        "toolId": "ESLint8",
+        "displayName": "ESLint 8",
+        "version": "8.57.1",
+        "installation": "codacy",
+        "runner": "local",
+        "filesRouted": 1,
+        "configSource": "codacy"
+      }
+    ],
+    "unavailable": [],
+    "checkedAt": "2026-12-10T06:32:03.159Z"
+  },
+  "issues": [
+    {
+      "filePath": "web/e2e/features/1295-cmd-palette.test.ts",
+      "patternId": "ESLint8_security_detect-object-injection",
+      "toolId": "ESLint8",
+      "line": 168,
+      "column": 32,
+      "endColumn": 39,
+      "message": "Generic Object Injection Sink",
+      "lineContent": "\t\t\tconst [red, green, blue] = [data[i], data[i + 1], data[i + 2]];",
+      "category": "Security",
+      "severity": "High"
+    }
+  ],
+  "errors": [
+    {
+      "toolId": "ESLint8",
+      "phase": "toolConfig",
+      "kind": "TypeInfoUnavailable",
+      "message": "25 type-aware rules (@typescript-eslint/await-thenable, @typescript-eslint/no-array-delete, @typescript-eslint/no-base-to-string, @typescript-eslint/no-confusing-void-expression, @typescript-eslint/no-floating-promises and 20 more) did not run on 1 TypeScript file: type information is turned off (CODACY_ESLINT_TYPE_INFO=off)",
+      "level": "info"
+    }
+  ],
+  "toolResults": [
+    {
+      "toolId": "ESLint8",
+      "status": "success",
+      "issueCount": 1,
+      "errorCount": 1,
+      "durationMs": 655,
+      "filesAnalyzed": 1
+    }
+  ],
+  "patternSummary": {
+    "groups": [
+      {
+        "severity": "High",
+        "severityLabel": "HIGH",
+        "category": "Security",
+        "categoryLabel": "Security",
+        "patterns": [
+          {
+            "patternId": "ESLint8_security_detect-object-injection",
+            "title": "Detect Object Injection",
+            "toolId": "ESLint8",
+            "toolDisplayName": "ESLint 8",
+            "category": "Security",
+            "severity": "High",
+            "issueCount": 1,
+            "fileCount": 1,
+            "noisy": false
+          }
+        ],
+        "totalIssues": 1,
+        "totalPatterns": 1
+      }
+    ],
+    "totalIssues": 1,
+    "totalPatterns": 1,
+    "noisyPatternCount": 0,
+    "noisyThreshold": 500
+  }
+}

@@ -118,6 +118,18 @@ pre-push:
         - "tools/ci/codacy_opengrep/*"
         - "tools/ci/tool-versions.env"
       run: make tools-opengrep
+    codacy-eslint:
+      # Codacy's ESLint8 patterns over the changed JavaScript and TypeScript files, only when the push
+      # touches one of them or the mirror.
+      glob:
+        - "*.js"
+        - "*.jsx"
+        - "*.ts"
+        - "*.tsx"
+        - "tools/ci/codacy_eslint/**"
+        - "tools/ci/codacy_eslint_delta.py"
+        - "tools/ci/codacy_opengrep/package*.json"
+      run: make web-codacy-eslint
     semgrep:
       # Own Semgrep rules (.semgrep.yml), only when the push touches what they scan.
       glob:
