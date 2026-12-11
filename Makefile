@@ -241,20 +241,23 @@ tools-gosec: ## gosec over tools/ built with the apicompatgate tag
 # Codacy's Opengrep Python rules over every tracked Python file, through the @codacy/analysis-cli
 # pinned by tools/ci/codacy_opengrep/package-lock.json, ratcheted by the committed baseline; the
 # scanner downloads the pinned Opengrep release (network). That binary is Linux x86_64 only, so
-# other hosts skip with that reason; CI runs the scan in the semgrep job.
-tools-opengrep: codacy-cli ## Codacy Opengrep Python rules over tracked Python files, against tools/ci/codacy_opengrep/baseline.json
+# other hosts skip with that reason before the CLI install; CI runs the scan in the semgrep job.
+tools-opengrep: ## Codacy Opengrep Python rules over tracked Python files, against tools/ci/codacy_opengrep/baseline.json
 	case "$$(uname -s)-$$(uname -m)" in
 	  Linux-x86_64) ;;
 	  *) echo "tools-opengrep: skipped on $$(uname -s)-$$(uname -m): the pinned Opengrep binary is Linux x86_64 only"; exit 0 ;;
 	esac
+	sh tools/ci/codacy_cli_install.sh
 	python3 -I tools/ci/codacy_opengrep_scan.py
 
 # The @codacy/analysis-cli both Codacy mirrors run (tools-opengrep, web-codacy-eslint), installed
-# from tools/ci/codacy_opengrep/package-lock.json within 10 minutes (tools/ci/run_bounded.py). One
-# prerequisite of both, so make runs it once per invocation and make -j never runs two npm ci into
-# one node_modules.
+# from tools/ci/codacy_opengrep/package-lock.json within 10 minutes, once per lock file
+# (tools/ci/codacy_cli_install.sh). verify-all reaches the two mirrors from two make processes
+# (api-verify runs $(MAKE) tools-verify) and the pre-push hooks run them in parallel, so the script
+# holds a lock across processes and skips npm ci once node_modules matches the lock file: no
+# install ever empties node_modules under a running scan.
 codacy-cli: ## Install the pinned @codacy/analysis-cli into tools/ci/codacy_opengrep (network)
-	python3 -I tools/ci/run_bounded.py 600 npm ci --ignore-scripts --no-audit --prefix tools/ci/codacy_opengrep
+	sh tools/ci/codacy_cli_install.sh
 
 # The ref the Codacy ESLint8 delta compares against: the merge base of it and HEAD. CI passes the
 # event base commit with --base-commit instead (.github/workflows/ci.yml, semgrep job).
@@ -767,7 +770,7 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 # event base commit, since origin/main can move on while a run is in progress.
 OPENGREP_BASE_REF ?= origin/main
 
-workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, the Codacy ESLint8 delta check, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
+workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, the Codacy ESLint8 delta check, the Codacy CLI install, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
 	sh tools/ci/status_test.sh
 	sh tools/ci/security_issue_test.sh
@@ -779,6 +782,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/codacy_opengrep_scan.py --base-ref "$(OPENGREP_BASE_REF)"
 	sh tools/ci/codacy_eslint_delta_test.sh
 	python3 -I tools/ci/codacy_eslint_delta.py --self-test
+	sh tools/ci/codacy_cli_install_test.sh
 	bash tools/ci/generated_files_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/schema_check_test.sh

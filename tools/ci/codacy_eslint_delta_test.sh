@@ -116,8 +116,7 @@ run_mutant "looking the ESLint tool up by name" "FAIL live listing finds the ESL
 for wired in "Makefile:^verify-all:.* web-codacy-eslint" \
   "Makefile:^web-codacy-eslint:" \
   "Makefile:^web-codacy-eslint: codacy-cli" \
-  "Makefile:^tools-opengrep: codacy-cli" \
-  "Makefile:python3 -I tools/ci/run_bounded.py 600 npm ci --ignore-scripts --no-audit --prefix tools/ci/codacy_opengrep$" \
+  "Makefile:sh tools/ci/codacy_cli_install.sh$" \
   "Makefile:python3 -I tools/ci/codacy_eslint_delta.py --base-ref \"[\$][(]CODACY_ESLINT_BASE_REF[)]\"$" \
   "Makefile:sh tools/ci/codacy_eslint_delta_test.sh$" \
   "Makefile:python3 -I tools/ci/codacy_eslint_delta.py --self-test$" \
@@ -147,7 +146,7 @@ if len(live) != 1:
     sys.exit(f"FAIL wiring: the semgrep job has {len(live)} steps running the live ESLint8 delta, want 1")
 if live[0].get("env", {}).get("CODACY_PROJECT_TOKEN") != "${{ secrets.CODACY_PROJECT_TOKEN }}":
     sys.exit("FAIL wiring: the live ESLint8 delta step does not pass CODACY_PROJECT_TOKEN from the repository secret")
-install = [index for index, step in enumerate(steps) if "npm ci --ignore-scripts" in str(step.get("run", ""))]
+install = [index for index, step in enumerate(steps) if str(step.get("run", "")).strip() == "sh tools/ci/codacy_cli_install.sh"]
 if not install or install[0] > steps.index(live[0]):
     sys.exit("FAIL wiring: the semgrep job installs the pinned CLI after the live ESLint8 delta, or not at all")
 PY
