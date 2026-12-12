@@ -722,3 +722,94 @@ func replacedBeforeOnlyCall(t *testing.T) {
 		st.Run("b", g)
 	})
 }
+
+// c1RunSameSite passes the replaced literal to a Run with the same receiver and name as the enclosing one.
+func c1RunSameSite(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g(st)
+		g = func(u *testing.T) {}
+		t.Run("a", g)
+	})
+}
+
+// c2Defer defers the first call, then reassigns and calls again.
+func c2Defer(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		defer g(st)
+		g = func(u *testing.T) {}
+		g(st)
+	})
+}
+
+// c2Go starts the first call on a goroutine, then reassigns and calls again.
+func c2Go(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		go g(st)
+		g = func(u *testing.T) {}
+		g(st)
+	})
+}
+
+// c3Cleanup registers a parent cleanup from the stored literal.
+func c3Cleanup(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			t.Cleanup(func() {
+				// ok: test-fatal-helper-in-goroutine
+				t.FailNow()
+			})
+		}
+		g(st)
+	})
+}
+
+// c3InnerRun runs a nested subtest from the stored literal; its own parameter is local.
+func c3InnerRun(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			st.Run("b", func(v *testing.T) {
+				// ok: test-fatal-helper-in-goroutine
+				v.FailNow()
+			})
+		}
+		g(st)
+	})
+}
+
+// c4Alias calls a stable alias of the callback parameter.
+func c4Alias(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			own := st
+			// ok: test-fatal-helper-in-goroutine
+			own.FailNow()
+		}
+		g(st)
+	})
+}
+
+// c5AssignCalledAfter assigns with = and calls before and after reassignment.
+func c5AssignCalledAfter(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g(st)
+		g = func(u *testing.T) {}
+		g(st)
+	})
+}
