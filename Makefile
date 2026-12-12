@@ -697,8 +697,9 @@ governance-verify: ## compile-context --verify, audit, release test levels as a 
 	$(PRAETORCTL) state audit .
 	$(PRAETORCTL) flavor audit --flavor=go-service .
 
-hooks-verify: ## Commit-message policy, pushed-range scan and hook process allow-lists against planted cases
+hooks-verify: ## Commit-message policy, pull request description, pushed-range scan and hook process allow-lists against planted cases
 	sh .config/hooks/commit-msg_test.sh
+	bash tools/ci/pr_body_check_test.sh
 	sh tools/ci/prepush_secret_scan_test.sh
 	python3 -I tools/ci/lefthook_run_allowlist_test.py
 
