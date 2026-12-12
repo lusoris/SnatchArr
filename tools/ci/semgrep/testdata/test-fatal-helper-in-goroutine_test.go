@@ -813,3 +813,74 @@ func c5AssignCalledAfter(t *testing.T) {
 		g(st)
 	})
 }
+
+type fakeLog struct{}
+
+func (fakeLog) Fatal(...any) {}
+
+// k1CustomFatal calls Fatal on a non-testing value inside a subtest.
+func k1CustomFatal(t *testing.T) {
+	logger := fakeLog{}
+	t.Run("a", func(st *testing.T) {
+		// ok: test-fatal-helper-in-goroutine
+		logger.Fatal("x")
+	})
+}
+
+// k2ReplacedBeforeCall replaces the literal before its only direct call.
+func k2ReplacedBeforeCall(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g = func(u *testing.T) {}
+		g(st)
+	})
+}
+
+// k2AssignReplacedBefore assigns with = and replaces the literal before its only direct call.
+func k2AssignReplacedBefore(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g = func(u *testing.T) {}
+		g(st)
+	})
+}
+
+// k3CleanupAlias registers a parent cleanup through a stable alias of the parent.
+func k3CleanupAlias(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		a := t
+		a.Cleanup(func() {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		})
+	})
+}
+
+// k3CleanupChildAlias registers the cleanup on the subtest through an alias; it runs on the subtest goroutine.
+func k3CleanupChildAlias(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		a := st
+		a.Cleanup(func() {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		})
+	})
+}
+
+// k4GoHelperParam runs a helper that fails its own parameter on a new goroutine.
+func k4GoHelperParam(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			u.FailNow()
+		}
+		go g(st)
+	})
+}

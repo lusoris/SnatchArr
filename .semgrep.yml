@@ -92,19 +92,24 @@ rules:
       This fatal-capable call runs outside its test or benchmark goroutine. Go
       allows fatal and skip methods only in that goroutine. Report with Errorf
       and return, or signal a channel that the test goroutine awaits.
+      Issue 1531 tracks false positives when a helper fails the current subtest
+      through its parameter and missed calls that pass the parent to a callback
+      also passed to a nested Run.
     pattern-either:
       - patterns:
-          - pattern-either: &fatal_calls
-              - pattern: await.Await($TB, ...)
-              - pattern: refuse.Listener($TB, ...)
-              - pattern: Listener($TB)
-              - pattern: listener($TB, ...)
-              - pattern: $TB.Fatal(...)
-              - pattern: $TB.Fatalf(...)
-              - pattern: $TB.FailNow()
-              - pattern: $TB.Skip(...)
-              - pattern: $TB.Skipf(...)
-              - pattern: $TB.SkipNow()
+          - pattern-either:
+              - pattern-either: &fatal_helpers
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
+              - pattern-either: &fatal_methods
+                  - pattern: $TB.Fatal(...)
+                  - pattern: $TB.Fatalf(...)
+                  - pattern: $TB.FailNow()
+                  - pattern: $TB.Skip(...)
+                  - pattern: $TB.Skipf(...)
+                  - pattern: $TB.SkipNow()
           - patterns:
               - pattern: |
                   go func(...) {
@@ -173,7 +178,13 @@ rules:
       # (inline function literal or stored in a local variable passed to Run)
       # whose receiver is not the callback's own parameter.
       - patterns:
-          - pattern-either: *fatal_calls
+          - pattern-either: &run_fatal_calls
+              - pattern-either: *fatal_helpers
+              - patterns:
+                  - pattern-either: *fatal_methods
+                  - metavariable-type:
+                      metavariable: $TB
+                      types: ["*testing.T", "*testing.B"]
           - pattern-inside: &named_run_callback
               patterns:
                 - pattern-either:
@@ -256,12 +267,36 @@ rules:
                     metavariable: $INNER
                     types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...CHILD
-          # A Cleanup closure runs on the goroutine of the receiver Cleanup is
-          # registered on, after its subtests finish.
+          # Cleanup runs on the goroutine of the test used to register it.
           - pattern-not-inside: &own_cleanup_body
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
-                - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                - pattern-either: &own_cleanup_registration
+                    - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                    - patterns:
+                        - pattern-either:
+                            - pattern: |
+                                $ALIAS := $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                            - pattern: |
+                                $ALIAS = $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                        - pattern-not-inside:
+                            pattern-either:
+                              - pattern: |
+                                  $ALIAS := $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                              - pattern: |
+                                  $ALIAS = $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
                 - focus-metavariable: $...CLEANUP
           # Local alias of the innermost callback parameter bound before the call.
           - pattern-not-inside: &stable_callback_alias
@@ -286,16 +321,54 @@ rules:
                           ...
                           $TB = $RHS
                           ...
+          # Exclude a literal replaced before its only calls in this callback.
+          - pattern-not-inside: &replaced_before_calls
+              patterns:
+                - pattern-either:
+                    - pattern-inside: func($ST $TYPE) { ... }
+                    - pattern-inside: $R.Run($NAME, func($TYPE) { ... })
+                - pattern-either:
+                    - pattern: |
+                        $G := func($U $UTYPE) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func($U $UTYPE) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                # Direct, deferred and goroutine calls can use the original.
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func($U $UTYPE) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func($U $UTYPE) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                - focus-metavariable: $...STALE_BODY
           - metavariable-comparison:
               metavariable: $TB
               comparison: str($TB) != str($ST)
       # Named Run callback whose body re-binds the parameter name to a
       # non-parameter value before the fatal-capable call.
       - patterns:
-          - pattern-either: *fatal_calls
+          - pattern-either: *run_fatal_calls
           - pattern-inside: *named_run_callback
           - pattern-not-inside: *nested_run_body
           - pattern-not-inside: *own_cleanup_body
+          - pattern-not-inside: *replaced_before_calls
           - pattern-not-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
@@ -351,10 +424,11 @@ rules:
       # A call on the callback's parameter or on the literal's own parameter
       # stays allowed.
       - patterns:
-          - pattern-either: *fatal_calls
+          - pattern-either: *run_fatal_calls
           - pattern-inside: *named_run_callback
           - pattern-not-inside: *own_cleanup_body
           - pattern-not-inside: *stable_callback_alias
+          - pattern-not-inside: *replaced_before_calls
           # Only exclude Run callbacks defined inside this called literal.
           - pattern-not-inside:
               patterns:
@@ -374,44 +448,13 @@ rules:
                         ...
                         <... $G(...) ...>
                 - focus-metavariable: $...GBODY
-          # Reassigned before its only calls: those calls run another literal.
-          - pattern-not-inside:
-              patterns:
-                - pattern-either:
-                    - pattern: |
-                        $G := func($U $UTYPE) { ... }
-                        ...
-                        $G = $OTHER
-                        ...
-                        <... $G(...) ...>
-                    - pattern: |
-                        $G = func($U $UTYPE) { ... }
-                        ...
-                        $G = $OTHER
-                        ...
-                        <... $G(...) ...>
-                - pattern-not-inside:
-                    pattern-either:
-                      - pattern: |
-                          $G := func($U $UTYPE) { ... }
-                          ...
-                          $G(...)
-                          ...
-                          $G = $OTHER
-                          ...
-                      - pattern: |
-                          $G = func($U $UTYPE) { ... }
-                          ...
-                          $G(...)
-                          ...
-                          $G = $OTHER
-                          ...
           - metavariable-comparison:
               comparison: str($TB) != str($ST) and str($TB) != str($U)
       # Run callback with an unnamed *testing.T or *testing.B parameter: no own
       # parameter exists, so only nested Run callbacks and own Cleanup own calls.
       - patterns:
-          - pattern-either: *fatal_calls
+          - pattern-either: *run_fatal_calls
+          - pattern-not-inside: *replaced_before_calls
           - pattern-inside:
               patterns:
                 - pattern-either:
@@ -450,7 +493,7 @@ rules:
           - pattern-not-inside:
               patterns:
                 - pattern-inside: $R.Run($NAME, func($TYPE) { ... })
-                - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                - pattern-either: *own_cleanup_registration
                 - focus-metavariable: $...CLEANUP
       - pattern: go await.Await(...)
       - pattern: go refuse.Listener(...)
