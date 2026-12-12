@@ -7,10 +7,10 @@
 // (tools/e2e/web_visual.sh --readme), whose baseline directory is docs/assets/screenshots:
 // make readme-screenshots rewrites the images, make readme-screenshots-check compares them.
 import http from 'node:http';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { prepCapture } from './capture.js';
 import { listenLocal } from './features/feature-helpers.js';
-import { mockReadmeDemoApi } from './readme-demo.js';
+import { DEMO_VERSION_LABEL, mockReadmeDemoApi } from './readme-demo.js';
 
 const PAGES = [
 	{
@@ -87,8 +87,42 @@ test.afterAll(async () => {
 	if (!server) {
 		return;
 	}
-	server.closeAllConnections();
-	await new Promise<void>((resolve) => server.close(() => resolve()));
+	await new Promise<void>((resolve) => {
+		server.close(() => resolve());
+		server.closeAllConnections();
+	});
+});
+
+async function setupReadmeDemoApi(page: Page): Promise<string[]> {
+	const unmockedRequests: string[] = [];
+	const rejectApiRequest = (route: Route) => {
+		const request = route.request();
+		unmockedRequests.push(`${request.method()} ${new URL(request.url()).pathname}`);
+		return route.abort();
+	};
+	// The catch-all handles requests allowed by the guard that no mock answers.
+	await page.route((url) => url.pathname.startsWith('/api/'), rejectApiRequest);
+	await mockReadmeDemoApi(page, streamPort, rejectApiRequest);
+	return unmockedRequests;
+}
+
+test('README API rejects a prefix match and an unexpected method', async ({ page }) => {
+	const unmockedRequests = await setupReadmeDemoApi(page);
+	const response = await page.goto('/api/v1/events?page_size=1');
+	expect(response?.status()).toBe(200);
+	for (const request of [
+		{ method: 'GET', path: '/api/v1/events-export' },
+		{ method: 'POST', path: '/api/v1/events' }
+	]) {
+		const result = await page.evaluate(({ method, path }) => {
+			return fetch(path, { method }).then(
+				(response) => response.status,
+				() => 'aborted'
+			);
+		}, request);
+		expect(result).toBe('aborted');
+	}
+	expect(unmockedRequests).toEqual(['GET /api/v1/events-export', 'POST /api/v1/events']);
 });
 
 for (const target of PAGES) {
@@ -98,28 +132,26 @@ for (const target of PAGES) {
 				.context()
 				.addCookies([{ name: 'PARAGLIDE_LOCALE', value: 'en', url: baseURL ?? '' }]);
 			await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
-			const unmockedPaths: string[] = [];
-			// Playwright tries the later, specific mocks before this route.
-			await page.route(
-				(url) => url.pathname.startsWith('/api/'),
-				(route) => {
-					unmockedPaths.push(new URL(route.request().url()).pathname);
-					return route.abort();
-				}
-			);
-			await mockReadmeDemoApi(page, streamPort);
-			await prepCapture(page, target.path);
-			for (const locator of target.ready(page)) {
-				await expect(locator).toBeVisible();
-			}
-			if ('live' in target) {
-				await expect(page.getByText('Connected', { exact: true })).toBeVisible();
-			}
-			await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
+			const unmockedRequests = await setupReadmeDemoApi(page);
 			try {
+				await prepCapture(page, target.path);
+				await page.addStyleTag({
+					content: 'img[src*="/logos/"], img[src^="logos/"] { visibility: hidden; }'
+				});
+				for (const locator of target.ready(page)) {
+					await expect(locator).toBeVisible();
+				}
+				if ('live' in target) {
+					await expect(page.getByText('Connected', { exact: true })).toBeVisible();
+				}
+				const sidebar = page.getByRole('complementary', { name: 'SnatchArr', exact: true });
+				await expect(sidebar.getByTestId('shell-version')).toHaveText(DEMO_VERSION_LABEL);
+				await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
 				await expect(page).toHaveScreenshot(`${target.name}-${scheme}.png`);
 			} finally {
-				expect(unmockedPaths, `Unmocked API paths: ${unmockedPaths.join(', ')}`).toEqual([]);
+				expect(unmockedRequests, `Unmocked API requests: ${unmockedRequests.join(', ')}`).toEqual(
+					[]
+				);
 			}
 		});
 	}

@@ -66,7 +66,7 @@ Captured from an invented demo state, never a live instance; each image follows 
 <tr>
 <td width="50%"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/overview-dark.png">
-<img src="docs/assets/screenshots/overview-light.png" alt="Overview page: hourly search use, instance health, Prowlarr headroom and the latest searches" width="420">
+<img src="docs/assets/screenshots/overview-light.png" alt="Overview page showing hourly search use, instance health, schedules and recent searches" width="420">
 </picture><br><sub>Overview</sub></td>
 <td width="50%"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/activity-dark.png">
@@ -86,7 +86,7 @@ Captured from an invented demo state, never a live instance; each image follows 
 <tr>
 <td width="50%"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/connections-dark.png">
-<img src="docs/assets/screenshots/connections-light.png" alt="Connections page: Prowlarr, download clients, Seerr and Configarr" width="420">
+<img src="docs/assets/screenshots/connections-light.png" alt="Connections page showing two linked download clients and a linked Seerr, with Prowlarr and Configarr unlinked" width="420">
 </picture><br><sub>Connections</sub></td>
 <td width="50%"><picture>
 <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/system-dark.png">

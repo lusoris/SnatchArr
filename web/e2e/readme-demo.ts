@@ -7,7 +7,7 @@
 // reserved .example.invalid domain, the only user name is admin, no adult module is enabled, the
 // installation brand mark is the neutral hand and the page clock stands still at DEMO_NOW, so a
 // capture never depends on the day it runs.
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import type { components } from '../src/lib/api/schema.js';
 import { json, mockSettingsApi, sampleSettingsData } from './mocks.js';
 
@@ -22,7 +22,6 @@ const SERIES_TITLE = 'The Mothglass Almanac';
 const SERIES_ID = '00000000-0000-4000-8000-000000000101';
 const FILMS_ID = '00000000-0000-4000-8000-000000000102';
 const MUSIC_ID = '00000000-0000-4000-8000-000000000103';
-const PROWLARR_ID = '00000000-0000-4000-8000-000000000201';
 const TORRENT_ID = '00000000-0000-4000-8000-000000000301';
 const USENET_ID = '00000000-0000-4000-8000-000000000302';
 
@@ -58,31 +57,6 @@ const CAPS = [
 	{ scope: 'instance', instance_id: FILMS_ID, used: 21, cap: 25, resets_at: RESETS },
 	{ scope: 'instance', instance_id: MUSIC_ID, used: 3, cap: 15, resets_at: RESETS }
 ] satisfies Schemas['CapStatus'][];
-
-const PROWLARR_LINKS = [
-	{
-		id: PROWLARR_ID,
-		name: 'Prowlarr',
-		base_url: 'https://prowlarr.example.invalid',
-		hourly_cap: 60,
-		enabled: true,
-		last_seen_version: '2.0.5',
-		last_check_at: CHECKED,
-		created_at: CREATED,
-		updated_at: CHECKED
-	}
-] satisfies Schemas['ProwlarrLink'][];
-
-const PROWLARR_STATUS = [
-	{
-		link_id: PROWLARR_ID,
-		name: 'Prowlarr',
-		reachable: true,
-		version: '2.0.5',
-		checked_at: CHECKED,
-		indexers: []
-	}
-] satisfies Schemas['ProwlarrStatus'][];
 
 function client(
 	id: string,
@@ -251,13 +225,12 @@ const SYSTEM_STATUS = {
 	profile: 'dev',
 	setup_complete: true
 } satisfies Schemas['SystemStatus'];
+export const DEMO_VERSION_LABEL = `v${SYSTEM_STATUS.version} (${SYSTEM_STATUS.commit})`;
 
 /** Endpoint path below /api/v1 and its demo body; a route matches the path exactly. */
 const DEMO_BODIES: [string, unknown][] = [
 	['instances', INSTANCES],
 	['hourly-caps', CAPS],
-	['prowlarr', PROWLARR_LINKS],
-	['prowlarr/status', PROWLARR_STATUS],
 	['download-clients', CLIENTS],
 	['download-clients/status', CLIENT_STATUS],
 	['seerr', SEERR],
@@ -268,14 +241,29 @@ const DEMO_BODIES: [string, unknown][] = [
 	['system/status', SYSTEM_STATUS]
 ];
 
+const EVENT_STREAM_PATH = '/api/v1/events/stream';
+const DEMO_GET_PATHS = new Set([
+	...DEMO_BODIES.map(([path]) => `/api/v1/${path}`),
+	EVENT_STREAM_PATH,
+	// Reads served by the shared settings and signed-in mocks.
+	'/api/v1/auth/setup/status',
+	'/api/v1/auth/session',
+	'/api/v1/settings',
+	'/api/v1/system/modules',
+	'/api/v1/prowlarr',
+	'/api/v1/prowlarr/status',
+	'/api/v1/configarr/status'
+]);
+
 /**
- * Signed-in admin over the demo fleet. The settings mocks come first; the demo routes are
- * registered after them and win, and each matches its path exactly. The event stream goes to
- * the open stream on 127.0.0.1:streamPort (readme.test.ts), so the live status reads Connected:
- * the empty stream answer of mockSignedInApi ends at once and the Activity page shows
- * Reconnecting.
+ * The demo routes override the shared settings mocks. The Activity page uses the open loopback
+ * stream in readme.test.ts to keep its live status Connected.
  */
-export async function mockReadmeDemoApi(page: Page, streamPort: number): Promise<void> {
+export async function mockReadmeDemoApi(
+	page: Page,
+	streamPort: number,
+	rejectApiRequest: (route: Route) => Promise<void>
+): Promise<void> {
 	await page.clock.setFixedTime(DEMO_NOW);
 	await mockSettingsApi(page, { settings: SETTINGS });
 	for (const [path, body] of DEMO_BODIES) {
@@ -284,7 +272,19 @@ export async function mockReadmeDemoApi(page: Page, streamPort: number): Promise
 			(route) => route.fulfill(json(body))
 		);
 	}
-	await page.route('**/api/v1/events/stream', (route) =>
-		route.continue({ url: `http://127.0.0.1:${streamPort}/api/v1/events/stream` })
+	await page.route(
+		(url) => url.pathname === EVENT_STREAM_PATH,
+		(route) => route.continue({ url: `http://127.0.0.1:${streamPort}${EVENT_STREAM_PATH}` })
+	);
+	// Register last so shared prefix mocks cannot answer requests outside the demo.
+	await page.route(
+		(url) => url.pathname.startsWith('/api/'),
+		(route) => {
+			const request = route.request();
+			if (request.method() === 'GET' && DEMO_GET_PATHS.has(new URL(request.url()).pathname)) {
+				return route.fallback();
+			}
+			return rejectApiRequest(route);
+		}
 	);
 }
