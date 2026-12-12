@@ -30,7 +30,7 @@ set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh disable=SC1091
 . "$HERE/test_lib.sh"
-PYTHON="$(command -v python3)" || PYTHON=""
+PYTHON="$(abs_command python3)" || PYTHON=""
 if [ -z "$PYTHON" ]; then
   printf 'dependency_snapshot_test: python3 not on PATH\n' >&2
   exit 2
@@ -404,7 +404,7 @@ if [ "$python_os" != nt ]; then
   chmod 755 "$fixture/gitfail/git"
 fi
 (
-  real_rm="$(command -v rm)"
+  real_rm="$(abs_command rm)"
   # rm ARGS...: forward rm to the resolved binary while PATH holds only the empty directory.
   rm() {
     "$real_rm" "$@"

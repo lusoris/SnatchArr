@@ -766,6 +766,10 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/nosec_check.py
 	bash tools/ci/download_retry_check_test.sh
 	python3 -I tools/ci/download_retry_check.py
+	case "$$(uname -s)" in
+	  MINGW*|MSYS*|CYGWIN*|Windows_NT) echo "workflows-verify: shell test path check skipped on $$(uname -s): its fixture needs bash, POSIX tools and the Linux CI runner (HISS-21)" ;;
+	  *) bash tools/ci/shell_test_paths_check_test.sh && python3 -I tools/ci/run_bounded.py 300 "$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py || exit $$? ;;
+	esac
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
 	bash tools/ci/pnpm_patch_keys_check_test.sh
