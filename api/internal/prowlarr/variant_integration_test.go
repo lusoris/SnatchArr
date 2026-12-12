@@ -22,6 +22,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/config"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -309,7 +310,7 @@ func TestSearchVariant_PreflightOnCacheHit(t *testing.T) {
 			switch mode {
 			case "disabled":
 				wantErr = domain.ErrForbidden
-				if _, err := f.st.Pool().Exec(t.Context(), "UPDATE prowlarr_links SET enabled = false WHERE id = $1", f.linkID); err != nil {
+				if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET enabled = false WHERE id = $1", f.linkID); err != nil {
 					t.Fatalf("disable link: %v", err)
 				}
 			case "unreachable":

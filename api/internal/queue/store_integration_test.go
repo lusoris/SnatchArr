@@ -16,6 +16,7 @@ import (
 	"github.com/jonboulle/clockwork"
 
 	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -109,7 +110,7 @@ func TestSettingsDropsUnknownRuleKeys(t *testing.T) {
 
 	// Save policy directly with an unknown rule key in JSON
 	rawJSON := `{"stalled":{"mode":"act","threshold":4},"unknown_alien":{"mode":"act","threshold":99}}`
-	_, err := f.st.Pool().Exec(t.Context(), `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO queue_policies (instance_id, enabled, rules, grace_s, min_bytes_per_second, max_removals_per_sweep, updated_at)
 		VALUES ($1, true, $2::jsonb, 900, 0, 10, $3)
 	`, f.instance, rawJSON, f.clk.Now())

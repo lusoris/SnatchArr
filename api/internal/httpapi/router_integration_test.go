@@ -31,6 +31,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/golusoris/golusoris/auth/apikey"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
 	"github.com/lusoris/SnatchArr/api/internal/auth"
@@ -40,6 +41,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/seerr"
 	"github.com/lusoris/SnatchArr/api/internal/seerrclient"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/testdiag"
 )
 
@@ -2735,7 +2737,7 @@ func createAdminUser(t *testing.T, f *routerFixture) (string, string) {
 		t.Fatalf("hash password: %v", err)
 	}
 	adminID := uuid.New()
-	_, err = f.st.Q().CreateUser(t.Context(), sqlcgen.CreateUserParams{
+	_, err = f.st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID:           adminID,
 		Username:     username,
 		PasswordHash: hash,
@@ -2758,7 +2760,7 @@ func createViewerUser(t *testing.T, f *routerFixture) (string, string) {
 		t.Fatalf("hash password: %v", err)
 	}
 	viewerID := uuid.New()
-	_, err = f.st.Q().CreateUser(t.Context(), sqlcgen.CreateUserParams{
+	_, err = f.st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID:           viewerID,
 		Username:     username,
 		PasswordHash: hash,

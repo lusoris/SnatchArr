@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/policies"
@@ -191,7 +192,7 @@ func TestSaveCursorKeepsEachKindApart(t *testing.T) {
 	if err := f.svc.SaveCursor(t.Context(), f.instanceID, domain.SnatchMissing, longest+"c"); !errors.Is(err, domain.ErrInvalid) {
 		t.Errorf("SaveCursor(257 chars) = %v, want %v", err, domain.ErrInvalid)
 	}
-	row, err := f.st.Q().GetPolicy(t.Context(), f.instanceID)
+	row, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if err != nil || row.CursorMissing != longest || row.CursorUpgrade != "u1" {
 		t.Errorf("GetPolicy() cursors = %q, %q, %v; want the 256-char missing cursor and u1", row.CursorMissing, row.CursorUpgrade, err)
 	}

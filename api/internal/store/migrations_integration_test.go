@@ -18,6 +18,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	dbmigrate "github.com/golusoris/golusoris/db/migrate"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/queue"
 	"github.com/lusoris/SnatchArr/api/internal/settings"
@@ -50,7 +51,7 @@ func version(t *testing.T, m *dbmigrate.Migrator) uint {
 func leftoverCount(t *testing.T, st *store.Store) int64 {
 	t.Helper()
 	var n int64
-	if err := st.Pool().QueryRow(t.Context(), leftovers).Scan(&n); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), leftovers).Scan(&n); err != nil {
 		t.Fatalf("count schema objects: %v", err)
 	}
 	return n
@@ -144,7 +145,7 @@ func applyFixture(t *testing.T, st *store.Store, path string) {
 	if err != nil {
 		t.Fatalf("read fixture %s: %v", path, err)
 	}
-	if _, err := st.Pool().Exec(t.Context(), string(content)); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), string(content)); err != nil {
 		t.Fatalf("exec fixture %s: %v", path, err)
 	}
 }
@@ -176,7 +177,7 @@ func TestMigrationsUpgradeFixtureCoversAllTables(t *testing.T) {
 		`WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ` +
 		`AND table_name <> 'schema_migrations' ORDER BY table_name`
 
-	rows, err := st.Pool().Query(t.Context(), query)
+	rows, err := st.Pool().Query(testctx.Deadline(t, storetest.DBTimeout), query)
 	if err != nil {
 		t.Fatalf("query tables: %v", err)
 	}
@@ -211,7 +212,7 @@ func TestMigrationsUpgradePopulated(t *testing.T) {
 	stepDownToVersion(t, m, previousRelease)
 	// Migration 000025 seeds the settings singleton and its down step keeps the row; a real
 	// previous-release database holds only the fixture's own row.
-	if _, err := st.Pool().Exec(t.Context(), "DELETE FROM settings"); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM settings"); err != nil {
 		t.Fatalf("clear seeded settings row: %v", err)
 	}
 	applyFixture(t, st, fixturePath)
@@ -640,7 +641,7 @@ func assertTableExists(t *testing.T, st *store.Store, table string, want bool) {
 	t.Helper()
 	var exists bool
 	const q = `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1)`
-	if err := st.Pool().QueryRow(t.Context(), q, table).Scan(&exists); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), q, table).Scan(&exists); err != nil {
 		t.Fatalf("check table %s exists: %v", table, err)
 	}
 	if exists != want {
@@ -840,14 +841,14 @@ func testUserIdentitiesPositive(t *testing.T, st *store.Store, userID uuid.UUID)
 	t.Helper()
 	now := time.Date(2026, 10, 26, 6, 0, 0, 0, time.UTC)
 	const insUser = `INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`
-	if _, err := st.Pool().Exec(t.Context(), insUser, userID, "ident-user", "unused", "requester", now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insUser, userID, "ident-user", "unused", "requester", now); err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
 	const insIdent = `INSERT INTO user_identities (provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4)`
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "jellyfin", "jf-sub-1", userID, now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "jellyfin", "jf-sub-1", userID, now); err != nil {
 		t.Fatalf("insert jellyfin identity: %v", err)
 	}
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "proxy", "proxy-sub-1", userID, now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "proxy", "proxy-sub-1", userID, now); err != nil {
 		t.Fatalf("insert proxy identity: %v", err)
 	}
 }
@@ -858,27 +859,27 @@ func testUserIdentitiesNegative(t *testing.T, st *store.Store, userID uuid.UUID)
 	const insIdent = `INSERT INTO user_identities (provider, subject, user_id, created_at) VALUES ($1, $2, $3, $4)`
 
 	// Invalid provider
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "oidc", "sub-invalid", userID, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "oidc", "sub-invalid", userID, now); err == nil {
 		t.Fatal("insert oidc provider succeeded, want check violation")
 	}
 
 	// Empty subject
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "jellyfin", "", userID, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "jellyfin", "", userID, now); err == nil {
 		t.Fatal("insert empty subject succeeded, want check violation")
 	}
 
 	// Duplicate (provider, subject)
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "jellyfin", "jf-sub-1", userID, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "jellyfin", "jf-sub-1", userID, now); err == nil {
 		t.Fatal("duplicate (provider, subject) succeeded, want primary key conflict")
 	}
 
 	// Duplicate (user_id, provider) with different subject -> unique index violation
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "jellyfin", "jf-sub-2", userID, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "jellyfin", "jf-sub-2", userID, now); err == nil {
 		t.Fatal("second jellyfin identity for same user succeeded, want unique index violation")
 	}
 
 	// Foreign key violation
-	if _, err := st.Pool().Exec(t.Context(), insIdent, "proxy", "sub-fk", uuid.New(), now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insIdent, "proxy", "sub-fk", uuid.New(), now); err == nil {
 		t.Fatal("insert invalid user_id fk succeeded, want fk violation")
 	}
 }
@@ -886,11 +887,11 @@ func testUserIdentitiesNegative(t *testing.T, st *store.Store, userID uuid.UUID)
 func testUserIdentitiesBoundary(t *testing.T, st *store.Store, userID uuid.UUID) {
 	t.Helper()
 	// Deleting user should cascade delete user_identities
-	if _, err := st.Pool().Exec(t.Context(), `DELETE FROM users WHERE id = $1`, userID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DELETE FROM users WHERE id = $1`, userID); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 	var count int
-	if err := st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM user_identities WHERE user_id = $1`, userID).Scan(&count); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM user_identities WHERE user_id = $1`, userID).Scan(&count); err != nil {
 		t.Fatalf("count user identities: %v", err)
 	}
 	if count != 0 {
@@ -931,11 +932,11 @@ func testItemSearchCooldownPositive(t *testing.T, st *store.Store, userID uuid.U
 	t.Helper()
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	const insUser = `INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`
-	if _, err := st.Pool().Exec(t.Context(), insUser, userID, "cd-user", "unused", "requester", now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insUser, userID, "cd-user", "unused", "requester", now); err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
 	const insCooldown = `INSERT INTO item_search_cooldowns (user_id, last_searched_at) VALUES ($1, $2)`
-	if _, err := st.Pool().Exec(t.Context(), insCooldown, userID, now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insCooldown, userID, now); err != nil {
 		t.Fatalf("insert item_search_cooldown: %v", err)
 	}
 }
@@ -946,12 +947,12 @@ func testItemSearchCooldownNegative(t *testing.T, st *store.Store, userID uuid.U
 	const insCooldown = `INSERT INTO item_search_cooldowns (user_id, last_searched_at) VALUES ($1, $2)`
 
 	// Foreign key violation
-	if _, err := st.Pool().Exec(t.Context(), insCooldown, uuid.New(), now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insCooldown, uuid.New(), now); err == nil {
 		t.Fatal("insert item_search_cooldown with unknown user_id succeeded, want fk violation")
 	}
 
 	// Duplicate primary key
-	if _, err := st.Pool().Exec(t.Context(), insCooldown, userID, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insCooldown, userID, now); err == nil {
 		t.Fatal("duplicate item_search_cooldown for user succeeded, want primary key conflict")
 	}
 }
@@ -959,11 +960,11 @@ func testItemSearchCooldownNegative(t *testing.T, st *store.Store, userID uuid.U
 func testItemSearchCooldownBoundary(t *testing.T, st *store.Store, userID uuid.UUID) {
 	t.Helper()
 	// Deleting user must cascade delete item_search_cooldowns
-	if _, err := st.Pool().Exec(t.Context(), `DELETE FROM users WHERE id = $1`, userID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DELETE FROM users WHERE id = $1`, userID); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 	var count int
-	if err := st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM item_search_cooldowns WHERE user_id = $1`, userID).Scan(&count); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM item_search_cooldowns WHERE user_id = $1`, userID).Scan(&count); err != nil {
 		t.Fatalf("count item_search_cooldowns: %v", err)
 	}
 	if count != 0 {
@@ -1076,7 +1077,7 @@ func TestMigration000044BrandMark(t *testing.T) {
 	assertTableExists(t, st, "users_prefs", false)
 
 	var colExists bool
-	err := st.Pool().QueryRow(t.Context(), "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='settings' AND column_name='brand_mark')").Scan(&colExists)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='settings' AND column_name='brand_mark')").Scan(&colExists)
 	if err != nil {
 		t.Fatalf("check column exists after down: %v", err)
 	}
@@ -1454,10 +1455,10 @@ func TestMigration000046AdultNormalizedModel(t *testing.T) {
 	assertTableExists(t, st, "adult_studio_links", true)
 
 	var restoredPerfLinks, restoredStudioLinks int
-	if err := st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM adult_performer_links WHERE favorite_id = $1 AND foreign_id = 'sb-perf-a' AND is_favorite = TRUE`, seed.perfFavID).Scan(&restoredPerfLinks); err != nil || restoredPerfLinks != 1 {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM adult_performer_links WHERE favorite_id = $1 AND foreign_id = 'sb-perf-a' AND is_favorite = TRUE`, seed.perfFavID).Scan(&restoredPerfLinks); err != nil || restoredPerfLinks != 1 {
 		t.Fatalf("restored performer links = %d, want 1 (err: %v)", restoredPerfLinks, err)
 	}
-	if err := st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM adult_studio_links WHERE favorite_id = $1 AND foreign_id = 'sb-studio-b' AND is_favorite = TRUE`, seed.studioFavID).Scan(&restoredStudioLinks); err != nil || restoredStudioLinks != 1 {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM adult_studio_links WHERE favorite_id = $1 AND foreign_id = 'sb-studio-b' AND is_favorite = TRUE`, seed.studioFavID).Scan(&restoredStudioLinks); err != nil || restoredStudioLinks != 1 {
 		t.Fatalf("restored studio links = %d, want 1 (err: %v)", restoredStudioLinks, err)
 	}
 
