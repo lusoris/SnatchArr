@@ -23,6 +23,10 @@ import tempfile
 from pathlib import Path
 from types import ModuleType
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 WF = ".github/workflows/workflow-refs.yml"
 PR = "7"
 GIT_ID = [
@@ -44,7 +48,7 @@ def unchanged(count: int) -> str:
     return f"guard-definition: pull request {PR} leaves the workflow-refs guard unchanged ({count} files compared)"
 
 
-UNCHANGED = unchanged(27)
+UNCHANGED = unchanged(28)
 WORKFLOW = """name: Workflow refs
 on:
   pull_request:
@@ -149,12 +153,16 @@ def refused(*paths: str) -> list[str]:
 
 def git(repo: Path, *args: str) -> None:
     """Run git in repo with the fixture identity; raise on failure."""
-    subprocess.run(  # nosec B603  # fixed git argv list, no shell
-        ["git", "-C", str(repo), *GIT_ID, *args],
-        check=True,
-        capture_output=True,
-        timeout=30,
-    )
+    try:
+        subprocess.run(  # nosec B603  # fixed git argv list, no shell
+            ["git", "-C", str(repo), *GIT_ID, *args],
+            executable=exe_lookup.require_absolute("git"),
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except OSError as error:
+        raise SystemExit(f"FAIL fixture git {' '.join(args)}: {error}") from error
 
 
 def write_tree(repo: Path, tree: dict[str, str | None]) -> None:
@@ -327,7 +335,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         {},
         [],
         0,
-        [unchanged(21)],
+        [unchanged(22)],
     ),
     "ack-valid": (
         {},
@@ -586,7 +594,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         1,
         ["guard-definition: validator file set passed MAX_FILES (64)"],
     ),
-    "max-files-boundary": (many_refs(60, True), {}, {}, [], 0, [unchanged(85)]),
+    "max-files-boundary": (many_refs(60, True), {}, {}, [], 0, [unchanged(86)]),
     "max-candidates": (
         many_refs(508, False),
         {},
@@ -595,7 +603,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         1,
         ["guard-definition: validator candidates passed MAX_CANDIDATES (512)"],
     ),
-    "max-candidates-boundary": (many_refs(507, False), {}, {}, [], 0, [unchanged(25)]),
+    "max-candidates-boundary": (many_refs(507, False), {}, {}, [], 0, [unchanged(26)]),
     "self-in-workflow": (
         {WF: WORKFLOW + "      - run: bash tools/ci/guard_definition_check.sh\n"},
         {"tools/ci/guard_definition_check.sh": "exit 0\n"},
@@ -632,13 +640,17 @@ def expand(lines: list[str], git_dir: Path) -> list[str]:
     """Replace HEADSHORT with the first 12 hex digits of the base commit id."""
     if not any("HEADSHORT" in line for line in lines):
         return lines
-    out = subprocess.run(  # nosec B603  # fixed git argv list, no shell
-        ["git", "--git-dir", str(git_dir), "rev-parse", "HEAD~1"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=True,
-    )
+    try:
+        out = subprocess.run(  # nosec B603  # fixed git argv list, no shell
+            ["git", "--git-dir", str(git_dir), "rev-parse", "HEAD~1"],
+            executable=exe_lookup.require_absolute("git"),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+    except OSError as error:
+        raise SystemExit(f"FAIL fixture git rev-parse HEAD~1: {error}") from error
     return [line.replace("HEADSHORT", out.stdout.strip()[:12]) for line in lines]
 
 

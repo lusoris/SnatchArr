@@ -20,6 +20,10 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 EXCEPTIONS = ".gitleaksignore"
 MAX_EXCEPTIONS = 16
 MAX_EXCEPTION_BYTES = 16 * 1024
@@ -120,8 +124,12 @@ def parse_finding(fingerprint):
 def git_environment():
     """Remove Git's repository-local hook environment before targeting another repo."""
     local = subprocess.run(  # nosec B603  # fixed git argv, no shell
-        ["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True,
-        timeout=60, check=True,
+        ["git", "rev-parse", "--local-env-vars"],
+        executable=exe_lookup.require_absolute("git"),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
     )
     # Receive hooks also export the quarantine object directory, which the list leaves out.
     names = {*local.stdout.splitlines(), "GIT_QUARANTINE_PATH"}
@@ -131,7 +139,16 @@ def git_environment():
 def findings(gitleaks, repository, log_opts=None):
     """Return unfiltered fingerprints from full history or selected git log arguments."""
     environment = git_environment()
-    located = subprocess.run(["git", "rev-parse", "--absolute-git-dir"], cwd=repository, env=environment, capture_output=True, text=True, timeout=60, check=True)  # nosec B603  # fixed git argv, no shell
+    located = subprocess.run(  # nosec B603  # fixed git argv, no shell
+        ["git", "rev-parse", "--absolute-git-dir"],
+        executable=exe_lookup.require_absolute("git"),
+        cwd=repository,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
     with tempfile.TemporaryDirectory() as scratch:
         # Gitleaks applies a .gitleaksignore in its source directory without regard to expiry,
         # so it reads the history through GIT_DIR from a directory that holds no list.
@@ -175,7 +192,16 @@ def scan(gitleaks, repository, today, log_opts=None):
 def git(repository, *arguments):
     """Run fixture Git commands without inheriting the calling hook's repository."""
     identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@invalid", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *identity, *arguments], cwd=repository, env=git_environment(), capture_output=True, text=True, timeout=60, check=True)  # nosec B603  # fixture argv from test code only, no shell
+    subprocess.run(  # nosec B603  # fixture argv from test code only, no shell
+        ["git", *identity, *arguments],
+        executable=exe_lookup.require_absolute("git"),
+        cwd=repository,
+        env=git_environment(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
 
 
 def planted_line():

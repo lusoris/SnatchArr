@@ -22,6 +22,20 @@ import sys
 import tempfile
 from pathlib import Path
 
+
+def _load_exe_lookup():
+    """Load the CI resolver from this checkout."""
+    path = Path(__file__).resolve().parents[1] / "ci" / "exe_lookup.py"
+    spec = importlib.util.spec_from_file_location("exe_lookup", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+exe_lookup = _load_exe_lookup()
+
 GH_TIMEOUT_SECONDS = 60
 DOGFOOD_CONTEXT = "snatcharr/dogfood"
 LIVE_INSTANCE = "cluster"
@@ -60,6 +74,7 @@ def read_api(endpoint: str, api_dir: Path | None) -> dict:
         try:
             result = subprocess.run(
                 ["gh", "api", endpoint],
+                executable=exe_lookup.require_absolute("gh"),
                 capture_output=True,
                 text=True,
                 timeout=GH_TIMEOUT_SECONDS,

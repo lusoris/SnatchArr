@@ -20,6 +20,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 SCHEMA = "horistes.generated-files.v1"
 DEFAULT_LIST = ".github/generated-files"
 GIT_TIMEOUT_SECONDS = 30
@@ -70,6 +74,7 @@ def run_git_bytes(
     try:
         proc = subprocess.run(
             ["git", *args],
+            executable=exe_lookup.require_absolute("git"),
             cwd=root,
             capture_output=True,
             timeout=timeout,

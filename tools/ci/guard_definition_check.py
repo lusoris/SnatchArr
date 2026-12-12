@@ -46,9 +46,14 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 WORKFLOW = ".github/workflows/workflow-refs.yml"
 JOB = "workflow-refs"
 SELF = (
+    "tools/ci/exe_lookup.py",
     "tools/ci/guard_definition_check.sh",
     "tools/ci/guard_definition_check.py",
     "tools/ci/squash_merge.sh",
@@ -121,6 +126,7 @@ def git(git_dir: str, *args: str) -> bytes:
     try:
         res = subprocess.run(  # nosec B603  # fixed git argv list, no shell, revisions checked
             ["git", "--literal-pathspecs", "--git-dir", git_dir, *args],
+            executable=exe_lookup.require_absolute("git"),
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,
             check=False,

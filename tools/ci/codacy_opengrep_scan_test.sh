@@ -89,10 +89,10 @@ expect() {
   echo "ok   $name"
 }
 
-# make_root DIR: copy the scanner, its sibling module exe_lookup.py, its config, baseline and fixtures into DIR.
+# make_root DIR: copy the scanner, its sibling modules, config, baseline and fixtures into DIR.
 make_root() {
   mkdir -p "$1/tools/ci/codacy_opengrep/testdata"
-  cp "$SCAN" "$HERE/exe_lookup.py" "$HERE/tool-versions.env" "$1/tools/ci/"
+  cp "$SCAN" "$HERE/exe_lookup.py" "$HERE/semgrep_scan.py" "$HERE/tool-versions.env" "$1/tools/ci/"
   cp "$HERE/codacy_opengrep/baseline.json" "$HERE/codacy_opengrep/opengrep-python.config.json" "$1/tools/ci/codacy_opengrep/"
   cp "$FIXTURES/main-report.json" "$FIXTURES/planted-report.json" "$FIXTURES/codacy-api-paths.txt" "$FIXTURES/cli-info.json" "$1/tools/ci/codacy_opengrep/testdata/"
 }
@@ -111,7 +111,7 @@ path.write_text(text.replace(old, new), encoding="utf-8")' "$1/tools/ci/codacy_o
 }
 
 # edit_json FILE OP [ARG...]: apply one allow-listed edit to a baseline or mirror config file.
-# Baseline: drop-first, drop-last, drop-all, append-new-sha, set-first FIELD VALUE,
+# Baseline: drop-first, drop-last, drop-all, append-new-sha, append-new-path PATH, set-first FIELD VALUE, set-last FIELD VALUE,
 # set-first-a FIELD VALUE (first category A entry), drop-rule RULE. Config: drop-rule RULE,
 # set-listing LISTING (metadata hash and count of LISTING). first-rule prints the first entry's rule.
 edit_json() {
@@ -146,7 +146,9 @@ OPS = {
     "drop-last": (0, lambda: findings().pop()),
     "drop-all": (0, lambda: findings().clear()),
     "append-new-sha": (0, lambda: findings().append(dict(findings()[0], contentSha256="1" * 64))),
+    "append-new-path": (1, lambda: findings().append(dict(findings()[0], filePath=args[0]))),
     "set-first": (2, lambda: set_first(findings(), *args)),
+    "set-last": (2, lambda: set_first(findings()[-1:], *args)),
     "set-first-a": (2, lambda: set_first([item for item in findings() if item["category"] == "A"], *args)),
     "drop-rule": (1, lambda: drop_rule(*args)),
     "set-listing": (1, lambda: set_listing(*args)),
@@ -251,6 +253,36 @@ edit_json "$WORK/repo/$BASELINE" drop-rule "$RULE"
 expect 0 "rule dropped from the mirror with its entries accepted" "is a shrink" python3 -I "$REPO_SCAN" --base-ref HEAD --today "$DAY"
 cp "$WORK/config.json" "$WORK/repo/$CONFIG"
 cp "$WORK/baseline.json" "$WORK/repo/$BASELINE"
+
+fixture_dir=tools/ci/semgrep/testdata
+fixture_path="$fixture_dir/marked.py"
+mkdir -p "$WORK/repo/$fixture_dir"
+head -n 1 "$HERE/semgrep/testdata/subprocess-executable-resolved.py" > "$WORK/repo/$fixture_path"
+printf '# fixture without its header\n' > "$WORK/repo/$fixture_dir/unmarked.py"
+cp "$WORK/repo/$fixture_path" "$WORK/repo/tools/ci/marked.py"
+ln -s marked.py "$WORK/repo/$fixture_dir/symlink.py"
+repo_case 1 "marked file outside testdata refused" "baseline grew" append-new-path tools/ci/marked.py
+repo_case 1 "missing fixture refused" "baseline grew" append-new-path "$fixture_dir/missing.py"
+repo_case 1 "symlinked fixture refused" "baseline grew" append-new-path "$fixture_dir/symlink.py"
+
+# fixture_without_header_case: hold the same refusal against the real scanner and the mutant.
+fixture_without_header_case() {
+  expect 1 "new fixture without the header refused" "baseline grew" python3 -I "$REPO_SCAN" --base-ref HEAD --today "$DAY"
+}
+edit_json "$WORK/repo/$BASELINE" append-new-path "$fixture_dir/unmarked.py"
+fixture_without_header_case
+mutate "$WORK/header-mutant" 'return source.read(len(header)) == header' 'return True'
+cp "$WORK/header-mutant/tools/ci/codacy_opengrep_scan.py" "$REPO_SCAN"
+expect 1 "fixture header mutant killed" "FAIL new fixture without the header refused: exit 0, want 1" fixture_without_header_case
+cp "$SCAN" "$REPO_SCAN"
+cp "$WORK/baseline.json" "$WORK/repo/$BASELINE"
+
+edit_json "$WORK/repo/$BASELINE" append-new-path "$fixture_path"
+expect 0 "marked Python fixture accepted" "accepted new Semgrep fixture entry" python3 -I "$REPO_SCAN" --base-ref HEAD --today "$DAY"
+git -C "$WORK/repo" add "$BASELINE" "$fixture_path"
+git -C "$WORK/repo" commit -q -m "baseline with a marked fixture"
+cp "$WORK/repo/$BASELINE" "$WORK/baseline.json"
+repo_case 1 "raised count on fixture refused" "baseline grew: count 1 -> 2" set-last count 2
 
 ROOT="$(cd "$HERE/../.." && pwd)"
 for wired in "Makefile:python3 -I tools/ci/codacy_opengrep_scan.py --self-test" \

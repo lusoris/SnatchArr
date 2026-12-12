@@ -1,6 +1,7 @@
 """Bounded process execution and isolated Git snapshots for local checks."""
 
 import contextlib
+import importlib.util
 import math
 import os
 import selectors
@@ -10,6 +11,20 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+
+def _load_exe_lookup():
+    """Load the CI resolver from this checkout."""
+    path = Path(__file__).resolve().parents[3] / "tools" / "ci" / "exe_lookup.py"
+    spec = importlib.util.spec_from_file_location("exe_lookup", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+exe_lookup = _load_exe_lookup()
 
 
 class HookError(Exception):
@@ -181,6 +196,7 @@ def _kill_process_tree(process, timeout=KILL_TREE_TIMEOUT):
     try:
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            executable=exe_lookup.require_absolute("taskkill"),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -384,6 +400,7 @@ def run(
     try:
         with subprocess.Popen(
             ["git", *rest],
+            executable=exe_lookup.require_absolute("git"),
             cwd=cwd,
             env=settings,
             start_new_session=True,

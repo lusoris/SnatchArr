@@ -11,6 +11,7 @@ status `snatcharr/dogfood` when `--post` is set. Never logs the API key or tool 
 import argparse
 import contextlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -21,7 +22,22 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+
+
+def _load_exe_lookup():
+    """Load the CI resolver from this checkout."""
+    path = Path(__file__).resolve().parents[1] / "ci" / "exe_lookup.py"
+    spec = importlib.util.spec_from_file_location("exe_lookup", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+exe_lookup = _load_exe_lookup()
 
 HTTP_TIMEOUT_SECONDS = 30
 GH_TIMEOUT_SECONDS = 60
@@ -229,8 +245,7 @@ def record_status(
     repository: str, commit: str, state: str, description: str, post: bool
 ) -> None:
     """Post or dry-run print the snatcharr/dogfood commit status on GitHub."""
-    command = [
-        "gh",
+    args = [
         "api",
         f"repos/{repository}/statuses/{commit}",
         "-f",
@@ -241,11 +256,12 @@ def record_status(
         f"description={description}",
     ]
     if not post:
-        print(f"dry-run: {' '.join(command)}")
+        print(f"dry-run: gh {' '.join(args)}")
         return
     try:
         result = subprocess.run(
-            command,
+            ["gh", *args],
+            executable=exe_lookup.require_absolute("gh"),
             capture_output=True,
             text=True,
             timeout=GH_TIMEOUT_SECONDS,

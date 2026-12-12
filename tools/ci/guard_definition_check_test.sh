@@ -220,7 +220,7 @@ planted_head_check_case() {
   local dir="$WORK/planted" rc=0 out
   local zero=0000000000000000000000000000000000000000
   mkdir -p "$dir"
-  cp "$HERE/run_bounded.py" "$HERE/guard_definition_check.py" "$HERE/workflow_yaml.py" "$dir/"
+  cp "$HERE/run_bounded.py" "$HERE/guard_definition_check.py" "$HERE/workflow_yaml.py" "$HERE/exe_lookup.py" "$dir/"
   sed '/^check_expected_head /d' "$CHECK" > "$dir/guard_definition_check.sh"
   if cmp -s "$CHECK" "$dir/guard_definition_check.sh"; then
     echo "FAIL planted-no-head-check: sed left guard_definition_check.sh unchanged" >&2

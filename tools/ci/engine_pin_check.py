@@ -24,6 +24,10 @@ import subprocess  # nosec B404  # runs only git with a fixed argument list, nev
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 MAX_FILES = 20000
 MAX_BYTES = 1 << 20
 MAX_LINES = 20000
@@ -41,6 +45,7 @@ def tracked_files(root: Path) -> list[str]:
     """Return the repository's tracked paths (index included), at most MAX_FILES of them."""
     result = subprocess.run(  # nosec B603  # fixed git argv, no shell
         ["git", "ls-files", "-z"],
+        executable=exe_lookup.require_absolute("git"),
         cwd=root,
         capture_output=True,
         check=False,

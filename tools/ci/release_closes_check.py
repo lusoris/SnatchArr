@@ -20,6 +20,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 GH_TIMEOUT_SECONDS = 60
 GIT_TIMEOUT_SECONDS = 60
 MAX_CLAIMS = 500
@@ -58,6 +62,7 @@ def history_commit(reference: str, repo_dir: Path) -> str:
                 "--extended-regexp",
                 f"--grep={pattern}",
             ],
+            executable=exe_lookup.require_absolute("git"),
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_SECONDS,
@@ -159,6 +164,7 @@ def issue_state(repository: str, number: int, api_dir: Path | None) -> str:
         try:
             result = subprocess.run(  # nosec B603  # fixed gh argv list, no shell; endpoint built from regex-matched owner, repo and issue number
                 ["gh", "api", endpoint, "--jq", ".state"],
+                executable=exe_lookup.require_absolute("gh"),
                 capture_output=True,
                 text=True,
                 timeout=GH_TIMEOUT_SECONDS,

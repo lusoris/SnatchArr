@@ -19,6 +19,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 MAX_RUN_ROWS = 200000
 MAX_STAGED_PATHS = 5000
 GRACE_SECONDS = 120
@@ -28,7 +32,12 @@ REFUSAL = "send the change back to a lane fix round; the judge does not edit lan
 def git(args: list[str], root: Path | None = None) -> subprocess.CompletedProcess:
     """Run one bounded Git inspection, leaving status interpretation to its caller."""
     return subprocess.run(  # nosec B603  # fixed git executable and argument lists
-        ["git", "--literal-pathspecs", *args], cwd=root, capture_output=True, check=False, timeout=30
+        ["git", "--literal-pathspecs", *args],
+        executable=exe_lookup.require_absolute("git"),
+        cwd=root,
+        capture_output=True,
+        check=False,
+        timeout=30,
     )
 
 

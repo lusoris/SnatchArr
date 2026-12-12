@@ -17,6 +17,10 @@ import sys
 from collections.abc import Iterator
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 GIT_TIMEOUT_SECONDS = 60
 COMMAND_START = re.compile(r"\bcurl\b")
 COMMAND_WRAPPERS = {"env", "sudo", "exec", "time", "nice", "command"}
@@ -34,6 +38,7 @@ def git_tracked_files(root: Path) -> list[str]:
     try:
         proc = subprocess.run(  # nosec B603  # fixed git argv, no shell; fixed path pattern
             ["git", "ls-files", "-z", "--", "*.sh"],
+            executable=exe_lookup.require_absolute("git"),
             cwd=root,
             capture_output=True,
             timeout=GIT_TIMEOUT_SECONDS,

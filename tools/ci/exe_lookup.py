@@ -21,3 +21,11 @@ def which_absolute(name: str) -> str | None:
     if found is None:
         return None
     return str(pathlib.Path(found).absolute())
+
+
+def require_absolute(name: str) -> str:
+    """Return the absolute executable path or raise if name is absent from PATH."""
+    found = which_absolute(name)
+    if found is None:
+        raise FileNotFoundError(f"{name} not found on PATH")
+    return found

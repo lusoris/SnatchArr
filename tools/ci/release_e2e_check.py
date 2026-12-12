@@ -23,6 +23,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
@@ -147,6 +151,7 @@ def run_git(repository: Path, *arguments: str) -> str:
     try:
         result = subprocess.run(
             ["git", *arguments],
+            executable=exe_lookup.require_absolute("git"),
             cwd=repository,
             capture_output=True,
             text=True,

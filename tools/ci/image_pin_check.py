@@ -63,6 +63,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, cast
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 MAX_FILES = 20000
 MAX_BYTES = 4 << 20
 GIT_TIMEOUT = 60
@@ -108,6 +112,7 @@ def run_git(root: Path, args: list[str], stdin: IO[bytes] | None = None, stdout:
     """
     proc = subprocess.run(  # nosec B603  # fixed git argv, no shell
         ["git", *args],
+        executable=exe_lookup.require_absolute("git"),
         cwd=root,
         stdin=stdin,
         stdout=subprocess.PIPE if stdout is None else stdout,
@@ -182,6 +187,7 @@ def git_stream(root: Path, args: list[str], stdin: IO[bytes] | None = None) -> I
     """
     with subprocess.Popen(  # nosec B603  # fixed git argv, no shell
         ["git", *args],
+        executable=exe_lookup.require_absolute("git"),
         cwd=root,
         stdin=subprocess.DEVNULL if stdin is None else stdin,
         stdout=subprocess.PIPE,

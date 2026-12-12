@@ -561,6 +561,7 @@ run_floor_python
 
 # Disable only the mtime comparison; case 5 must now be wrongly permitted.
 sed 's/if mtime > ended.timestamp() + GRACE_SECONDS:/if False:/' "$check" > "$work/mutant.py"
+cp "$HERE/exe_lookup.py" "$work/"
 check=$work/mutant.py
 expect mutant-case-5 0 '' setup_late
 echo 'mutant: case 5 passes under mutant -> test bites'

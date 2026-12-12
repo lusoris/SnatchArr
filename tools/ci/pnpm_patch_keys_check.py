@@ -19,6 +19,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import exe_lookup
 from codacy_config import load_unique
 
 MAX_FILES = 200
@@ -35,6 +36,7 @@ def repository_root(root: Path | None) -> Path:
         return root.resolve()
     result = subprocess.run(  # nosec B603  # fixed git argv list, no shell
         ["git", "rev-parse", "--show-toplevel"],
+        executable=exe_lookup.require_absolute("git"),
         capture_output=True,
         check=False,
         timeout=GIT_TIMEOUT,
@@ -49,6 +51,7 @@ def workspace_files(root: Path) -> list[str]:
     """Return tracked pnpm-workspace.yaml paths, enforcing the file bound."""
     result = subprocess.run(  # nosec B603  # fixed git argv list, no shell
         ["git", "ls-files", "-z"],
+        executable=exe_lookup.require_absolute("git"),
         cwd=root,
         capture_output=True,
         check=False,

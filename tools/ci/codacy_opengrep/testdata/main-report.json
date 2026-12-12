@@ -200,6 +200,54 @@
     },
     {
       "category": "Security",
+      "column": 5,
+      "endColumn": 30,
+      "endLine": 25,
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "line": 25,
+      "lineContent": "    subprocess.Popen(command)",
+      "message": "Detected subprocess function 'Popen' without a static string.",
+      "multilineContent": [
+        "    subprocess.Popen(command)"
+      ],
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "severity": "Error",
+      "toolId": "Semgrep"
+    },
+    {
+      "category": "Security",
+      "column": 5,
+      "endColumn": 51,
+      "endLine": 47,
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "line": 47,
+      "lineContent": "    subprocess.Popen(command, executable=resolved)",
+      "message": "Detected subprocess function 'Popen' without a static string.",
+      "multilineContent": [
+        "    subprocess.Popen(command, executable=resolved)"
+      ],
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "severity": "Error",
+      "toolId": "Semgrep"
+    },
+    {
+      "category": "Security",
+      "column": 5,
+      "endColumn": 53,
+      "endLine": 54,
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "line": 54,
+      "lineContent": "    subprocess.run([resolved, \"status\"], check=True)",
+      "message": "Detected subprocess function 'run' without a static string.",
+      "multilineContent": [
+        "    subprocess.run([resolved, \"status\"], check=True)"
+      ],
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "severity": "Error",
+      "toolId": "Semgrep"
+    },
+    {
+      "category": "Security",
       "column": 16,
       "endColumn": 68,
       "endLine": 52,
@@ -210,29 +258,6 @@
       "multilineContent": [
         "        return subprocess.run(command, input=stdin, capture_output=True,",
         "                              timeout=TIMEOUT_SECONDS, check=False)"
-      ],
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 16,
-      "endColumn": 10,
-      "endLine": 185,
-      "filePath": "tools/ci/web_strings_scan.py",
-      "line": 178,
-      "lineContent": "        proc = subprocess.run(",
-      "message": "Detected subprocess function 'run' without a static string.",
-      "multilineContent": [
-        "        proc = subprocess.run(",
-        "            cmd,",
-        "            cwd=str(root),",
-        "            capture_output=True,",
-        "            text=True,",
-        "            timeout=TIMEOUT_SECONDS,",
-        "            check=True,",
-        "        )"
       ],
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
       "severity": "Error",
@@ -358,28 +383,6 @@
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
       "severity": "Error",
       "toolId": "Semgrep"
-    },
-    {
-      "category": "Security",
-      "column": 18,
-      "endColumn": 10,
-      "endLine": 253,
-      "filePath": "tools/release/dogfood_pass.py",
-      "line": 247,
-      "lineContent": "        result = subprocess.run(",
-      "message": "Detected subprocess function 'run' without a static string.",
-      "multilineContent": [
-        "        result = subprocess.run(",
-        "            command,",
-        "            capture_output=True,",
-        "            text=True,",
-        "            timeout=GH_TIMEOUT_SECONDS,",
-        "            check=False,",
-        "        )"
-      ],
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "severity": "Error",
-      "toolId": "Semgrep"
     }
   ],
   "metadata": {
@@ -404,8 +407,8 @@
         "patterns": [
           {
             "category": "Security",
-            "fileCount": 15,
-            "issueCount": 15,
+            "fileCount": 14,
+            "issueCount": 16,
             "noisy": false,
             "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
             "severity": "Error",
@@ -416,7 +419,7 @@
         ],
         "severity": "Error",
         "severityLabel": "CRITICAL",
-        "totalIssues": 15,
+        "totalIssues": 16,
         "totalPatterns": 1
       },
       {
@@ -443,15 +446,15 @@
     ],
     "noisyPatternCount": 0,
     "noisyThreshold": 500,
-    "totalIssues": 18,
+    "totalIssues": 19,
     "totalPatterns": 2
   },
   "toolResults": [
     {
       "durationMs": 14037,
       "errorCount": 0,
-      "filesAnalyzed": 50,
-      "issueCount": 18,
+      "filesAnalyzed": 51,
+      "issueCount": 19,
       "status": "success",
       "toolId": "Semgrep"
     }

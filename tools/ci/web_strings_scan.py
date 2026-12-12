@@ -17,6 +17,10 @@ import pathlib
 import subprocess
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import exe_lookup
+
 TIMEOUT_SECONDS = 60
 NODE_CHECKER_SCRIPT = r"""
 const path = require('path');
@@ -173,10 +177,11 @@ class ScanError(Exception):
 
 
 def run_checker(root: pathlib.Path, file_paths: list[str]) -> list[dict]:
-    cmd = ["node", "-e", NODE_CHECKER_SCRIPT, "--", str(root), *file_paths]
+    """Run the Node localization checker and return its parsed findings."""
     try:
         proc = subprocess.run(
-            cmd,
+            ["node", "-e", NODE_CHECKER_SCRIPT, "--", str(root), *file_paths],
+            executable=exe_lookup.require_absolute("node"),
             cwd=str(root),
             capture_output=True,
             text=True,
@@ -188,6 +193,8 @@ def run_checker(root: pathlib.Path, file_paths: list[str]) -> list[dict]:
         raise ScanError(f"node checker exited {err.returncode}: {err.stderr}") from err
     except subprocess.TimeoutExpired as err:
         raise ScanError("node checker timed out") from err
+    except OSError as err:
+        raise ScanError(f"node checker did not start: {err}") from err
 
     try:
         return json.loads(proc.stdout)

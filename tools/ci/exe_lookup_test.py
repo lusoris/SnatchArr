@@ -130,6 +130,37 @@ class WhichAbsoluteTest(unittest.TestCase):
             exe_lookup.which_absolute(_TOOL)
 
 
+class RequireAbsoluteTest(unittest.TestCase):
+    """Verify mandatory PATH lookups return an absolute path or raise."""
+
+    def test_existing_executable(self) -> None:
+        """Return the absolute path of a stub found on PATH."""
+        with tempfile.TemporaryDirectory() as temporary:
+            path = pathlib.Path(temporary).resolve() / _TOOL
+            _write_executable(path)
+            with mock.patch.dict(os.environ, {"PATH": str(path.parent)}):
+                self.assertEqual(exe_lookup.require_absolute(_TOOL), str(path))
+
+    def test_missing_executable(self) -> None:
+        """Name the missing executable in the error."""
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {"PATH": temporary}),
+            self.assertRaisesRegex(
+                FileNotFoundError, "^missing-tool not found on PATH$"
+            ),
+        ):
+            exe_lookup.require_absolute("missing-tool")
+
+    def test_empty_path(self) -> None:
+        """Raise when PATH is empty."""
+        with (
+            mock.patch.dict(os.environ, {"PATH": ""}),
+            self.assertRaises(FileNotFoundError),
+        ):
+            exe_lookup.require_absolute(_TOOL)
+
+
 class CallerLookupErrorTest(unittest.TestCase):
     """Verify callers turn lookup failures into their own contextual errors."""
 

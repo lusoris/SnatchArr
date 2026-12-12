@@ -55,6 +55,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import exe_lookup
 from exe_lookup import which_absolute
 
 ALLOWED_DOCKER = ("docker",)
@@ -224,6 +225,7 @@ def git_accepts_ref(ref: str) -> bool:
     try:
         proc = subprocess.run(
             ["git", "check-ref-format", ref],
+            executable=exe_lookup.require_absolute("git"),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=GIT_REF_TIMEOUT_SECONDS,

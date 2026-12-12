@@ -19,6 +19,10 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 CONFIG = ".codacy.yml"
 MIGRATIONS = "api/internal/store/migrations/postgres/**"
 QUERIES = "api/internal/store/queries/**"
@@ -95,9 +99,18 @@ def problems(config_text: str, files: dict[str, str]) -> list[str]:
 
 def tracked_files() -> dict[str, str]:
     """Read the head of every tracked text file, from the repository root whatever the caller's directory."""
-    names = subprocess.run(  # nosec B603  # fixed git argv list, no shell, no caller input
-        ["git", "ls-files", "-z"], check=True, capture_output=True, timeout=GIT_TIMEOUT_SECONDS, cwd=ROOT
-    ).stdout.decode().split("\0")
+    try:
+        result = subprocess.run(  # nosec B603  # fixed git argv list, no shell, no caller input
+            ["git", "ls-files", "-z"],
+            executable=exe_lookup.require_absolute("git"),
+            check=True,
+            capture_output=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            cwd=ROOT,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"codacy-config: git ls-files failed: {error}") from error
+    names = result.stdout.decode().split("\0")
     out: dict[str, str] = {}
     for name in filter(None, names):
         path = ROOT / name

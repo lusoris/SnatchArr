@@ -20,6 +20,10 @@ import subprocess  # nosec B404  # runs only git with a fixed argument list, nev
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 GIT_TIMEOUT_SECONDS = 30
 MAX_FILE_LINES = 20000
 SHELL_SUFFIXES = (".sh", ".bash")
@@ -43,8 +47,15 @@ class CheckError(Exception):
 def git(root: Path, *args: str) -> str:
     """Run git in root with a deadline and return stdout, raising CheckError on failure."""
     try:
-        res = subprocess.run(["git", *args], cwd=root, capture_output=True, text=True,  # nosec B603  # fixed git argv list, no shell; option-like refs are refused before the call
-                             timeout=GIT_TIMEOUT_SECONDS, check=False)
+        res = subprocess.run(  # nosec B603  # fixed git argv list, no shell; option-like refs are refused before the call
+            ["git", *args],
+            executable=exe_lookup.require_absolute("git"),
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT_SECONDS,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise CheckError(f"git {' '.join(args)}: {exc}") from exc
     if res.returncode != 0:

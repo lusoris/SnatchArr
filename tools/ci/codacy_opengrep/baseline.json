@@ -113,6 +113,39 @@
     },
     {
       "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "contentSha256": "331013f76fdc498231c9ba44b23cb867e984878e75b9b00cafb9d4ca7cd9715b",
+      "count": "1",
+      "category": "D",
+      "entered": "2026-12-12",
+      "expires": "2027-04-11",
+      "issue": "1107",
+      "reason": "Semgrep rule fixture for subprocess-executable-resolved, parsed only by Semgrep. MEL category D."
+    },
+    {
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "contentSha256": "4c9e88d86b3f980a3f12b0b1549b487be31cadb5f6256b9d73f19bf28a5334c4",
+      "count": "1",
+      "category": "D",
+      "entered": "2026-12-12",
+      "expires": "2027-04-11",
+      "issue": "1107",
+      "reason": "Semgrep rule fixture for subprocess-executable-resolved, parsed only by Semgrep. MEL category D."
+    },
+    {
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
+      "filePath": "tools/ci/semgrep/testdata/subprocess-executable-resolved.py",
+      "contentSha256": "e4d0535daeb79200decc9de5f9a78071b5573ff17eaaf7c16b846fb5ae7841e9",
+      "count": "1",
+      "category": "D",
+      "entered": "2026-12-12",
+      "expires": "2027-04-11",
+      "issue": "1107",
+      "reason": "Semgrep rule fixture for subprocess-executable-resolved, parsed only by Semgrep. MEL category D."
+    },
+    {
+      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
       "filePath": "tools/ci/trivy_scan.py",
       "contentSha256": "49938af7a35c673c38ddbf3cd0f361c1c282b7d912957ea1acd49c8afed9aa2f",
       "count": "1",
@@ -121,17 +154,6 @@
       "expires": "2027-03-12",
       "issue": "1098",
       "reason": "Runs the digest-pinned trivy image with a fixed argv built in the script and a timeout; no shell."
-    },
-    {
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "filePath": "tools/ci/web_strings_scan.py",
-      "contentSha256": "69dde27fbf84dbc215aa1f50279966fa7d22a35946536653eafe54e8fcfe26f9",
-      "count": "1",
-      "category": "D",
-      "entered": "2026-11-12",
-      "expires": "2027-03-12",
-      "issue": "1098",
-      "reason": "Runs the repository's own node string checker with a fixed argv and a timeout; no shell."
     },
     {
       "patternId": "Semgrep_python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1",
@@ -187,17 +209,6 @@
       "expires": "2027-03-12",
       "issue": "1098",
       "reason": "Self-test re-invokes this script via sys.executable -I with fixed case argv; no shell, no outside input."
-    },
-    {
-      "patternId": "Semgrep_python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit",
-      "filePath": "tools/release/dogfood_pass.py",
-      "contentSha256": "a7c289853dfe14d5a0ba0c15c31eb528d616cace5a5aa163ba1a12e3fc4ed7be",
-      "count": "1",
-      "category": "D",
-      "entered": "2026-11-12",
-      "expires": "2027-03-12",
-      "issue": "1098",
-      "reason": "Runs gh api with a fixed endpoint argv built in the script and a timeout; no shell."
     }
   ]
 }

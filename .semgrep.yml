@@ -986,3 +986,23 @@ rules:
     pattern: |
       def which_absolute(...):
           ...
+  - id: subprocess-executable-resolved
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A subprocess call whose argv[0] is a bare program name runs whatever PATH
+      finds at call time. Resolve the program with exe_lookup.require_absolute
+      and pass the absolute path as executable= (argv[0] keeps the name), the
+      same way as every other call (review lesson sibling-site-miss).
+    patterns:
+      - pattern-either:
+          - pattern: subprocess.$F(["...", ...], ...)
+          - pattern: subprocess.$F(("...", ...), ...)
+          - pattern: $MOD.subprocess.$F(["...", ...], ...)
+          - patterns:
+              - pattern-inside: |
+                  $CMD = ["...", ...]
+                  ...
+              - pattern: subprocess.$F($CMD, ...)
+      - pattern-not: subprocess.$F(..., executable=$X, ...)
+      - pattern-not: $MOD.subprocess.$F(..., executable=$X, ...)

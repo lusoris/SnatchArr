@@ -38,6 +38,10 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import exe_lookup
+
 ENGINE_TIMEOUT = 900
 GIT_TIMEOUT = 60
 MAX_LINES = 20000
@@ -92,6 +96,7 @@ def tracked_matches(root: Path, globs: list[str]) -> set[str]:
     """Return the tracked files under ROOT that any of GLOBS matches, through git :(glob) pathspecs."""
     result = subprocess.run(  # nosec B603  # fixed git argument list, globs passed as pathspecs, no shell
         ["git", "-C", str(root), "ls-files", "-z", "--", *(f":(glob){g}" for g in globs)],
+        executable=exe_lookup.require_absolute("git"),
         capture_output=True,
         check=False,
         timeout=GIT_TIMEOUT,
@@ -184,6 +189,7 @@ def run_audit(root: Path) -> tuple[int, list[str]]:
     """Run the engine's offline audit in ROOT; return its exit status and output lines."""
     result = subprocess.run(  # nosec B603  # fixed argument list, pinned resolver, no shell string
         ["sh", ".config/lefthook/engine.sh", "audit", "--offline"],
+        executable=exe_lookup.require_absolute("sh"),
         cwd=root,
         capture_output=True,
         check=False,

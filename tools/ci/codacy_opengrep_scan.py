@@ -9,9 +9,9 @@ Modes (one at a time):
                    skipped, saying so, without one); network, Linux x64
   --self-test      replay the recorded reports and the planted cases; offline
   --drift LISTING  compare a Codacy pattern listing with the checked-in config; offline
-  --base-ref REF   refuse a baseline that grew (a new key or a higher count), or a kept entry
-                   whose expiry moved later or whose entered date, category, issue or reason
-                   changed, against the baseline at REF; offline
+  --base-ref REF   compare with the baseline at REF. Admit new keys only for marked Python
+                   Semgrep fixtures. Refuse higher counts, later expiries and changes to a
+                   kept entry's entered date, category, issue or reason; offline
 
 Every mode except --drift validates the baseline first and fails on an expired entry
 (--today YYYY-MM-DD replaces the current UTC date). A baseline entry is keyed by rule, path and
@@ -327,9 +327,41 @@ def entry_changes(key: str, old: dict[str, str], new: dict[str, str]) -> list[st
     return problems
 
 
-def compare_baselines(base: dict[str, dict[str, str]], current: dict[str, dict[str, str]]) -> list[str]:
-    """Return why CURRENT is not a shrink of BASE: a new key, a higher count, a later expiry or a changed record."""
-    problems = [f"baseline grew: {pretty(key)}" for key in sorted(set(current) - set(base))]
+def is_python_rule_fixture(root: Path, file_path: str) -> bool:
+    """Check that FILE_PATH names a regular, marked Python rule fixture under ROOT."""
+    from semgrep_scan import FIXTURE_HEADERS
+    from semgrep_scan import FIXTURES as SEMGREP_FIXTURES
+
+    fixture = Path(file_path)
+    if (
+        not fixture.name.endswith(".py")
+        or file_path != f"{SEMGREP_FIXTURES}/{fixture.name}"
+    ):
+        return False
+    path = root / fixture
+    try:
+        if not path.is_file(follow_symlinks=False) or path.resolve(strict=True) != path:
+            return False
+        header = FIXTURE_HEADERS[".py"].encode("utf-8")
+        with path.open("rb") as source:
+            return source.read(len(header)) == header
+    except OSError:
+        return False
+
+
+def compare_baselines(
+    base: dict[str, dict[str, str]],
+    current: dict[str, dict[str, str]],
+    *,
+    root: Path | None = None,
+) -> list[str]:
+    """Return baseline changes refused against BASE, allowing new marked fixtures only with ROOT."""
+    problems = []
+    for key in sorted(set(current) - set(base)):
+        if root is not None and is_python_rule_fixture(root, current[key]["filePath"]):
+            print(f"codacy-opengrep: accepted new Semgrep fixture entry: {pretty(key)}")
+        else:
+            problems.append(f"baseline grew: {pretty(key)}")
     for key in sorted(set(current) & set(base)):
         problems.extend(entry_changes(key, base[key], current[key]))
     return problems
@@ -380,9 +412,16 @@ def shrink_problems(root: Path, ref: str, today: date) -> list[str]:
         base = parse_baseline(json.loads(body), None, None)
     except (json.JSONDecodeError, ScanError) as err:
         raise ScanError(f"{BASELINE} at {ref}: {err}") from err
-    problems = compare_baselines(base, current)
+    problems = compare_baselines(base, current, root=root)
     if not problems:
-        print(f"codacy-opengrep: baseline is a shrink of the one at {ref} ({len(base)} -> {len(current)} entries)")
+        outcome = (
+            "passed comparison with"
+            if current.keys() - base.keys()
+            else "is a shrink of"
+        )
+        print(
+            f"codacy-opengrep: baseline {outcome} the one at {ref} ({len(base)} -> {len(current)} entries)"
+        )
     return problems
 
 

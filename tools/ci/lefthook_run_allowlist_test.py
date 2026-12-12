@@ -36,13 +36,13 @@ common = _load_common()
 
 
 class _Recorder:
-    """Stand-in for subprocess.Popen that records argv and environment, then exits 0."""
+    """Stand-in for subprocess.Popen that records argv, environment and executable."""
 
-    calls: ClassVar[list[tuple[list[str], dict[str, str]]]] = []
+    calls: ClassVar[list[tuple[list[str], dict[str, str], str]]] = []
 
     def __init__(self, args, **kwargs):
-        """Record argv and the environment the caller would hand the child."""
-        _Recorder.calls.append((list(args), dict(kwargs["env"])))
+        """Record the launch arguments the caller would hand to Popen."""
+        _Recorder.calls.append((list(args), dict(kwargs["env"]), kwargs["executable"]))
         self.returncode = 0
         self.pid = 0
 
@@ -72,12 +72,16 @@ class RunAllowlistTest(unittest.TestCase):
     def test_git_argv_passes_unchanged(self):
         """Positive: a git argv reaches Popen unchanged."""
         common.run(["git", "status", "--short"], env={"PATH": "/bin"})
-        self.assertEqual(_Recorder.calls[0][0], ["git", "status", "--short"])
+        argv, _, executable = _Recorder.calls[0]
+        self.assertEqual(argv, ["git", "status", "--short"])
+        self.assertEqual(executable, common.exe_lookup.require_absolute("git"))
 
     def test_git_helper_uses_run(self):
         """Positive: git() builds the argv run() accepts."""
         common.git("rev-parse", "HEAD", env={"PATH": "/bin"})
-        self.assertEqual(_Recorder.calls[0][0], ["git", "rev-parse", "HEAD"])
+        argv, _, executable = _Recorder.calls[0]
+        self.assertEqual(argv, ["git", "rev-parse", "HEAD"])
+        self.assertEqual(executable, common.exe_lookup.require_absolute("git"))
 
     def test_other_program_refused_before_spawn(self):
         """Negative: another program, a path to git, or a near name is refused before Popen.
