@@ -920,7 +920,7 @@ jobs:
         # Without a version the action asks the GitHub API for the newest release and, when that
         # call fails, installs its built-in 3.18.4 (main 6a83713996). Renovate moves this pin.
         with:
-          version: v4.3.2
+          version: v4.3.3
       # Pinned release tarball, checksum from the release's checksums.txt (no install action
       # covers kustomize).
       - name: kustomize v5.8.2
