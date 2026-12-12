@@ -17,6 +17,7 @@ export const DEMO_NOW = '2026-06-15T12:00:00Z';
 const CHECKED = '2026-06-15T11:58:00Z';
 const CREATED = '2026-05-02T09:00:00Z';
 const RESETS = '2026-06-15T13:00:00Z';
+const SERIES_TITLE = 'The Mothglass Almanac';
 
 const SERIES_ID = '00000000-0000-4000-8000-000000000101';
 const FILMS_ID = '00000000-0000-4000-8000-000000000102';
@@ -79,36 +80,7 @@ const PROWLARR_STATUS = [
 		reachable: true,
 		version: '2.0.5',
 		checked_at: CHECKED,
-		indexers: [
-			{
-				id: 1,
-				name: 'Archive Tracker',
-				query_limit: 100,
-				grab_limit: 25,
-				limits_unit: 0,
-				used_queries: 41,
-				used_grabs: 6,
-				exhausted: false
-			},
-			{
-				id: 2,
-				name: 'Example Usenet',
-				query_limit: 50,
-				limits_unit: 0,
-				used_queries: 50,
-				used_grabs: 3,
-				exhausted: true,
-				exhausted_by: 'query_limit'
-			},
-			{
-				id: 3,
-				name: 'Open Index',
-				limits_unit: 1,
-				used_queries: 12,
-				used_grabs: 1,
-				exhausted: false
-			}
-		]
+		indexers: []
 	}
 ] satisfies Schemas['ProwlarrStatus'][];
 
@@ -229,10 +201,10 @@ function event(n: number, instanceId: string, entity: string, title: string): Sc
 const EVENTS = [
 	event(0, FILMS_ID, 'movie', 'Nosferatu (1922)'),
 	event(1, FILMS_ID, 'movie', 'Metropolis (1927)'),
-	event(2, SERIES_ID, 'episode', 'Harbour Lights S01E03'),
+	event(2, SERIES_ID, 'episode', `${SERIES_TITLE} S01E03`),
 	event(3, FILMS_ID, 'movie', 'The General (1926)'),
 	event(4, MUSIC_ID, 'album', 'Morning Tide: Low Water'),
-	event(5, SERIES_ID, 'episode', 'Harbour Lights S01E04'),
+	event(5, SERIES_ID, 'episode', `${SERIES_TITLE} S01E04`),
 	event(6, FILMS_ID, 'movie', 'Sherlock Jr. (1924)'),
 	event(7, FILMS_ID, 'movie', 'Safety Last! (1923)')
 ] satisfies Schemas['Event'][];
@@ -270,6 +242,15 @@ const SCHEDULES = [
 
 /** The System page shows the installation brand mark by name: the neutral hand, not the default. */
 const SETTINGS = { ...sampleSettingsData, brand_mark: 'hand' } satisfies Schemas['Settings'];
+const PREFERENCES = { brand_mark: null, sfw_mode: null } satisfies Schemas['UserPreferences'];
+const SYSTEM_STATUS = {
+	name: 'SnatchArr',
+	version: '0.1.0',
+	commit: 'abc1234',
+	build_date: '2026-10-20',
+	profile: 'dev',
+	setup_complete: true
+} satisfies Schemas['SystemStatus'];
 
 /** Endpoint path below /api/v1 and its demo body; a route matches the path exactly. */
 const DEMO_BODIES: [string, unknown][] = [
@@ -282,7 +263,9 @@ const DEMO_BODIES: [string, unknown][] = [
 	['seerr', SEERR],
 	['runs', RUNS],
 	['events', EVENTS],
-	['schedules', SCHEDULES]
+	['schedules', SCHEDULES],
+	['me/preferences', PREFERENCES],
+	['system/status', SYSTEM_STATUS]
 ];
 
 /**

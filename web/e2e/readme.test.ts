@@ -13,32 +13,55 @@ import { listenLocal } from './features/feature-helpers.js';
 import { mockReadmeDemoApi } from './readme-demo.js';
 
 const PAGES = [
-	{ name: 'overview', path: '/', ready: (page: Page) => page.getByText('Series').first() },
+	{
+		name: 'overview',
+		path: '/',
+		ready: (page: Page) => [
+			page.getByText('Series').first(),
+			page.locator('[data-label="Last run"]').getByRole('button', { name: /\b11:50\b/ }),
+			page.getByRole('link', { name: 'Weekend pause', exact: true })
+		]
+	},
 	{
 		name: 'activity',
 		path: '/activity',
-		ready: (page: Page) => page.getByText('Nosferatu (1922)').first(),
+		ready: (page: Page) => [
+			page.getByText('Nosferatu (1922)').first(),
+			page
+				.getByRole('listitem')
+				.filter({ hasText: 'Nosferatu (1922)' })
+				.getByRole('link', { name: 'Films', exact: true })
+		],
 		live: true
 	},
 	{
 		name: 'instances',
 		path: '/instances',
-		ready: (page: Page) => page.getByText('Films').filter({ visible: true }).first()
+		ready: (page: Page) => [page.getByText('Films').filter({ visible: true }).first()]
 	},
 	{
 		name: 'automation',
 		path: '/automation',
-		ready: (page: Page) => page.getByText('Quiet nights').first()
+		ready: (page: Page) => [
+			page.getByText('Quiet nights').first(),
+			page
+				.getByRole('row')
+				.filter({ hasText: 'Weekend pause' })
+				.getByRole('link', { name: 'Music', exact: true })
+		]
 	},
 	{
 		name: 'connections',
 		path: '/connections',
-		ready: (page: Page) => page.getByRole('heading', { level: 1 })
+		ready: (page: Page) => [
+			page.getByRole('heading', { level: 1 }),
+			page.getByText('2 linked', { exact: true })
+		]
 	},
 	{
 		name: 'system',
 		path: '/system',
-		ready: (page: Page) => page.locator('[data-field="history_retention_days"]')
+		ready: (page: Page) => [page.locator('[data-field="history_retention_days"]')]
 	}
 ] as const;
 const SCHEMES = ['light', 'dark'] as const;
@@ -75,14 +98,29 @@ for (const target of PAGES) {
 				.context()
 				.addCookies([{ name: 'PARAGLIDE_LOCALE', value: 'en', url: baseURL ?? '' }]);
 			await page.emulateMedia({ colorScheme: scheme, reducedMotion: 'reduce' });
+			const unmockedPaths: string[] = [];
+			// Playwright tries the later, specific mocks before this route.
+			await page.route(
+				(url) => url.pathname.startsWith('/api/'),
+				(route) => {
+					unmockedPaths.push(new URL(route.request().url()).pathname);
+					return route.abort();
+				}
+			);
 			await mockReadmeDemoApi(page, streamPort);
 			await prepCapture(page, target.path);
-			await expect(target.ready(page)).toBeVisible();
+			for (const locator of target.ready(page)) {
+				await expect(locator).toBeVisible();
+			}
 			if ('live' in target) {
 				await expect(page.getByText('Connected', { exact: true })).toBeVisible();
 			}
 			await expect(page.locator('[aria-busy="true"]')).toHaveCount(0);
-			await expect(page).toHaveScreenshot(`${target.name}-${scheme}.png`);
+			try {
+				await expect(page).toHaveScreenshot(`${target.name}-${scheme}.png`);
+			} finally {
+				expect(unmockedPaths, `Unmocked API paths: ${unmockedPaths.join(', ')}`).toEqual([]);
+			}
 		});
 	}
 }

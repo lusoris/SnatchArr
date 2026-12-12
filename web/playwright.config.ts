@@ -28,7 +28,8 @@ const readme = !!process.env.SNATCHARR_README;
 const readmeProject = {
 	...visualProject,
 	name: 'readme',
-	testMatch: /\/e2e\/readme\.test\.ts$/
+	testMatch: /\/e2e\/readme\.test\.ts$/,
+	use: { ...visualProject.use, timezoneId: 'UTC' }
 };
 // Served-site layout check (e2e/layout.test.ts): runs against a deployed SnatchArr with a
 // signed-in storage state the operator exports; no local server starts.
