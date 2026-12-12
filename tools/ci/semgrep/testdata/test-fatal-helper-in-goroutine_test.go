@@ -884,3 +884,41 @@ func k4GoHelperParam(t *testing.T) {
 		go g(st)
 	})
 }
+
+// o5RebindBeforeCopy rebinds the parameter to the parent before copying it.
+func o5RebindBeforeCopy(t *testing.T) {
+	t.Run("child", func(st *testing.T) {
+		st = t
+		tt := st
+		// ruleid: test-fatal-helper-in-goroutine
+		tt.FailNow()
+	})
+}
+
+// o5CopyWithoutRebind copies the parameter without an earlier rebind.
+func o5CopyWithoutRebind(t *testing.T) {
+	t.Run("child", func(st *testing.T) {
+		tt := st
+		// ok: test-fatal-helper-in-goroutine
+		tt.FailNow()
+	})
+}
+
+// o7UnnamedStored passes a stored callback with an unnamed parameter.
+func o7UnnamedStored(t *testing.T) {
+	f := func(*testing.T) {
+		// ruleid: test-fatal-helper-in-goroutine
+		t.Fatal("parent")
+	}
+	t.Run("c", f)
+}
+
+// o7UnnamedStoredB passes a stored benchmark callback with an unnamed parameter, assigned with =.
+func o7UnnamedStoredB(b *testing.B) {
+	var f func(*testing.B)
+	f = func(*testing.B) {
+		// ruleid: test-fatal-helper-in-goroutine
+		b.FailNow()
+	}
+	b.Run("c", f)
+}
