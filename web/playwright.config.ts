@@ -22,6 +22,14 @@ const visualProject = {
 		bypassCSP: true
 	}
 };
+// README screenshots (issue 688; tools/e2e/web_visual.sh --readme): same image and browser as the
+// visual baseline, its own test file and baseline directory (docs/assets/screenshots).
+const readme = !!process.env.SNATCHARR_README;
+const readmeProject = {
+	...visualProject,
+	name: 'readme',
+	testMatch: /\/e2e\/readme\.test\.ts$/
+};
 // Served-site layout check (e2e/layout.test.ts): runs against a deployed SnatchArr with a
 // signed-in storage state the operator exports; no local server starts.
 const servedUrl = process.env.SNATCHARR_SERVED_URL;
@@ -46,7 +54,7 @@ export default defineConfig({
 	fullyParallel: true,
 	workers: 2,
 	forbidOnly: !!process.env.CI,
-	retries: process.env.CI && !visual ? 1 : 0,
+	retries: process.env.CI && !visual && !readme ? 1 : 0,
 	// The release check (tools/ci/release_e2e_check.py) reads this report to tell that every
 	// project ran and passed on the commit it names.
 	reporter: e2eReport
@@ -73,91 +81,93 @@ export default defineConfig({
 			},
 	projects: servedUrl
 		? [servedProject]
-		: visual
-			? [visualProject]
-			: !e2eApi
-				? [
-						{
-							name: 'chromium',
-							testMatch:
-								/\/e2e\/(a11y|theme|btn-layer|security|nonblocking|keyboard-nav|inp|instance-tabs|entity-links|targets|app-logos|session-expiry|live|modules|settle|jellyfin-signin|screen-range)\.test\.ts$/,
-							use: { browserName: 'chromium' }
-						}
-					]
-				: [
-						{
-							name: 'security',
-							testMatch: /\/e2e\/security\.test\.ts$/,
-							use: { browserName: 'chromium' }
-						},
-						{
-							name: 'public',
-							testMatch: /\/e2e\/(a11y|theme)\.test\.ts$/,
-							grep: /public:|routes:/,
-							use: { browserName: 'chromium' }
-						},
-						{
-							name: 'auth-setup',
-							testMatch: /auth\.setup\.ts/,
-							dependencies: ['public'],
-							use: { browserName: 'chromium' }
-						},
-						{
-							name: 'anonymous',
-							testMatch: /\/e2e\/a11y\.test\.ts$/,
-							grep: /anonymous:/,
-							dependencies: ['auth-setup'],
-							use: { browserName: 'chromium' }
-						},
-						{
-							name: 'authenticated',
-							testMatch:
-								/\/e2e\/(a11y|phone-overflow|layout|nonblocking|keyboard-nav|inp|instance-tabs|entity-links|targets|app-logos|redirects|screen-range)\.test\.ts$/,
-							grep: /authenticated:|nonblocking:/,
-							dependencies: ['auth-setup'],
-							use: { browserName: 'chromium', storageState: authFile }
-						},
-						{
-							name: 'flow',
-							testMatch: /(^|\/)flow\.test\.ts/,
-							dependencies: ['authenticated'],
-							use: { browserName: 'chromium', storageState: authFile }
-						},
-						// One file per released feat or fix, named <pr>-<slug>.test.ts, with a
-						// `covers: #<pr>` line; tools/ci/release_e2e_check.py maps release commits to them.
-						{
-							name: 'features-auth',
-							testMatch: /features-session\.setup\.ts/,
-							dependencies: ['authenticated'],
-							use: { browserName: 'chromium' }
-						},
-						{
-							name: 'features',
-							testMatch: /(^|\/)features\/[^/]+\.test\.ts/,
-							testIgnore: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
-							dependencies: ['features-auth'],
-							use: { browserName: 'chromium', storageState: featuresAuthFile }
-						},
-						// Adult feature tests share one module switch and one global sync, so
-						// they run one at a time: <pr>-adult-<slug>.test.ts.
-						{
-							name: 'features-adult',
-							testMatch: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
-							dependencies: ['features-auth'],
-							workers: 1,
-							use: { browserName: 'chromium', storageState: featuresAuthFile }
-						},
-						{
-							name: 'sweep',
-							testMatch: /(^|\/)sweep\.test\.ts/,
-							dependencies: ['auth-setup'],
-							use: { browserName: 'chromium', storageState: authFile }
-						},
-						{
-							name: 'mcp-sweep',
-							testMatch: /(^|\/)mcp-sweep\.test\.ts/,
-							dependencies: ['auth-setup'],
-							use: { browserName: 'chromium', storageState: authFile }
-						}
-					]
+		: readme
+			? [readmeProject]
+			: visual
+				? [visualProject]
+				: !e2eApi
+					? [
+							{
+								name: 'chromium',
+								testMatch:
+									/\/e2e\/(a11y|theme|btn-layer|security|nonblocking|keyboard-nav|inp|instance-tabs|entity-links|targets|app-logos|session-expiry|live|modules|settle|jellyfin-signin|screen-range)\.test\.ts$/,
+								use: { browserName: 'chromium' }
+							}
+						]
+					: [
+							{
+								name: 'security',
+								testMatch: /\/e2e\/security\.test\.ts$/,
+								use: { browserName: 'chromium' }
+							},
+							{
+								name: 'public',
+								testMatch: /\/e2e\/(a11y|theme)\.test\.ts$/,
+								grep: /public:|routes:/,
+								use: { browserName: 'chromium' }
+							},
+							{
+								name: 'auth-setup',
+								testMatch: /auth\.setup\.ts/,
+								dependencies: ['public'],
+								use: { browserName: 'chromium' }
+							},
+							{
+								name: 'anonymous',
+								testMatch: /\/e2e\/a11y\.test\.ts$/,
+								grep: /anonymous:/,
+								dependencies: ['auth-setup'],
+								use: { browserName: 'chromium' }
+							},
+							{
+								name: 'authenticated',
+								testMatch:
+									/\/e2e\/(a11y|phone-overflow|layout|nonblocking|keyboard-nav|inp|instance-tabs|entity-links|targets|app-logos|redirects|screen-range)\.test\.ts$/,
+								grep: /authenticated:|nonblocking:/,
+								dependencies: ['auth-setup'],
+								use: { browserName: 'chromium', storageState: authFile }
+							},
+							{
+								name: 'flow',
+								testMatch: /(^|\/)flow\.test\.ts/,
+								dependencies: ['authenticated'],
+								use: { browserName: 'chromium', storageState: authFile }
+							},
+							// One file per released feat or fix, named <pr>-<slug>.test.ts, with a
+							// `covers: #<pr>` line; tools/ci/release_e2e_check.py maps release commits to them.
+							{
+								name: 'features-auth',
+								testMatch: /features-session\.setup\.ts/,
+								dependencies: ['authenticated'],
+								use: { browserName: 'chromium' }
+							},
+							{
+								name: 'features',
+								testMatch: /(^|\/)features\/[^/]+\.test\.ts/,
+								testIgnore: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
+								dependencies: ['features-auth'],
+								use: { browserName: 'chromium', storageState: featuresAuthFile }
+							},
+							// Adult feature tests share one module switch and one global sync, so
+							// they run one at a time: <pr>-adult-<slug>.test.ts.
+							{
+								name: 'features-adult',
+								testMatch: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
+								dependencies: ['features-auth'],
+								workers: 1,
+								use: { browserName: 'chromium', storageState: featuresAuthFile }
+							},
+							{
+								name: 'sweep',
+								testMatch: /(^|\/)sweep\.test\.ts/,
+								dependencies: ['auth-setup'],
+								use: { browserName: 'chromium', storageState: authFile }
+							},
+							{
+								name: 'mcp-sweep',
+								testMatch: /(^|\/)mcp-sweep\.test\.ts/,
+								dependencies: ['auth-setup'],
+								use: { browserName: 'chromium', storageState: authFile }
+							}
+						]
 });
