@@ -9,14 +9,17 @@
 #   up to date       a later call installs nothing
 #   changed          a changed package-lock.json installs again
 #   failed           a failed npm ci keeps its exit status and leaves no stamp; the next call installs
+#   install timeout  npm ci hits its deadline and leaves no stamp; the next call installs
+#   invalid bound    a zero npm deadline exits 125 and leaves no stamp
 #   lock bound       a call waiting past CODACY_CLI_LOCK_SECONDS fails and names the holder
 #   no lock file     a DIR without package-lock.json fails before it takes the lock
 #   recursive make   make -j2 reaching the install from the parent make and a $(MAKE) child runs npm once
 #
-# Then it kills four mutants (no lock, no stamp check, a stamp after a failed install, a stamp that
-# ignores the lock file) and holds the Makefile and CI to it: tools-opengrep installs only after its
-# platform guard, web-codacy-eslint and codacy-cli install through this script, and workflows-verify
-# and the CI semgrep job run this file. A planted Makefile with the install before the guard fails.
+# Then it kills five mutants (no lock, no stamp check, a stamp after a failed install, a stamp that
+# ignores the lock file, and an ignored npm deadline). It checks that tools-opengrep installs after
+# its platform guard, web-codacy-eslint and codacy-cli install through this script, and workflows-verify
+# and the CI semgrep job run this file. Planted cases put the install before the platform guard
+# or after the live ESLint delta step.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -98,6 +101,27 @@ install_case() {
   check_case "$case_name" "$case_want" "$case_rc" "$case_needle" "$case_out"
 }
 
+# install_timeout_case ROOTDIR: exercise the installer's configurable npm deadline.
+install_timeout_case() {
+  timeout_dir="$1/tools/ci/codacy_opengrep"
+  NPM_STUB_LOG="$1/npm.log"
+  export NPM_STUB_LOG
+  CODACY_CLI_NPM_SECONDS=3
+  export CODACY_CLI_NPM_SECONDS
+  NPM_STUB_SLEEP=6 NPM_STUB_RC=0 install_case "install timeout: exit status kept" 124 "" "$1"
+  want_starts "install timeout: npm ran" "$NPM_STUB_LOG" 1
+  if [ -e "$timeout_dir/node_modules/.package-lock.sha256" ]; then
+    echo "FAIL install timeout: the timed-out install left a stamp" >&2
+    exit 1
+  fi
+  NPM_STUB_SLEEP=0 NPM_STUB_RC=0
+  export NPM_STUB_SLEEP NPM_STUB_RC
+  install_case "install timeout: next call installs" 0 "installed into" "$1"
+  want_starts "install timeout: npm after the timeout" "$NPM_STUB_LOG" 2
+  want_stamp "install timeout: stamp after the retry" "$timeout_dir"
+  unset CODACY_CLI_NPM_SECONDS
+}
+
 # concurrent_case ROOTDIR: two calls at once against ROOTDIR's install script run npm once and both succeed.
 concurrent_case() {
   dir="$1/tools/ci/codacy_opengrep"
@@ -169,6 +193,15 @@ run_cases() {
 
   mkdir -p "$1/empty"
   install_case "no lock file" 1 "lock file missing" "$1" "$1/empty"
+
+  invalid_bound_dir="$1/invalid-npm-bound"
+  mkdir -p "$invalid_bound_dir"
+  cp "$dir/package-lock.json" "$invalid_bound_dir/"
+  CODACY_CLI_NPM_SECONDS=0 install_case "invalid npm bound" 125 "SECONDS above 0" "$1" "$invalid_bound_dir"
+  if [ -e "$invalid_bound_dir/node_modules/.package-lock.sha256" ]; then
+    echo "FAIL invalid npm bound: the rejected install left a stamp" >&2
+    exit 1
+  fi
 }
 
 # make_case ROOTDIR: make -j2 reaches the install twice, from the parent make and from a $(MAKE) child; npm runs once.
@@ -232,7 +265,7 @@ PY
 
 make_root "$WORK/root"
 run_cases "$WORK/root"
-echo "ok   concurrent, up to date, changed, failed, lock bound, no lock file"
+echo "ok   concurrent, up to date, changed, failed, lock bound, no lock file, invalid npm bound"
 make_root "$WORK/make"
 make_case "$WORK/make"
 echo "ok   recursive make"
@@ -245,9 +278,12 @@ mutant "without the stamp check" "FAIL concurrent: npm once" \
   'if [ "$have" = "$want" ]; then' 'if false; then'
 # shellcheck disable=SC2016 # FROM and TO are literal script text
 mutant "stamping a failed install" "FAIL failed: exit status kept" \
-  '600 npm ci --ignore-scripts --no-audit --prefix "$dir"' '600 npm ci --ignore-scripts --no-audit --prefix "$dir" || :'
+  'npm ci --ignore-scripts --no-audit --prefix "$dir"' 'npm ci --ignore-scripts --no-audit --prefix "$dir" || :'
 mutant "a stamp that ignores the lock file" "FAIL concurrent: stamp" \
   'print(hashlib.sha256(handle.read()).hexdigest())' 'print("same")'
+# shellcheck disable=SC2016 # FROM is literal script text
+mutant "ignoring the npm deadline" "FAIL invalid npm bound" \
+  '"${CODACY_CLI_NPM_SECONDS:-600}"' '600'
 
 wiring "$ROOT/Makefile"
 sed 's/^tools-opengrep:/tools-opengrep: codacy-cli/' "$ROOT/Makefile" >"$WORK/planted.mk"
@@ -262,5 +298,40 @@ for wired in "Makefile:sh tools/ci/codacy_cli_install_test.sh$" \
   fi
 done
 echo "ok   Makefile and CI install through the script, after the platform guard; planted Makefile refused"
+
+ensure_pyyaml_python
+"$PYTHON_BIN" -I - "$ROOT/.github/workflows/ci.yml" <<'PY'
+import sys
+
+import yaml
+
+INSTALL = "sh tools/ci/codacy_cli_install.sh"
+LIVE_DELTA = "python3 -I tools/ci/codacy_eslint_delta.py --base-commit "
+
+
+def installs_before_live_delta(commands):
+    install = next((index for index, command in enumerate(commands) if command == INSTALL), len(commands))
+    live = next(
+        (index for index, command in enumerate(commands)
+         if any(line.lstrip().startswith(LIVE_DELTA) for line in command.splitlines())),
+        -1,
+    )
+    return install < live
+
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    workflow = yaml.safe_load(handle)
+commands = [step.get("run", "").strip() for step in workflow["jobs"]["semgrep"]["steps"]]
+if not installs_before_live_delta(commands):
+    sys.exit("FAIL wiring: the semgrep job must install the Codacy CLI before the live ESLint8 delta")
+late_install = [command for command in commands if command != INSTALL] + [INSTALL]
+if installs_before_live_delta(late_install):
+    sys.exit("FAIL planted: the semgrep job accepted a Codacy CLI install after the live ESLint8 delta")
+PY
+echo "ok   semgrep installs the CLI before the live ESLint8 delta; planted late install refused"
+
+make_root "$WORK/timeout"
+install_timeout_case "$WORK/timeout"
+echo "ok   npm deadline, no stamp, retry installs"
 
 echo "codacy-cli install: one npm ci per lock file across processes, mutants refused"

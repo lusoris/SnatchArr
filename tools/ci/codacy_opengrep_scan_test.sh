@@ -252,11 +252,47 @@ expect 0 "rule dropped from the mirror with its entries accepted" "is a shrink" 
 cp "$WORK/config.json" "$WORK/repo/$CONFIG"
 cp "$WORK/baseline.json" "$WORK/repo/$BASELINE"
 
+# cli_install_wiring MAKEFILE INSTALLER: check the Opengrep recipe and the install it delegates to.
+cli_install_wiring() {
+  if ! awk '
+    /^tools-opengrep:/ { recipe = 1; next }
+    /^[^[:blank:]#]/ { recipe = 0 }
+    recipe && /^\tsh tools\/ci\/codacy_cli_install[.]sh$/ { found = 1 }
+    END { exit !found }
+  ' "$1"; then
+    echo "FAIL wiring: the Makefile tools-opengrep recipe runs no 'sh tools/ci/codacy_cli_install.sh'" >&2
+    return 1
+  fi
+  if ! grep -q -E '^python3 -I "[$]HERE/run_bounded[.]py" ([0-9]+|"[$][{]CODACY_CLI_NPM_SECONDS:-[0-9]+[}]") npm ci --ignore-scripts( |$)' "$2"; then
+    echo "FAIL wiring: tools/ci/codacy_cli_install.sh runs no bounded 'npm ci --ignore-scripts'" >&2
+    return 1
+  fi
+}
+
 ROOT="$(cd "$HERE/../.." && pwd)"
+cli_install_wiring "$ROOT/Makefile" "$HERE/codacy_cli_install.sh"
+sed '/^tools-opengrep:/,/^[^[:space:]]/ {
+  /^[[:blank:]]*sh tools\/ci\/codacy_cli_install[.]sh$/d
+}' "$ROOT/Makefile" > "$WORK/no-opengrep-install.mk"
+expect 1 "missing Opengrep install refused" "FAIL wiring: the Makefile tools-opengrep recipe runs no" \
+  cli_install_wiring "$WORK/no-opengrep-install.mk" "$HERE/codacy_cli_install.sh"
+sed 's/npm ci --ignore-scripts/npm ci/' "$HERE/codacy_cli_install.sh" > "$WORK/npm-with-scripts.sh"
+expect 1 "npm ci without --ignore-scripts refused" "FAIL wiring: tools/ci/codacy_cli_install.sh runs no bounded" \
+  cli_install_wiring "$ROOT/Makefile" "$WORK/npm-with-scripts.sh"
+sed 's/"[$]{CODACY_CLI_NPM_SECONDS:-[0-9][0-9]*}" npm ci/npm ci/' "$HERE/codacy_cli_install.sh" > "$WORK/npm-no-bound.sh"
+expect 1 "npm ci without a bound refused" "FAIL wiring: tools/ci/codacy_cli_install.sh runs no bounded" \
+  cli_install_wiring "$ROOT/Makefile" "$WORK/npm-no-bound.sh"
+sed 's/CODACY_CLI_NPM_SECONDS:-/OTHER_SECONDS:-/' \
+  "$HERE/codacy_cli_install.sh" > "$WORK/npm-other-bound.sh"
+expect 1 "npm ci bound from another variable refused" "FAIL wiring: tools/ci/codacy_cli_install.sh runs no bounded" \
+  cli_install_wiring "$ROOT/Makefile" "$WORK/npm-other-bound.sh"
+sed 's/"[$]{CODACY_CLI_NPM_SECONDS:-[0-9][0-9]*}" npm ci/600 npm ci/' "$HERE/codacy_cli_install.sh" > "$WORK/npm-literal-bound.sh"
+expect 0 "npm ci with a literal bound accepted" "" \
+  cli_install_wiring "$ROOT/Makefile" "$WORK/npm-literal-bound.sh"
+
 for wired in "Makefile:python3 -I tools/ci/codacy_opengrep_scan.py --self-test" \
   "Makefile:python3 -I tools/ci/codacy_opengrep_scan.py --base-ref" \
   "Makefile:python3 -I tools/ci/codacy_opengrep_scan.py$" \
-  "Makefile:npm ci --ignore-scripts" \
   "Makefile:^tools-verify:.* tools-opengrep" \
   "lefthook.yml:make tools-opengrep" \
   ".github/workflows/ci.yml:python3 -I tools/ci/codacy_opengrep_scan.py --self-test" \

@@ -13,12 +13,13 @@
 # npm ci empties node_modules before it installs. Each call therefore holds LOCK
 # (tools/ci/file_lock.sh) while it checks and installs. When DIR/node_modules/.package-lock.sha256
 # holds the sha256 of DIR/package-lock.json, it installs nothing. Otherwise it runs npm ci within
-# 600 s (tools/ci/run_bounded.py; exit 124 at the deadline) and writes that stamp last. A scan
-# starts only after its own call has returned, and once one call wrote the stamp no later call
-# for the same lock file touches node_modules, so no install overlaps a scan's reads. A failed or
-# cut install leaves no stamp, and the next call installs again.
+# CODACY_CLI_NPM_SECONDS (default 600 s; tools/ci/run_bounded.py exits 124 at the deadline) and
+# writes that stamp last. A scan starts only after its own call has returned, and once one call
+# wrote the stamp no later call for the same lock file touches node_modules, so no install overlaps
+# a scan's reads. A failed or cut install leaves no stamp, and the next call installs again.
 #
 # CODACY_CLI_LOCK_SECONDS bounds the wait for another call holding LOCK (default 900).
+# CODACY_CLI_NPM_SECONDS bounds npm ci in seconds (default 600).
 # Exit status: 0 installed or up to date; 1 on a missing lock file or a lock wait past its bound;
 # otherwise that of npm ci under run_bounded.py.
 set -eu
@@ -50,6 +51,6 @@ if [ "$have" = "$want" ]; then
   echo "codacy-cli: $dir/node_modules matches package-lock.json (sha256 $want); nothing to install"
   exit 0
 fi
-python3 -I "$HERE/run_bounded.py" 600 npm ci --ignore-scripts --no-audit --prefix "$dir"
+python3 -I "$HERE/run_bounded.py" "${CODACY_CLI_NPM_SECONDS:-600}" npm ci --ignore-scripts --no-audit --prefix "$dir"
 printf '%s\n' "$want" >"$stamp"
 echo "codacy-cli: installed into $dir/node_modules (package-lock.json sha256 $want)"
