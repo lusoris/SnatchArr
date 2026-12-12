@@ -186,8 +186,10 @@ jobs:
     name: Semgrep (own rules, .semgrep.yml)
     runs-on: ubuntu-26.04
     # The Opengrep mirror adds at most 180 s of download and two CLI runs of at most 240 s each
-    # (tools/ci/codacy_opengrep_scan.py); a full local run measured 34 s on 2026-11-12.
-    timeout-minutes: 20
+    # (tools/ci/codacy_opengrep_scan.py); a full local run measured 34 s on 2026-11-12. The ESLint8
+    # delta adds an install and two CLI runs of at most 300 s each (tools/ci/codacy_eslint_delta.py);
+    # the pull request 1525 case measured 8 s on 2026-12-10.
+    timeout-minutes: 35
     steps:
       - *stop-draft
       - &checkout
@@ -201,6 +203,10 @@ jobs:
         run: |
           sh tools/ci/codacy_opengrep_scan_test.sh
           python3 -I tools/ci/codacy_opengrep_scan.py --self-test
+      - name: The Codacy ESLint8 delta refuses its planted cases
+        run: |
+          sh tools/ci/codacy_eslint_delta_test.sh
+          python3 -I tools/ci/codacy_eslint_delta.py --self-test
       - name: The scan script refuses its planted cases
         run: |
           sh tools/ci/semgrep_scan_test.sh
@@ -221,6 +227,26 @@ jobs:
         env:
           CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
         run: python3 -I tools/ci/codacy_opengrep_scan.py
+      - name: Mirror Codacy ESLint8 over the changed JavaScript and TypeScript files
+        # Lints the files the change touches at its base commit and at HEAD; a finding the change adds
+        # fails. With CODACY_PROJECT_TOKEN, it also compares the config with the patterns Codacy enables live.
+        env:
+          CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$BASE_SHA"
+          elif [ -z "$BEFORE_SHA" ] || [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            echo "Skipping the Codacy ESLint8 delta: $EVENT_NAME has no before commit ($BEFORE_SHA)"
+            exit 0
+          else
+            base="$BEFORE_SHA"
+          fi
+          # The checkout is shallow: fetch the base commit itself, so its files can be read.
+          timeout 120 git fetch --no-tags --quiet --depth=1 origin "$base"
+          python3 -I tools/ci/codacy_eslint_delta.py --base-commit "$base"
 
   trivy:
     name: Trivy (lockfiles, secrets, Dockerfiles, Helm chart)

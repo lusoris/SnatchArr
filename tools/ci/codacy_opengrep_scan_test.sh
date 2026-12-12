@@ -173,7 +173,7 @@ mutate "$WORK/compare" "actual = Counter(fingerprint(issue) for issue in issues)
 expect 1 "mutant without comparison" "FAIL planted finding" python3 -I "$WORK/compare/tools/ci/codacy_opengrep_scan.py" --self-test --today "$DAY"
 mutate "$WORK/multiplicity" "actual = Counter(fingerprint(issue) for issue in issues)" "actual = Counter({fingerprint(issue) for issue in issues})"
 expect 1 "mutant counting each key once" "FAIL second occurrence" python3 -I "$WORK/multiplicity/tools/ci/codacy_opengrep_scan.py" --self-test --today "$DAY"
-mutate "$WORK/literal" "LITERAL_RE.finditer(text)" 'LITERAL_RE.finditer("")'
+mutate "$WORK/literal" "literals.finditer(text)" 'literals.finditer("")'
 expect 1 "mutant collapsing literal whitespace" "FAIL whitespace inside a string literal" python3 -I "$WORK/literal/tools/ci/codacy_opengrep_scan.py" --self-test --today "$DAY"
 mutate "$WORK/errors" 'f"tool error: {item}" for item in errors]' 'f"tool error: {item}" for item in ()]'
 expect 1 "mutant ignoring tool errors" "FAIL tool error refused" python3 -I "$WORK/errors/tools/ci/codacy_opengrep_scan.py" --self-test --today "$DAY"

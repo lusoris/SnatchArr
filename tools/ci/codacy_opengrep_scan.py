@@ -144,7 +144,8 @@ TOKEN_VARS = (("CODACY_PROJECT_TOKEN", "project-token"), ("CODACY_API_TOKEN", "a
 TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{8,256}")
 ORIGIN_RE = re.compile(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/([A-Za-z0-9][A-Za-z0-9_.-]{0,99}?)(?:\.git)?/?")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-PATTERN_RE = re.compile(r"[A-Za-z0-9_.:/-]{1,300}")
+# Codacy pattern IDs: Opengrep ("Semgrep_python.lang...") and ESLint8 ("ESLint8_@typescript-eslint_...") share it.
+PATTERN_RE = re.compile(r"[A-Za-z0-9_.:/@-]{1,300}")
 LANGUAGE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+#-]{0,40}")
 LISTING_PAGE_SIZE = 100  # the API maximum
 MAX_LISTING_PAGES = 32
@@ -191,25 +192,25 @@ def git(root: Path, *args: str, stdin: str | None = None) -> subprocess.Complete
     return run_capture([exe, *args], root, GIT_TIMEOUT_SECONDS, git_env(dict(os.environ)), stdin=stdin)
 
 
-def config_tool(root: Path) -> dict[str, object]:
-    """Return the one tool entry of the checked-in config; refuse a fallback to local rule files."""
-    data = load_json(root / CONFIG)
+def config_tool(root: Path, config: str = CONFIG) -> dict[str, object]:
+    """Return the one tool entry of the checked-in CONFIG; refuse a fallback to local rule files."""
+    data = load_json(root / config)
     tools = data.get("tools") if isinstance(data, dict) else None
     if not isinstance(tools, list) or len(tools) != 1 or not isinstance(tools[0], dict):
-        raise ScanError(f"{CONFIG}: want exactly one tool entry")
+        raise ScanError(f"{config}: want exactly one tool entry")
     if tools[0].get("useLocalConfigurationFile") is not False:
-        raise ScanError(f"{CONFIG}: useLocalConfigurationFile must be false, or the CLI reads .semgrep.yml")
+        raise ScanError(f"{config}: useLocalConfigurationFile must be false, or the CLI reads the tool's own rule file")
     return tools[0]
 
 
-def config_ids(root: Path) -> list[str]:
-    """Return the unique, sorted Semgrep pattern IDs from the checked-in config."""
-    patterns = config_tool(root).get("patterns")
+def config_ids(root: Path, config: str = CONFIG) -> list[str]:
+    """Return the unique, sorted pattern IDs from the checked-in CONFIG."""
+    patterns = config_tool(root, config).get("patterns")
     ids = [item.get("patternId") for item in patterns if isinstance(item, dict)] if isinstance(patterns, list) else []
     if not ids or not all(isinstance(item, str) for item in ids):
-        raise ScanError(f"{CONFIG}: invalid pattern list")
+        raise ScanError(f"{config}: invalid pattern list")
     if ids != sorted(ids) or len(ids) != len(set(ids)):
-        raise ScanError(f"{CONFIG}: pattern IDs must be sorted and unique")
+        raise ScanError(f"{config}: pattern IDs must be sorted and unique")
     return ids
 
 
@@ -391,18 +392,18 @@ def pretty(key: str) -> str:
     return key.replace("\0", " | ")
 
 
-def normalised_source(text: str) -> str:
-    """Collapse whitespace runs outside Python string literals to one space; keep literals verbatim."""
+def normalised_source(text: str, literals: re.Pattern[str] = LITERAL_RE) -> str:
+    """Collapse whitespace runs outside string LITERALS (Python by default) to one space; keep literals verbatim."""
     parts, last = [], 0
-    for match in LITERAL_RE.finditer(text):
+    for match in literals.finditer(text):
         parts += [re.sub(r"\s+", " ", text[last:match.start()]), match.group(0)]
         last = match.end()
     parts.append(re.sub(r"\s+", " ", text[last:]))
     return "".join(parts).strip()
 
 
-def fingerprint(issue: object) -> str:
-    """Return the line-number-independent key of one Codacy issue."""
+def fingerprint(issue: object, literals: re.Pattern[str] = LITERAL_RE) -> str:
+    """Return the line-number-independent key of one Codacy issue; LITERALS matches the language's string literals."""
     if not isinstance(issue, dict):
         raise ScanError("report issue is not an object")
     pattern = issue.get("patternId")
@@ -415,35 +416,36 @@ def fingerprint(issue: object) -> str:
     text = "\n".join(content)
     if len(text) > MAX_CONTENT_CHARS:
         raise ScanError(f"report issue in {path} carries {len(text)} source characters, at most {MAX_CONTENT_CHARS}")
-    digest = hashlib.sha256(normalised_source(text).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(normalised_source(text, literals).encode("utf-8")).hexdigest()
     return f"{pattern}\0{path}\0{digest}"
 
 
-def capability_problems(report: dict[str, object], version: str) -> list[str]:
-    """Return why the report did not come from the pinned Opengrep with the Codacy pattern list."""
+def capability_problems(report: dict[str, object], version: str, tool: tuple[str, str] = ("Semgrep", "Opengrep")) -> list[str]:
+    """Return why the report did not come from the pinned tool with the Codacy pattern list; TOOL is (CLI tool id, engine name)."""
+    tool_id, engine = tool
     capability = report.get("capability")
     ready = capability.get("ready") if isinstance(capability, dict) else None
-    semgrep = [item for item in ready if isinstance(item, dict) and item.get("toolId") == "Semgrep"] if isinstance(ready, list) else []
+    semgrep = [item for item in ready if isinstance(item, dict) and item.get("toolId") == tool_id] if isinstance(ready, list) else []
     if len(semgrep) != 1:
-        return ["report lacks one ready Semgrep capability"]
+        return [f"report lacks one ready {tool_id} capability"]
     problems = []
     if semgrep[0].get("configSource") != "codacy":
         problems.append(f"rules came from configSource {semgrep[0].get('configSource')!r}, not the checked-in Codacy pattern list")
     if semgrep[0].get("version") != version:
-        problems.append(f"Opengrep {semgrep[0].get('version')} ran, the pin is {version}")
+        problems.append(f"{engine} {semgrep[0].get('version')} ran, the pin is {version}")
     return problems
 
 
-def report_lists(report: object) -> tuple[list[object], list[object], dict[str, object]]:
-    """Return the errors, the issues and the one successful Semgrep result of REPORT, else raise."""
+def report_lists(report: object, tool_id: str = "Semgrep") -> tuple[list[object], list[object], dict[str, object]]:
+    """Return the errors, the issues and the one successful TOOL_ID result of REPORT, else raise."""
     if not isinstance(report, dict):
         raise ScanError("report is not a JSON object")
     errors, results, issues = report.get("errors"), report.get("toolResults"), report.get("issues")
     if not isinstance(errors, list) or not isinstance(results, list) or not isinstance(issues, list):
         raise ScanError("report lacks errors, toolResults, or issues lists")
-    semgrep = [item for item in results if isinstance(item, dict) and item.get("toolId") == "Semgrep"]
+    semgrep = [item for item in results if isinstance(item, dict) and item.get("toolId") == tool_id]
     if len(semgrep) != 1 or semgrep[0].get("status") != "success":
-        raise ScanError("report does not contain one successful Semgrep result")
+        raise ScanError(f"report does not contain one successful {tool_id} result")
     return errors, issues, semgrep[0]
 
 
@@ -839,12 +841,12 @@ def codacy_repository(root: Path) -> tuple[str, str]:
     return coordinates
 
 
-def config_languages(root: Path) -> str:
-    """Return the config's metadata languages, comma-joined for the listing query."""
-    data = load_json(root / CONFIG)
+def config_languages(root: Path, config: str = CONFIG) -> str:
+    """Return the metadata languages of CONFIG, comma-joined for the listing query."""
+    data = load_json(root / config)
     languages = data.get("metadata", {}).get("languages") if isinstance(data, dict) and isinstance(data.get("metadata"), dict) else None
     if not isinstance(languages, list) or not languages or not all(isinstance(item, str) and LANGUAGE_RE.fullmatch(item) for item in languages):
-        raise ScanError(f"{CONFIG}: metadata.languages must list the languages the mirror covers")
+        raise ScanError(f"{config}: metadata.languages must list the languages the mirror covers")
     return ",".join(languages)
 
 
@@ -884,19 +886,19 @@ def codacy_getter(auth: tuple[str, str], repository: tuple[str, str], scratch: P
     return get
 
 
-def tool_uuid(get: Callable[[str, dict[str, str]], object]) -> str:
-    """Return the uuid of the Opengrep tool in the repository's tool list; refuse it disabled or missing."""
+def tool_uuid(get: Callable[[str, dict[str, str]], object], name: str = CODACY_TOOL, want: str | None = None) -> str:
+    """Return the uuid of tool NAME (or of the tool whose uuid is WANT) in the repository's tool list; refuse it disabled or missing."""
     data = get("/tools", {})
     tools = data.get("data") if isinstance(data, dict) else None
     for tool in tools if isinstance(tools, list) else []:
-        if isinstance(tool, dict) and tool.get("name") == CODACY_TOOL:
+        if isinstance(tool, dict) and (tool.get("uuid") == want if want else tool.get("name") == name):
             settings, uuid = tool.get("settings"), tool.get("uuid")
             if not isinstance(settings, dict) or settings.get("isEnabled") is not True:
-                raise ScanError(f"Codacy has {CODACY_TOOL} disabled for this repository")
+                raise ScanError(f"Codacy has {name} disabled for this repository")
             if not isinstance(uuid, str) or not UUID_RE.fullmatch(uuid):
-                raise ScanError(f"malformed {CODACY_TOOL} uuid")
+                raise ScanError(f"malformed {name} uuid")
             return uuid
-    raise ScanError(f"Codacy lists no {CODACY_TOOL} tool for this repository")
+    raise ScanError(f"Codacy lists no {name} tool for this repository")
 
 
 def pattern_id(item: object) -> object:
@@ -939,27 +941,32 @@ def listing_problems(live: list[str], configured: list[str], label: str) -> list
     return [f"live listing drift against {label}: added={added}, removed={removed}"] if added or removed else []
 
 
-def live_listing(root: Path, environ: Mapping[str, str], opener: Callable[..., object]) -> list[str]:
-    """Compare the config with the patterns Codacy enables live; without a token, skip and say so."""
+def live_listing(root: Path, environ: Mapping[str, str], opener: Callable[..., object], tool: tuple[str, str, str | None] = ("codacy-opengrep", CONFIG, None)) -> list[str]:
+    """Compare the config with the patterns Codacy enables live; without a token, skip and say so.
+
+    TOOL is (message prefix, config path, tool uuid or None to find the tool by CODACY_TOOL's name).
+    """
+    prefix, config, want = tool
+    name = CODACY_TOOL if want is None else str(config_tool(root, config).get("toolId"))
     auth = codacy_auth(environ)
     if auth is None:
-        print(f"codacy-opengrep: live listing skipped: neither {' nor '.join(name for name, _header in TOKEN_VARS)} is set")
+        print(f"{prefix}: live listing skipped: neither {' nor '.join(name for name, _header in TOKEN_VARS)} is set")
         return []
     repository = codacy_repository(root)
     with tempfile.TemporaryDirectory(prefix="snatcharr-codacy-listing-") as temporary:
         get = codacy_getter(auth, repository, Path(temporary), opener)
-        live = enabled_ids(get, tool_uuid(get), config_languages(root))
+        live = enabled_ids(get, tool_uuid(get, name, want), config_languages(root, config))
     label = f"gh/{repository[0]}/{repository[1]}"
-    problems = listing_problems(live, config_ids(root), label)
+    problems = listing_problems(live, config_ids(root, config), label)
     if not problems:
-        print(f"codacy-opengrep: live listing: {len(live)} enabled {CODACY_TOOL} patterns on {label}, exact match")
+        print(f"{prefix}: live listing: {len(live)} enabled {name} patterns on {label}, exact match")
     return problems
 
 
-def live_drift(root: Path, environ: Mapping[str, str], opener: Callable[..., object]) -> list[str]:
-    """Run the live listing check and return its failures, an error included, so tree findings still print."""
+def live_drift(root: Path, environ: Mapping[str, str], opener: Callable[..., object], tool: tuple[str, str, str | None] = ("codacy-opengrep", CONFIG, None)) -> list[str]:
+    """Run the live listing check for TOOL (see live_listing) and return its failures, an error included, so tree findings still print."""
     try:
-        return live_listing(root, environ, opener)
+        return live_listing(root, environ, opener, tool)
     except ScanError as err:
         return [f"live listing: {err}"]
 
@@ -1505,12 +1512,12 @@ def run_self_test(root: Path, today: date) -> int:
     return 1 if failed else 0
 
 
-def check_drift(root: Path, listing: Path) -> None:
-    """Reject any listing hash, count, or ID-set drift from the mirror config."""
+def check_drift(root: Path, listing: Path, config: str = CONFIG) -> None:
+    """Reject any listing hash, count, or ID-set drift from the mirror CONFIG."""
     raw = listing.read_bytes()
     listed = raw.decode("utf-8").splitlines()
-    configured = config_ids(root)
-    data = load_json(root / CONFIG)
+    configured = config_ids(root, config)
+    data = load_json(root / config)
     metadata = data.get("metadata", {}) if isinstance(data, dict) else {}
     if metadata.get("listingSha256") != hashlib.sha256(raw).hexdigest() or metadata.get("listingCount") != len(listed):
         raise ScanError("listing metadata hash or count differs")
