@@ -611,3 +611,114 @@ func reassignedAliasUsedForParameter(t *testing.T) {
 		st.Fatal("parent")
 	})
 }
+
+// calledStoredCallbackBeforeReassignment runs the stored literal before it is replaced and passed to a nested Run.
+func calledStoredCallbackBeforeReassignment(t *testing.T, b *testing.B) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g(st)
+		g = func(u *testing.T) {}
+		st.Run("b", g)
+	})
+	b.Run("a", func(sb *testing.B) {
+		g := func(ub *testing.B) {
+			// ruleid: test-fatal-helper-in-goroutine
+			b.FailNow()
+		}
+		g(sb)
+		g = func(ub *testing.B) {}
+		sb.Run("b", g)
+	})
+}
+
+// calledAssignedCallbackBeforeReassignment runs an assigned literal inside a branch before it is replaced.
+func calledAssignedCallbackBeforeReassignment(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.Fatal("parent")
+		}
+		if st != nil {
+			g(st)
+		}
+		g = func(u *testing.T) {}
+		st.Run("b", g)
+	})
+}
+
+// calledStoredCallbackAlsoRun runs the stored literal in the callback and again as the nested Run's callback.
+func calledStoredCallbackAlsoRun(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g(st)
+		st.Run("b", g)
+	})
+}
+
+// calledBeforeAndAfterReassignment runs the first literal before the variable is replaced and called again.
+func calledBeforeAndAfterReassignment(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g(st)
+		g = func(u *testing.T) {}
+		g(st)
+		st.Run("b", g)
+	})
+}
+
+// calledStoredCallbackOwnReceiver calls only the literal's own parameter, so both runs stay on their own test.
+func calledStoredCallbackOwnReceiver(t *testing.T, b *testing.B) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			u.FailNow()
+		}
+		g(st)
+		st.Run("b", g)
+	})
+	b.Run("a", func(sb *testing.B) {
+		var g func(*testing.B)
+		g = func(ub *testing.B) {
+			// ok: test-fatal-helper-in-goroutine
+			ub.FailNow()
+		}
+		g(sb)
+		sb.Run("b", g)
+	})
+}
+
+// calledStoredCallbackCallbackReceiver calls the callback's own parameter from a literal run only in the callback.
+func calledStoredCallbackCallbackReceiver(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			st.FailNow()
+		}
+		g(st)
+		g = func(u *testing.T) {}
+		st.Run("b", g)
+	})
+}
+
+// replacedBeforeOnlyCall replaces the stored literal before its only call, so its body never runs.
+func replacedBeforeOnlyCall(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g = func(u *testing.T) {}
+		g(st)
+		st.Run("b", g)
+	})
+}

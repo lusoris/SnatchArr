@@ -200,7 +200,7 @@ rules:
                     metavariable: $R
                     types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...BODY
-          - pattern-not-inside:
+          - pattern-not-inside: &stale_callback_body
               patterns:
                 - pattern-inside:
                     patterns:
@@ -348,6 +348,62 @@ rules:
                         ...
           - metavariable-comparison:
               comparison: str($TB) == str($ST) and str($RHS) != str($ST)
+      # Function literal stored in a local variable and called inside a named
+      # Run callback: its body runs on the callback's goroutine, even when the
+      # variable later goes to a nested Run or is reassigned before that Run.
+      # A call on the callback's parameter or on the literal's own parameter
+      # stays allowed.
+      - patterns:
+          - pattern-either: *fatal_calls
+          - pattern-inside: *named_run_callback
+          # A stale literal never runs as the nested Run's callback.
+          - pattern-not-inside: *stale_callback_body
+          - pattern-inside:
+              patterns:
+                - pattern-either:
+                    - pattern: |
+                        $G := func($U $UTYPE) { $...GBODY }
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func($U $UTYPE) { $...GBODY }
+                        ...
+                        <... $G(...) ...>
+                - focus-metavariable: $...GBODY
+          # Reassigned before its only calls: those calls run another literal.
+          - pattern-not-inside:
+              patterns:
+                - pattern-either:
+                    - pattern: |
+                        $G := func($U $UTYPE) { ... }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func($U $UTYPE) { ... }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func($U $UTYPE) { ... }
+                          ...
+                          $G(...)
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func($U $UTYPE) { ... }
+                          ...
+                          $G(...)
+                          ...
+                          $G = $OTHER
+                          ...
+          - metavariable-comparison:
+              comparison: str($TB) != str($ST) and str($TB) != str($U)
       # Run callback with an unnamed *testing.T or *testing.B parameter: no own
       # parameter exists, so only nested Run callbacks and own Cleanup own calls.
       - patterns:
