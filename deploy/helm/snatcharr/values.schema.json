@@ -86,7 +86,23 @@
         }
       }
     },
-    "api": { "$ref": "#/$defs/component" },
+    "api": {
+      "allOf": [
+        { "$ref": "#/$defs/component" },
+        {
+          "type": "object",
+          "properties": {
+            "strategyMigration": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "resources": { "type": "object" }
+              }
+            }
+          }
+        }
+      ]
+    },
     "worker": {
       "allOf": [
         { "$ref": "#/$defs/component" },
