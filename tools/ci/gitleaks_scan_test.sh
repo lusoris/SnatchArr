@@ -8,6 +8,7 @@ export LC_ALL=C
 
 cache="${1:?usage: gitleaks_scan_test.sh CACHE_DIR}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
 platform="$(uname -s)/$(uname -m)"
 if [ "$platform" != "Linux/x86_64" ]; then
@@ -101,7 +102,7 @@ wait_for_ready() {
 }
 
 mkdir -p "$repo/tools/ci" "$fixture_cache" "$work/home" "$stub"
-cp "$HERE/gitleaks_scan.sh" "$HERE/secret_scan.py" "$repo/tools/ci/"
+cp "$HERE/gitleaks_scan.sh" "$HERE/secret_scan.py" "$HERE/exe_lookup.py" "$repo/tools/ci/"
 cp "$archive" "$fixture_cache/"
 fixture_git init --quiet --initial-branch main
 printf 'fixture\n' > "$repo/README.md"
