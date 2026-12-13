@@ -82,6 +82,7 @@ export default defineConfig({
 				test: {
 					name: 'client',
 					environment: 'jsdom',
+					setupFiles: ['./src/lib/testing/vitest-setup.ts'],
 					include: ['src/**/*.svelte.{test,spec}.{js,ts}']
 				}
 			},
