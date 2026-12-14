@@ -7,6 +7,10 @@ groupName. For every pair of groupName-setting rules i < j with different groupN
 this check refuses when rule j covers rule i on every modeled matcher, including custom.regex
 dependencies mapped from customManagers datasourceTemplate and depNameTemplate values.
 
+List coverage follows Renovate's regex-or-glob list match and decides only equal patterns (compared
+without case unless a regex), `*` and `!` patterns, so a glob or regex of the later list that
+matches a different literal or glob of the earlier list is not decided and goes unreported.
+
 Exit 0 = ok, 1 = input error, 3 = refused.
 """
 
@@ -15,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 from dataclasses import dataclass
@@ -27,6 +32,13 @@ MAX_RULES = 512
 MAX_RULE_KEYS = 64
 MAX_MATCHER_ITEMS = 256
 
+REGEX_PATTERN = re.compile(r"!?/.*/i?", re.DOTALL)
+OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_BINARY", 0)
+)
 GLOB_CHARS = frozenset("*?[]{}()\\")
 LIST_MATCHERS = (
     "matchDepNames",
@@ -71,16 +83,26 @@ def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def read_config(path: Path) -> dict[str, object]:
-    """Read bounded regular JSON file PATH with duplicate-key refusal."""
+def read_regular_file(path: Path) -> bytes:
+    """Return at most MAX_BYTES + 1 bytes of regular file PATH without blocking on a FIFO."""
     try:
-        with path.open("rb") as handle:
-            mode = os.fstat(handle.fileno()).st_mode
-            if not stat.S_ISREG(mode):
-                raise InputError(f"{path}: expected a regular file")
-            raw = handle.read(MAX_BYTES + 1)
+        descriptor = os.open(path, OPEN_FLAGS)
     except OSError as error:
         raise InputError(f"cannot read {path}: {error}") from error
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise InputError(f"{path}: expected a regular file")
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            return handle.read(MAX_BYTES + 1)
+    except OSError as error:
+        raise InputError(f"cannot read {path}: {error}") from error
+    finally:
+        os.close(descriptor)
+
+
+def read_config(path: Path) -> dict[str, object]:
+    """Read bounded regular JSON file PATH with duplicate-key refusal."""
+    raw = read_regular_file(path)
     if len(raw) > MAX_BYTES:
         raise InputError(f"{path} exceeds the {MAX_BYTES}-byte limit")
     if b"\0" in raw:
@@ -202,46 +224,69 @@ def is_literal(pattern: str) -> bool:
     )
 
 
+def pattern_key(pattern: str) -> str:
+    """Return PATTERN as Renovate compares it: as written for a regex, else without case."""
+    if REGEX_PATTERN.fullmatch(pattern):
+        return pattern
+    return pattern.casefold()
+
+
+def split_patterns(
+    items: tuple[str, ...] | None,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return the positive and the `!` pattern keys of ITEMS; an absent list has none."""
+    if items is None:
+        return frozenset(), frozenset()
+    positive = frozenset(
+        pattern_key(item) for item in items if not item.startswith("!")
+    )
+    negative = frozenset(pattern_key(item) for item in items if item.startswith("!"))
+    return positive, negative
+
+
 def covers_list(
     items_i: tuple[str, ...] | None, items_j: tuple[str, ...] | None
 ) -> bool:
-    """Report whether rule j's matcher list ITEMS_J covers rule i's list ITEMS_I."""
-    if items_j is None:
-        return True
-    if items_i is None or any(item.startswith("!") for item in items_j):
+    """Report whether list ITEMS_J matches everything list ITEMS_I matches, as far as decided."""
+    positive_i, negative_i = split_patterns(items_i)
+    positive_j, negative_j = split_patterns(items_j)
+    if not negative_j <= negative_i:
         return False
-    literals_j = {item for item in items_j if is_literal(item)}
-    return all(is_literal(item) and item in literals_j for item in items_i)
+    if not positive_j or "*" in positive_j:
+        return True
+    return bool(positive_i) and positive_i <= positive_j
+
+
+def restricted_literals(items: tuple[str, ...] | None) -> frozenset[str] | None:
+    """Return the literal keys ITEMS restricts a value to, or None when it restricts nothing."""
+    if items is None:
+        return None
+    positive = [item for item in items if not item.startswith("!")]
+    if not positive or "*" in positive:
+        return None
+    return frozenset(item.casefold() for item in positive if is_literal(item))
+
+
+def names_value(literals: frozenset[str] | None, value: str | None) -> bool:
+    """Report whether the restriction LITERALS admits template VALUE."""
+    if literals is None:
+        return True
+    return value is not None and value.casefold() in literals
 
 
 def names_custom_manager(
     rule_i: GroupRule, custom_managers: tuple[CustomManager, ...]
 ) -> bool:
     """Report whether RULE_I's datasource/depName matchers name a regex customManager."""
-    datasources_i = rule_i.matchers.get("matchDatasources")
-    dep_names_i = rule_i.matchers.get("matchDepNames")
-    if datasources_i is None and dep_names_i is None:
+    datasources = restricted_literals(rule_i.matchers.get("matchDatasources"))
+    dep_names = restricted_literals(rule_i.matchers.get("matchDepNames"))
+    if datasources is None and dep_names is None:
         return False
-    ds_literals = (
-        {item for item in datasources_i if is_literal(item)}
-        if datasources_i is not None
-        else None
+    return any(
+        names_value(datasources, manager.datasource_template)
+        and names_value(dep_names, manager.dep_name_template)
+        for manager in custom_managers
     )
-    dep_literals = (
-        {item for item in dep_names_i if is_literal(item)}
-        if dep_names_i is not None
-        else None
-    )
-    if (ds_literals is not None and not ds_literals) or (
-        dep_literals is not None and not dep_literals
-    ):
-        return False
-    for manager in custom_managers:
-        ds_ok = ds_literals is None or manager.datasource_template in ds_literals
-        dep_ok = dep_literals is None or manager.dep_name_template in dep_literals
-        if ds_ok and dep_ok:
-            return True
-    return False
 
 
 def covers_managers(
@@ -250,17 +295,17 @@ def covers_managers(
     custom_managers: tuple[CustomManager, ...],
 ) -> bool:
     """Report whether RULE_J covers RULE_I on matchManagers (including custom.regex mapping)."""
-    managers_j = rule_j.matchers.get("matchManagers")
-    if managers_j is None:
-        return True
-    if any(item.startswith("!") for item in managers_j):
-        return False
-    literals_j = {item for item in managers_j if is_literal(item)}
     managers_i = rule_i.matchers.get("matchManagers")
-    if managers_i is not None:
-        return all(is_literal(item) and item in literals_j for item in managers_i)
-    return "custom.regex" in literals_j and names_custom_manager(
-        rule_i, custom_managers
+    managers_j = rule_j.matchers.get("matchManagers")
+    if covers_list(managers_i, managers_j):
+        return True
+    if managers_i is not None or managers_j is None:
+        return False
+    positive_j, negative_j = split_patterns(managers_j)
+    return (
+        not negative_j
+        and "custom.regex" in positive_j
+        and names_custom_manager(rule_i, custom_managers)
     )
 
 

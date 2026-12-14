@@ -263,6 +263,208 @@ pathlib.Path(sys.argv[2]).write_bytes(b" " * (cap + 1))
 run_path_case "at-cap-accepted" 0 "ok:" "$at_cap_file"
 run_path_case "oversize-input-error" 1 "byte limit" "$oversize_file"
 
+# 11b. List matching as Renovate does it: `*`, equal patterns without case, `!` patterns.
+run_fixture_case "star-after-literal-depnames-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchDepNames": ["tonic"],
+      "groupName": "a"
+    },
+    {
+      "matchDepNames": ["*"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "star-after-cargo-managers-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchManagers": ["cargo"],
+      "groupName": "a"
+    },
+    {
+      "matchManagers": ["*"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "star-after-missing-matcher-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchManagers": ["cargo"],
+      "groupName": "a"
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchDepNames": ["*"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "identical-regex-lists-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["/^tonic(-.*)?$/"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["/^tonic(-.*)?$/"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "identical-glob-lists-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["tonic-*"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["tonic-*"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "same-name-other-case-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["Tonic"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["tonic"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "negation-only-later-list-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["serde", "!tonic"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["!tonic"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "star-with-negation-accepted" 0 \
+  'ok:' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["tonic"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["*", "!tonic"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "narrower-later-literal-list-accepted" 0 \
+  'ok:' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["tonic", "prost"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["tonic"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "regex-case-differs-accepted" 0 \
+  'ok:' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["/^tonic/"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["/^Tonic/"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "literal-after-star-accepted" 0 \
+  'ok:' \
+  '{
+  "packageRules": [
+    {
+      "matchPackageNames": ["*"],
+      "groupName": "a"
+    },
+    {
+      "matchPackageNames": ["tonic"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+# 11c. custom.regex mapping compares manager and template names without case.
+run_fixture_case "custom-regex-case-refused" 3 \
+  'refused: packageRules[1] (groupName "upstream specs") covers packageRules[0] (groupName "rust")' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["Rust"],
+      "matchDatasources": ["Rust-Version"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["Custom.Regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+# 11d. A FIFO is an input error, and the checker must not block on it: run under a deadline.
+if command -v mkfifo >/dev/null 2>&1 && mkfifo "$work/pipe.json"; then
+  rc=0
+  out="$(python3 -I "$HERE/run_bounded.py" 20 python3 -I "$check" "$work/pipe.json" 2>&1)" || rc=$?
+  check_case "fifo-input-error" 1 "$rc" "expected a regular file" "$out"
+else
+  printf 'skip fifo-input-error: mkfifo is missing\n'
+fi
+
 # 12. Live repository renovate.json -> exit 0.
 run_path_case "live-renovate-json" 0 "ok:" "$ROOT/renovate.json"
 
