@@ -747,6 +747,8 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 # The ref the Opengrep baseline shrink check in workflows-verify compares against. CI passes the
 # event base commit, since origin/main can move on while a run is in progress.
 OPENGREP_BASE_REF ?= origin/main
+# The same for the Lizard baseline shrink check.
+LIZARD_BASE_REF ?= origin/main
 
 workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, and the release image tags, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
@@ -761,7 +763,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	bash tools/ci/codacy_lizard_check_test.sh
 	bash tools/ci/codacy_lizard_check_platform_test.sh
 	sh tools/ci/codacy_lizard_check.sh .cache/lizard --self-test
-	sh tools/ci/codacy_lizard_check.sh .cache/lizard --base-ref origin/main
+	sh tools/ci/codacy_lizard_check.sh .cache/lizard --base-ref "$(LIZARD_BASE_REF)"
 	$(MAKE) codacy-lizard
 	bash tools/ci/generated_files_test.sh
 	bash tools/e2e/planted_test.sh

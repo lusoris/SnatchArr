@@ -27,7 +27,9 @@ if [ ! -x "$venv/bin/python" ]; then
   python3 -m venv "$venv"
 fi
 if [ ! -f "$venv/.installed" ]; then
-  "$venv/bin/pip" install --quiet --disable-pip-version-check --require-hashes -r "$requirements"
+  # A 15 s socket timeout and 2 retries bound each download, as in pyyaml_venv.sh.
+  "$venv/bin/pip" install --quiet --disable-pip-version-check --timeout 15 --retries 2 \
+    --require-hashes -r "$requirements"
   touch "$venv/.installed"
 fi
 cd "$root"

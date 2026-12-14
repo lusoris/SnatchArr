@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Plant stale and incomplete Lizard cache entries; the wrapper must replace both.
+# Plant stale and incomplete Lizard cache entries; the wrapper must replace both. Also check that its
+# pip call sets a socket timeout and a retry count, and that workflows-verify takes the base ref of the
+# shrink check from LIZARD_BASE_REF, which CI sets as it sets OPENGREP_BASE_REF.
 set -euo pipefail
 
 # Keep the Windows POSIX patterns in sync with codacy_lizard_check.sh.
@@ -16,6 +18,7 @@ esac
 HERE=$(cd "$(dirname "$0")" && pwd)
 wrapper=$HERE/codacy_lizard_check.sh
 requirements=$HERE/../lizard/requirements.txt
+root=$(cd "$HERE/../.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -75,3 +78,44 @@ else
     echo "codacy_lizard_check_test: incomplete cache case failed ($status)" >&2
     exit "$status"
 fi
+
+# A pip that records its arguments and fails: the install must name its network bounds.
+bounds_cache=$work/bounds-cache
+bounds_venv=$bounds_cache/lizard-$cache_key
+mkdir -p "$bounds_venv/bin"
+printf '%s\n' '#!/bin/sh' 'exit 0' > "$bounds_venv/bin/python"
+# shellcheck disable=SC2016 # $* expands in the planted pip, not here
+printf '%s\n' '#!/bin/sh' 'echo "$*" > "${0%/*}/pip-args"' 'exit 3' > "$bounds_venv/bin/pip"
+chmod +x "$bounds_venv/bin/python" "$bounds_venv/bin/pip"
+if sh "$wrapper" "$bounds_cache" --self-test > "$work/bounds-out" 2>&1; then
+    echo 'codacy_lizard_check_test: a failed pip install passed' >&2
+    exit 1
+fi
+case " $(cat "$bounds_venv/bin/pip-args") " in
+  *' --timeout 15 --retries 2 '*) echo 'ok   pip install names a socket timeout and a retry count' ;;
+  *)
+    echo "codacy_lizard_check_test: pip install without --timeout 15 --retries 2: $(cat "$bounds_venv/bin/pip-args")" >&2
+    exit 1
+    ;;
+esac
+
+# The shrink check of workflows-verify compares against LIZARD_BASE_REF. Read as text: make -n would run the
+# recipe, since .ONESHELL joins it with its $(MAKE) line.
+# shellcheck disable=SC2016 # make expands $(LIZARD_BASE_REF), not this shell
+if grep -qxF 'LIZARD_BASE_REF ?= origin/main' "$root/Makefile" &&
+   grep -qF 'codacy_lizard_check.sh .cache/lizard --base-ref "$(LIZARD_BASE_REF)"' "$root/Makefile"; then
+    echo 'ok   workflows-verify takes LIZARD_BASE_REF'
+else
+    echo 'codacy_lizard_check_test: workflows-verify does not pass LIZARD_BASE_REF to the shrink check' >&2
+    exit 1
+fi
+
+# CI gives the Lizard check the base commit it gives the Opengrep check.
+ci=$root/.github/workflows/ci.yml
+opengrep_base=$(sed -n 's/^ *OPENGREP_BASE_REF: //p' "$ci")
+lizard_base=$(sed -n 's/^ *LIZARD_BASE_REF: //p' "$ci")
+if [ -z "$opengrep_base" ] || [ "$lizard_base" != "$opengrep_base" ]; then
+    echo "codacy_lizard_check_test: ci.yml LIZARD_BASE_REF '$lizard_base' differs from OPENGREP_BASE_REF '$opengrep_base'" >&2
+    exit 1
+fi
+echo 'ok   CI passes the same base commit to both shrink checks'
