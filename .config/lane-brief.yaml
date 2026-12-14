@@ -1,8 +1,10 @@
 # Brief restrictions enforced by the host lane runner before launch.
-# A line starting with the lowercase word make counts as a command.
+# A line starting with the lowercase word make counts as a command, also after a shell prefix
+# (cd DIR &&, sudo, a subshell parenthesis).
 # tools/ci/lane_brief_config.py checks this configuration in CI.
 # Briefs name the launcher return file with no condition attached.
-# Briefs name formatters in words.
+# Briefs name formatters in words, also module and package-script forms (python -m black, pnpm run format).
+# Gaps between two words are bounded so every pattern stays linear in the brief length.
 forbidden_by_stage:
   audit: &brief_refusal_patterns
     - '\.config/lefthook/engine\.sh'
@@ -12,8 +14,11 @@ forbidden_by_stage:
     - '\blefthook[ \t]+run\b'
     - '\bpre-commit[ \t]+run\b'
     - '(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)'
-    - 'lane-return\.md\b[^\n]{0,40}?\b(?i:if|when|unless)\b|\b(?i:if|when|unless)\b[^\n]{0,40}?lane-return\.md'
-    - '\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b|\bprettier[ \t]+-'
+    - 'lane-return\.md\b[^\n]{0,80}?\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b|\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b[^\n]{0,40}?lane-return\.md'
+    - '\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b'
+    - '(?m)^[ \t]*+(?:\$ )?+\(?+[ \t]*+(?:(?:cd|pushd)[ \t]+\S+[ \t]*(?:&&|;)[ \t]*|(?:sudo|nice|nohup|command|exec|time)[ \t]+(?:-\S+[ \t]+)*)+g?make(?=[ \t)]|$)'
+    - '\bprettier\b[^\n`]{0,80}?[ \t]-|\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
+    - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++[^\s`-]\S*+)?){0,8}+[ \t]++(?:run[ \t]++)?format\b'
   fix: *brief_refusal_patterns
   impl: *brief_refusal_patterns
   research: *brief_refusal_patterns

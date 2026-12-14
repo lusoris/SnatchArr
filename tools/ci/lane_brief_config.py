@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 """Validate lane-brief refusal patterns and replay their planted cases."""
+# Platform (HISS-21): Linux, macOS and Windows; requires python3 with PyYAML. The CI job runs it on Linux
+# only, where the host lane runner that applies these patterns runs (.github/workflows/ci.yml).
 
 from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
@@ -38,10 +41,19 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 64
+MAX_CASES = 96
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 16
+MAX_TIMING_CASES = 22
 MAX_TIMING_LENGTHS = 2
+# Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
+TIMING_REPEATS = 5
+# Every printable character of the patterns also becomes a single-character run input, at most this many.
+MAX_RUN_CHARACTERS = 96
+# The timing cases run in a child process killed at this deadline, so a backtracking pattern fails the check
+# instead of stalling it; the witness proves the kill with a short deadline.
+TIMING_DEADLINE_S = 300
+WITNESS_DEADLINE_S = 10
+CATASTROPHIC_PATTERN = r"(?:a+)+b"
 MAKE_LINE_INDEX = 6
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
@@ -122,13 +134,36 @@ REFUSE_CASES = (
     ),
     ("formatter cargo command", "- `cargo fmt --check` rc 0", 8),
     ("formatter go command", "```sh\ngofmt -l api/\n```", 8),
-    ("formatter prettier command", "- `npx prettier --check web/src` rc 0", 8),
+    ("formatter prettier command", "- `npx prettier --check web/src` rc 0", 10),
     ("formatter imports command", "- `goimports -l .` prints nothing", 8),
     (
         "formatter shfmt command",
         "- `go tool -modfile=tools/go/go.mod shfmt -d tools/ci` prints nothing",
         8,
     ),
+    ("python module ruff format", "`python -m ruff format tools`", 8),
+    ("make after cd and", "cd api && make lint", 9),
+    ("make after sudo", "sudo make check", 9),
+    ("fenced make after cd", "```sh\ncd api && make lint\n```", 9),
+    ("subshell make", "(cd api; make test)", 9),
+    (
+        "launcher return file whether",
+        ".tmp/lane-return.md, whether it exists or not",
+        7,
+    ),
+    (
+        "launcher return file far condition",
+        ".tmp/lane-return.md and the notes file, which the launcher writes at the end, only if it ran",
+        7,
+    ),
+    ("prettier file then write span", "`prettier web/src --write`", 10),
+    ("prettier file then write line", "prettier web/src --write", 10),
+    ("python module black", "python3 -m black .", 10),
+    ("black span", "`black .`", 10),
+    ("yapf span", "`yapf -i x.py`", 10),
+    ("isort span", "`isort .`", 10),
+    ("pnpm format alias", "`pnpm --dir web run format`", 11),
+    ("npm format alias", "npm run format", 11),
 )
 ACCEPT_CASES = (
     (
@@ -197,6 +232,14 @@ ACCEPT_CASES = (
     ("formatted carry prose", "the formatted carry patch keeps the layout"),
     ("shfmt json command", "`go tool -modfile=tools/go/go.mod shfmt --to-json`"),
     ("prettier ignore command", "- `sh ../tools/ci/prettier_ignore_test.sh` rc 0"),
+    ("black box prose", "the black box test"),
+    ("make sure after semicolon", "Make sure; make sure it works"),
+    (
+        "return file then a conditional list item",
+        "Also write .tmp/lane-return.md.\n- If the apply fails, stop and return blocked.",
+    ),
+    ("pnpm lint script", "`pnpm --dir web run lint`"),
+    ("format word prose", "pnpm output keeps its format"),
 )
 TIMING_UNITS = (
     "`",
@@ -215,6 +258,12 @@ TIMING_UNITS = (
     "`a\n",
     "`a` `make ",
     "`a``",
+    "cd a && ",
+    "sudo ",
+    "prettier ",
+    "pnpm --a ",
+    "black ",
+    "lane-return.md if ",
 )
 TIMING_LENGTHS = (16384, 65536)
 
@@ -640,7 +689,12 @@ def adversarial_text(unit: str, length: int) -> str:
 
 
 def timing_exceeded(timings: list[float]) -> bool:
-    """Apply the configured large-input latency and growth thresholds."""
+    """Apply the large-input latency bound: over 50 ms at the larger size and over 8x growth.
+
+    The larger size equals the host runner's brief cap (65536 characters; it refuses longer briefs before any
+    pattern runs), so the bound covers every input the runner evaluates. Growth below 50 ms at that size is
+    accepted on purpose: it cannot reach a larger input.
+    """
     if len(timings) != MAX_TIMING_LENGTHS:
         raise ValueError("timing result count mismatch")
     ratio = timings[1] / max(timings[0], 0.000001)
@@ -653,36 +707,57 @@ def timing_regression_witness() -> int:
     timings: list[float] = []
     for length in TIMING_LENGTHS:
         text = adversarial_text(TIMING_UNITS[4], length)
-        started = perf_counter()
-        pattern.search(text)
-        timings.append(perf_counter() - started)
+        timings.append(fastest_search([pattern], text))
     caught = timing_exceeded(timings)
     label = f"timing regression witness: {timings[0]:.6f}s -> {timings[1]:.6f}s"
     print(f"{'ok   ' if caught else 'FAIL '} {label}")
     return 0 if caught else 1
 
 
+def fastest_search(patterns: list[re.Pattern[str]], text: str) -> float:
+    """Return the fastest of TIMING_REPEATS searches of text with every pattern."""
+    best = float("inf")
+    for _ in range(TIMING_REPEATS):
+        started = perf_counter()
+        for pattern in patterns:
+            pattern.search(text)
+        best = min(best, perf_counter() - started)
+    return best
+
+
+def timing_units(patterns: list[re.Pattern[str]]) -> list[str]:
+    """Return the fixed timing units plus one run unit per printable pattern character."""
+    if len(TIMING_UNITS) != MAX_TIMING_CASES:
+        raise ValueError("timing case table size mismatch")
+    characters = sorted(
+        {ch for pattern in patterns for ch in pattern.pattern if ch.isprintable()}
+    )
+    if len(characters) > MAX_RUN_CHARACTERS:
+        raise ValueError("timing run characters exceed bound")
+    return [*TIMING_UNITS, *characters]
+
+
 def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
-    """Measure configured patterns over bounded adversarial input sizes."""
+    """Measure each distinct stage pattern list over bounded adversarial input sizes."""
     failed = 0
-    if (
-        len(TIMING_UNITS) != MAX_TIMING_CASES
-        or len(TIMING_LENGTHS) != MAX_TIMING_LENGTHS
-    ):
+    if len(TIMING_LENGTHS) != MAX_TIMING_LENGTHS:
         raise ValueError("timing case table size mismatch")
     if len(compiled) > MAX_STAGES:
         raise ValueError("timing stage mapping exceeds bound")
+    measured: set[tuple[str, ...]] = set()
     for stage, patterns in compiled.items():
         if len(patterns) > MAX_PATTERNS:
             raise ValueError("timing pattern list exceeds bound")
-        for case_number, unit in enumerate(TIMING_UNITS):
-            timings: list[float] = []
-            for length in TIMING_LENGTHS:
-                text = adversarial_text(unit, length)
-                started = perf_counter()
-                for pattern in patterns:
-                    pattern.search(text)
-                timings.append(perf_counter() - started)
+        key = tuple(pattern.pattern for pattern in patterns)
+        if key in measured:
+            print(f"ok   timing {stage}: same pattern list as a measured stage")
+            continue
+        measured.add(key)
+        for case_number, unit in enumerate(timing_units(patterns)):
+            timings = [
+                fastest_search(patterns, adversarial_text(unit, length))
+                for length in TIMING_LENGTHS
+            ]
             ratio = timings[1] / max(timings[0], 0.000001)
             over_limit = timing_exceeded(timings)
             label = f"timing {stage} {case_number + 1} {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s ratio={ratio:.2f}"
@@ -691,12 +766,47 @@ def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
     return failed
 
 
+def timing_child(path: Path, deadline: float) -> int:
+    """Run the timing cases of path in a child process killed at deadline; 1 on a failure or the kill."""
+    command = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(Path(__file__).resolve()),
+        "--timing-only",
+        "--config",
+        str(path),
+    ]
+    sys.stdout.flush()
+    try:
+        result = subprocess.run(command, check=False, timeout=deadline)
+    except subprocess.TimeoutExpired:
+        print(
+            f"FAIL timing: {path.name} did not finish within the {deadline:g} s deadline"
+        )
+        return 1
+    return 0 if result.returncode == 0 else 1
+
+
+def timing_deadline_witness() -> int:
+    """Prove the deadline stops a catastrophic pattern that the fixed timing units never reach."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "lane-brief.yaml"
+        path.write_text(yaml_config(STAGES, [CATASTROPHIC_PATTERN]), encoding="utf-8")
+        caught = timing_child(path, WITNESS_DEADLINE_S) == 1
+    print(
+        f"{'ok   ' if caught else 'FAIL '} timing deadline witness: {CATASTROPHIC_PATTERN} stopped (the kill line above is expected)"
+    )
+    return 0 if caught else 1
+
+
 def self_test() -> int:
     """Run validator, replay mutation and timing self-checks."""
     failed = guarded_section("validator", run_validator_cases)
     failed += guarded_section("repository replay", repository_replay_check)
     failed += guarded_section("replay mutation", repository_mutation_check)
     failed += guarded_section("timing regression", timing_regression_witness)
+    failed += guarded_section("timing deadline", timing_deadline_witness)
     failed += guarded_section("configured timing", configured_timing_check)
     return 1 if failed else 0
 
@@ -727,9 +837,8 @@ def repository_mutation_check() -> int:
 
 
 def configured_timing_check() -> int:
-    """Measure all configured patterns against the timing cases."""
-    patterns = repository_patterns()
-    return timing_cases(compiled_patterns(patterns))
+    """Measure all configured patterns against the timing cases, under the deadline."""
+    return timing_child(DEFAULT_CONFIG, TIMING_DEADLINE_S)
 
 
 def main() -> int:
@@ -737,6 +846,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config")
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--timing-only", action="store_true")
     args = parser.parse_args()
     if args.self_test:
         return self_test()
@@ -746,8 +856,10 @@ def main() -> int:
     except ConfigError as err:
         print(f"FAIL configuration: {err}")
         return 2
+    if args.timing_only:
+        return 1 if guarded_section("timing", lambda: timing_cases(compiled)) else 0
     failures = guarded_section("replay", lambda: len(replay_cases(compiled)))
-    timing_failures = guarded_section("timing", lambda: timing_cases(compiled))
+    timing_failures = timing_child(path, TIMING_DEADLINE_S)
     return 1 if failures or timing_failures else 0
 
 
