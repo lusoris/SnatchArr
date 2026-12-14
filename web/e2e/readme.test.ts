@@ -93,16 +93,20 @@ test.afterAll(async () => {
 	});
 });
 
+/**
+ * Register the catch-all and demo API mocks on `page`, recording each rejected request with the
+ * handler (`guard` or `catch-all`) that aborted it.
+ */
 async function setupReadmeDemoApi(page: Page): Promise<string[]> {
 	const unmockedRequests: string[] = [];
-	const rejectApiRequest = (route: Route) => {
+	const rejectApiRequest = (source: 'catch-all' | 'guard') => (route: Route) => {
 		const request = route.request();
-		unmockedRequests.push(`${request.method()} ${new URL(request.url()).pathname}`);
+		unmockedRequests.push(`${source}: ${request.method()} ${new URL(request.url()).pathname}`);
 		return route.abort();
 	};
 	// The catch-all handles requests allowed by the guard that no mock answers.
-	await page.route((url) => url.pathname.startsWith('/api/'), rejectApiRequest);
-	await mockReadmeDemoApi(page, streamPort, rejectApiRequest);
+	await page.route((url) => url.pathname.startsWith('/api/'), rejectApiRequest('catch-all'));
+	await mockReadmeDemoApi(page, streamPort, rejectApiRequest('guard'));
 	return unmockedRequests;
 }
 
@@ -122,7 +126,10 @@ test('README API rejects a prefix match and an unexpected method', async ({ page
 		}, request);
 		expect(result).toBe('aborted');
 	}
-	expect(unmockedRequests).toEqual(['GET /api/v1/events-export', 'POST /api/v1/events']);
+	expect(unmockedRequests).toEqual([
+		'guard: GET /api/v1/events-export',
+		'guard: POST /api/v1/events'
+	]);
 });
 
 for (const target of PAGES) {
