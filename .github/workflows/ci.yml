@@ -33,10 +33,13 @@ jobs:
   # below, so workflow lint and CI/release script self-tests still gate it.
   workflows:
     name: Workflows (actionlint, pinned actions)
+    # Linux only (HISS-21): the checks read repository files, workflow text and planted fixtures,
+    # so their verdict is independent of the runner OS. The Renovate steps use Docker to pull and
+    # run the image and cosign to verify it. tools/ci/workflow-check.sh needs bash 4.4 or newer.
     runs-on: ubuntu-26.04
-    # 25 min for the steps that carry no step timeout (the job budget before this change) + the Renovate step timeouts 3 + 5 + 18 = 51.
-    # pull budget: 51 min + pull_retry worst case 20 min = 71 min (tools/ci/workflow-check.sh, tools/ci/renovate_image_pull.sh)
-    timeout-minutes: 71
+    # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
+    # pull budget: 66 min + pull_retry worst case 20 min = 86 min (tools/ci/workflow-check.sh, tools/ci/renovate_image_pull.sh)
+    timeout-minutes: 86
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -99,6 +102,9 @@ jobs:
       # The devcontainer installs the engine at a literal ref; it must be the PRAETOR_REF pin below.
       - name: Every literal Praetor ref equals the engine pin, after its planted cases
         run: bash tools/ci/engine_pin_check_test.sh && python3 -I tools/ci/engine_pin_check.py
+      # A pnpm patch key pinned to an exact version stops lock maintenance (ERR_PNPM_UNUSED_PATCH).
+      - name: Every pnpm patch key is a version range, after its planted cases
+        run: bash tools/ci/pnpm_patch_keys_check_test.sh && python3 -I tools/ci/pnpm_patch_keys_check.py
       # CI services, scripts and testcontainers pin one image tag in several files; all name one digest,
       # and every undated image pin carries Renovate release-age coverage. Both readers of each check
       # run: the working tree as checked out, and the index, where a working-tree-encoding file
@@ -146,6 +152,15 @@ jobs:
           export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
           ref="$(bash tools/ci/renovate_image_pull.sh)"
           python3 -I tools/ci/renovate_presets.py --image "$ref"
+      - name: The full workflows-verify target passes every check and its planted cases
+        timeout-minutes: 15
+        env:
+          PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
+          # The baseline shrink check compares against the event base, not origin/main, which
+          # can move on during the run. A push compares the pushed commit with itself; the step
+          # "The Opengrep baseline only shrinks" checks it against its before commit.
+          OPENGREP_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: make workflows-verify
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
   # arrive in any path. Each script first scans a case planted at run time and fails unless the
@@ -269,6 +284,7 @@ jobs:
               - 'tools/oasdiff/**'
               - 'tools/cover/**'
               - 'tools/e2e/**'
+              - 'tools/ci/file_lock.sh'
               - 'tools/**/*.go'
               - 'tools/go/**'
               - 'tools/ci/lint_exceptions*.sh'
@@ -319,6 +335,10 @@ jobs:
               - 'tools/e2e/cnpg_backup_restore.sh'
               - 'tools/e2e/cnpg_lib.sh'
               - 'tools/e2e/chart_install.sh'
+              # The deploy job runs these through deploy-verify and e2e-chart-install.
+              - 'tools/e2e/chart_drain.sh'
+              - 'tools/e2e/chart_drain_test.sh'
+              - 'tools/e2e/live_lib.sh'
               - 'tools/e2e/fingerprint.sql'
               - 'tools/e2e/dev_compose_smoke.sh'
               - 'tools/e2e/planted.sh'
@@ -373,6 +393,8 @@ jobs:
               - 'tools/docs/**'
               - 'tools/ci/docs_check.sh'
               - 'tools/ci/docs_check_test.sh'
+              - 'tools/ci/file_lock.sh'
+              - 'tools/ci/file_lock_test.sh'
               - '.github/workflows/ci.yml'
             licences:
               - 'go.mod'
@@ -459,6 +481,11 @@ jobs:
         run: make tools-test
       - name: Coverage ratchet (non-generated packages)
         run: make api-cover
+      # Linux only (HISS-21), as the rest of this job: the two latency tests run on Postgres Linux
+      # containers that testcontainers starts through Docker; the macOS runners have no Docker and
+      # the Windows runners run no Linux containers.
+      - name: Serial latency step (wall-clock bounds, #1297)
+        run: make api-latency
 
   api-security:
     name: api / security (gosec + govulncheck)
@@ -732,19 +759,28 @@ jobs:
         run: make dlclients-live
 
   arr-forceimport-live:
-    name: force import (real Sonarr and Radarr)
+    name: force import (real Sonarr and Radarr, ${{ matrix.client }})
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [qbittorrent, transmission]
     steps:
       - *stop-draft
       - *checkout
       - uses: ./.github/actions/setup-go
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
-      # force-imports an ID-matched release after four planted cases it must refuse.
+      # force-imports an ID-matched release and removes a stalled torrent with the
+      # blocklist; one leg per download client, qBittorrent after seven planted cases it must
+      # refuse, Transmission after one. The client reaches the run script through env, never
+      # as an expression inside it (zizmor template-injection, tools/ci/workflow-check.sh).
       - name: make arr-forceimport-live
-        run: make arr-forceimport-live
+        env:
+          FORCEIMPORT_CLIENT: ${{ matrix.client }}
+        run: make "arr-forceimport-live-$FORCEIMPORT_CLIENT"
 
   arr-pushtitle-live:
     name: push-title import (real Sonarr v3 and v4)
@@ -1118,6 +1154,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
+      - name: Check the lock the docs check shares
+        run: bash tools/ci/file_lock_test.sh
       - name: Replay the planted docs cases
         # Each case must fail as planted, so a check that stopped refusing it fails here first.
         run: bash tools/ci/docs_check_test.sh "$RUNNER_TEMP/docs-cache"
