@@ -115,8 +115,11 @@ def required_cases(mutant: str) -> tuple[str, ...]:
 
 
 def survivors(required: tuple[str, ...], failures: Sequence[str]) -> tuple[str, ...]:
-    """Return required case names without a failing worktree or index run."""
-    return tuple(case for case in required if not any(failure.startswith(f"{case}-") for failure in failures))
+    """Return required case names whose worktree run or index run did not fail: a kill needs both modes."""
+    failed = set(failures)
+    return tuple(
+        case for case in required if not {f"{case}-worktree", f"{case}-index"} <= failed
+    )
 
 
 def mutant_verdict(mutant: str, required: tuple[str, ...], failures: Sequence[str]) -> tuple[bool, str]:
@@ -130,7 +133,7 @@ def mutant_verdict(mutant: str, required: tuple[str, ...], failures: Sequence[st
 
 
 def self_test(cases: tuple[str, ...]) -> int:
-    """Check null-mutant, retry-kill and empty-required-set harness behavior."""
+    """Check null-mutant, retry-kill, empty-required-set and one-mode-kill harness behavior."""
     failed = False
     null_failures = failing_cases(cases, None)
     if all(not mutant_verdict(name, required_cases(name), null_failures)[0] for name in MUTANTS):
@@ -153,6 +156,12 @@ def self_test(cases: tuple[str, ...]) -> int:
         print("ok   self-test empty required set refused")
     else:
         print("FAIL self-test c empty required set accepted")
+        failed = True
+    one_mode_killed, _ = mutant_verdict("planted-one-mode", ("P4",), ("P4-worktree",))
+    if not one_mode_killed:
+        print("ok   self-test kill in one mode only refused")
+    else:
+        print("FAIL self-test d kill in one mode only accepted")
         failed = True
     return int(failed)
 
