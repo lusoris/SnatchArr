@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,7 +73,8 @@ func TestCompleteWithProgressDeadline(t *testing.T) {
 		{name: "persist waits past the deadline", txTimeout: 200 * time.Millisecond, persist: waitForPersistDeadline, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
 		{name: "closing update waits on a row lock", txTimeout: 200 * time.Millisecond, lockRow: true, wantErr: context.DeadlineExceeded, status: domain.RunLeased},
 		{name: "persist inside the deadline", persist: func(context.Context, *sqlcgen.Queries) error { return nil }, status: domain.RunDone},
-		{name: "persist outlasts the deadline cases' timeout", persist: waitPastDeadlineCaseTimeout, status: domain.RunDone},
+		{name: "persist outlasts the timeout on the real clock only", txTimeout: 200 * time.Millisecond, persist: waitPastDeadlineCaseTimeout, status: domain.RunDone},
+		{name: "persist fails inside the deadline", persist: failPersist, wantErr: errPersistFailed, status: domain.RunLeased},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -81,10 +83,17 @@ func TestCompleteWithProgressDeadline(t *testing.T) {
 	}
 }
 
+// errPersistFailed is the error failPersist returns.
+var errPersistFailed = errors.New("planted persist failure")
+
+// failPersist fails the completion transaction while its deadline is still open, so CompleteWithProgress
+// must classify the error without waiting on the transaction context.
+func failPersist(context.Context, *sqlcgen.Queries) error { return errPersistFailed }
+
 // runCompletionDeadlineCase leases a run and checks CompleteWithProgress under tc's transaction timeout.
 func runCompletionDeadlineCase(t *testing.T, tc completionDeadlineCase) {
 	t.Helper()
-	runs, _, instanceID, st := newRunsStoreFixture(t)
+	runs, clk, instanceID, st := newRunsStoreFixture(t)
 	queued := enqueueRun(t, runs, instanceID)
 	// Start the deadline after the store fixture so slow database setup under load cannot consume it.
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -101,15 +110,74 @@ func runCompletionDeadlineCase(t *testing.T, tc completionDeadlineCase) {
 		runs.st = storeWithAcquireDeadline(ctx, t, st, runs.txTimeout)
 	}
 	c := Completion{RunID: leased.ID, WorkerID: leased.LeasedBy, Status: domain.RunDone}
+	var persistRan atomic.Bool
+	entered := make(chan struct{})
+	persist := tc.persist
+	if persist != nil {
+		persist = func(ctx context.Context, q *sqlcgen.Queries) error {
+			if !persistRan.Swap(true) {
+				close(entered)
+			}
+			return tc.persist(ctx, q)
+		}
+	}
 	start := time.Now()
-	_, err = runs.CompleteWithProgress(ctx, c, tc.persist)
+	done := make(chan error, 1)
+	go func() {
+		_, completeErr := runs.CompleteWithProgress(ctx, c, persist)
+		done <- completeErr
+	}()
+	if errors.Is(tc.wantErr, context.DeadlineExceeded) {
+		expireWhenBlocked(ctx, t, st, clk, runs.txTimeout, tc.lockRow, entered)
+	}
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		t.Fatalf("CompleteWithProgress() did not return: %v", ctx.Err())
+	}
 	if elapsed := time.Since(start); tc.wantErr != nil && elapsed >= 2*time.Second {
 		t.Errorf("CompleteWithProgress() took %v; want under 2s", elapsed)
 	}
 	if !errors.Is(err, tc.wantErr) {
 		t.Errorf("CompleteWithProgress() error = %v; want %v", err, tc.wantErr)
 	}
+	if tc.persist != nil && tc.wantErr == nil && !persistRan.Load() {
+		t.Errorf("CompleteWithProgress() returned without running persist")
+	}
 	assertCompletionState(ctx, t, st, leased, tc.status)
+}
+
+// expireWhenBlocked advances clk past timeout once the completion transaction is blocked: in persist
+// (entered closes) or, for lockRow, on the row lock another transaction holds.
+func expireWhenBlocked(ctx context.Context, t *testing.T, st *store.Store, clk *clockwork.FakeClock, timeout time.Duration, lockRow bool, entered <-chan struct{}) {
+	t.Helper()
+	if lockRow {
+		waitForLockWaiter(ctx, t, st)
+	} else {
+		select {
+		case <-entered:
+		case <-ctx.Done():
+			t.Fatalf("persist never ran: %v", ctx.Err())
+		}
+	}
+	clk.Advance(timeout + time.Millisecond)
+}
+
+// waitForLockWaiter polls, at most 500 times 10 ms apart, until a backend waits on a lock.
+func waitForLockWaiter(ctx context.Context, t *testing.T, st *store.Store) {
+	t.Helper()
+	const query = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()"
+	for range 500 {
+		var waiting int
+		if err := st.Pool().QueryRow(ctx, query).Scan(&waiting); err != nil {
+			t.Fatalf("read lock waiters: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("closing update never waited on the row lock")
 }
 
 func waitForPersistDeadline(ctx context.Context, _ *sqlcgen.Queries) error {
@@ -121,7 +189,8 @@ func waitForPersistDeadline(ctx context.Context, _ *sqlcgen.Queries) error {
 	}
 }
 
-// waitPastDeadlineCaseTimeout holds persist open past the 200 ms deadline cases' timeout.
+// waitPastDeadlineCaseTimeout holds persist open for 300 ms of real time: past a 200 ms timeout on the real clock,
+// inside it on the fake clock nothing advances.
 func waitPastDeadlineCaseTimeout(ctx context.Context, _ *sqlcgen.Queries) error {
 	select {
 	case <-ctx.Done():
