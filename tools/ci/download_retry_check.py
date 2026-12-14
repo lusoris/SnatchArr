@@ -18,7 +18,8 @@ and .github/actions/*/action.{yml,yaml} (excluding tools/**/testdata/**):
 - docker/setup-qemu-action is forbidden; docker/setup-buildx-action requires an
   earlier pull_retry pre-pull in the same job (or composite action), and every
   workflow caller of ./.github/actions/setup-buildx requires step
-  timeout-minutes >= 2 * one_pull_minutes + 5;
+  timeout-minutes covering the deadlines that action declares: each pull_retry
+  pull at its worst case under the retry policy plus each plain timeout N;
 - workflows and jobs may not set PULL_TRIES or PULL_WAIT;
 - every job with inline, local-action, tools/...sh or Makefile (up to
   MAX_MAKE_TARGETS) pull_retry pulls requires an exact # pull budget: comment
@@ -41,13 +42,10 @@ from pathlib import Path
 GIT_TIMEOUT_SECONDS = 60
 MAX_MAKE_TARGETS = 64
 IMAGE_INSPECT_TIMEOUT_SECONDS = 30
-QEMU_INSTALL_TIMEOUT_SECONDS = 300
-SETUP_BUILDX_PREPULL_SECONDS = 120
-SETUP_BUILDX_EXTRA_MINUTES = (QEMU_INSTALL_TIMEOUT_SECONDS + 59) // 60
 SETUP_BUILDX_ACTION = "./.github/actions/setup-buildx"
 
 COMMAND_START = re.compile(r"\bcurl\b")
-COMMAND_PREFIXES = frozenset({"if", "elif", "while", "until", "then", "do", "!", "{"})
+COMMAND_PREFIXES = frozenset({"if", "elif", "else", "while", "until", "then", "do", "!", "{"})
 COMMAND_SEPARATORS = frozenset({";", "&&", "||", "|", "&"})
 ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 CONST_ASSIGNMENT = re.compile(
@@ -56,10 +54,12 @@ CONST_ASSIGNMENT = re.compile(
 VAR_REF = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
 REDIRECT = re.compile(r"(?:[0-9]+|&)?>>?")
 STDOUT_REDIRECTS = frozenset({">", ">>", "1>", "1>>", "&>", "&>>"})
+YAML_MAPPING_KEY = re.compile(r"[A-Za-z0-9_-]+:(?:\s|$)")
 RUN_KEY = re.compile(r"^(\s*)(-\s+)?run:(?:\s*(.*))?$")
 BLOCK_SCALAR = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
+# The uses value may be plain, single- or double-quoted; all three select the same action.
 ACTION_STEP = re.compile(
-    r"^\s*-?\s*uses:\s*(docker/setup-(?:buildx|qemu)-action)@[^\s#]+"
+    r"^\s*-?\s*uses:\s*(['\"]?)(?P<action>docker/setup-(?:buildx|qemu)-action)@[^\s#'\"]+\1"
 )
 LOCAL_ACTION_USES = re.compile(
     r"^\s*-?\s*uses:\s*['\"]?\./\.github/actions/([A-Za-z0-9_-]+)['\"]?(?:\s+#.*)?\s*$"
@@ -75,7 +75,10 @@ BUDGET_COMMENT = re.compile(
     rf"    # pull budget: ([0-9]+) min \+ pull_retry worst case ([0-9]+) min"
     rf" = ([0-9]+) min(?: \(({SOURCE_LIST})\))?"
 )
-PULL_ENV_OVERRIDE = re.compile(r"\bPULL_(?:TRIES|WAIT)(?:\s*:|=)")
+# The key may be plain or quoted in YAML ("PULL_TRIES": 9) and is an assignment in shell (PULL_TRIES=9).
+PULL_ENV_OVERRIDE = re.compile(r"\bPULL_(?:TRIES|WAIT)(?:['\"]?\s*:|=)")
+JOBS_KEY = re.compile(r"jobs:\s*(?:#.*)?")
+JOB_KEY = re.compile(r"  (['\"]?)([A-Za-z0-9_-]+)\1:\s*(?:#.*)?")
 
 # curl 8.23.0: value-taking short options derived from `curl --help all`.
 SHORT_VALUE_OPTIONS = frozenset("ACDEFHKPQTUXYbcdehmortuwxyz")
@@ -182,6 +185,10 @@ YAML_DOUBLE_ESCAPES = {
 }
 
 MakefileData = tuple[dict[str, tuple[list[str], list[str]]], dict[str, int]]
+# Key of the default goal: parse_makefile maps it to the goal a bare make runs. Target names never
+# start with a dot here (parse_makefile_rule drops them), so the key cannot name a real target.
+DEFAULT_GOAL = ".DEFAULT_GOAL"
+DEFAULT_GOAL_ASSIGNMENT = re.compile(r"\.DEFAULT_GOAL\s*(?::{1,3}|\?|\+)?=\s*([^\s#]*)\s*(?:#.*)?")
 
 
 def git_tracked_files(root: Path) -> list[str]:
@@ -515,12 +522,45 @@ def step_timeout_option(word: str, idx: int) -> tuple[int | None, bool]:
     return idx, True
 
 
+def kill_after_value(words: list[str], idx: int) -> str | None:
+    """Return the --kill-after / -k value given at words[idx], or None when that word sets none."""
+    word = words[idx]
+    if word.startswith("--kill-after="):
+        return word.removeprefix("--kill-after=")
+    if word in ("-k", "--kill-after"):
+        return words[idx + 1] if idx + 1 < len(words) else ""
+    if not word.startswith("-") or word.startswith("--"):
+        return None
+    for pos, ch in enumerate(word[1:], 1):
+        if ch == "k":
+            return word[pos + 1 :] or (words[idx + 1] if idx + 1 < len(words) else "")
+        if ch not in "fpv":
+            return None
+    return None
+
+
+def timeout_seconds(value: str, constants: dict[str, int]) -> int | None:
+    """Return a timeout duration in seconds: a positive integer or a known constant, else None."""
+    if re.fullmatch(r"[1-9][0-9]*", value):
+        return int(value)
+    var_match = VAR_REF.match(value)
+    return constants.get(var_match.group(1)) if var_match else None
+
+
 def parse_timeout(
     words: list[str], constants: dict[str, int]
 ) -> tuple[int | None, int] | None:
-    """Parse timeout [options] DURATION CMD..., returning (seconds, cmd_offset)."""
+    """Parse timeout [options] DURATION CMD..., returning (seconds, cmd_offset).
+
+    GNU timeout sends KILL only --kill-after seconds after the first signal, so one attempt can run for
+    DURATION plus that window: seconds is their sum, or None when either is not a known number.
+    """
     idx = 1
+    kill = 0
     while idx < len(words):
+        if idx + 1 < len(words) and (value := kill_after_value(words, idx)) is not None:
+            kill_seconds = timeout_seconds(value, constants)
+            kill = None if kill is None or kill_seconds is None else kill + kill_seconds
         nxt, done = step_timeout_option(words[idx], idx)
         if nxt is None:
             return None
@@ -529,12 +569,8 @@ def parse_timeout(
             break
     if idx + 1 >= len(words):
         return None
-    duration = words[idx]
-    if re.fullmatch(r"[1-9][0-9]*", duration):
-        return int(duration), idx + 1
-    var_match = VAR_REF.match(duration)
-    seconds = constants.get(var_match.group(1)) if var_match else None
-    return seconds, idx + 1
+    seconds = timeout_seconds(words[idx], constants)
+    return (None if seconds is None or kill is None else seconds + kill), idx + 1
 
 
 def curl_arguments(command: list[str]) -> list[str] | None:
@@ -618,7 +654,11 @@ def nested_shell_lines(line: str) -> Iterator[str]:
 
 
 def command_substitutions(line: str) -> Iterator[str]:
-    """Expose unescaped substitutions outside single quotes, including double quotes."""
+    """Expose unescaped substitutions outside single quotes, including double quotes.
+
+    Text after an unquoted shell comment never runs, so the scan stops there.
+    """
+    line = strip_comment(line)
     quote = ""
     escaped = False
     index = 0
@@ -893,45 +933,59 @@ def pull_retry_deadlines(
     return deadlines
 
 
-def has_pull_retry_command(line: str, constants: dict[str, int] | None = None) -> bool:
-    """Return whether line runs a pull_retry Docker command."""
-    return bool(pull_retry_deadlines(line, constants))
+def has_protected_pull(line: str, constants: dict[str, int] | None = None) -> bool:
+    """Return whether line runs docker pull or docker image pull under pull_retry with a timeout.
+
+    Only such a pull fetches the image a later setup-buildx step needs; pull_retry around another
+    Docker command (docker image inspect, for one) fetches nothing.
+    """
+    return any(
+        operation == "pull" and protected
+        for operation, protected in docker_commands(line, constants=constants)
+    )
 
 
 def scan_action_scope(
-    rel_path: str, content: str, constants: dict[str, int]
+    rel_path: str,
+    content: str,
+    constants: dict[str, int],
+    line_constants: LineConstants | None = None,
 ) -> list[str]:
     """Scan one composite action or one workflow job block for action-step ordering."""
     findings: list[str] = []
     prepull = False
-    for line_no, line in logical_lines(content):
+    for line_no, line in content_lines(rel_path, content):
+        here = constants if line_constants is None else line_constants.get(line_no, {})
         uncommented = strip_comment(line)
         match = ACTION_STEP.match(uncommented)
-        if match and match.group(1) == "docker/setup-qemu-action":
+        if match and match.group("action") == "docker/setup-qemu-action":
             findings.append(
                 f"{rel_path}:{line_no}: docker/setup-qemu-action pulls its image again;"
                 " run binfmt with --pull never after a pull_retry pre-pull"
             )
         elif match and not prepull:
             findings.append(
-                f"{rel_path}:{line_no}: {match.group(1)} step without a pull_retry pre-pull"
+                f"{rel_path}:{line_no}: {match.group('action')} step without a pull_retry pre-pull"
             )
-        prepull |= has_pull_retry_command(line, constants)
+        prepull |= has_protected_pull(line, here)
     return findings
 
 
 def action_step_findings(
-    rel_path: str, content: str, constants: dict[str, int] | None = None
+    rel_path: str,
+    content: str,
+    constants: dict[str, int] | None = None,
+    line_constants: LineConstants | None = None,
 ) -> list[str]:
     """Find unprotected setup-buildx and forbidden setup-qemu steps per job or action."""
     consts = constants if constants is not None else file_constants(content)
     if rel_path.startswith(".github/actions/"):
-        return scan_action_scope(rel_path, content, consts)
+        return scan_action_scope(rel_path, content, consts, line_constants)
     if rel_path.startswith(".github/workflows/"):
         findings: list[str] = []
         for _name, start, body in job_blocks(content):
             scoped = "\n" * (start - 1) + "\n".join(body)
-            findings.extend(scan_action_scope(rel_path, scoped, consts))
+            findings.extend(scan_action_scope(rel_path, scoped, consts, line_constants))
         return findings
     return []
 
@@ -1085,16 +1139,24 @@ def scan_line(
 
 
 def pull_retry_lines(
-    rel_path: str, content: str, constants: dict[str, int] | None = None
+    rel_path: str,
+    content: str,
+    constants: dict[str, int] | None = None,
+    line_constants: LineConstants | None = None,
 ) -> tuple[list[int | None], list[str]]:
-    """Find retry commands and require a positive integer timeout on each."""
+    """Find retry commands and require a positive integer timeout on each.
+
+    line_constants, when given (workflow and action files), holds each run line's step-scoped
+    constants and replaces the file-wide table.
+    """
     consts = constants if constants is not None else file_constants(content)
     lines: list[int | None] = []
     findings: list[str] = []
-    for line_no, line in logical_lines(content):
+    for line_no, line in content_lines(rel_path, content):
         if "pull_retry" not in line:
             continue
-        deadlines = pull_retry_deadlines(line, consts)
+        here = consts if line_constants is None else line_constants.get(line_no, {})
+        deadlines = pull_retry_deadlines(line, here)
         if not deadlines:
             continue
         lines.extend(deadlines)
@@ -1137,13 +1199,13 @@ def retry_seconds(timeout: int, policy: tuple[int, int]) -> int:
 def job_blocks(content: str) -> Iterator[tuple[str, int, list[str]]]:
     """Yield top-level workflow jobs and their physical lines."""
     lines = content.splitlines()
-    jobs = next((idx for idx, line in enumerate(lines) if line == "jobs:"), None)
+    jobs = next((idx for idx, line in enumerate(lines) if JOBS_KEY.fullmatch(line)), None)
     if jobs is None:
         return
     starts = [
-        (idx, match.group(1))
+        (idx, match.group(2))
         for idx in range(jobs + 1, len(lines))
-        if (match := re.fullmatch(r"  ([A-Za-z0-9_-]+):", lines[idx]))
+        if (match := JOB_KEY.fullmatch(lines[idx]))
     ]
     for position, (start, name) in enumerate(starts):
         end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
@@ -1174,26 +1236,313 @@ def collect_run_block(
     return block, idx
 
 
+def join_continuations(numbered: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Join shell backslash continuations of (index, line) pairs, keeping the first index."""
+    joined: list[tuple[int, str]] = []
+    pending: tuple[int, str] | None = None
+    for index, line in numbered:
+        first, text = pending if pending is not None else (index, "")
+        if line.endswith("\\"):
+            pending = (first, text + line[:-1])
+            continue
+        joined.append((first, text + line))
+        pending = None
+    if pending is not None:
+        joined.append(pending)
+    return joined
+
+
+def fold_block(numbered: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Fold a folded (>) block scalar's lines (YAML 1.2.2 section 8.1.3).
+
+    Adjacent lines at the block indent join with a space; an empty line, or a more-indented line,
+    keeps its line break, so those stay separate shell lines.
+    """
+    texts = [text for _, text in numbered if text.strip()]
+    indent = min((len(t) - len(t.lstrip(" ")) for t in texts[:1]), default=0)
+    folded: list[tuple[int, str]] = []
+    joinable = False
+    for index, text in numbered:
+        if not text.strip():
+            joinable = False
+            continue
+        content = text[indent:]
+        more = content[:1] in (" ", "\t")
+        if joinable and not more:
+            folded[-1] = (folded[-1][0], folded[-1][1] + " " + content)
+        else:
+            folded.append((index, content))
+        joinable = not more
+    return folded
+
+
+def flow_continuation(lines: list[str], idx: int, key_indent: int, plain: bool) -> tuple[list[str], int]:
+    """Collect the continuation lines of a multi-line flow scalar: lines indented past key_indent.
+
+    A plain scalar also ends at a comment line. Trailing empty lines belong to the next node.
+    """
+    cont: list[str] = []
+    end = idx
+    for pos in range(idx, len(lines)):
+        line = lines[pos]
+        stripped = line.strip()
+        if stripped and (len(line) - len(line.lstrip(" ")) <= key_indent or (plain and stripped.startswith("#"))):
+            break
+        cont.append(line)
+        if stripped:
+            end = pos + 1
+    return cont[: end - idx], end
+
+
+def fold_flow(raw: str, cont: list[str]) -> str:
+    """Fold a multi-line flow scalar (YAML 1.2.2 sections 6.5 and 7.3): a line break between text
+    becomes a space, empty lines become line breaks, and in a double-quoted scalar an escaped line
+    break joins without a space."""
+    text = raw
+    breaks = 0
+    for part in cont:
+        piece = part.strip()
+        if not piece:
+            breaks += 1
+            continue
+        trailing = len(text) - len(text.rstrip("\\"))
+        if breaks:
+            text += "\n" * breaks
+        elif raw.startswith('"') and trailing % 2 == 1:
+            text = text[:-1]
+        else:
+            text += " "
+        text += piece
+        breaks = 0
+    return text
+
+
+def run_value_lines(lines: list[str], idx: int) -> tuple[list[tuple[int, str]], int]:
+    """Decode the run: value at lines[idx] into (line index, shell line) pairs and the index after it.
+
+    A single-line value stays the physical line (shell_command_line unquotes it). Literal blocks (|)
+    keep their line breaks; folded blocks (>) and multi-line plain or quoted scalars fold the way
+    YAML decodes them, so docker on one line and pull alpine on the next become docker pull alpine.
+    """
+    match = RUN_KEY.match(lines[idx])
+    if match is None:
+        return [(idx, lines[idx])], idx + 1
+    parent = len(match.group(1))
+    raw = (match.group(3) or "").strip()
+    if raw and BLOCK_SCALAR.match(raw):
+        block, end = collect_run_block(lines, idx + 1, parent)
+        numbered = list(enumerate(block, idx + 1))
+        return (fold_block(numbered) if raw.startswith(">") else numbered), end
+    quote = raw[:1] if raw[:1] in ("'", '"') else ""
+    closed = quote and (unquote_yaml_single if quote == "'" else unquote_yaml_double)(raw) is not None
+    if closed or (not quote and re.search(r"(?:^|\s)#", raw)):
+        return [(idx, lines[idx])], idx + 1
+    key_indent = parent + len(match.group(2) or "")
+    cont, end = flow_continuation(lines, idx + 1, key_indent, not quote)
+    first = next((part.strip() for part in cont if part.strip()), "")
+    # Nothing indented below, or a run: key holding a mapping (defaults: run: shell: bash).
+    if not first or (not raw and YAML_MAPPING_KEY.match(first)):
+        return [(idx, lines[idx])], idx + 1
+    text = fold_flow(raw, cont)
+    if quote:
+        text = (unquote_yaml_single if quote == "'" else unquote_yaml_double)(text) or text
+    return [(idx, line) for line in text.split("\n")], end
+
+
 def job_run_lines(start: int, body: list[str]) -> list[tuple[int, str]]:
-    """Extract logical shell lines and 1-based line numbers from all run: steps in body."""
+    """Extract decoded logical shell lines and 1-based line numbers from all run: steps in body."""
     results: list[tuple[int, str]] = []
     idx = 0
     while idx < len(body):
-        match = RUN_KEY.match(body[idx])
-        if match is None:
+        if RUN_KEY.match(body[idx]) is None:
             idx += 1
             continue
-        parent = len(match.group(1))
-        raw = (match.group(3) or "").strip()
-        if raw and not BLOCK_SCALAR.match(raw):
+        decoded, end = run_value_lines(body, idx)
+        if decoded == [(idx, body[idx])]:
             results.append((start + idx, shell_command_line(body[idx])))
+        else:
+            results.extend((start + at, text) for at, text in join_continuations(decoded))
+        idx = end
+    return results
+
+
+def yaml_logical_lines(content: str) -> list[tuple[int, str]]:
+    """logical_lines for a YAML file: every run: value decoded (run_value_lines), other lines as they are."""
+    lines = content.splitlines()
+    numbered: list[tuple[int, str]] = []
+    idx = 0
+    while idx < len(lines):
+        if RUN_KEY.match(lines[idx]) is None:
+            numbered.append((idx, lines[idx]))
             idx += 1
             continue
-        block_start = start + idx + 1
-        block, idx = collect_run_block(body, idx + 1, parent)
-        for rel_no, joined in logical_lines("\n".join(block)):
-            results.append((block_start + rel_no - 1, joined))
-    return results
+        decoded, idx = run_value_lines(lines, idx)
+        numbered.extend(decoded)
+    return [(at + 1, text) for at, text in join_continuations(numbered)]
+
+
+def content_lines(rel_path: str, content: str) -> list[tuple[int, str]]:
+    """Return the logical lines a scanner reads: decoded YAML for .yml/.yaml files, else logical_lines."""
+    if rel_path.endswith((".yml", ".yaml")):
+        return yaml_logical_lines(content)
+    return list(logical_lines(content))
+
+
+# Step-scoped shell constants for workflow and composite-action files. Every run: step is its own
+# shell, so a variable resolves from the step's env, then the job's, then the workflow's, and from
+# constant assignments earlier in the same step; anything else leaves the deadline unknown.
+ENV_HEADER = re.compile(r"env:\s*(?:#.*)?")
+ENV_ENTRY = re.compile(r"(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*:\s*(.*?)\s*(?:#.*)?")
+ENV_INT = re.compile(r"(['\"]?)([1-9][0-9]*)\1")
+SHELL_ASSIGNED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=")
+# Layer key: this env mapping may set names this check cannot read (flow mapping, expression).
+ANY_NAME = "*"
+EnvLayer = dict[str, int | None]
+LineConstants = dict[int, dict[str, int]]
+
+
+def env_layer(lines: list[str], idx: int, key_indent: int, content: str) -> EnvLayer:
+    """Read the env: mapping at lines[idx]; None marks a value that is not a literal positive integer."""
+    if not ENV_HEADER.fullmatch(content):
+        return {ANY_NAME: None}
+    layer: EnvLayer = {}
+    child_indent: int | None = None
+    for line in lines[idx + 1 :]:
+        stripped = line.lstrip(" ")
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(stripped)
+        if indent <= key_indent:
+            break
+        child_indent = indent if child_indent is None else child_indent
+        if indent != child_indent:
+            continue
+        entry = ENV_ENTRY.fullmatch(stripped)
+        if entry is None:
+            layer[ANY_NAME] = None
+            continue
+        value = ENV_INT.fullmatch(entry.group(3))
+        layer[entry.group(2)] = int(value.group(2)) if value else None
+    return layer
+
+
+def merge_env(layers: list[EnvLayer]) -> EnvLayer:
+    """Merge env layers, outer first; a layer that may set any name drops what came before it."""
+    merged: EnvLayer = {}
+    for layer in layers:
+        if ANY_NAME in layer:
+            merged = {}
+        merged.update((name, value) for name, value in layer.items() if name != ANY_NAME)
+    return merged
+
+
+def mapping_env(lines: list[str], first: int, end: int, key_indent: int) -> EnvLayer:
+    """Return the env: layer among lines[first:end] at key_indent, or an empty layer."""
+    for idx in range(first, end):
+        content = extract_step_key_line(lines[idx], idx == first, key_indent)
+        if content is not None and content.startswith("env:"):
+            return env_layer(lines, idx, key_indent, content)
+    return {}
+
+
+def github_env_writes(runs: list[tuple[int, str]]) -> EnvLayer:
+    """Return the names run lines write to $GITHUB_ENV, which later steps read; ANY_NAME when unclear."""
+    layer: EnvLayer = {}
+    for _, line in runs:
+        if "GITHUB_ENV" not in line:
+            continue
+        names = SHELL_ASSIGNED.findall(line)
+        layer.update((name, None) for name in names)
+        if not names:
+            layer[ANY_NAME] = None
+    return layer
+
+
+def step_assignments(runs: list[tuple[int, str]]) -> dict[str, list[tuple[int, int | None]]]:
+    """Collect each name's (line_no, constant or None) shell assignments in one step's run lines."""
+    assigned: dict[str, list[tuple[int, int | None]]] = {}
+    for line_no, line in runs:
+        stripped = strip_comment(line).strip()
+        const = CONST_ASSIGNMENT.match(stripped)
+        if const:
+            assigned.setdefault(const.group(1), []).append((line_no, int(const.group(2))))
+            continue
+        for name in SHELL_ASSIGNED.findall(stripped):
+            assigned.setdefault(name, []).append((line_no, None))
+    return assigned
+
+
+def assigned_value(
+    entries: list[tuple[int, int | None]], line_no: int, base: int | None
+) -> int | None:
+    """Value of a step-assigned name at line_no: one constant, set before line_no, agreeing with env."""
+    values = {value for _, value in entries}
+    if len(values) != 1 or None in values:
+        return None
+    value = values.pop()
+    if any(at >= line_no for at, _ in entries) or base not in (None, value):
+        return None
+    return value
+
+
+def step_line_constants(runs: list[tuple[int, str]], env: EnvLayer) -> LineConstants:
+    """Resolve each run line's constants from the step env and earlier assignments in the step."""
+    assigned = step_assignments(runs)
+    result: LineConstants = {}
+    for line_no, _ in runs:
+        consts: dict[str, int] = {}
+        for name in set(env) | set(assigned):
+            if name in assigned:
+                value = assigned_value(assigned[name], line_no, env.get(name))
+            else:
+                value = env.get(name)
+            if value is not None:
+                consts[name] = value
+        result[line_no] = consts
+    return result
+
+
+def steps_line_constants(
+    start: int, body: list[str], outer: list[EnvLayer]
+) -> LineConstants:
+    """Resolve run-line constants for every step of one job or composite action body."""
+    runs = job_run_lines(start, body)
+    blocks = job_step_blocks(start, body)
+    shared = [*outer, github_env_writes(runs)]
+    result: LineConstants = {}
+    for pos, (_, line_no, _, key_indent) in enumerate(blocks):
+        end = blocks[pos + 1][1] if pos + 1 < len(blocks) else start + len(body)
+        step_env = mapping_env(body, line_no - start, end - start, key_indent)
+        step_runs = [(at, line) for at, line in runs if line_no <= at < end]
+        result.update(step_line_constants(step_runs, merge_env([*shared, step_env])))
+    return result
+
+
+def job_key_indent(body: list[str]) -> int | None:
+    """Return the indent of a job's keys: the first non-blank, non-comment line after its header."""
+    for line in body[1:]:
+        stripped = line.lstrip(" ")
+        if stripped and not stripped.startswith("#"):
+            return len(line) - len(stripped)
+    return None
+
+
+def scoped_line_constants(rel_path: str, content: str) -> LineConstants | None:
+    """Map each run line of a workflow or composite action to its constants; None for other files."""
+    lines = content.splitlines()
+    if rel_path.startswith(".github/actions/"):
+        return steps_line_constants(1, lines, [])
+    if not rel_path.startswith(".github/workflows/"):
+        return None
+    jobs = next((idx for idx, line in enumerate(lines) if JOBS_KEY.fullmatch(line)), len(lines))
+    workflow_env = mapping_env(lines[:jobs], 0, jobs, 0) if jobs else {}
+    result: LineConstants = {}
+    for _, start, body in job_blocks(content):
+        key_indent = job_key_indent(body)
+        job_env = {} if key_indent is None else mapping_env(body, 1, len(body), key_indent)
+        result.update(steps_line_constants(start, body, [workflow_env, job_env]))
+    return result
+
 
 
 def check_make_scope_flag(args: list[str], idx: int) -> tuple[int, bool] | None:
@@ -1213,7 +1562,7 @@ def check_make_scope_flag(args: list[str], idx: int) -> tuple[int, bool] | None:
 
 
 def step_make_other_arg(args: list[str], idx: int) -> tuple[int, str | None]:
-    """Advance past one non-scope make argument and extract a literal target if present."""
+    """Advance past one non-scope make argument; return its goal word ("" when not a literal name)."""
     arg = args[idx]
     if arg in MAKE_SKIP_TWO or REDIRECT.fullmatch(arg):
         return idx + 2, None
@@ -1221,12 +1570,16 @@ def step_make_other_arg(args: list[str], idx: int) -> tuple[int, str | None]:
         return idx + 2, None
     if arg.startswith("-") or ASSIGNMENT.match(arg):
         return idx + 1, None
-    return idx + 1, (arg if MAKE_TARGET_NAME.fullmatch(arg) else None)
+    return idx + 1, (arg if MAKE_TARGET_NAME.fullmatch(arg) else "")
 
 
 def parse_make_arguments(args: list[str]) -> list[str]:
-    """Extract literal target names from one make command's argument list."""
-    targets: list[str] = []
+    """Extract the goals of one make command's argument list.
+
+    A make without any goal word runs the default goal, given as DEFAULT_GOAL; a goal word that is
+    not a literal name (make $(T)) names no target this check can follow.
+    """
+    goals: list[str] = []
     idx = 0
     while idx < len(args):
         scoped = check_make_scope_flag(args, idx)
@@ -1236,10 +1589,72 @@ def parse_make_arguments(args: list[str]) -> list[str]:
                 return []
             idx = nxt
             continue
-        idx, target = step_make_other_arg(args, idx)
-        if target is not None:
-            targets.append(target)
-    return targets
+        idx, goal = step_make_other_arg(args, idx)
+        if goal is not None:
+            goals.append(goal)
+    if not goals:
+        return [DEFAULT_GOAL]
+    return [goal for goal in goals if goal]
+
+
+SCRIPT_LAUNCHERS = frozenset({"bash", "sh", "dash", "source", "."})
+LAUNCHER_VALUE_OPTS = frozenset({"-o", "+o", "-O", "+O"})
+MAX_SCRIPT_WRAPPERS = 4
+
+
+def launcher_operand(words: list[str], idx: int) -> int | None:
+    """Return the index of the script a launcher runs, or None for -c (a command string) or no operand."""
+    while idx < len(words):
+        word = words[idx]
+        if word == "--":
+            return idx + 1 if idx + 1 < len(words) else None
+        if word in LAUNCHER_VALUE_OPTS:
+            idx += 2
+            continue
+        if word[:1] in ("-", "+") and len(word) > 1:
+            if "c" in word[1:]:
+                return None
+            idx += 1
+            continue
+        return idx
+    return None
+
+
+def invoked_script_index(words: list[str]) -> int | None:
+    """Return the index of the tools/...sh script one command segment runs, or None.
+
+    The script must sit at the command position, after timeout, or as the operand of a script
+    launcher (bash, sh, dash, source, .); a path passed as data, as in echo tools/ci/pull.sh, runs nothing.
+    """
+    idx = advance_command_prefix(words, 0)
+    for _ in range(MAX_SCRIPT_WRAPPERS):
+        if idx is None or idx >= len(words):
+            return None
+        name = Path(words[idx]).name
+        if name == "timeout":
+            parsed = parse_timeout(words[idx:], {})
+            idx = None if parsed is None else advance_command_prefix(words, idx + parsed[1])
+            continue
+        if name in SCRIPT_LAUNCHERS:
+            idx = launcher_operand(words, idx + 1)
+            if idx is None:
+                return None
+        return idx if SCRIPT_PATH.fullmatch(words[idx].removeprefix("./")) else None
+    return None
+
+
+def invoked_scripts(words: list[str]) -> list[str]:
+    """Return the tools/...sh scripts one command segment runs.
+
+    A script path passed to an invoked repository script counts as run too: a runner such as
+    tools/e2e/planted.sh executes the script it is given. Arguments of any other command, echo
+    included, run nothing.
+    """
+    idx = invoked_script_index(words)
+    if idx is None:
+        return []
+    paths = (word.removeprefix("./") for word in words[idx:])
+    return [path for path in paths if SCRIPT_PATH.fullmatch(path)]
 
 
 def line_invocations(line: str) -> list[tuple[str, str]]:
@@ -1250,15 +1665,14 @@ def line_invocations(line: str) -> list[tuple[str, str]]:
     for current, include_nested in pending:
         for segment in command_segments(closed_shell_prefix(current)):
             words = without_substitutions(segment)
-            for word in words:
-                candidate = word.removeprefix("./")
-                if SCRIPT_PATH.fullmatch(candidate):
-                    calls.append(("script", candidate))
+            calls.extend(("script", script) for script in invoked_scripts(words))
             cmd_idx = advance_command_prefix(words, 0)
             if cmd_idx is not None and Path(words[cmd_idx]).name == "make":
-                calls.extend(
-                    ("make", t) for t in parse_make_arguments(words[cmd_idx + 1 :])
-                )
+                # One make process runs all its goals, so they travel together, space-separated
+                # (MAKE_TARGET_NAME has no spaces).
+                goals = parse_make_arguments(words[cmd_idx + 1 :])
+                if goals:
+                    calls.append(("make", " ".join(goals)))
         if include_nested:
             pending.extend((inner, False) for inner in nested_shell_lines(current))
     return calls
@@ -1303,6 +1717,7 @@ def parse_makefile(root: Path) -> MakefileData:
     content = makefile.read_text(encoding="utf-8")
     targets: dict[str, tuple[list[str], list[str]]] = {}
     active: list[str] = []
+    goal: str | None = None
     for is_recipe, text in join_makefile_entries(content):
         if is_recipe and active:
             recipe = text.lstrip("@-+").replace("$$", "$")
@@ -1312,6 +1727,9 @@ def parse_makefile(root: Path) -> MakefileData:
         stripped = text.strip()
         if not stripped or stripped.startswith("#"):
             continue
+        if assigned := DEFAULT_GOAL_ASSIGNMENT.fullmatch(stripped):
+            goal = assigned.group(1)
+            continue
         rule = parse_makefile_rule(text)
         active = []
         if rule is not None:
@@ -1319,6 +1737,11 @@ def parse_makefile(root: Path) -> MakefileData:
             for name in names:
                 targets.setdefault(name, ([], []))[0].extend(prereqs)
             active = names
+    # make runs the last .DEFAULT_GOAL value, else the first target; an empty value means the first.
+    first = next(iter(targets), None)
+    chosen = goal or first
+    if chosen is not None:
+        targets[DEFAULT_GOAL] = ([chosen], [])
     return targets, file_constants(content)
 
 
@@ -1368,27 +1791,44 @@ def scan_target_recipes(
     return timeouts, sources, findings, sub_targets
 
 
+def make_goals(goals: str, targets: dict[str, tuple[list[str], list[str]]]) -> list[str]:
+    """Split one make call's space-separated goals, resolving the default goal of a bare make."""
+    return [
+        targets.get(DEFAULT_GOAL, ([""], []))[0][0] if goal == DEFAULT_GOAL else goal
+        for goal in goals.split()
+    ]
+
+
 def expand_make_call(
-    root: Path, root_target: str, makefile_data: MakefileData, seen_budget: list[int]
+    root: Path, root_goals: str, makefile_data: MakefileData, seen_budget: list[int]
 ) -> tuple[list[int | None], list[str], list[str], bool]:
-    """Iteratively resolve one make target's prerequisites and recipes without recursion."""
+    """Iteratively resolve one make call's goals, prerequisites and recipes without recursion.
+
+    Each make process runs a target at most once, so the visited set is per process: the call
+    itself is frame 0 and every sub-make a recipe runs opens a new frame that may run the same
+    targets again. seen_budget counts expansions across the whole job and bounds the walk, a
+    recursive sub-make included.
+    """
     targets, make_consts = makefile_data
     timeouts: list[int | None] = []
     sources: list[str] = []
     findings: list[str] = []
-    visited: set[str] = set()
-    stack: list[tuple[str, bool]] = [(root_target, False)]
+    visited: set[tuple[int, str]] = set()
+    frames = 1
+    stack: list[tuple[str, bool, int]] = [
+        (goal, False, 0) for goal in reversed(make_goals(root_goals, targets))
+    ]
     while stack:
-        target, expanded = stack.pop()
+        target, expanded, frame = stack.pop()
         if not expanded:
-            if target in visited or target not in targets:
+            if (frame, target) in visited or target not in targets:
                 continue
-            visited.add(target)
+            visited.add((frame, target))
             seen_budget[0] += 1
             if seen_budget[0] > MAX_MAKE_TARGETS:
                 return timeouts, sources, findings, True
-            stack.append((target, True))
-            stack.extend((p, False) for p in reversed(targets[target][0]))
+            stack.append((target, True, frame))
+            stack.extend((p, False, frame) for p in reversed(targets[target][0]))
             continue
         t_time, t_src, t_err, subs = scan_target_recipes(
             root, target, targets[target][1], make_consts
@@ -1396,7 +1836,11 @@ def expand_make_call(
         timeouts.extend(t_time)
         sources.extend(t_src)
         findings.extend(t_err)
-        stack.extend((sub, False) for sub in reversed(subs))
+        for sub_goals in reversed(subs):
+            stack.extend(
+                (goal, False, frames) for goal in reversed(make_goals(sub_goals, targets))
+            )
+            frames += 1
     return timeouts, sources, findings, False
 
 
@@ -1443,14 +1887,18 @@ def job_pull_lines(
     start: int,
     body: list[str],
     makefile_data: MakefileData,
+    line_constants: LineConstants | None = None,
 ) -> tuple[list[int | None], list[str], list[str]]:
-    """Discover inline, local-action, script and Makefile pull_retry deadlines in a job."""
+    """Discover inline, local-action, script and Makefile pull_retry deadlines in a job.
+
+    line_constants: step-scoped constants of the workflow's run lines (scoped_line_constants).
+    """
     timeouts: list[int | None] = []
     findings: list[str] = []
-    job_consts = file_constants("\n".join(body))
+    consts = line_constants or {}
     run_entries = job_run_lines(start, body)
     for line_no, run_line in run_entries:
-        deadlines = pull_retry_deadlines(run_line, job_consts)
+        deadlines = pull_retry_deadlines(run_line, consts.get(line_no, {}))
         timeouts.extend(deadlines)
         if any(sec is None for sec in deadlines):
             findings.append(f"{rel_path}:{line_no}: pull_retry without timeout N")
@@ -1458,7 +1906,9 @@ def job_pull_lines(
         match = LOCAL_ACTION_USES.match(line)
         if match:
             act_path, act_content = resolve_local_action(root, match.group(1))
-            act_deadlines, act_errors = pull_retry_lines(act_path, act_content)
+            act_deadlines, act_errors = pull_retry_lines(
+                act_path, act_content, line_constants=scoped_line_constants(act_path, act_content)
+            )
             timeouts.extend(act_deadlines)
             findings.extend(act_errors)
     inv_time, sources, inv_err = discover_run_invocations(
@@ -1553,12 +2003,51 @@ def inspect_buildx_step(
     return uses_buildx, step_name, timeouts, invalid_timeout
 
 
+def plain_timeouts(line: str, constants: dict[str, int]) -> list[int | None]:
+    """Return the deadlines of commands run under timeout N on line, outside pull_retry."""
+    deadlines: list[int | None] = []
+    for segment in command_segments(closed_shell_prefix(shell_command_line(line))):
+        words = without_substitutions(segment)
+        idx = advance_command_prefix(words, 0)
+        if idx is None or Path(words[idx]).name != "timeout":
+            continue
+        parsed = parse_timeout(words[idx:], constants)
+        deadlines.append(None if parsed is None else parsed[0])
+    return deadlines
+
+
+def setup_buildx_floor(root: Path, policy: tuple[int, int]) -> int | None:
+    """Return the minutes the setup-buildx action's own deadlines need, or None when one is unknown.
+
+    Each pull_retry pull counts at its worst case under the retry policy and each plain timeout N
+    command at N, every one rounded up to whole minutes, so a changed deadline in the action moves
+    the floor its callers must meet.
+    """
+    name = SETUP_BUILDX_ACTION.rsplit("/", 1)[1]
+    if not any((root / ".github/actions" / name / f).is_file() for f in ("action.yml", "action.yaml")):
+        return None
+    act_path, content = resolve_local_action(root, name)
+    line_consts = scoped_line_constants(act_path, content) or {}
+    minutes = 0
+    for line_no, line in content_lines(act_path, content):
+        here = line_consts.get(line_no, {})
+        pulls = pull_retry_deadlines(line, here)
+        priced = [None if d is None else retry_seconds(d, policy) for d in pulls]
+        for seconds in [*priced, *plain_timeouts(line, here)]:
+            if seconds is None:
+                return None
+            minutes += (seconds + 59) // 60
+    return minutes or None
+
+
 def setup_buildx_caller_findings(
-    rel_path: str, name: str, start: int, body: list[str], policy: tuple[int, int]
+    rel_path: str,
+    name: str,
+    start: int,
+    body: list[str],
+    floor_of: Callable[[], int | None],
 ) -> list[str]:
-    """Require step timeout-minutes >= 2 * one_pull_minutes + 5 on setup-buildx callers."""
-    one_pull_minutes = (retry_seconds(SETUP_BUILDX_PREPULL_SECONDS, policy) + 59) // 60
-    required = 2 * one_pull_minutes + SETUP_BUILDX_EXTRA_MINUTES
+    """Require step timeout-minutes >= the action's floor (setup_buildx_floor) on setup-buildx callers."""
     findings: list[str] = []
     for step_idx, line_no, step_lines, key_indent in job_step_blocks(start, body):
         uses_buildx, step_name, timeouts, bad_timeout = inspect_buildx_step(
@@ -1566,8 +2055,10 @@ def setup_buildx_caller_findings(
         )
         if not uses_buildx:
             continue
+        floor = floor_of()
+        required = "a deadline its action declares readably" if floor is None else str(floor)
         label = f"step '{step_name}'" if step_name else f"job {name} step {step_idx}"
-        if bad_timeout or len(timeouts) != 1 or timeouts[0] < required:
+        if floor is None or bad_timeout or len(timeouts) != 1 or timeouts[0] < floor:
             findings.append(
                 f"{rel_path}:{line_no}: {label} using {SETUP_BUILDX_ACTION}"
                 f" needs timeout-minutes >= {required}"
@@ -1652,6 +2143,7 @@ def check_job_budget(
     body: list[str],
     policy: tuple[int, int],
     makefile_data: MakefileData,
+    line_constants: LineConstants | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate one job's declared base, pull, total minutes, sources and caller steps."""
     comments = [
@@ -1660,9 +2152,13 @@ def check_job_budget(
         if line.startswith("    # pull budget:")
     ]
     timeouts, expected_sources, findings = job_pull_lines(
-        root, rel_path, name, start, body, makefile_data
+        root, rel_path, name, start, body, makefile_data, line_constants
     )
-    findings.extend(setup_buildx_caller_findings(rel_path, name, start, body, policy))
+    findings.extend(
+        setup_buildx_caller_findings(
+            rel_path, name, start, body, lambda: setup_buildx_floor(root, policy)
+        )
+    )
     if has_pull_env_override(body):
         findings.append(f"{rel_path}:{start}: job {name} sets PULL_TRIES or PULL_WAIT")
     count = len(timeouts)
@@ -1705,8 +2201,9 @@ def workflow_budget(
     findings: list[str] = []
     lines = content.splitlines()
     jobs_idx = next(
-        (idx for idx, line in enumerate(lines) if line == "jobs:"), len(lines)
+        (idx for idx, line in enumerate(lines) if JOBS_KEY.fullmatch(line)), len(lines)
     )
+    line_constants = scoped_line_constants(rel_path, content)
     for idx in range(jobs_idx):
         if PULL_ENV_OVERRIDE.search(strip_comment(lines[idx])):
             findings.append(
@@ -1714,7 +2211,7 @@ def workflow_budget(
             )
     for name, start, body in job_blocks(content):
         counted, errors = check_job_budget(
-            root, rel_path, name, start, body, policy, makefile_data
+            root, rel_path, name, start, body, policy, makefile_data, line_constants
         )
         budgeted += counted
         findings.extend(errors)
@@ -1738,12 +2235,14 @@ def scan_repository(
             continue
         content = (root / path).read_text(encoding="utf-8")
         consts = file_constants(content)
-        findings.extend(action_step_findings(rel_path, content, consts))
-        _, deadline_errors = pull_retry_lines(rel_path, content, consts)
+        line_consts = scoped_line_constants(rel_path, content)
+        findings.extend(action_step_findings(rel_path, content, consts, line_consts))
+        _, deadline_errors = pull_retry_lines(rel_path, content, consts, line_consts)
         findings.extend(deadline_errors)
-        for line_no, line in logical_lines(content):
+        for line_no, line in content_lines(rel_path, content):
+            here = consts if line_consts is None else line_consts.get(line_no, {})
             count_downloads, count_pulls, count_runs, errors = scan_line(
-                rel_path, line_no, line, consts
+                rel_path, line_no, line, here
             )
             downloads += count_downloads
             pulls += count_pulls

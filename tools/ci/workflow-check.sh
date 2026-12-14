@@ -8,7 +8,9 @@
 # github.com/plurano/goenvoy).
 #
 # Platform (HISS-21): runs on Linux in CI and on macOS/Linux hosts with bash 4.4 or newer (mapfile -d,
-# ${var,,}); exits 2 naming bash 4.4 or newer on older bash such as macOS stock bash 3.2.
+# ${var,,}); exits 2 naming bash 4.4 or newer on older bash such as macOS stock bash 3.2. The image
+# inspect and pull deadlines use GNU timeout, Homebrew's gtimeout, or the bash deadline of
+# tools/e2e/pull_retry.sh, whichever the host has first.
 #
 #   tools/ci/workflow-check.sh [ROOT]      (default: this repository)
 #

@@ -44,7 +44,67 @@ build_notimeout_dir() {
     mkdir -p "$dir"
     sleep_dir=$(dirname "$(command -v sleep)")
     ln -sf "$sleep_dir"/* "$dir/"
-    rm -f "$dir/timeout" "$dir/docker" "$dir/podman"
+    rm -f "$dir/timeout" "$dir/gtimeout" "$dir/docker" "$dir/podman"
+}
+
+# fallback_case NAME WANT_STATUS MAX_SECONDS COMMAND...: in a fresh bash whose PATH has no timeout and
+# no gtimeout, source pull_retry.sh and run COMMAND; require WANT_STATUS within MAX_SECONDS.
+fallback_case() {
+    local name=$1 want=$2 max=$3 status=0 start=$SECONDS
+    shift 3
+    # shellcheck disable=SC2016 # $1 and $@ expand in the inner bash, not here
+    env PATH="$work/notimeout" PULL_TRIES=1 "$BASH" -c '. "$1" && shift && "$@"' fallback "$here/pull_retry.sh" "$@" \
+        2>"$work/fallback-err" || status=$?
+    if [ "$status" = "$want" ] && [ $((SECONDS - start)) -le "$max" ]; then
+        echo "ok   $name"
+    else
+        echo "FAIL $name: status $status after $((SECONDS - start))s, want $want within ${max}s: $(cat "$work/fallback-err")" >&2
+        failed=1
+    fi
+}
+
+# check_fallback_deadline: without GNU timeout, sourcing pull_retry.sh still gives every caller a deadline.
+check_fallback_deadline() {
+    build_notimeout_dir "$work/notimeout"
+    fallback_case "fallback ends a hung program with 124" 124 10 timeout 1 sleep 30
+    fallback_case "fallback passes the program's status" 3 10 timeout 5 sh -c 'exit 3'
+    fallback_case "fallback kills a program that ignores TERM after --kill-after" 124 10 \
+        timeout --kill-after=1 1 sh -c 'trap "" TERM; exec sleep 30'
+    fallback_case "fallback: pull_retry timeout N runs the pull" 0 10 pull_retry timeout 5 true
+    fallback_case "fallback: duration 0 sets no deadline" 0 10 timeout 0 true
+    fallback_case "fallback refuses a duration that is not whole seconds" 125 10 timeout 1m true
+}
+
+# check_fallback_errexit: in a set -e shell a watchdog stopped after its first sleep has ended still exits
+# cleanly and in silence. The replaced pull_retry_signal holds it there until the stop has come.
+check_fallback_errexit() {
+    local status=0 out script
+    # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
+    script='. "$1"; pull_retry_signal() { kill "-$1" "$2" && sleep 1; }; timeout 1 sleep 30'
+    out=$(env PATH="$work/notimeout" "$BASH" -ec "$script" errexit-case "$here/pull_retry.sh" 2>&1) || status=$?
+    if [ "$status" -eq 124 ] && [ -z "$out" ]; then
+        echo "ok   fallback is silent in a set -e shell"
+    else
+        echo "FAIL fallback in a set -e shell: status $status, output: $out" >&2
+        failed=1
+    fi
+}
+
+# check_gtimeout_preferred: with gtimeout on PATH and no timeout, sourcing pull_retry.sh uses gtimeout.
+check_gtimeout_preferred() {
+    local status=0
+    mkdir -p "$work/gtimeout-bin"
+    printf '#!/bin/sh\necho gtimeout >>"%s/gtimeout-calls"\nshift\nexec "$@"\n' "$work" >"$work/gtimeout-bin/gtimeout"
+    chmod +x "$work/gtimeout-bin/gtimeout"
+    : >"$work/gtimeout-calls"
+    # shellcheck disable=SC2016 # $1 expands in the inner bash, not here
+    env PATH="$work/gtimeout-bin:$work/notimeout" "$BASH" -c '. "$1" && timeout 5 true' gtimeout-case "$here/pull_retry.sh" || status=$?
+    if [ "$status" -eq 0 ] && grep -qx gtimeout "$work/gtimeout-calls"; then
+        echo "ok   gtimeout is used when timeout is absent"
+    else
+        echo "FAIL gtimeout: status $status, calls: $(cat "$work/gtimeout-calls")" >&2
+        failed=1
+    fi
 }
 
 # check_missing_timeout: require pull_retry timeout ... to return 127 immediately when timeout is absent.
@@ -72,7 +132,7 @@ check_semgrep_timeout_skip() {
     : >"$work/docker-calls"
     recipe=$(awk '/^semgrep-scan:/ { in_t=1; next } in_t && /^\t/ { sub(/^\t/, ""); gsub(/\$\$/, "$"); print; next } in_t && NF { exit }' "$root/Makefile")
     out=$(cd "$root" && PATH="$work/stub-docker:$work/notimeout" /bin/sh -ec "$recipe" 2>&1) || status=$?
-    if [ "$status" -eq 0 ] && [ ! -s "$work/docker-calls" ] && printf '%s\n' "$out" | grep -Fq -- "$want"; then
+    if [ "$status" -eq 0 ] && [ ! -s "$work/docker-calls" ] && grep -Fq -- "$want" <<<"$out"; then
         echo "ok   semgrep-scan skips when timeout is absent"
     else
         echo "FAIL semgrep-scan skip: status $status, out: $out" >&2
@@ -120,6 +180,9 @@ else
     failed=1
 fi
 check_missing_timeout
+check_fallback_deadline
+check_fallback_errexit
+check_gtimeout_preferred
 check_semgrep_timeout_skip
 check_qemu_and_inspect_deadlines
 exit "$failed"
