@@ -213,13 +213,19 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("%w: history_retention_days must be between 1 and 3650", ErrInvalid)
 	}
 	ua := strings.TrimSpace(s.UserAgent)
-	if len(ua) > 200 || strings.ContainsAny(ua, "\r\n") {
-		return fmt.Errorf("%w: user_agent must be 0-200 characters on one line", ErrInvalid)
+	if len(ua) > 200 || strings.IndexFunc(ua, isHeaderControl) >= 0 {
+		return fmt.Errorf("%w: user_agent must be 0-200 characters without control characters", ErrInvalid)
 	}
 	if s.GlobalHourlyCap < 0 || s.GlobalHourlyCap > GlobalHourlyCapLimit {
 		return fmt.Errorf("%w: global_hourly_cap must be between 0 and %d", ErrInvalid, GlobalHourlyCapLimit)
 	}
 	return s.validateSelections()
+}
+
+// isHeaderControl reports a rune net/http refuses in a header value: an ASCII control other than tab, or DEL.
+// The resolver sends the user_agent setting as the outbound User-Agent, so one such rune would fail every request.
+func isHeaderControl(r rune) bool {
+	return (r < ' ' && r != '\t') || r == 0x7f
 }
 
 // validateSelections checks the priority presets and the opted-in LLM write tools.
