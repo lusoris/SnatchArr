@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import re
-import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from multiprocessing.sharedctypes import Synchronized
 from pathlib import Path
 from time import perf_counter
 
@@ -766,26 +767,37 @@ def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
     return failed
 
 
-def timing_child(path: Path, deadline: float) -> int:
-    """Run the timing cases of path in a child process killed at deadline; 1 on a failure or the kill."""
-    command = [
-        sys.executable,
-        "-I",
-        "-B",
-        str(Path(__file__).resolve()),
-        "--timing-only",
-        "--config",
-        str(path),
-    ]
-    sys.stdout.flush()
+def timing_child_main(config: str, result: Synchronized) -> None:
+    """Child-process entry of timing_child: run the timing cases of config, store 0, 1 or 2 in result."""
     try:
-        result = subprocess.run(command, check=False, timeout=deadline)
-    except subprocess.TimeoutExpired:
+        compiled = load_validated(Path(config), require_all=True)
+    except ConfigError as err:
+        print(f"FAIL configuration: {err}")
+        result.value = 2
+        return
+    result.value = 1 if guarded_section("timing", lambda: timing_cases(compiled)) else 0
+
+
+def timing_child(path: Path, deadline: float) -> int:
+    """Run the timing cases of path in a child process killed at deadline; 1 on a failure or the kill.
+
+    A separate process, not a thread: a catastrophic pattern holds the regex engine, and only
+    killing the process stops it.
+    """
+    sys.stdout.flush()
+    # -1 until the child stores its result; a child that dies first leaves it there.
+    result = multiprocessing.Value("i", -1)
+    child = multiprocessing.Process(target=timing_child_main, args=(str(path), result))
+    child.start()
+    child.join(deadline)
+    if child.is_alive():
+        child.kill()
+        child.join()
         print(
             f"FAIL timing: {path.name} did not finish within the {deadline:g} s deadline"
         )
         return 1
-    return 0 if result.returncode == 0 else 1
+    return 0 if child.exitcode == 0 and result.value == 0 else 1
 
 
 def timing_deadline_witness() -> int:
