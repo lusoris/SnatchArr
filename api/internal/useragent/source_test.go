@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/golusoris/golusoris/core/clock"
@@ -104,6 +105,48 @@ func await(t *testing.T, done, ch <-chan struct{}, what string) {
 	case <-ch:
 	case <-done:
 		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// readyValue returns the string already sent on ch, or fails the test when the sender still waits.
+// Call it after synctest.Wait, so every goroutine of the bubble has run until it blocks.
+func readyValue(t *testing.T, ch <-chan string, what string) string {
+	t.Helper()
+	select {
+	case got := <-ch:
+		return got
+	default:
+		t.Fatalf("%s has not returned while the shared read is held", what)
+		return ""
+	}
+}
+
+// newHeldSource builds a Source whose first read blocks on r.release, unblocking it on cleanup.
+// Call it inside a synctest bubble: its channels then belong to the bubble, so synctest.Wait
+// sees a caller that waits on the held read as durably blocked.
+func newHeldSource(t *testing.T) (*Source, *blockingReader, func()) {
+	t.Helper()
+	r := &blockingReader{
+		entered: make(chan struct{}, 1),
+		release: make(chan struct{}),
+		first:   "shared/override",
+		later:   "unexpected-second-read",
+	}
+	var release sync.Once
+	unblock := func() { release.Do(func() { close(r.release) }) }
+	t.Cleanup(unblock)
+	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
+	return s, r, unblock
+}
+
+// assertSingleUncanceledRead checks that r ran once and its context was never canceled.
+func assertSingleUncanceledRead(t *testing.T, r *blockingReader) {
+	t.Helper()
+	if r.ctxCanceled.Load() {
+		t.Error("shared reader context was canceled")
+	}
+	if calls := r.calls.Load(); calls != 1 {
+		t.Errorf("reader calls = %d, want 1", calls)
 	}
 }
 
@@ -415,61 +458,91 @@ func TestSourceJoinerDeadlineDoesNotWaitForSharedRead(t *testing.T) {
 	}
 }
 
-func TestSourceFirstCallerCancelDoesNotCancelSharedRead(t *testing.T) {
+// TestSourceCanceledStarterGetsFallbackAfterSharedRead checks that canceling the starter leaves
+// the shared read intact for joiners and returns the fallback to the starter once the read ends.
+// It runs in a synctest bubble: synctest.Wait returns once the joiner waits on the held read,
+// so the starter is canceled only after the joiner joined, with no wall-clock bound.
+func TestSourceCanceledStarterGetsFallbackAfterSharedRead(t *testing.T) {
 	t.Parallel()
-	r := &blockingReader{
-		entered: make(chan struct{}, 1),
-		release: make(chan struct{}),
-		first:   "shared/override",
-	}
-	s := New(r, buildinfo.Info{Version: "2"}, clock.NewFake(), slog.New(slog.DiscardHandler))
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	firstCtx, cancelFirst := context.WithCancel(ctx)
-	firstDone := make(chan string, 1)
-	go func() { firstDone <- s.Current(firstCtx) }()
-	select {
-	case <-r.entered:
-	case <-ctx.Done():
-		close(r.release)
-		t.Fatalf("timed out waiting for reader entry: %v", ctx.Err())
-	}
-	joinerStarted := make(chan struct{})
-	joinerDone := make(chan string, 1)
-	go func() {
-		close(joinerStarted)
-		joinerDone <- s.Current(ctx)
-	}()
-	select {
-	case <-joinerStarted:
-	case <-ctx.Done():
-		close(r.release)
-		t.Fatalf("timed out starting joiner: %v", ctx.Err())
-	}
-	cancelFirst()
-	select {
-	case got := <-firstDone:
-		if got != s.fallback {
-			t.Errorf("cancelled caller = %q, want fallback %q", got, s.fallback)
+	synctest.Test(t, func(t *testing.T) {
+		s, r, unblock := newHeldSource(t)
+		starterCtx, cancelStarter := context.WithCancel(t.Context())
+		defer cancelStarter()
+		starterDone := make(chan string, 1)
+		go func() { starterDone <- s.Current(starterCtx) }()
+		<-r.entered
+
+		joinerDone := make(chan string, 1)
+		go func() { joinerDone <- s.Current(t.Context()) }()
+		synctest.Wait()
+
+		cancelStarter()
+		synctest.Wait()
+		unblock()
+
+		if got := <-starterDone; got != s.fallback {
+			t.Errorf("canceled starter = %q, want fallback %q", got, s.fallback)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("cancelled caller did not return within 2s")
-	}
-	close(r.release)
-	select {
-	case got := <-joinerDone:
-		if got != "shared/override" {
+		if got := <-joinerDone; got != "shared/override" {
 			t.Errorf("live joiner = %q, want %q", got, "shared/override")
 		}
-	case <-ctx.Done():
-		t.Fatalf("timed out waiting for live joiner: %v", ctx.Err())
+		assertSingleUncanceledRead(t, r)
+	})
+}
+
+// TestSourceJoinerCancelDoesNotWaitForSharedRead checks that a joiner with a canceled context
+// returns the fallback at once without canceling the held read or starting a second read.
+func TestSourceJoinerCancelDoesNotWaitForSharedRead(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		preCancel bool
+	}{
+		{name: "canceled while waiting", preCancel: false},
+		{name: "already canceled before call", preCancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				checkCanceledJoinerWhileHeld(t, tc.preCancel)
+			})
+		})
 	}
-	if r.ctxCanceled.Load() {
-		t.Error("shared reader context was cancelled by first caller")
+}
+
+// checkCanceledJoinerWhileHeld runs one held-read flight and cancels a joiner before or after start.
+// It must run in a synctest bubble: after synctest.Wait the canceled joiner must already have
+// returned while the read is still held, so a joiner that waits for the read fails at once.
+func checkCanceledJoinerWhileHeld(t *testing.T, preCancel bool) {
+	t.Helper()
+	s, r, unblock := newHeldSource(t)
+	starterDone := make(chan string, 1)
+	go func() { starterDone <- s.Current(t.Context()) }()
+	<-r.entered
+
+	joinerCtx, cancelJoiner := context.WithCancel(t.Context())
+	defer cancelJoiner()
+	if preCancel {
+		cancelJoiner()
 	}
-	if calls := r.calls.Load(); calls != 1 {
-		t.Errorf("reader calls = %d, want 1", calls)
+	joinerDone := make(chan string, 1)
+	go func() { joinerDone <- s.Current(joinerCtx) }()
+	synctest.Wait()
+	if !preCancel {
+		cancelJoiner()
+		synctest.Wait()
 	}
+
+	if got := readyValue(t, joinerDone, "canceled joiner"); got != s.fallback {
+		t.Errorf("joiner Current = %q, want fallback %q", got, s.fallback)
+	}
+	assertSingleUncanceledRead(t, r)
+
+	unblock()
+	if got := <-starterDone; got != "shared/override" {
+		t.Errorf("starter Current = %q, want %q", got, "shared/override")
+	}
+	assertSingleUncanceledRead(t, r)
 }
 
 //nolint:paralleltest // counts process goroutines; a parallel test would change the count

@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"testing"
 
-	"golang.org/x/time/rate"
-
 	httpclient "github.com/golusoris/golusoris/httpx/client"
 )
 
@@ -32,22 +30,31 @@ func TestTransportCloseIdleConnections(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		base func(*countingIdleTransport) http.RoundTripper
+		wrap func(*countingIdleTransport) http.RoundTripper
 		want int
 	}{
-		{"with closer", func(t *countingIdleTransport) http.RoundTripper { return t }, 1},
-		{"without closer", func(*countingIdleTransport) http.RoundTripper { return roundTripperWithoutClose{} }, 0},
+		{"cache metrics", func(b *countingIdleTransport) http.RoundTripper { return &cacheMetricsTransport{next: b} }, 1},
+		{"origin guard", func(b *countingIdleTransport) http.RoundTripper { return &originGuard{next: b} }, 1},
+		{"cap", func(b *countingIdleTransport) http.RoundTripper { return &capTransport{next: b, max: maxBodyBytes} }, 1},
+		{"cache metrics without next", func(*countingIdleTransport) http.RoundTripper { return &cacheMetricsTransport{} }, 0},
+		{"origin guard without next", func(*countingIdleTransport) http.RoundTripper { return &originGuard{} }, 0},
+		{"cap without next", func(*countingIdleTransport) http.RoundTripper { return &capTransport{} }, 0},
+		{"with closer", func(b *countingIdleTransport) http.RoundTripper {
+			return &cacheMetricsTransport{next: &originGuard{next: &capTransport{next: b, max: maxBodyBytes}}}
+		}, 1},
+		{"without closer", func(*countingIdleTransport) http.RoundTripper {
+			return &cacheMetricsTransport{
+				next: &originGuard{next: &capTransport{next: roundTripperWithoutClose{}, max: maxBodyBytes}},
+			}
+		}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			inner := &countingIdleTransport{}
 			client := httpclient.New(httpclient.Options{
-				Timeout: callTimeout,
-				Retry:   httpclient.RetryOptions{Max: retryMax},
-				Transport: &limitTransport{
-					next:    &capTransport{next: tc.base(inner), max: maxBodyBytes},
-					limiter: rate.NewLimiter(defaultRate, defaultBurst),
-				},
+				Timeout:   callTimeout,
+				Retry:     httpclient.RetryOptions{Max: retryMax},
+				Transport: tc.wrap(inner),
 			})
 			client.CloseIdleConnections()
 			if inner.calls != tc.want {
@@ -66,9 +73,11 @@ func TestTransportUnwrap(t *testing.T) {
 		got  http.RoundTripper
 		want http.RoundTripper
 	}{
-		{"limit", (&limitTransport{next: base}).Unwrap(), base},
+		{"cache metrics", (&cacheMetricsTransport{next: base}).Unwrap(), base},
+		{"origin guard", (&originGuard{next: base}).Unwrap(), base},
 		{"cap", (&capTransport{next: base, max: maxBodyBytes}).Unwrap(), base},
-		{"limit without next", (&limitTransport{}).Unwrap(), nil},
+		{"cache metrics without next", (&cacheMetricsTransport{}).Unwrap(), nil},
+		{"origin guard without next", (&originGuard{}).Unwrap(), nil},
 		{"cap without next", (&capTransport{}).Unwrap(), nil},
 	} {
 		if tc.got != tc.want {

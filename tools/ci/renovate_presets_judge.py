@@ -44,6 +44,7 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "description",
     "extends",
     "gitIgnoredAuthors",
+    "gomod",
     "ignorePaths",
     "minimumReleaseAge",
     "nuget",
@@ -59,6 +60,12 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
 ALLOWED_DASHBOARD_KEYS = frozenset({"enabled"})
 
 ALLOWED_NUGET_KEYS = frozenset({"ignorePaths"})
+
+# gomod is not a Docker-capable manager; horistes sets only the range strategy of Go
+# vulnerability fixes there, and every other gomod key stays refused.
+ALLOWED_GOMOD_KEYS = frozenset({"vulnerabilityAlerts"})
+
+ALLOWED_GOMOD_VULN_KEYS = frozenset({"rangeStrategy"})
 
 ALLOWED_PRESET_VULN_KEYS = frozenset({
     "addLabels",
@@ -531,7 +538,7 @@ def require_allowed_subdict(
 
 
 def judge_top_subobjects(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
-    """Validate nested dictionaries allowed at top level of a preset (`nuget`, etc.)."""
+    """Validate nested dictionaries allowed at top level of a preset (`nuget`, `gomod`, etc.)."""
     if "dependencyDashboard" in body:
         require_allowed_subdict(
             preset_ref, "dependencyDashboard", body["dependencyDashboard"], ALLOWED_DASHBOARD_KEYS
@@ -544,6 +551,15 @@ def judge_top_subobjects(preset_ref: str, body: dict[str, object], repo: RepoCon
         nuget = require_allowed_subdict(preset_ref, "nuget", body["nuget"], ALLOWED_NUGET_KEYS)
         if "ignorePaths" in nuget:
             judge_ignore_paths(f"{preset_ref}.nuget", nuget["ignorePaths"], repo)
+    if "gomod" in body:
+        gomod = require_allowed_subdict(preset_ref, "gomod", body["gomod"], ALLOWED_GOMOD_KEYS)
+        if "vulnerabilityAlerts" in gomod:
+            require_allowed_subdict(
+                f"{preset_ref}.gomod",
+                "vulnerabilityAlerts",
+                gomod["vulnerabilityAlerts"],
+                ALLOWED_GOMOD_VULN_KEYS,
+            )
 
 
 def check_top_disable_and_redirects(preset_ref: str, body: dict[str, object]) -> None:
