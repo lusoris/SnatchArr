@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
+# Platform (HISS-21): Linux and macOS; requires POSIX sh and python3 with fcntl.flock. The no-fcntl
+# case stands in for a host without fcntl by a file_lock.sh copy that imports a missing module.
+#
 # Cases for tools/ci/codacy_cli_install.sh, run against a copy of it in a scratch root with a stub
 # npm on PATH that empties node_modules, waits, then fills it, as npm ci does:
 #
@@ -13,6 +16,7 @@
 #   invalid bound    a zero npm deadline exits 125 and leaves no stamp
 #   lock bound       a call waiting past CODACY_CLI_LOCK_SECONDS fails and names the holder
 #   no lock file     a DIR without package-lock.json fails before it takes the lock
+#   no fcntl         a python3 without fcntl exits 2 with file_lock's reason, runs no npm, writes no stamp
 #   recursive make   make -j2 reaching the install from the parent make and a $(MAKE) child runs npm once
 #
 # Then it kills five mutants (no lock, no stamp check, a stamp after a failed install, a stamp that
@@ -160,6 +164,26 @@ lock_case() {
   check_case "lock bound: holder" 0 "$holder_rc" "" ""
 }
 
+# no_fcntl_case ROOTDIR: a file_lock.sh whose python3 has no fcntl makes the install exit 2 with the reason.
+no_fcntl_case() {
+  nf_dir="$1/tools/ci/codacy_opengrep"
+  NPM_STUB_LOG="$1/npm.log"
+  export NPM_STUB_LOG
+  python3 -I -c 'import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = "    import fcntl\n"
+if text.count(old) != 1:
+    sys.exit("FAIL no fcntl: the fcntl import of file_lock.sh moved")
+path.write_text(text.replace(old, "    import fcntl_absent_in_this_case as fcntl\n"), encoding="utf-8")' "$1/tools/ci/file_lock.sh"
+  install_case "no fcntl: exit 2 with the reason" 2 "needs fcntl.flock" "$1"
+  want_starts "no fcntl: no npm run" "$NPM_STUB_LOG" 0
+  if [ -e "$nf_dir/node_modules/.package-lock.sha256" ]; then
+    echo "FAIL no fcntl: the refused install left a stamp" >&2
+    exit 1
+  fi
+}
+
 # run_cases ROOTDIR: every case against the install script copied into ROOTDIR; exits 1 at the first failure.
 run_cases() {
   dir="$1/tools/ci/codacy_opengrep"
@@ -269,10 +293,13 @@ echo "ok   concurrent, up to date, changed, failed, lock bound, no lock file, in
 make_root "$WORK/make"
 make_case "$WORK/make"
 echo "ok   recursive make"
+make_root "$WORK/nofcntl"
+no_fcntl_case "$WORK/nofcntl"
+echo "ok   no fcntl: exit 2 with the reason, no npm, no stamp"
 
 # shellcheck disable=SC2016 # FROM and TO are literal script text
 mutant "without the lock" "FAIL concurrent: npm once" \
-  'file_lock "$lock" "${CODACY_CLI_LOCK_SECONDS:-900}" || exit 1' ':'
+  'file_lock "$lock" "${CODACY_CLI_LOCK_SECONDS:-900}" || exit $?' ':'
 # shellcheck disable=SC2016 # FROM and TO are literal script text
 mutant "without the stamp check" "FAIL concurrent: npm once" \
   'if [ "$have" = "$want" ]; then' 'if false; then'
@@ -333,5 +360,6 @@ echo "ok   semgrep installs the CLI before the live ESLint8 delta; planted late 
 make_root "$WORK/timeout"
 install_timeout_case "$WORK/timeout"
 echo "ok   npm deadline, no stamp, retry installs"
+
 
 echo "codacy-cli install: one npm ci per lock file across processes, mutants refused"

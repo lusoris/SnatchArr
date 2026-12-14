@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
+# Platform (HISS-21): Linux and macOS; requires POSIX sh, python3 with fcntl.flock and npm. On a
+# host without fcntl (Windows) it exits 2 with the reason tools/ci/file_lock.sh prints.
+#
 # Installs the @codacy/analysis-cli pinned by DIR/package-lock.json into DIR/node_modules, once
 # per lock file, for both Codacy mirrors (make tools-opengrep, make web-codacy-eslint).
 #
@@ -38,7 +41,8 @@ fi
 mkdir -p "$(dirname "$lock")"
 # shellcheck source=tools/ci/file_lock.sh
 . "$HERE/file_lock.sh"
-file_lock "$lock" "${CODACY_CLI_LOCK_SECONDS:-900}" || exit 1
+# Keep file_lock's status: 1 when the wait bound passes, 2 when the lock cannot be taken at all.
+file_lock "$lock" "${CODACY_CLI_LOCK_SECONDS:-900}" || exit $?
 
 want="$(python3 -I -c 'import hashlib, sys
 with open(sys.argv[1], "rb") as handle:
