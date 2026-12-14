@@ -456,12 +456,24 @@ rules:
         to: $TO
     pattern-sinks:
       - patterns:
-          - pattern-inside: |
-              $R.Run($NAME, func($ST *testing.T) {
-                ...
-                $ST.Parallel()
-                ...
-              })
+          # The subtest is a func literal passed to t.Run, or a func value
+          # declared or assigned before it is passed (fixture cases "func
+          # value", "func value assigned"; the `=` pattern also matches the
+          # `:=` declaration); $ST is the subtest's own *testing.T name,
+          # independent of the parent's.
+          - pattern-either:
+              - pattern-inside: |
+                  $R.Run($NAME, func($ST *testing.T) {
+                    ...
+                    $ST.Parallel()
+                    ...
+                  })
+              - pattern-inside: |
+                  $SUB = func($ST *testing.T) {
+                    ...
+                    $ST.Parallel()
+                    ...
+                  }
           - pattern-inside: |
               $ST.Parallel()
               ...
