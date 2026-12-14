@@ -393,6 +393,14 @@ expect_preset_case "rule-registry-urls" 3 "packageRules[0]: key 'registryUrls' i
 expect_preset_case "top-registry-aliases" 3 "top-level key 'registryAliases' is not allowed" \
   '{"registryAliases":{"a":"b"}}'
 
+# gomod block: only the range strategy of Go vulnerability fixes (horistes PR 275) passes.
+expect_preset_case "gomod-vulnerability-range" 0 "renovate_presets: ok" \
+  '{"gomod":{"vulnerabilityAlerts":{"rangeStrategy":"auto"}}}'
+expect_preset_case "gomod-package-rules" 3 "key 'gomod' has unmodeled subkeys" \
+  '{"gomod":{"packageRules":[{"enabled":false}]}}'
+expect_preset_case "gomod-vulnerability-enabled" 3 "key 'vulnerabilityAlerts' has unmodeled subkeys" \
+  '{"gomod":{"vulnerabilityAlerts":{"enabled":false}}}'
+
 # 3. enabled: false refusals (all exit 3).
 expect_preset_case "disable-docker-datasource" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"matchDatasources":["docker"],"enabled":false}]}'

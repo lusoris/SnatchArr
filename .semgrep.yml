@@ -227,6 +227,48 @@ rules:
       - pattern: http.ListenAndServe(...)
       - pattern: http.ListenAndServeTLS(...)
 
+  # ── HISS-02 · fx start hooks run under the start deadline ──────────────────
+  # fx bounds start with the app's start deadline (fx.DefaultTimeout, 15 s,
+  # unless fx.StartTimeout sets one) and passes it to every start hook. A
+  # shorter fixed deadline on the hook's context fails start on a loaded host
+  # while the start deadline still has time left (issue 1499).
+  - id: fx-start-hook-fixed-timeout
+    languages: [go]
+    severity: ERROR
+    message: >-
+      an fx start hook wraps its start context in a fixed deadline. fx already
+      bounds start with the app's start deadline; a shorter fixed one fails
+      start on a loaded host while the start deadline still has time left.
+      Pass the hook's context on as it comes.
+    # Taint mode follows the start context through assignments and calls
+    # inside the hook (an alias, or a context derived from it); Semgrep CE
+    # taint is intraprocedural, so a helper called from the hook is outside
+    # its reach.
+    mode: taint
+    pattern-sources:
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  fx.Hook{..., OnStart: func($CTX context.Context) error { ... }, ...}
+              - pattern-inside: |
+                  fx.StartHook(func($CTX context.Context) error { ... })
+              - pattern-inside: |
+                  fx.StartStopHook(func($CTX context.Context) error { ... }, ...)
+              # fx.StartHook and fx.StartStopHook also take a start function
+              # without a result (fx.HookFunc); fx.Hook's OnStart needs the error.
+              - pattern-inside: |
+                  fx.StartHook(func($CTX context.Context) { ... })
+              - pattern-inside: |
+                  fx.StartStopHook(func($CTX context.Context) { ... }, ...)
+          - pattern: $CTX
+    pattern-sinks:
+      - patterns:
+          - pattern: context.$WITH($PARENT, ...)
+          - metavariable-regex:
+              metavariable: $WITH
+              regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+          - focus-metavariable: $PARENT
+
   # ── HISS-02 · no sub-second run deadline in tests ──────────────────────────
   # A sub-second deadline over a whole test run flakes under host load; bound
   # the operation under test after the handler holds the request and give the
@@ -353,6 +395,138 @@ rules:
       - pattern: '($C : http.Client).Timeout = time.Microsecond'
       - pattern: '($C : *http.Client).Timeout = time.Nanosecond'
       - pattern: '($C : http.Client).Timeout = time.Nanosecond'
+
+  # ── HISS-02 · no parent deadline in a parallel subtest ─────────────────────
+  # t.Parallel returns only after the parent test function returns and a
+  # -parallel slot frees, so a deadline made before t.Run keeps running while
+  # the subtest waits and can expire before its first statement (issue 1498).
+  # Taint mode follows the deadline context through copies and shadowing: a
+  # same-named context made inside the subtest is a new variable, and uses
+  # before its declaration still reach the parent deadline. Uses before
+  # t.Parallel() run while the deadline is fresh and stay allowed. Function
+  # results are not tainted, with one exception: a context derived from the
+  # deadline context outside a t.Parallel() region (context.WithCancel,
+  # WithValue and the other With* functions except WithoutCancel, which
+  # drops the deadline) carries it, so the parent cannot hand the deadline
+  # to the subtest through a derived context. Inside a parallel subtest a
+  # derived context is reported where the parent deadline is passed in.
+  # Deadlines made after a t.Parallel() call
+  # and deadlines assigned after t.Run are the job of
+  # test-parallel-subtest-deadline-order, because taint follows statement
+  # order.
+  - id: test-parallel-subtest-shared-deadline
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+    message: >-
+      a parallel subtest uses a deadline context made before t.Run. The deadline
+      keeps running while the subtest waits in t.Parallel for its parent and for
+      a -parallel slot, so it can expire before the subtest's first statement.
+      Make the deadline context inside the subtest, after t.Parallel().
+    mode: taint
+    options:
+      taint_assume_safe_functions: true
+    pattern-sources:
+      # In Go the `=` pattern also matches a `:=` declaration (fixture cases
+      # with ctx, cancel := ... are reported through it).
+      - patterns:
+          - pattern-inside: |
+              $CTX, $CANCEL = context.$WITH(...)
+          - metavariable-regex:
+              metavariable: $WITH
+              regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+          - pattern: $CTX
+          - pattern-not-inside: |
+              $T.Parallel()
+              ...
+    pattern-propagators:
+      - patterns:
+          - pattern-either:
+              - pattern: $TO, $STOP = context.$DERIVE($FROM, ...)
+              - pattern: $TO = context.$DERIVE($FROM, ...)
+          - metavariable-regex:
+              metavariable: $DERIVE
+              regex: ^(WithCancel|WithCancelCause|WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause|WithValue)$
+          - pattern-not-inside: |
+              $T.Parallel()
+              ...
+        from: $FROM
+        to: $TO
+    pattern-sinks:
+      - patterns:
+          - pattern-inside: |
+              $R.Run($NAME, func($ST *testing.T) {
+                ...
+                $ST.Parallel()
+                ...
+              })
+          - pattern-inside: |
+              $ST.Parallel()
+              ...
+          - pattern: $X
+          # Report the context name itself, not an enclosing multi-line
+          # expression (fixture case "multi-line literal").
+          - metavariable-regex:
+              metavariable: $X
+              regex: ^[A-Za-z_][A-Za-z0-9_]*$
+          # The first name of a two-value declaration (ctx, cancel := ...) is
+          # not a use. A single-value declaration is not reported even without
+          # this line (fixture case "single shadow").
+          - pattern-not-inside: $X, $Y := $E
+
+  # ── HISS-02 · parallel subtest deadline made in the wrong order ────────────
+  # The two shapes test-parallel-subtest-shared-deadline cannot order: a parent
+  # that assigns the captured deadline context after t.Run (the subtest still
+  # resumes after the parent returns), and a parallel subtest that makes a
+  # deadline after its own t.Parallel() and hands it to a nested parallel
+  # subtest, which waits for that subtest to return. go_deeper_stmt is off so
+  # the late deadline must sit in the same block as t.Run: with it on, `...`
+  # reaches a := in a later sibling closure, which declares a new variable.
+  # A late assignment nested in a block after t.Run is not reported. The `=`
+  # patterns also match `:=` declarations.
+  - id: test-parallel-subtest-deadline-order
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+    message: >-
+      a parallel subtest uses a deadline context that its parent makes after
+      t.Run, or that a parallel parent makes for its nested parallel subtests.
+      The deadline keeps running while the subtest waits in t.Parallel, so it
+      can expire before the subtest's first statement. Make the deadline
+      context inside the subtest, after t.Parallel().
+    options:
+      go_deeper_stmt: false
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              $R.Run($NAME, func($ST *testing.T) {
+                ...
+                $ST.Parallel()
+                ...
+              })
+              ...
+              $CTX, $CANCEL = context.$WITH(...)
+          - pattern-inside: |
+              $T.Parallel()
+              ...
+              $CTX, $CANCEL = context.$WITH(...)
+              ...
+              $R.Run($NAME, func($ST *testing.T) {
+                ...
+                $ST.Parallel()
+                ...
+              })
+      - metavariable-regex:
+          metavariable: $WITH
+          regex: ^(WithTimeout|WithDeadline|WithTimeoutCause|WithDeadlineCause)$
+      - pattern-inside: |
+          $ST.Parallel()
+          ...
+      - pattern: $CTX
 
   # ── HISS-10 · no io/ioutil ─────────────────────────────────────────────────
   # Deprecated since Go 1.16; its functions moved to io and os.
