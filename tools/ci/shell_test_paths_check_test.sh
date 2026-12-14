@@ -832,7 +832,10 @@ link_bounded_python() {
 }
 
 # prepare_interpreter_fixture DIR [DIGEST]: isolate PATH and fake only interpreter discovery and setup;
-# DIGEST (default host) is the link_digest_tool mode for the requirements fingerprint.
+# DIGEST (default host) is the link_digest_tool mode for the requirements fingerprint. When
+# FIXTURE_DIGEST_SECONDS_FILE is set, the fake python3 answers a bounded call of the isolated
+# sha256sum or shasum itself: it appends the call's SECONDS to that file and exits 124, as
+# run_bounded.py does at a deadline. Every other call behaves the same with or without the variable.
 prepare_interpreter_fixture() {
     local dir=$1 tool
     mkdir -p "$dir/bin" "$dir/calls"
@@ -844,6 +847,14 @@ prepare_interpreter_fixture() {
 #!/bin/bash
 set -eu
 if [[ ${2:-} == */run_bounded.py ]]; then
+    if [ -n "${FIXTURE_DIGEST_SECONDS_FILE:-}" ]; then
+        case "${4:-}" in
+            "${0%/*}"/sha256sum | "${0%/*}"/shasum)
+                printf '%s\n' "$3" >> "$FIXTURE_DIGEST_SECONDS_FILE"
+                exit 124
+                ;;
+        esac
+    fi
     exec "$FIXTURE_REAL_PYTHON" "$@"
 fi
 if [ "${1:-}" = -m ] && [ "${2:-}" = venv ]; then
@@ -936,32 +947,40 @@ check_digest_case venv-digest-none none 1 'error: file_sha256 needs sha256sum or
 check_digest_case venv-digest-short short-sha256sum 1 'error: file_sha256: unexpected digest for'
 check_digest_case venv-digest-fail fail-sha256sum 1 'error: file_sha256: sha256sum failed on'
 
-# check_venv_digest_budget_case NAME: shell_parser_venv.sh with a 12 s deadline and a stalling
-# sha256sum must end the requirements fingerprint on the seconds the setup steps left (1 to 12),
-# not on the 30 s file_sha256 default, and write no stamp. The setup steps before the
-# fingerprint start real Python processes, so a loaded host spends seconds of the budget there:
-# 12 s leaves the fingerprint at least one second, while the 20 s outer bound still ends a run
-# that wrongly waited for the 30 s default.
+# check_venv_digest_budget_case NAME: shell_parser_venv.sh with a 900 s deadline, a pip stub that
+# uses 2 s of real time and a fingerprint tool that ends on its deadline at once. The fake python3
+# answers the digest tool's bounded call itself (FIXTURE_DIGEST_SECONDS_FILE), so no step waits on
+# host speed. shell_parser_venv.sh must hand the fingerprint the seconds its setup steps left: from
+# 31 to 898, so neither the 30 s file_sha256 default nor the full 900 s budget. It must record exactly
+# one value, report the same number in the file_sha256 deadline message, exit 1 and write no stamp.
+# The deadline of the fingerprint tool itself is check_digest_deadline_case.
 check_venv_digest_budget_case() {
-    local name=$1 dir="$work/$1" rc=0 out setup bash_bin hits left
+    local name=$1 dir="$work/$1" rc=0 out setup bash_bin seconds_file recorded left
     setup="$(cd "$(dirname "$test_lib")" && pwd)/shell_parser_venv.sh"
     bash_bin=$(abs_command bash)
-    prepare_interpreter_fixture "$dir" stall-sha256sum
+    seconds_file="$dir/digest-seconds"
+    prepare_interpreter_fixture "$dir"
+    printf '%s\n' '#!/bin/sh' \
+        "exec \"\$FIXTURE_REAL_PYTHON\" -I -c 'import time; time.sleep(2)'" > "$dir/calls/pip-stub"
     out=$(PATH="$dir/bin" FIXTURE_VERSION=3.12 FIXTURE_ALT_VERSION='' \
         FIXTURE_IMPLEMENTATION=cpython FIXTURE_CALLS="$dir/calls" \
-        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" SHELL_PARSER_VENV_DEADLINE_SECONDS=12 \
-        run_bounded 20 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
-    check_case "$name" 1 "$rc" 'error: file_sha256: sha256sum passed its ' "$out"
-    left=none
-    if hits=$(grep -Eo 'passed its [0-9]+ s deadline on ' <<< "$out") && [ "$(grep -c . <<< "$hits")" -eq 1 ]; then
-        left=${hits#passed its }
-        left=${left%% *}
+        FIXTURE_REAL_PYTHON="$SHELL_PARSER_PYTHON_BIN" FIXTURE_DIGEST_SECONDS_FILE="$seconds_file" \
+        SHELL_PARSER_VENV_DEADLINE_SECONDS=900 \
+        run_bounded 1000 "$bash_bin" "$setup" "$dir/venv" 2>&1) || rc=$?
+    recorded=none
+    if [ -f "$seconds_file" ] && [ "$(grep -c . "$seconds_file")" -eq 1 ]; then
+        recorded=$(cat "$seconds_file")
     fi
-    if [ "$left" = none ] || [ "$left" -lt 1 ] || [ "$left" -gt 12 ]; then
-        printf 'FAIL %s: fingerprint deadline %s s is not the remaining setup budget (one line, 1 to 12 s)\n%s\n' \
-            "$name" "$left" "$out" >&2
+    case "$recorded" in
+        '' | *[!0-9]*) recorded=none ;;
+    esac
+    if [ "$recorded" = none ] || [ "$recorded" -lt 31 ] || [ "$recorded" -gt 898 ]; then
+        printf 'FAIL %s: digest tool got %s s, want one call with 31 to 898 s (setup used 2 s of 900 s)\n%s\n' \
+            "$name" "$recorded" "$out" >&2
         exit 1
     fi
+    left=$recorded
+    check_case "$name" 1 "$rc" "error: file_sha256: sha256sum passed its $left s deadline on " "$out"
     if [ -e "$dir/venv/.requirements.sha256" ]; then
         echo "FAIL $name: failed fingerprint wrote a stamp" >&2
         exit 1
