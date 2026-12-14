@@ -65,6 +65,7 @@ type bufferedFlushCase struct {
 	wantTail   string
 }
 
+// TestBufferedClientWriteTransferError verifies buffered client byte flushing using a Peek-seeded hijacked reader.
 func TestBufferedClientWriteTransferError(t *testing.T) {
 	t.Parallel()
 
@@ -115,7 +116,44 @@ func TestBufferedClientWriteTransferError(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			runBufferedFlushCase(t, echoPort, tc)
+			runSeededBufferedFlushCase(t, echoPort, tc)
+		})
+	}
+}
+
+// TestConnectEndToEndTCPForwarding verifies end-to-end CONNECT forwarding over a live TCP socket.
+func TestConnectEndToEndTCPForwarding(t *testing.T) {
+	t.Parallel()
+
+	echoPort, cleanup := startEchoListener(t)
+	t.Cleanup(cleanup)
+
+	cases := []bufferedFlushCase{
+		{
+			name:       "positive: pipelined payload over live TCP forwards and echoes",
+			mode:       "normal",
+			buffered:   "early-ping\n",
+			wantResult: metrics.ResultOK,
+			wantLevel:  "INFO",
+			wantUp:     11,
+			wantDown:   11,
+			wantTail:   "early-ping\n",
+		},
+		{
+			name:       "boundary: zero trailing bytes with closed upstream write side over live TCP finishes ok",
+			mode:       "close_write",
+			buffered:   "",
+			wantResult: metrics.ResultOK,
+			wantLevel:  "INFO",
+			wantUp:     0,
+			wantDown:   0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runLiveTCPForwardingCase(t, echoPort, tc)
 		})
 	}
 }
@@ -139,7 +177,8 @@ func buildBufferedFlushDialer(echoPort int, mode string, partialLim int) proxy.D
 	}
 }
 
-func runBufferedFlushCase(t *testing.T, echoPort int, tc bufferedFlushCase) {
+// startBufferedFlushHarness boots a single-listener enforce-mode proxy wired to echoPort with tc's dialer.
+func startBufferedFlushHarness(t *testing.T, echoPort int, tc bufferedFlushCase) (*proxyHarness, string) {
 	t.Helper()
 	opts := config.DefaultOptions()
 	opts.Mode = config.ModeEnforce
@@ -147,11 +186,13 @@ func runBufferedFlushCase(t *testing.T, echoPort int, tc bufferedFlushCase) {
 	opts.AllowHosts = []string{"localhost"}
 	opts.Ports = []int{echoPort}
 	h := startHarness(t, opts, proxy.WithDialForTest(buildBufferedFlushDialer(echoPort, tc.mode, tc.partialLim)))
+	return h, fmt.Sprintf("localhost:%d", echoPort)
+}
 
-	target := fmt.Sprintf("localhost:%d", echoPort)
-	rawPayload := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", target, target, tc.buffered)
-	gotWire := exchangeBufferedConnectWire(t, h.addr, rawPayload, tc.wantTail)
-	wantWire := wantEstablishedWire + tc.wantTail
+// assertEstablishedWire verifies the HTTP/1.1 200 wire prefix plus wantTail echoed bytes.
+func assertEstablishedWire(t *testing.T, gotWire, wantTail string) {
+	t.Helper()
+	wantWire := wantEstablishedWire + wantTail
 	if gotWire != wantWire {
 		t.Fatalf("client wire = %q, want %q", gotWire, wantWire)
 	}
@@ -161,11 +202,51 @@ func runBufferedFlushCase(t *testing.T, echoPort int, tc bufferedFlushCase) {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+		t.Fatalf("CONNECT status = %d, want %d", resp.StatusCode, http.StatusOK)
 	}
+}
+
+// runSeededBufferedFlushCase runs one buffered-flush case through ServeSeededConnectForTest.
+func runSeededBufferedFlushCase(t *testing.T, echoPort int, tc bufferedFlushCase) {
+	t.Helper()
+	h, target := startBufferedFlushHarness(t, echoPort, tc)
+	peer, done := proxy.ServeSeededConnectForTest(t, h.svc, target, tc.buffered)
+	gotWire := readSeededClientWire(t, peer, done, tc.wantTail)
+	assertEstablishedWire(t, gotWire, tc.wantTail)
 	assertBufferedFlushOutcome(t, h, tc)
 }
 
+// readSeededClientWire reads the client TCP peer response and waits for the seeded handler goroutine.
+func readSeededClientWire(t *testing.T, peer *net.TCPConn, done <-chan error, wantTail string) string {
+	t.Helper()
+	defer peer.Close()
+	if err := peer.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("SetDeadline: %v", err)
+	}
+	wire := readClientTunnelBytes(t, peer, wantTail)
+	_ = peer.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("seeded CONNECT handler: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for seeded CONNECT handler to finish")
+	}
+	return wire
+}
+
+// runLiveTCPForwardingCase runs one live-TCP CONNECT forwarding case against h.addr.
+func runLiveTCPForwardingCase(t *testing.T, echoPort int, tc bufferedFlushCase) {
+	t.Helper()
+	h, target := startBufferedFlushHarness(t, echoPort, tc)
+	rawPayload := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n%s", target, target, tc.buffered)
+	gotWire := exchangeBufferedConnectWire(t, h.addr, rawPayload, tc.wantTail)
+	assertEstablishedWire(t, gotWire, tc.wantTail)
+	assertBufferedFlushOutcome(t, h, tc)
+}
+
+// exchangeBufferedConnectWire dials proxyAddr, writes rawPayload, and reads the tunnel response bytes.
 func exchangeBufferedConnectWire(t *testing.T, proxyAddr, rawPayload, wantTail string) string {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -181,6 +262,12 @@ func exchangeBufferedConnectWire(t *testing.T, proxyAddr, rawPayload, wantTail s
 	if _, err = conn.Write([]byte(rawPayload)); err != nil {
 		t.Fatalf("write CONNECT payload: %v", err)
 	}
+	return readClientTunnelBytes(t, conn, wantTail)
+}
+
+// readClientTunnelBytes reads either to EOF when wantTail is empty or the echoed head followed by half-close EOF.
+func readClientTunnelBytes(t *testing.T, conn net.Conn, wantTail string) string {
+	t.Helper()
 	if wantTail == "" {
 		raw, readErr := io.ReadAll(io.LimitReader(conn, 4096))
 		if readErr != nil {
@@ -189,7 +276,7 @@ func exchangeBufferedConnectWire(t *testing.T, proxyAddr, rawPayload, wantTail s
 		return string(raw)
 	}
 	head := make([]byte, len(wantEstablishedWire)+len(wantTail))
-	if _, err = io.ReadFull(conn, head); err != nil {
+	if _, err := io.ReadFull(conn, head); err != nil {
 		t.Fatalf("read echoed head: %v", err)
 	}
 	if tcpConn, ok := conn.(*net.TCPConn); ok {
@@ -231,23 +318,33 @@ func assertBufferedFlushOutcome(t *testing.T, h *proxyHarness, tc bufferedFlushC
 	}
 }
 
+// assertProxyDurationResult polls up to 2s for the duration histogram sample matching wantResult and asserts count 1.
 func assertProxyDurationResult(t *testing.T, reg *prometheus.Registry, wantResult string) {
 	t.Helper()
-	fams, err := reg.Gather()
-	if err != nil {
-		t.Fatalf("reg.Gather: %v", err)
-	}
-	for _, fam := range fams {
-		if fam.GetName() != metrics.MetricTunnelDurationSeconds {
-			continue
+	const (
+		maxTries = 100
+		pollStep = 20 * time.Millisecond
+	)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(pollStep)
+	defer ticker.Stop()
+
+	var got uint64
+	for try := range maxTries {
+		got = readDurationResultCount(t, reg, wantResult)
+		if got >= 1 {
+			break
 		}
-		for _, m := range fam.GetMetric() {
-			for _, lp := range m.GetLabel() {
-				if lp.GetName() == "result" && lp.GetValue() == wantResult && m.GetHistogram().GetSampleCount() == 1 {
-					return
-				}
+		if try+1 < maxTries {
+			select {
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for %s sample with result=%q", metrics.MetricTunnelDurationSeconds, wantResult)
+			case <-ticker.C:
 			}
 		}
 	}
-	t.Fatalf("%s missing sample_count=1 series with result=%q", metrics.MetricTunnelDurationSeconds, wantResult)
+	if got != 1 {
+		t.Fatalf("%s sample_count for result=%q = %d, want 1", metrics.MetricTunnelDurationSeconds, wantResult, got)
+	}
 }

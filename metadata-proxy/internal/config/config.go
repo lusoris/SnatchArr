@@ -6,12 +6,10 @@
 package config
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"math"
 	"net/netip"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +40,7 @@ const (
 	DefaultIdleTimeout       = 2 * time.Minute
 	DefaultMaxTunnel         = 30 * time.Minute
 	DefaultMaxTunnels        = 256
+	MaxConfigFileBytes       = 1 << 20
 
 	minPort              = 1
 	maxPort              = 65535
@@ -50,17 +49,18 @@ const (
 
 // Validation sentinel errors.
 var (
-	ErrConfigFileChanged  = errors.New("config: explicit config file changed during load")
-	ErrNoListeners        = errors.New("config: at least one listener is required")
-	ErrBadAppName         = errors.New("config: invalid listener app name")
-	ErrDuplicateApp       = errors.New("config: duplicate listener app")
-	ErrDuplicatePort      = errors.New("config: duplicate listener port")
-	ErrBadPort            = errors.New("config: port must be between 1 and 65535")
-	ErrUnknownMode        = errors.New("config: mode must be log or enforce")
-	ErrEmptyAllowHosts    = errors.New("config: enforce mode requires non-empty allow_hosts")
-	ErrBadCIDR            = errors.New("config: invalid CIDR in denied_prefixes")
-	ErrNonPositiveTimeout = errors.New("config: timeout must be greater than zero")
-	ErrNonPositiveBound   = errors.New("config: max_tunnels must be greater than zero")
+	ErrConfigFileChanged    = errors.New("config: explicit config file changed during load")
+	ErrConfigFileNotRegular = errors.New("config: explicit config file must be a regular file")
+	ErrNoListeners          = errors.New("config: at least one listener is required")
+	ErrBadAppName           = errors.New("config: invalid listener app name")
+	ErrDuplicateApp         = errors.New("config: duplicate listener app")
+	ErrDuplicatePort        = errors.New("config: duplicate listener port")
+	ErrBadPort              = errors.New("config: port must be between 1 and 65535")
+	ErrUnknownMode          = errors.New("config: mode must be log or enforce")
+	ErrEmptyAllowHosts      = errors.New("config: enforce mode requires non-empty allow_hosts")
+	ErrBadCIDR              = errors.New("config: invalid CIDR in denied_prefixes")
+	ErrNonPositiveTimeout   = errors.New("config: timeout must be greater than zero")
+	ErrNonPositiveBound     = errors.New("config: max_tunnels must be greater than zero")
 )
 
 // Listener binds one CONNECT proxy port dedicated to one client application.
@@ -120,186 +120,6 @@ func CompoundKeys() []string {
 		"metadata_proxy.idle_timeout",
 		"metadata_proxy.max_tunnel",
 		"metadata_proxy.max_tunnels",
-	}
-}
-
-// CoreOptionsOverride allows callers to override golusoris core/config Options via fx.Supply.
-type CoreOptionsOverride struct {
-	Files        []string
-	DisableEnv   bool
-	DisableWatch bool
-	StatTimeout  time.Duration
-	StatFunc     func(string) (os.FileInfo, error)
-}
-
-type statFunc = func(string) (os.FileInfo, error)
-
-// ExplicitFileCheck carries the decorate-time FileInfo of ConfigFileEnv through the fx graph
-// so post-load verification can confirm the same unchanged file remained in place.
-type ExplicitFileCheck struct {
-	path    string
-	before  os.FileInfo
-	timeout time.Duration
-	statFn  statFunc
-}
-
-// NewExplicitFileCheck constructs an empty ExplicitFileCheck for the fx graph.
-func NewExplicitFileCheck() *ExplicitFileCheck {
-	return &ExplicitFileCheck{}
-}
-
-// Verify re-stats any recorded explicit config file under its deadline and fails with
-// ErrConfigFileChanged unless the same unchanged file is still in place.
-func (c *ExplicitFileCheck) Verify() error {
-	if c == nil || c.path == "" {
-		return nil
-	}
-	timeout := c.timeout
-	if timeout <= 0 {
-		timeout = DefaultConfigStatTimeout
-	}
-	statFn := c.statFn
-	if statFn == nil {
-		statFn = defaultStatFile
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	after, err := statConfigFile(ctx, statFn, c.path)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrConfigFileChanged, err)
-	}
-	if !sameConfigFile(c.before, after) {
-		return fmt.Errorf("%w: %s %q", ErrConfigFileChanged, ConfigFileEnv, c.path)
-	}
-	return nil
-}
-
-func sameConfigFile(before, after os.FileInfo) bool {
-	return before != nil &&
-		after != nil &&
-		os.SameFile(before, after) &&
-		before.ModTime().Equal(after.ModTime()) &&
-		before.Size() == after.Size()
-}
-
-// CoreDecorateParams bundles inputs for fx.Decorate of golusoris core/config Options.
-type CoreDecorateParams struct {
-	fx.In
-
-	Options  gconfig.Options
-	Override *CoreOptionsOverride `optional:"true"`
-	Check    *ExplicitFileCheck   `optional:"true"`
-}
-
-// DecorateCoreOptionsFX adapts DecorateCoreOptions for fx, applying any supplied CoreOptionsOverride.
-func DecorateCoreOptionsFX(p CoreDecorateParams) (gconfig.Options, error) {
-	o, timeout, statFn := applyCoreOverride(p.Options, p.Override)
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	decorated, envPath, info, err := decorateCoreOptions(ctx, o, statFn)
-	if err != nil {
-		return gconfig.Options{}, err
-	}
-	if p.Check != nil {
-		*p.Check = ExplicitFileCheck{
-			path:    envPath,
-			before:  info,
-			timeout: timeout,
-			statFn:  statFn,
-		}
-	}
-	return decorated, nil
-}
-
-func applyCoreOverride(o gconfig.Options, ov *CoreOptionsOverride) (gconfig.Options, time.Duration, statFunc) {
-	timeout := DefaultConfigStatTimeout
-	statFn := defaultStatFile
-	if ov == nil {
-		return o, timeout, statFn
-	}
-	o.Files = ov.Files
-	o.DisableEnv = ov.DisableEnv
-	if ov.DisableWatch {
-		o.Watch = false
-	}
-	if ov.StatTimeout > 0 {
-		timeout = ov.StatTimeout
-	}
-	if ov.StatFunc != nil {
-		statFn = ov.StatFunc
-	}
-	return o, timeout, statFn
-}
-
-// DecorateCoreOptions wires CompoundKeys and YAML file loading into golusoris core/config.
-func DecorateCoreOptions(o gconfig.Options) (gconfig.Options, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultConfigStatTimeout)
-	defer cancel()
-	return DecorateCoreOptionsContext(ctx, o)
-}
-
-// DecorateCoreOptionsContext wires CompoundKeys and YAML file loading using a bounded stat context.
-func DecorateCoreOptionsContext(ctx context.Context, o gconfig.Options) (gconfig.Options, error) {
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, DefaultConfigStatTimeout)
-		defer cancel()
-	}
-	decorated, _, _, err := decorateCoreOptions(ctx, o, defaultStatFile)
-	return decorated, err
-}
-
-func decorateCoreOptions(
-	ctx context.Context,
-	o gconfig.Options,
-	statFn statFunc,
-) (gconfig.Options, string, os.FileInfo, error) {
-	o.CompoundKeys = append(o.CompoundKeys, CompoundKeys()...)
-	if len(o.Files) == 0 {
-		o.Files = []string{DefaultConfigFile}
-	}
-	if o.DisableEnv {
-		return o, "", nil, nil
-	}
-	envFile := strings.TrimSpace(os.Getenv(ConfigFileEnv))
-	if envFile == "" {
-		return o, "", nil, nil
-	}
-	info, err := statConfigFile(ctx, statFn, envFile)
-	if err != nil {
-		return gconfig.Options{}, "", nil, err
-	}
-	o.Files = append(o.Files, envFile)
-	return o, envFile, info, nil
-}
-
-func defaultStatFile(path string) (os.FileInfo, error) {
-	// #nosec G703 -- operator-supplied config path from APP_METADATA_PROXY_CONFIG_FILE
-	return os.Stat(path)
-}
-
-type statResult struct {
-	info os.FileInfo
-	err  error
-}
-
-func statConfigFile(ctx context.Context, statFn statFunc, envFile string) (os.FileInfo, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("config: stat %s %q: %w", ConfigFileEnv, envFile, err)
-	}
-	resCh := make(chan statResult, 1)
-	go func() {
-		info, err := statFn(envFile)
-		resCh <- statResult{info: info, err: err}
-	}()
-	select {
-	case res := <-resCh:
-		if res.err != nil {
-			return nil, fmt.Errorf("config: stat %s %q: %w", ConfigFileEnv, envFile, res.err)
-		}
-		return res.info, nil
-	case <-ctx.Done():
-		return nil, fmt.Errorf("config: stat %s %q: %w", ConfigFileEnv, envFile, ctx.Err())
 	}
 }
 
@@ -696,15 +516,6 @@ func compileDeniedPrefixes(rawPrefixes []string) ([]netip.Prefix, []netip.Prefix
 		}
 	}
 	return v4, v6, nil
-}
-
-// LoadChecked verifies that any explicit ConfigFileEnv file recorded in check remained unchanged
-// across configuration loading, then compiles *Compiled from cfg.
-func LoadChecked(cfg *gconfig.Config, check *ExplicitFileCheck) (*Compiled, error) {
-	if err := check.Verify(); err != nil {
-		return nil, err
-	}
-	return Load(cfg)
 }
 
 // Module provides *ExplicitFileCheck and *Compiled to the fx graph.

@@ -54,6 +54,27 @@ func TestStopCancelsInFlightUpstreamDial(t *testing.T) {
 	}
 }
 
+type connectStatusOutcome struct {
+	status int
+	err    error
+}
+
+// awaitConnectStatus waits up to 5s for the worker goroutine's CONNECT result and fails t on error or timeout.
+func awaitConnectStatus(t *testing.T, resCh <-chan connectStatusOutcome) int {
+	t.Helper()
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			t.Fatalf("CONNECT during stalled dial failed: %v", res.err)
+		}
+		return res.status
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for CONNECT response after Stop")
+		return 0
+	}
+}
+
+// runStopDuringStalledDial verifies that Stop cancels an in-flight upstream dial and returns 502 Bad Gateway.
 func runStopDuringStalledDial(t *testing.T, port int) {
 	t.Helper()
 	dialEntered := make(chan struct{})
@@ -76,9 +97,11 @@ func runStopDuringStalledDial(t *testing.T, port int) {
 	svcRef.Store(h.svc)
 
 	target := fmt.Sprintf("localhost:%d", port)
-	statusCh := make(chan int, 1)
+	reqCtx := t.Context()
+	resCh := make(chan connectStatusOutcome, 1)
 	go func() {
-		statusCh <- sendConnectStatus(t, h.addr, target)
+		status, err := sendConnectStatusErr(reqCtx, h.addr, target)
+		resCh <- connectStatusOutcome{status: status, err: err}
 	}()
 
 	select {
@@ -92,8 +115,8 @@ func runStopDuringStalledDial(t *testing.T, port int) {
 	if err := h.svc.Stop(stopCtx); err != nil {
 		t.Fatalf("svc.Stop during stalled dial failed: %v", err)
 	}
-	if status := <-statusCh; status != http.StatusBadGateway {
-		t.Fatalf("canceled dial status = %d, want 502", status)
+	if status := awaitConnectStatus(t, resCh); status != http.StatusBadGateway {
+		t.Fatalf("canceled dial status = %d, want %d", status, http.StatusBadGateway)
 	}
 }
 
@@ -222,6 +245,15 @@ func newAddrTestService(t *testing.T, extraOpts ...proxy.Option) *proxy.Service 
 	return svc
 }
 
+// assertUnboundAddr fails t if svc.Addr("sonarr") reports a bound address at stage.
+func assertUnboundAddr(t *testing.T, svc *proxy.Service, stage string) {
+	t.Helper()
+	if addr, ok := svc.Addr("sonarr"); ok || addr != "" {
+		t.Fatalf("%s Addr(sonarr) = (%q, %v), want (\"\", false)", stage, addr, ok)
+	}
+}
+
+// runAddrPartialBindFailure verifies that Addr stays empty while a second listener bind is pending and after failure.
 func runAddrPartialBindFailure(t *testing.T) {
 	t.Helper()
 	secondPending := make(chan struct{})
@@ -241,29 +273,29 @@ func runAddrPartialBindFailure(t *testing.T) {
 	}
 
 	svc := newAddrTestService(t, proxy.WithListenForTest(listenHook))
-	if addr, ok := svc.Addr("sonarr"); ok || addr != "" {
-		t.Fatalf("before Start Addr(sonarr) = (%q, %v), want (\"\", false)", addr, ok)
-	}
+	assertUnboundAddr(t, svc, "before Start")
 
+	startCtx := t.Context()
 	startErrCh := make(chan error, 1)
-	go func() { startErrCh <- svc.Start(t.Context()) }()
+	go func() { startErrCh <- svc.Start(startCtx) }()
 
 	select {
 	case <-secondPending:
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for second bind")
 	}
-	if addr, ok := svc.Addr("sonarr"); ok || addr != "" {
-		t.Fatalf("while second bind pending Addr(sonarr) = (%q, %v), want (\"\", false)", addr, ok)
-	}
+	assertUnboundAddr(t, svc, "while second bind pending")
 
 	releaseOnce.Do(func() { close(releaseSecond) })
-	if err := <-startErrCh; !errors.Is(err, errSecond) {
-		t.Fatalf("Start err = %v, want %v", err, errSecond)
+	select {
+	case err := <-startErrCh:
+		if !errors.Is(err, errSecond) {
+			t.Fatalf("Start err = %v, want %v", err, errSecond)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Start to return")
 	}
-	if addr, ok := svc.Addr("sonarr"); ok || addr != "" {
-		t.Fatalf("after failed Start Addr(sonarr) = (%q, %v), want (\"\", false)", addr, ok)
-	}
+	assertUnboundAddr(t, svc, "after failed Start")
 }
 
 func runAddrStartAndStopLifecycle(t *testing.T) {

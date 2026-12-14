@@ -289,7 +289,11 @@ func TestLoadFromYAMLAndEnvOverride(t *testing.T) {
 	t.Setenv(testEnvPrefix+"METADATA_PROXY_MODE", "enforce")
 	t.Setenv(testEnvPrefix+"METADATA_PROXY_MAX_TUNNELS", "12")
 
-	opts, err := config.DecorateCoreOptions(gconfig.Options{EnvPrefix: testEnvPrefix, Delimiter: "."})
+	opts, err := config.DecorateCoreOptions(gconfig.Options{
+		Files:     []string{filepath.Join(dir, "missing-default.yaml")},
+		EnvPrefix: testEnvPrefix,
+		Delimiter: ".",
+	})
 	if err != nil {
 		t.Fatalf("DecorateCoreOptions: %v", err)
 	}
@@ -356,7 +360,11 @@ func TestLoadPortsFromEnv(t *testing.T) {
 
 func loadFromDecoratedEnv(t *testing.T) (*config.Compiled, error) {
 	t.Helper()
-	opts, err := config.DecorateCoreOptions(gconfig.Options{EnvPrefix: testEnvPrefix, Delimiter: "."})
+	opts, err := config.DecorateCoreOptions(gconfig.Options{
+		Files:     []string{filepath.Join(t.TempDir(), "missing-default.yaml")},
+		EnvPrefix: testEnvPrefix,
+		Delimiter: ".",
+	})
 	if err != nil {
 		t.Fatalf("DecorateCoreOptions: %v", err)
 	}
@@ -556,7 +564,7 @@ func TestExplicitConfigFileCheck(t *testing.T) {
 			override, explicitFile, envVal, statCalls := prepareExplicitFileFixture(t, tc)
 			t.Setenv(config.ConfigFileEnv, envVal)
 			if tc.unsetEnv {
-				t.Setenv("APP_METADATA_PROXY_LISTENERS", "sonarr:18081")
+				t.Setenv(testEnvPrefix+"METADATA_PROXY_LISTENERS", "sonarr:18081")
 			}
 			runExplicitFileCase(t, tc, override, explicitFile, statCalls)
 		})
@@ -575,7 +583,10 @@ func runExplicitFileCase(
 	fxApp := fx.New(
 		fx.NopLogger,
 		gconfig.Module,
-		fx.Decorate(config.DecorateCoreOptionsFX),
+		fx.Decorate(func(p config.CoreDecorateParams) (gconfig.Options, error) {
+			p.Options.EnvPrefix = testEnvPrefix
+			return config.DecorateCoreOptionsFX(p)
+		}),
 		config.Module,
 		fx.Supply(override),
 		fx.Populate(&compiled),
@@ -733,7 +744,15 @@ func TestPackageFunctionsRespectMaxLines(t *testing.T) {
 		t.Fatalf("boundary %d-line func violations = %v, want 1", maxFuncLines+1, bad)
 	}
 
-	for _, file := range []string{"config.go", "hostmatch.go", "config_test.go"} {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("read package dir: %v", err)
+	}
+	for _, entry := range entries {
+		file := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(file, ".go") {
+			continue
+		}
 		src, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatalf("read %s: %v", file, err)

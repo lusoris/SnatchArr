@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,7 +33,11 @@ import (
 	"github.com/lusoris/SnatchArr/metadata-proxy/internal/proxy"
 )
 
-const maxFunctionLines = 60
+const (
+	maxFunctionLines      = 60
+	maxAdminStartAttempts = 3
+	validTestAdminYAML    = "metadata_proxy:\n  mode: log\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n"
+)
 
 func reservePort(t *testing.T) int {
 	t.Helper()
@@ -52,17 +57,19 @@ func TestModuleGraphValidates(t *testing.T) {
 	}
 }
 
-func startTestAdminApp(t *testing.T) string {
+// writeTestAdminConfig writes yamlBody to a temporary config file for an admin server test.
+func writeTestAdminConfig(t *testing.T, yamlBody string) string {
 	t.Helper()
-	adminPort := reservePort(t)
 	cfgFile := filepath.Join(t.TempDir(), "config.yaml")
-	yamlBody := "metadata_proxy:\n  mode: log\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n"
 	if err := os.WriteFile(cfgFile, []byte(yamlBody), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
+	return cfgFile
+}
 
-	adminAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(adminPort))
-	fxApp := fx.New(
+// newTestAdminFXApp builds an fx.App configured to bind the admin HTTP server at adminAddr.
+func newTestAdminFXApp(cfgFile, adminAddr string) *fx.App {
+	return fx.New(
 		fx.NopLogger,
 		fx.Supply(app.BuildInfo{Version: "test", Commit: "abc1234", Date: "2026-11-15"}),
 		fx.Supply([]proxy.Option{proxy.WithBindHost("127.0.0.1"), proxy.WithEphemeralPorts()}),
@@ -81,17 +88,60 @@ func startTestAdminApp(t *testing.T) string {
 			return o
 		}),
 	)
+}
 
-	startCtx, startCancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer startCancel()
-	if err := fxApp.Start(startCtx); err != nil {
-		t.Fatalf("fxApp.Start: %v", err)
+// startAdminAppRetry reserves an admin port and starts fxApp up to maxAdminStartAttempts times on EADDRINUSE.
+func startAdminAppRetry(
+	ctx context.Context,
+	cfgFile string,
+	reserve func() int,
+) (*fx.App, string, []error, error) {
+	var errs []error
+	for range maxAdminStartAttempts {
+		adminAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(reserve()))
+		fxApp := newTestAdminFXApp(cfgFile, adminAddr)
+		startCtx, startCancel := context.WithTimeout(ctx, 10*time.Second)
+		err := fxApp.Start(startCtx)
+		startCancel()
+		if err == nil {
+			return fxApp, adminAddr, errs, nil
+		}
+		errs = append(errs, err)
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, "", errs, err
+		}
 	}
-	t.Cleanup(func() {
+	return nil, "", errs, errs[len(errs)-1]
+}
+
+// registerAdminStopCleanup registers a cleanup that stops the admin app and reports any Stop error via tb.Errorf.
+func registerAdminStopCleanup(tb testing.TB, stop func(context.Context) error) {
+	tb.Helper()
+	tb.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stopCancel()
-		_ = fxApp.Stop(stopCtx)
+		if err := stop(stopCtx); err != nil {
+			tb.Errorf("fxApp.Stop: %v", err)
+		}
 	})
+}
+
+// startTestAdminAppWithReserver starts the admin app using reserve and registers stop cleanup.
+func startTestAdminAppWithReserver(t *testing.T, cfgFile string, reserve func() int) (string, []error) {
+	t.Helper()
+	fxApp, adminAddr, errs, err := startAdminAppRetry(t.Context(), cfgFile, reserve)
+	if err != nil {
+		t.Fatalf("fxApp.Start: %v", err)
+	}
+	registerAdminStopCleanup(t, fxApp.Stop)
+	return adminAddr, errs
+}
+
+// startTestAdminApp starts a test admin app on a freshly reserved loopback port with EADDRINUSE retry.
+func startTestAdminApp(t *testing.T) string {
+	t.Helper()
+	cfgFile := writeTestAdminConfig(t, validTestAdminYAML)
+	adminAddr, _ := startTestAdminAppWithReserver(t, cfgFile, func() int { return reservePort(t) })
 	return adminAddr
 }
 
@@ -109,25 +159,227 @@ func TestAppLifecycleAndAdminProbes(t *testing.T) {
 	}
 }
 
+// doAdminProbe issues GET path against adminAddr, closes the body even on read failure, and checks status and body.
+func doAdminProbe(ctx context.Context, client *http.Client, adminAddr, path, wantBody string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+adminAddr+path, nil)
+	if err != nil {
+		return fmt.Errorf("new request %s: %w", path, err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", path, err)
+	}
+	body, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil || closeErr != nil {
+		return fmt.Errorf("GET %s body: %w", path, errors.Join(readErr, closeErr))
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s status = %d, body = %s", path, resp.StatusCode, string(body))
+	}
+	if wantBody != "" && !strings.Contains(string(body), wantBody) {
+		return fmt.Errorf("GET %s missing %q:\n%s", path, wantBody, string(body))
+	}
+	return nil
+}
+
+// assertAdminProbeOK fails t when doAdminProbe returns an error for path on adminAddr.
 func assertAdminProbeOK(t *testing.T, client *http.Client, adminAddr, path, wantBody string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+adminAddr+path, nil)
+	if err := doAdminProbe(ctx, client, adminAddr, path, wantBody); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// holdTCPPort binds a loopback TCP listener kept open until test cleanup and returns its port.
+func holdTCPPort(t *testing.T) int {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
-		t.Fatalf("new request %s: %v", path, err)
+		t.Fatalf("holdTCPPort: %v", err)
 	}
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatalf("GET %s: %v", path, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln.Addr().(*net.TCPAddr).Port
+}
+
+// TestStartTestAdminAppRetriesOnAddrInUse verifies EADDRINUSE detection through fx and bounded retry behavior.
+func TestStartTestAdminAppRetriesOnAddrInUse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("positive: occupied first port fails with EADDRINUSE through fx then succeeds on fresh port", func(t *testing.T) {
+		t.Parallel()
+		heldPort := holdTCPPort(t)
+		cfgFile := writeTestAdminConfig(t, validTestAdminYAML)
+		var calls int
+		adminAddr, errs := startTestAdminAppWithReserver(t, cfgFile, func() int {
+			calls++
+			if calls == 1 {
+				return heldPort
+			}
+			return reservePort(t)
+		})
+		if len(errs) != 1 || !errors.Is(errs[0], syscall.EADDRINUSE) {
+			t.Fatalf("attempt errs = %v, want 1 EADDRINUSE error", errs)
+		}
+		assertAdminProbeOK(t, &http.Client{Timeout: 5 * time.Second}, adminAddr, "/livez", "")
+	})
+
+	t.Run("boundary: stops after 3 EADDRINUSE attempts", func(t *testing.T) {
+		t.Parallel()
+		heldPort := holdTCPPort(t)
+		cfgFile := writeTestAdminConfig(t, validTestAdminYAML)
+		var calls int
+		_, _, errs, err := startAdminAppRetry(t.Context(), cfgFile, func() int {
+			calls++
+			return heldPort
+		})
+		if calls != maxAdminStartAttempts || len(errs) != maxAdminStartAttempts || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("calls=%d len(errs)=%d err=%v, want %d EADDRINUSE attempts", calls, len(errs), err, maxAdminStartAttempts)
+		}
+	})
+
+	t.Run("negative: non-EADDRINUSE error fails at once without retry", func(t *testing.T) {
+		t.Parallel()
+		badCfg := writeTestAdminConfig(t, "metadata_proxy:\n  mode: enforce\n  listeners:\n    - app: sonarr\n      port: 18081\n")
+		var calls int
+		_, _, errs, err := startAdminAppRetry(t.Context(), badCfg, func() int {
+			calls++
+			return reservePort(t)
+		})
+		if calls != 1 || len(errs) != 1 || err == nil || errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("calls=%d len(errs)=%d err=%v, want 1 non-EADDRINUSE failure", calls, len(errs), err)
+		}
+	})
+}
+
+type errorRecordingTB struct {
+	testing.TB
+	cleanups []func()
+	errors   []string
+}
+
+func (r *errorRecordingTB) Helper() {}
+
+func (r *errorRecordingTB) Cleanup(fn func()) {
+	r.cleanups = append(r.cleanups, fn)
+}
+
+func (r *errorRecordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// TestAdminStopCleanupReportsError verifies that cleanup surfaces fxApp.Stop errors via Errorf.
+func TestAdminStopCleanupReportsError(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		stopErr error
+		wantMsg string
+	}{
+		{name: "positive: clean Stop reports no error"},
+		{name: "negative: failing Stop reports error via Errorf", stopErr: errors.New("stop timeout"), wantMsg: "stop timeout"},
 	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET %s status = %d, body = %s", path, resp.StatusCode, string(body))
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rec := &errorRecordingTB{TB: t}
+			registerAdminStopCleanup(rec, func(context.Context) error { return tc.stopErr })
+			for _, fn := range rec.cleanups {
+				fn()
+			}
+			if tc.wantMsg == "" && len(rec.errors) != 0 {
+				t.Fatalf("Errorf calls = %v, want none", rec.errors)
+			}
+			if tc.wantMsg != "" && (len(rec.errors) != 1 || !strings.Contains(rec.errors[0], tc.wantMsg)) {
+				t.Fatalf("Errorf calls = %v, want 1 containing %q", rec.errors, tc.wantMsg)
+			}
+		})
 	}
-	if wantBody != "" && !strings.Contains(string(body), wantBody) {
-		t.Fatalf("GET %s missing %q:\n%s", path, wantBody, string(body))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type stubProbeBody struct {
+	data     string
+	offset   int
+	readErr  error
+	closeErr error
+	closed   bool
+}
+
+func (b *stubProbeBody) Read(p []byte) (int, error) {
+	if b.readErr != nil {
+		return 0, b.readErr
+	}
+	if b.offset >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.offset:])
+	b.offset += n
+	return n, nil
+}
+
+func (b *stubProbeBody) Close() error {
+	b.closed = true
+	return b.closeErr
+}
+
+// TestAdminProbeBodyReadAndCloseErrors verifies body closure and error reporting on probe read or close failures.
+func TestAdminProbeBodyReadAndCloseErrors(t *testing.T) {
+	t.Parallel()
+
+	errRead := errors.New("body read broken")
+	errClose := errors.New("body close broken")
+
+	cases := []struct {
+		name     string
+		readErr  error
+		closeErr error
+		wantErrs []error
+	}{
+		{name: "positive: clean read and close succeeds"},
+		{name: "negative: read error still closes body and fails", readErr: errRead, wantErrs: []error{errRead}},
+		{name: "negative: close error fails after successful read", closeErr: errClose, wantErrs: []error{errClose}},
+		{name: "boundary: read and close errors both surface after close", readErr: errRead, closeErr: errClose, wantErrs: []error{errRead, errClose}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			body := &stubProbeBody{data: "ok-body", readErr: tc.readErr, closeErr: tc.closeErr}
+			client := &http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: body}, nil
+				}),
+			}
+			err := doAdminProbe(t.Context(), client, "127.0.0.1:8080", "/livez", "ok-body")
+			if !body.closed {
+				t.Fatal("expected response body to be closed")
+			}
+			assertProbeErrors(t, err, tc.wantErrs)
+		})
+	}
+}
+
+// assertProbeErrors checks that got is nil when wantErrs is empty or matches every target via errors.Is.
+func assertProbeErrors(t *testing.T, got error, wantErrs []error) {
+	t.Helper()
+	if len(wantErrs) == 0 {
+		if got != nil {
+			t.Fatalf("doAdminProbe unexpected error: %v", got)
+		}
+		return
+	}
+	for _, want := range wantErrs {
+		if !errors.Is(got, want) {
+			t.Fatalf("doAdminProbe error = %v, want errors.Is(_, %v)", got, want)
+		}
 	}
 }
 

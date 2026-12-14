@@ -102,39 +102,65 @@ func startHarness(t *testing.T, opts config.Options, proxyOpts ...proxy.Option) 
 	return &proxyHarness{svc: svc, reg: promReg, logs: logs, addr: addr}
 }
 
-func dialRawProxy(t *testing.T, proxyAddr, rawReq string) (*http.Response, net.Conn, *bufio.Reader) {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+// dialRawProxyErr dials proxyAddr, writes rawReq, and reads the HTTP response without calling testing.T methods.
+func dialRawProxyErr(ctx context.Context, proxyAddr, rawReq string) (*http.Response, net.Conn, *bufio.Reader, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", proxyAddr)
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", proxyAddr)
 	if err != nil {
-		t.Fatalf("dial proxy %s: %v", proxyAddr, err)
+		return nil, nil, nil, fmt.Errorf("dial proxy %s: %w", proxyAddr, err)
 	}
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err = conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, fmt.Errorf("set proxy deadline: %w", err)
+	}
 	if _, writeErr := io.WriteString(conn, rawReq); writeErr != nil {
 		_ = conn.Close()
-		t.Fatalf("write raw request: %v", writeErr)
+		return nil, nil, nil, fmt.Errorf("write raw request: %w", writeErr)
 	}
 	br := bufio.NewReader(conn)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
 	if err != nil {
 		_ = conn.Close()
-		t.Fatalf("read proxy response: %v", err)
+		return nil, nil, nil, fmt.Errorf("read proxy response: %w", err)
+	}
+	return resp, conn, br, nil
+}
+
+// dialRawProxy wraps dialRawProxyErr and fails t on error.
+func dialRawProxy(t *testing.T, proxyAddr, rawReq string) (*http.Response, net.Conn, *bufio.Reader) {
+	t.Helper()
+	resp, conn, br, err := dialRawProxyErr(t.Context(), proxyAddr, rawReq)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return resp, conn, br
 }
 
-func sendConnectStatus(t *testing.T, proxyAddr, target string) int {
-	t.Helper()
+// sendConnectStatusErr sends a CONNECT request for target via proxyAddr and returns the status code or an error.
+func sendConnectStatusErr(ctx context.Context, proxyAddr, target string) (int, error) {
 	req := fmt.Sprintf(
 		"CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: Basic c2VjcmV0\r\n\r\n",
 		target, target,
 	)
-	resp, conn, _ := dialRawProxy(t, proxyAddr, req)
+	resp, conn, _, err := dialRawProxyErr(ctx, proxyAddr, req)
+	if err != nil {
+		return 0, err
+	}
 	defer resp.Body.Close()
 	defer conn.Close()
-	return resp.StatusCode
+	return resp.StatusCode, nil
+}
+
+// sendConnectStatus wraps sendConnectStatusErr and fails t on error.
+func sendConnectStatus(t *testing.T, proxyAddr, target string) int {
+	t.Helper()
+	status, err := sendConnectStatusErr(t.Context(), proxyAddr, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return status
 }
 
 func TestPlainHTTPMethodNotAllowed(t *testing.T) {
@@ -489,6 +515,50 @@ func readByteCounters(t *testing.T, reg *prometheus.Registry) (float64, float64)
 	return up, down
 }
 
+// countDurationSeriesWithSamples counts duration histogram series in reg with sample_count > 0.
+func countDurationSeriesWithSamples(t *testing.T, reg *prometheus.Registry) int {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("reg.Gather: %v", err)
+	}
+	count := 0
+	for _, fam := range fams {
+		if fam.GetName() != metrics.MetricTunnelDurationSeconds {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			if m.GetHistogram().GetSampleCount() > 0 {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// readDurationResultCount returns sample_count of metadata_proxy_tunnel_duration_seconds for wantResult.
+func readDurationResultCount(t *testing.T, reg *prometheus.Registry, wantResult string) uint64 {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("reg.Gather: %v", err)
+	}
+	for _, fam := range fams {
+		if fam.GetName() != metrics.MetricTunnelDurationSeconds {
+			continue
+		}
+		for _, m := range fam.GetMetric() {
+			for _, lp := range m.GetLabel() {
+				if lp.GetName() == "result" && lp.GetValue() == wantResult {
+					return m.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// waitForTunnelCount polls reg until both tunnel counter and duration histogram record at least want series.
 func waitForTunnelCount(t *testing.T, reg *prometheus.Registry, want int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), metricPollWait)
@@ -497,16 +567,17 @@ func waitForTunnelCount(t *testing.T, reg *prometheus.Registry, want int) {
 	ticker := time.NewTicker(metricPollTick)
 	defer ticker.Stop()
 	for range metricPollChecks {
-		if testutil.CollectAndCount(reg, metrics.MetricTunnelsTotal) >= want {
+		if testutil.CollectAndCount(reg, metrics.MetricTunnelsTotal) >= want &&
+			countDurationSeriesWithSamples(t, reg) >= want {
 			return
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("timed out waiting for %d tunnel metric series", want)
+			t.Fatalf("timed out waiting for %d tunnel and duration metric series", want)
 		case <-ticker.C:
 		}
 	}
-	t.Fatalf("exhausted %d checks waiting for %d tunnel metric series", metricPollChecks, want)
+	t.Fatalf("exhausted %d checks waiting for %d tunnel and duration metric series", metricPollChecks, want)
 }
 
 func waitForLogSubstring(t *testing.T, logs *syncBuffer, want string) string {

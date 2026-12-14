@@ -431,6 +431,7 @@ func verifyCleanupWaitsForHandler(
 	}
 }
 
+// TestSingleConnListenerDeadlineEndsHandler verifies that the per-connection deadline terminates a blocked handler.
 func TestSingleConnListenerDeadlineEndsHandler(t *testing.T) {
 	t.Parallel()
 
@@ -441,7 +442,9 @@ func TestSingleConnListenerDeadlineEndsHandler(t *testing.T) {
 		handlerReturned <- err
 	})
 	t.Cleanup(cleanup)
-	client, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	dialCtx, dialCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer dialCancel()
+	client, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		t.Fatalf("dial single-connection listener: %v", err)
 	}
@@ -457,6 +460,7 @@ func TestSingleConnListenerDeadlineEndsHandler(t *testing.T) {
 	}
 }
 
+// runIdleTimeoutCase establishes a tunnel, runs optional keepalives, and verifies idle timeout closure bounds.
 func runIdleTimeoutCase(t *testing.T, echoPort int, tc idleTimeoutCase) {
 	t.Helper()
 	opts := config.DefaultOptions()
@@ -470,6 +474,7 @@ func runIdleTimeoutCase(t *testing.T, echoPort int, tc idleTimeoutCase) {
 
 	target := fmt.Sprintf("localhost:%d", echoPort)
 	rawReq := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	establishedAt := time.Now()
 	resp, conn, br := dialRawProxy(t, h.addr, rawReq)
 	t.Cleanup(func() {
 		resp.Body.Close()
@@ -479,11 +484,11 @@ func runIdleTimeoutCase(t *testing.T, echoPort int, tc idleTimeoutCase) {
 		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
 	}
 
-	establishedAt := time.Now()
+	lastActivity := establishedAt
 	if tc.keepaliveRounds > 0 {
-		runKeepaliveEchoes(t, conn, br, tc.keepaliveRounds, tc.keepaliveTick)
-		if tc.keepaliveTick > 0 && time.Since(establishedAt) < tc.idleTimeout {
-			t.Fatalf("keepalive elapsed %v < idle_timeout %v", time.Since(establishedAt), tc.idleTimeout)
+		lastActivity = runKeepaliveEchoes(t, conn, br, tc.keepaliveRounds, tc.keepaliveTick)
+		if tc.keepaliveTick > 0 && lastActivity.Sub(establishedAt) < tc.idleTimeout {
+			t.Fatalf("keepalive elapsed %v < idle_timeout %v", lastActivity.Sub(establishedAt), tc.idleTimeout)
 		}
 	}
 	if !tc.expectIdleClose {
@@ -493,30 +498,44 @@ func runIdleTimeoutCase(t *testing.T, echoPort int, tc idleTimeoutCase) {
 		waitForTunnelCount(t, h.reg, 1)
 		return
 	}
-	assertTunnelClosedBeforeMax(t, conn, br, tc.idleTimeout, tc.maxTunnel)
+	assertTunnelClosedBeforeMax(t, conn, br, lastActivity, tc.idleTimeout, tc.maxTunnel)
 }
 
-func assertTunnelClosedBeforeMax(t *testing.T, conn net.Conn, br *bufio.Reader, idleTimeout, maxTunnel time.Duration) {
+// assertTunnelClosedBeforeMax verifies tunnel closure occurs no earlier than idleTimeout-20ms after lastActivity and before maxTunnel/2.
+func assertTunnelClosedBeforeMax(
+	t *testing.T,
+	conn net.Conn,
+	br *bufio.Reader,
+	lastActivity time.Time,
+	idleTimeout, maxTunnel time.Duration,
+) {
 	t.Helper()
+	const (
+		idleCloseBound      = 2 * time.Second
+		idleEarlyCloseSlack = 20 * time.Millisecond
+	)
 	idleStart := time.Now()
-	const idleCloseBound = 2 * time.Second
 	if err := conn.SetReadDeadline(idleStart.Add(idleCloseBound)); err != nil {
 		t.Fatalf("SetReadDeadline: %v", err)
 	}
 	_, readErr := br.ReadByte()
-	elapsed := time.Since(idleStart)
+	closedAt := time.Now()
 	if readErr == nil {
 		t.Fatal("expected idle tunnel to close, ReadByte returned nil error")
 	}
 	if isNetTimeout(readErr) {
 		t.Fatalf("tunnel stayed open past %v bound (idle_timeout=%v not applied): %v", idleCloseBound, idleTimeout, readErr)
 	}
-	if elapsed >= maxTunnel/2 {
+	if sinceActivity := closedAt.Sub(lastActivity); sinceActivity < idleTimeout-idleEarlyCloseSlack {
+		t.Fatalf("tunnel closed %v after last activity, want at least %v (idle_timeout=%v)", sinceActivity, idleTimeout-idleEarlyCloseSlack, idleTimeout)
+	}
+	if elapsed := closedAt.Sub(idleStart); elapsed >= maxTunnel/2 {
 		t.Fatalf("tunnel closed after %v, want well before max_tunnel %v", elapsed, maxTunnel)
 	}
 }
 
-func runKeepaliveEchoes(t *testing.T, conn net.Conn, br *bufio.Reader, rounds int, tick time.Duration) {
+// runKeepaliveEchoes exchanges rounds of echo traffic separated by tick and returns the timestamp of the final echo.
+func runKeepaliveEchoes(t *testing.T, conn net.Conn, br *bufio.Reader, rounds int, tick time.Duration) time.Time {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -527,6 +546,7 @@ func runKeepaliveEchoes(t *testing.T, conn net.Conn, br *bufio.Reader, rounds in
 		defer ticker.Stop()
 	}
 
+	lastEcho := time.Now()
 	for i := range rounds {
 		if ticker != nil {
 			select {
@@ -539,6 +559,7 @@ func runKeepaliveEchoes(t *testing.T, conn net.Conn, br *bufio.Reader, rounds in
 			t.Fatalf("SetDeadline round %d: %v", i+1, err)
 		}
 		msg := fmt.Sprintf("keepalive-%d\n", i+1)
+		writeAt := time.Now()
 		if _, err := io.WriteString(conn, msg); err != nil {
 			t.Fatalf("write round %d: %v", i+1, err)
 		}
@@ -549,7 +570,9 @@ func runKeepaliveEchoes(t *testing.T, conn net.Conn, br *bufio.Reader, rounds in
 		if got != msg {
 			t.Fatalf("round %d echoed %q, want %q", i+1, got, msg)
 		}
+		lastEcho = writeAt
 	}
+	return lastEcho
 }
 
 type establishedClient struct {

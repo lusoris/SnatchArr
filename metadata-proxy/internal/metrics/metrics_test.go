@@ -10,6 +10,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -524,8 +525,10 @@ type tunnelRecordCase struct {
 	wantResult string
 	wantUp     float64
 	wantDown   float64
+	wantDur    time.Duration
 }
 
+// TestTransferErrorCatalogAndRecordTunnel verifies catalog registration and counter/duration recording for RecordTunnel.
 func TestTransferErrorCatalogAndRecordTunnel(t *testing.T) {
 	t.Parallel()
 	assertTransferErrorInAllResultsAndCatalog(t)
@@ -541,6 +544,7 @@ func TestTransferErrorCatalogAndRecordTunnel(t *testing.T) {
 			wantResult: metrics.ResultTransferError,
 			wantUp:     48,
 			wantDown:   0,
+			wantDur:    25 * time.Millisecond,
 		},
 		{
 			name:       "negative: ok tunnel records ok result distinct from transfer_error",
@@ -552,6 +556,7 @@ func TestTransferErrorCatalogAndRecordTunnel(t *testing.T) {
 			wantResult: metrics.ResultOK,
 			wantUp:     16,
 			wantDown:   32,
+			wantDur:    15 * time.Millisecond,
 		},
 		{
 			name:       "boundary: transfer_error with zero bytes and non-positive duration clamps to zero",
@@ -563,6 +568,7 @@ func TestTransferErrorCatalogAndRecordTunnel(t *testing.T) {
 			wantResult: metrics.ResultTransferError,
 			wantUp:     0,
 			wantDown:   0,
+			wantDur:    0,
 		},
 	}
 
@@ -603,6 +609,7 @@ func assertTransferErrorInAllResultsAndCatalog(t *testing.T) {
 	}
 }
 
+// assertRecordedTunnelCase records tc on a fresh registry and checks tunnel, byte, refusal, and duration metrics.
 func assertRecordedTunnelCase(t *testing.T, tc tunnelRecordCase) {
 	t.Helper()
 	opts := config.DefaultOptions()
@@ -633,10 +640,24 @@ func assertRecordedTunnelCase(t *testing.T, tc tunnelRecordCase) {
 	if count := testutil.CollectAndCount(reg, metrics.MetricRefusedTunnelsTotal); count != 0 {
 		t.Fatalf("CollectAndCount(%s) = %d, want 0", metrics.MetricRefusedTunnelsTotal, count)
 	}
-	assertDurationResultRecorded(t, reg, tc.wantResult)
+	assertDurationResultRecorded(t, reg, tc.wantResult, tc.wantDur)
 }
 
-func assertDurationResultRecorded(t *testing.T, reg *prometheus.Registry, wantResult string) {
+// assertDurationResultRecorded verifies sample_count=1 and sample_sum=wantDur.Seconds() for wantResult.
+func assertDurationResultRecorded(t *testing.T, reg *prometheus.Registry, wantResult string, wantDur time.Duration) {
+	t.Helper()
+	count, sum, ok := readDurationSample(t, reg, wantResult)
+	if !ok || count != 1 {
+		t.Fatalf("%s result=%q sample_count=(%d, exists=%v), want (1, true)", metrics.MetricTunnelDurationSeconds, wantResult, count, ok)
+	}
+	wantSec := wantDur.Seconds()
+	if math.Abs(sum-wantSec) > 1e-9 {
+		t.Fatalf("%s result=%q sample_sum=%v, want %v", metrics.MetricTunnelDurationSeconds, wantResult, sum, wantSec)
+	}
+}
+
+// readDurationSample returns sample_count and sample_sum of metadata_proxy_tunnel_duration_seconds for wantResult.
+func readDurationSample(t *testing.T, reg *prometheus.Registry, wantResult string) (uint64, float64, bool) {
 	t.Helper()
 	fams, err := reg.Gather()
 	if err != nil {
@@ -648,11 +669,12 @@ func assertDurationResultRecorded(t *testing.T, reg *prometheus.Registry, wantRe
 		}
 		for _, m := range fam.GetMetric() {
 			for _, lp := range m.GetLabel() {
-				if lp.GetName() == "result" && lp.GetValue() == wantResult && m.GetHistogram().GetSampleCount() == 1 {
-					return
+				if lp.GetName() == "result" && lp.GetValue() == wantResult {
+					h := m.GetHistogram()
+					return h.GetSampleCount(), h.GetSampleSum(), true
 				}
 			}
 		}
 	}
-	t.Fatalf("%s missing sample_count=1 series with result=%q", metrics.MetricTunnelDurationSeconds, wantResult)
+	return 0, 0, false
 }

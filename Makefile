@@ -236,7 +236,7 @@ tools-test: ## go vet + go test -race over tools/
 
 # api-gosec scans tools/ without the tag (it runs over ./...); this is the scan with it.
 tools-gosec: ## gosec over tools/ built with the apicompatgate tag
-	$(MAKE) api-gosec GOSEC_PKG=$(TOOLS_PKG) GOSEC_TAGS=$(TOOLS_TAG) GOSEC_SARIF=api/tmp/gosec-tools.sarif
+	$(MAKE) api-gosec GOSEC_PKG="$(TOOLS_PKG)" GOSEC_TAGS=$(TOOLS_TAG) GOSEC_SARIF=api/tmp/gosec-tools.sarif
 
 # Codacy's Opengrep Python rules over every tracked Python file, through the @codacy/analysis-cli
 # pinned by tools/ci/codacy_opengrep/package-lock.json, ratcheted by the committed baseline; the
@@ -257,7 +257,7 @@ metadata-proxy-verify: ## golangci-lint + go fix + go vet + go test -race + gose
 	go fix -diff $(METADATA_PROXY_PKG)
 	go vet $(METADATA_PROXY_PKG)
 	go test -race -count=1 -timeout=120s $(METADATA_PROXY_PKG)
-	$(MAKE) api-gosec GOSEC_PKG=$(METADATA_PROXY_PKG) GOSEC_SARIF=api/tmp/gosec-metadata-proxy.sarif
+	$(MAKE) api-gosec GOSEC_PKG="$(METADATA_PROXY_PKG)" GOSEC_SARIF=api/tmp/gosec-metadata-proxy.sarif
 	$(MAKE) metadata-proxy-vuln
 
 metadata-proxy-vuln: govulncheck-install ## govulncheck at the tools/go/go.mod pin over metadata-proxy/ on the go.mod Go release, version printed first
