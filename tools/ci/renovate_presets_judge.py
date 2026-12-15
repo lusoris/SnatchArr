@@ -124,6 +124,9 @@ FORBIDDEN_DOCKER_RULE_KEYS: tuple[str, ...] = (
 
 KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
 
+# Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
+BOOLEAN_RULE_KEYS: tuple[str, ...] = ("enabled", "updateNotScheduled")
+
 EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
 
 SKIP_WALK_KEYS = frozenset({"content", "onboardingConfig"})
@@ -282,8 +285,9 @@ def validate_rule_keys(where: str, obj: dict[str, object]) -> None:
     for key in obj:
         if key not in KNOWN_RULE_KEYS:
             raise RefusedError(f"{where}: unknown rule key {key!r}")
-    if "enabled" in obj and not isinstance(obj["enabled"], bool):
-        raise ConfigError(f"{where}: key 'enabled' must be a boolean")
+    for key in BOOLEAN_RULE_KEYS:
+        if key in obj and not isinstance(obj[key], bool):
+            raise ConfigError(f"{where}: key {key!r} must be a boolean")
 
 
 def append_unique_strings(bucket: list[str], items: object) -> None:
