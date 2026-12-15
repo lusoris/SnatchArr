@@ -18,6 +18,7 @@ trap 'rm -rf "$tmp"' EXIT
 failed=0
 sonarr_key=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
 radarr_key=$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')
+long_key=$(head -c 65538 /dev/zero | tr '\0' 'k')
 
 # fresh NAME: an empty WORK folder for case NAME with the files the harness writes, no key.
 fresh() {
@@ -36,7 +37,10 @@ check() {
     shift 4
     [ "$#" -gt 0 ] || set -- SNATCHARR_LIVE_KEY_SONARR="$sonarr_key" SNATCHARR_LIVE_KEY_RADARR="$radarr_key"
     out=$(env "$@" python3 -I "$setup" "$work" --check-keys 2>&1) || got=$?
-    if [ "$got" -ne "$want" ]; then
+    if [[ "$out" == *"$sonarr_key"* || "$out" == *"$radarr_key"* || "$out" == *"$long_key"* ]]; then
+        echo "FAIL $name: output holds a key" >&2
+        failed=1
+    elif [ "$got" -ne "$want" ]; then
         echo "FAIL $name: exit $got, want $want: $out" >&2
         failed=1
     elif [ -z "$needle" ] && [ -n "$out" ]; then
@@ -44,9 +48,6 @@ check() {
         failed=1
     elif [ -n "$needle" ] && [[ "$out" != *"$needle"* ]]; then
         echo "FAIL $name: output lacks \"$needle\": $out" >&2
-        failed=1
-    elif [[ "$out" == *"$sonarr_key"* || "$out" == *"$radarr_key"* ]]; then
-        echo "FAIL $name: output holds a key" >&2
         failed=1
     else
         echo "ok   $name: exit $got"
@@ -68,6 +69,12 @@ check key_in_subfolder 1 "stalled/title/notes.txt holds an *arr API key" "$work"
 work=$(fresh boundary)
 { head -c 65526 /dev/zero | tr '\0' 'a'; printf '%s\n' "$sonarr_key"; } >"$work/stalled/big.bin"
 check key_across_block 1 "stalled/big.bin holds an *arr API key" "$work"
+
+# The 65537-byte overlap must retain the entire first block, including the key's start.
+work=$(fresh long_key)
+printf 'aaaaaaaaaa%s' "$long_key" >"$work/stalled/long.bin"
+check key_longer_than_block 1 "stalled/long.bin holds an *arr API key" "$work" \
+    SNATCHARR_LIVE_KEY_SONARR="$long_key" SNATCHARR_LIVE_KEY_RADARR="$radarr_key"
 
 work=$(fresh below_dl)
 printf '%s\n' "$sonarr_key" >"$work/dl/library/config.txt"

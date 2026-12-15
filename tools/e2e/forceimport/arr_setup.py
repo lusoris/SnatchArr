@@ -384,7 +384,7 @@ def file_holds(path, needles):
                 window = tail + block
                 if any(n in window for n in needles):
                     return True
-                tail = window[len(window) - overlap:] if overlap else b""
+                tail = window[-overlap:] if overlap else b""
     except OSError as err:
         raise SetupError(f"forceimport-live: cannot read {path}: {err.strerror}") from None
     raise SetupError(f"forceimport-live: {path} grew while it was read")
