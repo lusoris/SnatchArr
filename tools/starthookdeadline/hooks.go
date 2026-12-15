@@ -7,50 +7,29 @@ package starthookdeadline
 import (
 	"go/ast"
 	"go/token"
-	"path/filepath"
+	"go/types"
 	"strconv"
 )
 
 // hookCalls are the fx functions whose first argument is a start hook.
 var hookCalls = map[string]bool{"StartHook": true, "StartStopHook": true}
 
-// hookFindings reports the start hooks of f whose context reaches a fixed deadline. Each hook
-// resolves calls through the variables of every function that encloses it.
-func (idx index) hookFindings(fset *token.FileSet, root string, f *file, ts *types) []Finding {
+// hookFindings reports the start hooks of f whose context reaches a fixed deadline.
+func (idx index) hookFindings(prog *program, fset *token.FileSet, root string, f *file) []Finding {
 	fxName := importName(f, fxPath)
 	if fxName == "" {
 		return nil
 	}
 	var out []Finding
-	var stack []ast.Node
 	ast.Inspect(f.ast, func(n ast.Node) bool {
-		if n == nil {
-			stack = stack[:len(stack)-1]
-			return true
-		}
-		stack = append(stack, n)
 		if hook := startHook(n, fxName); hook != nil {
-			if msg := idx.hookMessage(enclosingScope(f, ts, stack), hook); msg != "" {
-				out = append(out, Finding{Pos: position(fset, root, hook.Pos()), Message: msg})
+			if msg := idx.hookMessage(prog, hook); msg != "" {
+				out = append(out, newFinding(fset, root, hook.Pos(), msg))
 			}
 		}
 		return true
 	})
 	return out
-}
-
-// enclosingScope builds the scope of every function declaration and literal on stack.
-func enclosingScope(f *file, ts *types, stack []ast.Node) scope {
-	env := scope{f: f, ts: ts, vars: map[string]string{}}
-	for _, n := range stack {
-		switch fn := n.(type) {
-		case *ast.FuncDecl:
-			env.addFunc(fn.Recv, fn.Type, fn.Body)
-		case *ast.FuncLit:
-			env.addFunc(nil, fn.Type, fn.Body)
-		}
-	}
-	return env
 }
 
 // importName returns the local name of path in f, or "" when f does not import it.
@@ -112,31 +91,41 @@ func isFxSelector(expr ast.Expr, fxName, name string) bool {
 }
 
 // hookMessage explains how the start hook's context reaches a fixed deadline, or returns "".
-func (idx index) hookMessage(env scope, hook ast.Expr) string {
-	f := env.f
-	lit, ok := hook.(*ast.FuncLit)
+func (idx index) hookMessage(prog *program, hook ast.Expr) string {
+	lit, ok := ast.Unparen(hook).(*ast.FuncLit)
 	if !ok {
-		if idx.reaches(env.resolve(hook), 0) {
+		if idx.reaching(prog.callees(hook), 0) != nil {
 			return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes"
 		}
 		return ""
 	}
-	params := contextParams(f, lit.Type)
-	name, ok := params[0]
-	if !ok {
+	param := hookContext(prog, lit)
+	if param == nil {
 		return ""
 	}
-	names := aliases(lit.Body, name)
-	if wrapsInDeadline(f, lit.Body, names) {
+	res := follow(prog, lit.Body, param)
+	if res.deadline {
 		return "fx start hook wraps its start context in a fixed deadline; pass the context on as it comes"
 	}
-	for _, p := range passedOn(env, lit.Body, names) {
-		if idx.reaches(p.callees, p.arg) {
-			return "fx start hook passes its start context to " + p.callees[0] + " (argument " + strconv.Itoa(p.arg+1) +
+	for _, p := range res.passings {
+		if fn := idx.reaching(p.callees, p.arg); fn != nil {
+			return "fx start hook passes its start context to " + funcKey(fn) + " (argument " + strconv.Itoa(p.arg+1) +
 				"), which wraps it in a fixed deadline; fx already bounds start, so pass the context on as it comes"
 		}
 	}
 	return ""
+}
+
+// hookContext returns the first parameter of a hook literal when it is a named context.Context.
+func hookContext(prog *program, lit *ast.FuncLit) types.Object {
+	if lit.Type.Params == nil || len(lit.Type.Params.List) == 0 || len(lit.Type.Params.List[0].Names) == 0 {
+		return nil
+	}
+	obj := prog.info.Defs[lit.Type.Params.List[0].Names[0]]
+	if obj == nil || obj.Name() == "_" || !isContext(obj.Type()) {
+		return nil
+	}
+	return obj
 }
 
 // maxSelectorDepth bounds the selector chain exprName renders (HISS-02).
@@ -157,14 +146,4 @@ func exprName(expr ast.Expr) string {
 		}
 	}
 	return "(expression)" + name
-}
-
-// position renders pos as a root-relative file:line.
-func position(fset *token.FileSet, root string, pos token.Pos) string {
-	p := fset.Position(pos)
-	rel, err := filepath.Rel(root, p.Filename)
-	if err != nil {
-		rel = p.Filename
-	}
-	return filepath.ToSlash(rel) + ":" + strconv.Itoa(p.Line)
 }

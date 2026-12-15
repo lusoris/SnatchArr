@@ -5,10 +5,13 @@
 package starthookdeadline
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestScanFixtures replays one fixture module per case: the red ones each hold one start hook
@@ -34,7 +37,7 @@ func TestScanFixtures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.dir, func(t *testing.T) {
 			t.Parallel()
-			got, err := Scan(writeModule(t, fixtures[tc.dir]))
+			got, err := Scan(testContext(t), writeModule(t, fixtures[tc.dir]))
 			if err != nil {
 				t.Fatalf("Scan() err = %v", err)
 			}
@@ -62,7 +65,7 @@ func TestScanRefusesBadRoot(t *testing.T) {
 	writeFile(t, filepath.Join(broken, "go.mod"), "module example.com/b\n")
 	writeFile(t, filepath.Join(broken, "b.go"), "package b\nfunc {\n")
 	for name, root := range map[string]string{"no go.mod": empty, "no module line": noModule, "parse error": broken} {
-		if _, err := Scan(root); err == nil {
+		if _, err := Scan(testContext(t), root); err == nil {
 			t.Errorf("%s: Scan() err = nil, want an error", name)
 		}
 	}
@@ -71,7 +74,7 @@ func TestScanRefusesBadRoot(t *testing.T) {
 // TestRepository runs the check on this repository: no start hook may reach a fixed deadline.
 func TestRepository(t *testing.T) {
 	t.Parallel()
-	got, err := Scan(filepath.Join("..", ".."))
+	got, err := Scan(testContext(t), filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("Scan(repository) err = %v", err)
 	}
@@ -101,5 +104,50 @@ func writeFile(t *testing.T, path, body string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// testDeadline bounds every scan a test runs.
+const testDeadline = 90 * time.Second
+
+// testContext returns a context that ends with the test or after testDeadline.
+func testContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+// TestScanResolution replays the resolution cases: names through go/types, start contexts
+// followed in source order, the reaching callee named, and findings in line order.
+func TestScanResolution(t *testing.T) {
+	t.Parallel()
+	for _, tc := range resolveCases {
+		t.Run(tc.dir, func(t *testing.T) {
+			t.Parallel()
+			got, err := Scan(testContext(t), writeModule(t, resolveFixtures[tc.dir]))
+			if err != nil {
+				t.Fatalf("Scan() err = %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("Scan() = %v, want %d findings %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i].String(), w) {
+					t.Fatalf("finding %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
+// TestScanEndedContext covers a context that has already ended: Scan returns its error.
+func TestScanEndedContext(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	root := writeModule(t, fixtures["helper"])
+	if _, err := Scan(ctx, root); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Scan(ended context) err = %v, want errors.Is(_, context.Canceled)", err)
 	}
 }

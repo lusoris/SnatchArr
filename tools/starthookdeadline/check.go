@@ -5,22 +5,23 @@
 // Package starthookdeadline finds fx start hooks whose start context reaches a fixed deadline
 // through a function the hook calls. fx bounds start with the app's start deadline and passes it
 // to every start hook; a shorter fixed deadline on that context fails start on a loaded host
-// while the start deadline still has time left (issue 1499).
+// while the start deadline still has time left (issue 1499). The Semgrep rule
+// fx-start-hook-fixed-timeout (.semgrep.yml) sees a deadline written inside the hook only.
 //
-// The Semgrep rule fx-start-hook-fixed-timeout (.semgrep.yml) sees a deadline written inside
-// the hook only: Semgrep CE taint is intraprocedural. This check follows the context through
-// calls across the packages of the module (review of PR 1516), from the syntax alone:
-//
-//   - a function call resolves to that function;
-//   - a method call x.M or x.f.M resolves through the declared type of x (a receiver,
-//     parameter, typed local, or composite-literal local) or of its struct field f;
-//   - on an interface type it resolves to M on every module type whose methods cover the
-//     interface's own method names.
-//
-// A method call on a receiver of unknown type (a call result, a map entry) is not followed.
+// The packages of the module are type-checked with go/types in dependency order, without the go
+// command: context and time are small checked stubs, every other package outside the module is
+// an empty package, so selectors on it resolve to nothing. Calls resolve by object identity:
+// functions, methods through their receiver's type and struct fields, and interface methods to
+// that method on every module type that implements the interface. The variables holding a start
+// context are followed in source order through assignments, nested blocks and closures, and
+// through the context results of WithCancel, WithCancelCause, WithValue, errgroup.WithContext
+// and signal.NotifyContext. Not followed: contexts stored in struct fields, maps or channels,
+// calls through function values, and methods of types declared outside the module.
 package starthookdeadline
 
 import (
+	"cmp"
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -28,28 +29,20 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
 	"strings"
 )
 
-// Bounds of the scan (HISS-02): files read, alias rounds per function, propagation rounds.
-const (
-	maxFiles       = 20000
-	maxAliasRounds = 8
-)
+// maxFiles bounds the files one scan reads (HISS-02).
+const maxFiles = 20000
 
 const (
-	contextPath = "context"
-	fxPath      = "go.uber.org/fx"
+	contextPath  = "context"
+	errgroupPath = "golang.org/x/sync/errgroup"
+	fxPath       = "go.uber.org/fx"
+	signalPath   = "os/signal"
 )
-
-// fixedDeadline names the context constructors that set a fixed deadline.
-var fixedDeadline = map[string]bool{
-	"WithTimeout":       true,
-	"WithDeadline":      true,
-	"WithTimeoutCause":  true,
-	"WithDeadlineCause": true,
-}
 
 // skippedDirs are never scanned: dependencies, fixtures, the SPA, and generated code.
 var skippedDirs = map[string]bool{
@@ -63,6 +56,9 @@ var skippedDirs = map[string]bool{
 type Finding struct {
 	Pos     string
 	Message string
+
+	file      string
+	line, col int
 }
 
 func (f Finding) String() string { return f.Pos + ": " + f.Message }
@@ -74,26 +70,56 @@ type file struct {
 	imports map[string]string // local name -> import path
 }
 
+// scanResult carries the outcome of the scan goroutine.
+type scanResult struct {
+	findings []Finding
+	err      error
+}
+
 // Scan reports every start hook under root (a module root holding go.mod) whose start context
-// reaches a fixed deadline, sorted by position.
-func Scan(root string) ([]Finding, error) {
+// reaches a fixed deadline, sorted by file, line and column. It returns ctx's error when ctx ends
+// first, also while a file read is pending.
+func Scan(ctx context.Context, root string) ([]Finding, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", root, err)
+	}
+	done := make(chan scanResult, 1)
+	go func() {
+		findings, err := scan(ctx, root)
+		done <- scanResult{findings: findings, err: err}
+	}()
+	select {
+	case res := <-done:
+		return res.findings, res.err
+	case <-ctx.Done():
+		return nil, fmt.Errorf("scan %s: %w", root, ctx.Err())
+	}
+}
+
+// scan parses and type-checks the module under root and collects the findings of every file.
+func scan(ctx context.Context, root string) ([]Finding, error) {
 	module, err := modulePath(root)
 	if err != nil {
 		return nil, err
 	}
 	fset := token.NewFileSet()
-	files, err := parseModule(fset, root, module)
+	files, err := parseModule(ctx, fset, root, module)
 	if err != nil {
 		return nil, err
 	}
-	ts := collectTypes(files)
-	idx := buildIndex(files, ts)
+	prog, err := check(fset, files)
+	if err != nil {
+		return nil, err
+	}
+	idx := buildIndex(prog, files)
 	idx.propagate()
 	var out []Finding
 	for i := range files {
-		out = append(out, idx.hookFindings(fset, root, &files[i], ts)...)
+		out = append(out, idx.hookFindings(prog, fset, root, &files[i])...)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Pos < out[j].Pos })
+	slices.SortFunc(out, func(a, b Finding) int {
+		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.col, b.col))
+	})
 	return out, nil
 }
 
@@ -111,8 +137,8 @@ func modulePath(root string) (string, error) {
 	return "", fmt.Errorf("go.mod under %s has no module line", root)
 }
 
-// parseModule parses every non-test Go file of the module.
-func parseModule(fset *token.FileSet, root, module string) ([]file, error) {
+// parseModule parses every non-test Go file of the module, checking ctx before each file.
+func parseModule(ctx context.Context, fset *token.FileSet, root, module string) ([]file, error) {
 	var files []file
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -123,6 +149,9 @@ func parseModule(fset *token.FileSet, root, module string) ([]file, error) {
 		}
 		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
 			return nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
 		if len(files) >= maxFiles {
 			return fmt.Errorf("more than %d Go files under %s", maxFiles, root)
@@ -170,7 +199,10 @@ func parseFile(fset *token.FileSet, root, module, path string) (file, error) {
 	}
 	imports := map[string]string{}
 	for _, spec := range parsed.Imports {
-		ipath := strings.Trim(spec.Path.Value, `"`)
+		ipath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return file{}, fmt.Errorf("import path in %s: %w", path, err)
+		}
 		name := ipath[strings.LastIndex(ipath, "/")+1:]
 		if spec.Name != nil {
 			name = spec.Name.Name
@@ -178,4 +210,15 @@ func parseFile(fset *token.FileSet, root, module, path string) (file, error) {
 		imports[name] = ipath
 	}
 	return file{pkg: pkg, ast: parsed, imports: imports}, nil
+}
+
+// newFinding places msg at pos as a root-relative file:line.
+func newFinding(fset *token.FileSet, root string, pos token.Pos, msg string) Finding {
+	p := fset.Position(pos)
+	rel, err := filepath.Rel(root, p.Filename)
+	if err != nil {
+		rel = p.Filename
+	}
+	rel = filepath.ToSlash(rel)
+	return Finding{Pos: rel + ":" + strconv.Itoa(p.Line), Message: msg, file: rel, line: p.Line, col: p.Column}
 }
