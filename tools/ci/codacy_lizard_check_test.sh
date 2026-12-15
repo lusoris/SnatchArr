@@ -4,8 +4,8 @@
 #
 # Plant unusable Lizard cache entries; the wrapper must rebuild each one and reuse a usable one without
 # a write. Planted interpreters and a planted `python3 -m venv` keep every case but the first offline:
-# two wrappers on one empty cache must leave one environment, and a failed or interrupted install must
-# leave nothing behind. Also check that its pip call sets a socket timeout and a retry count, and that
+# two wrappers on one empty cache must leave one environment, a wrapper must not move an environment
+# while another holds the cache lock, and a failed or interrupted install must leave nothing behind. Also check that its pip call sets a socket timeout and a retry count, and that
 # workflows-verify takes the base ref of the shrink check from LIZARD_BASE_REF, which CI sets as it
 # sets OPENGREP_BASE_REF. Every wait runs under tools/ci/run_bounded.py.
 set -euo pipefail
@@ -36,9 +36,12 @@ fail() {
 bounded() {
     python3 -I "$HERE/run_bounded.py" "$@"
 }
-# Names directly inside a cache directory, dot entries included.
+# Names directly inside a cache directory, dot entries included, except the cache lock file.
 entries() {
-    (cd "$1" && ls -A)
+    local name
+    for name in $(cd "$1" && ls -A); do
+        [ "$name" = .lizard.lock ] || printf '%s\n' "$name"
+    done
 }
 # usable_env DIR: true when the interpreter of the environment DIR imports every required module.
 usable_env() {
@@ -65,6 +68,7 @@ cat > "$fake/interpreter" <<'SH'
 #!/bin/sh
 env_dir=${0%/*}/..
 if [ "$2" = -c ]; then
+  [ -z "${FAKE_USABLE_LOG:-}" ] || echo "$0" >> "$FAKE_USABLE_LOG"
   test -f "$env_dir/ready"
   exit "$?"
 fi
@@ -245,6 +249,59 @@ usable_env "$broken_venv" || fail 'broken interpreter: the rebuilt environment c
 [ "$(entries "$real" | wc -l | tr -d ' ')" = 2 ] || fail "broken interpreter: expected two directories, found: $(entries "$real")"
 [ -f "$old_venv/.installed" ] || fail 'requirements-only cache was changed'
 echo 'ok   broken interpreter rebuilt; requirements-only cache ignored'
+
+# A wrapper publishes only under the cache lock and rechecks there: while another holder keeps the
+# lock, the planted unusable environment stays in place; the usable one that holder publishes before
+# it releases the lock is kept and never moved, not even away and back. The planted interpreter logs
+# every environment the wrapper checks (FAKE_USABLE_LOG).
+locked=$work/locked
+locked_venv=$locked/lizard-$cache_key
+mkdir -p "$locked_venv/bin"
+cp "$fake/interpreter" "$locked_venv/bin/python"
+chmod +x "$locked_venv/bin/python"
+touch "$locked_venv/planted-unusable"
+(
+    # shellcheck source=tools/ci/file_lock.sh
+    . "$HERE/file_lock.sh"
+    file_lock "$locked/.lizard.lock" 10 || exit 1
+    : > "$work/lock-held"
+    for _ in $(seq 1 300); do
+        [ ! -e "$work/lock-release" ] || exit 0
+        sleep 0.1
+    done
+) &
+holder=$!
+for _ in $(seq 1 100); do
+    [ ! -e "$work/lock-held" ] || break
+    sleep 0.1
+done
+[ -e "$work/lock-held" ] || fail 'cache lock: the holder did not take the lock'
+planted "$locked" FAKE_USABLE_LOG="$work/locked-usable.log" > "$work/locked-out" 2>&1 &
+waiter=$!
+for _ in $(seq 1 100); do
+    [ ! -s "$locked.log" ] || break
+    sleep 0.1
+done
+[ -s "$locked.log" ] || fail 'cache lock: the wrapper never ran pip'
+sleep 1
+[ -e "$locked_venv/planted-unusable" ] || fail 'cache lock: the wrapper moved the environment while another process held the cache lock'
+mv "$locked_venv" "$work/locked-aside"
+mkdir -p "$locked_venv/bin"
+cp "$fake/interpreter" "$locked_venv/bin/python"
+chmod +x "$locked_venv/bin/python"
+touch "$locked_venv/ready" "$locked_venv/published-by-holder"
+: > "$work/lock-release"
+wait "$holder" || fail 'cache lock: the holder failed'
+status=0
+wait "$waiter" || status=$?
+[ "$status" -eq 0 ] || { cat "$work/locked-out"; fail "cache lock: wrapper exited $status"; }
+[ -e "$locked_venv/published-by-holder" ] || fail 'cache lock: the wrapper replaced the environment published under the lock'
+# Moving it away and back leaves the same end state but breaks a run that starts it in between.
+if grep -qF '/.lizard-old.' "$work/locked-usable.log"; then
+    fail 'cache lock: the wrapper moved the environment published under the lock away before keeping it'
+fi
+only_env "$locked" 'cache lock' > /dev/null
+echo 'ok   publication waits for the cache lock and keeps an environment published meanwhile'
 
 # The shrink check of workflows-verify compares against LIZARD_BASE_REF. Read as text: make -n would run the
 # recipe, since .ONESHELL joins it with its $(MAKE) line.

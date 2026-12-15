@@ -18,6 +18,8 @@ case "$(uname -s)" in
 esac
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
+# shellcheck source=tools/ci/file_lock.sh
+. "$here/file_lock.sh"
 requirements="$root/tools/lizard/requirements.txt"
 mkdir -p "$cache"
 cache="$(cd "$cache" && pwd)"
@@ -53,9 +55,26 @@ install_env() {
     return 1
   fi
 }
-# Publish the verified build at the final path. An unusable environment there is renamed away first;
-# an environment another process published in the meantime wins and the own copy is dropped.
+# Publish the verified build at the final path, under the cache lock (tools/ci/file_lock.sh,
+# at most 300 s), so no wrapper moves an environment another one published after its first
+# check. Under the lock a usable environment wins and the own copy is dropped; an unusable one
+# is renamed away first. Without fcntl (file_lock 2) the step says so and publishes unlocked.
 publish() {
+  locked=0
+  lock_rc=0
+  file_lock "$cache/.lizard.lock" 300 || lock_rc=$?
+  case "$lock_rc" in
+    0) locked=1 ;;
+    2) echo "codacy-lizard: cache lock unavailable; publishing $venv unlocked" >&2 ;;
+    *) echo "codacy-lizard: cache lock $cache/.lizard.lock still held after 300 s" >&2; return 1 ;;
+  esac
+  publish_rc=0
+  replace || publish_rc=$?
+  [ "$locked" -eq 0 ] || file_unlock
+  return "$publish_rc"
+}
+# replace: the publication step of publish, run with the cache lock held.
+replace() {
   if usable "$venv"; then
     return 0
   fi
