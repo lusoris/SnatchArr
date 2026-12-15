@@ -111,6 +111,7 @@ MEASURED_RULE_KEYS = frozenset({
     "replacementVersion",
     "schedule",
     "semanticCommitType",
+    "updateNotScheduled",
     "versionCompatibility",
     "versioning",
 })
