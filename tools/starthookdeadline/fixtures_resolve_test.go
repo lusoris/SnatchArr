@@ -270,6 +270,39 @@ func register(lc fx.Lifecycle) {
 `,
 		"go.mod": "module example.com/m\n\ngo 1.27\n",
 	},
+	"errgroup-child": {
+		"app.go": `// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package app
+
+import (
+	"context"
+	"time"
+
+	"go.uber.org/fx"
+	"golang.org/x/sync/errgroup"
+)
+
+var _ = time.Second
+
+func check(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return ctx.Err()
+}
+
+func register(lc fx.Lifecycle) {
+	lc.Append(fx.Hook{OnStart: func(ctx context.Context) error {
+		g, child := errgroup.WithContext(ctx)
+		_ = g
+		return check(child)
+	}})
+}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
 	"second-implementer": {
 		"app.go": `// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 //
@@ -444,6 +477,7 @@ var resolveCases = []struct {
 	{"nested-shadow", []string{"app.go:23: fx start hook passes its start context to example.com/m.check (argument 1)"}},
 	{"withcancel-child", []string{"app.go:23: fx start hook passes its start context to example.com/m.check (argument 1)"}},
 	{"withcancel-background", []string{}},
+	{"errgroup-child", []string{"app.go:24: fx start hook passes its start context to example.com/m.check (argument 1)"}},
 	{"second-implementer", []string{"app.go:33: fx start hook passes its start context to example.com/m.beta.Start (argument 1)"}},
 	{"line-order", []string{"app.go:16: fx start hook wraps its start context in a fixed deadline", "app.go:113: fx start hook wraps its start context in a fixed deadline"}},
 }
