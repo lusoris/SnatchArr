@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Validate lane-brief refusal patterns and replay their planted cases."""
+"""Validate lane-brief refusal patterns and replay their planted cases.
+
+The parent process only parses arguments, starts child processes and adds up their status codes. Every
+search with a configured or synthetic pattern (replay of the planted cases, replay mutations, timing
+cases and the witnesses) runs in a child process through run_child, which joins the child at a
+deadline and kills it when it outlives the deadline, so a catastrophic pattern fails the check instead
+of stalling it. A child that dies without a result counts as a failure. The self-test also proves
+the deadline for both the replay and the timing phase, and that the timing bound or the deadline
+catches two patterns that were once too slow.
+"""
 # Platform (HISS-21): Linux, macOS and Windows; requires python3 with PyYAML. The CI job runs it on Linux
 # only, where the host lane runner that applies these patterns runs (.github/workflows/ci.yml).
 
 from __future__ import annotations
 
 import argparse
+import io
 import multiprocessing
 import re
 import sys
@@ -42,19 +52,28 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 96
+MAX_CASES = 128
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 22
+MAX_TIMING_CASES = 28
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
 # Every printable character of the patterns also becomes a single-character run input, at most this many.
 MAX_RUN_CHARACTERS = 96
-# The timing cases run in a child process killed at this deadline, so a backtracking pattern fails the check
-# instead of stalling it; the witness proves the kill with a short deadline.
+# Each child process is killed at its deadline, so a backtracking pattern fails the check instead of
+# stalling it; the witnesses prove the kill with a short deadline.
 TIMING_DEADLINE_S = 300
+REPLAY_DEADLINE_S = 60
 WITNESS_DEADLINE_S = 10
+# Child status codes: the task passed, failed, found an invalid configuration, or was killed at the deadline.
+CHILD_OK = 0
+CHILD_FAILED = 1
+CHILD_CONFIG = 2
+CHILD_KILLED = 3
 CATASTROPHIC_PATTERN = r"(?:a+)+b"
+REPLAY_CATASTROPHIC_PATTERN = r"(?:.*)+NEVER_MATCH_THIS"
+# The make-line pattern before its prefix words got one path each: exponential on repeated env words.
+OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)"
 MAKE_LINE_INDEX = 6
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
@@ -87,7 +106,7 @@ REFUSE_CASES = (
         None,
     ),
     ("bare make span", "`make`", 1),
-    ("make directory flag and lint target", "`cd api && make -C api lint`", 1),
+    ("make directory flag and lint target", "`cd api && make -C api lint`", None),
     ("make after assignment", "`FOO=1 make test`", 1),
     ("make after timeout", "`timeout 60 make test`", 1),
     ("gmake span", "`gmake`", 1),
@@ -144,7 +163,7 @@ REFUSE_CASES = (
     ),
     ("python module ruff format", "`python -m ruff format tools`", 8),
     ("make after cd and", "cd api && make lint", 9),
-    ("make after sudo", "sudo make check", 9),
+    ("make after sudo", "sudo make check", 6),
     ("fenced make after cd", "```sh\ncd api && make lint\n```", 9),
     ("subshell make", "(cd api; make test)", 9),
     (
@@ -157,14 +176,51 @@ REFUSE_CASES = (
         ".tmp/lane-return.md and the notes file, which the launcher writes at the end, only if it ran",
         7,
     ),
-    ("prettier file then write span", "`prettier web/src --write`", 10),
-    ("prettier file then write line", "prettier web/src --write", 10),
-    ("python module black", "python3 -m black .", 10),
+    ("prettier file then write span", "`prettier web/src --write`", None),
+    ("prettier file then write line", "prettier web/src --write", None),
+    ("python module black", "python3 -m black .", None),
     ("black span", "`black .`", 10),
     ("yapf span", "`yapf -i x.py`", 10),
     ("isort span", "`isort .`", 10),
     ("pnpm format alias", "`pnpm --dir web run format`", 11),
     ("npm format alias", "npm run format", 11),
+    ("make build after cd and", "cd api && make build", 9),
+    ("make after echo semicolon", "echo x; make lint", 9),
+    ("make after go build and", "go build ./... && make lint", 9),
+    ("make after or", "false || make lint", 9),
+    ("env make line", "env make lint", 6),
+    ("env assignment make line", "env VAR=value make lint", 6),
+    ("timeout env make line", "timeout 5s env make lint", 6),
+    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 9),
+    ("sudo flag make after pipe", "a | sudo -E make lint", 9),
+    (
+        "return file condition on next line",
+        "Write .tmp/lane-return.md with the verdict\nwhen you are done.",
+        13,
+    ),
+    ("env unset make line", "env -u HOME make lint", 6),
+    ("nice flag make line", "nice -n 5 make lint", 6),
+    ("absolute make line", "/usr/bin/make lint", 6),
+    ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 6),
+    (
+        "return file then condition on next line",
+        "Write .tmp/lane-return.md\nonly if you changed any code in this round.",
+        13,
+    ),
+    (
+        "condition then return file on next line",
+        "If you changed code,\nwrite .tmp/lane-return.md",
+        14,
+    ),
+    ("python module black tools", "python3 -m black tools", 12),
+    ("prettier source file", "prettier src/app.js", 12),
+    ("prettier directory span", "`prettier web/src`", 12),
+    ("prettier dot", "prettier .", 12),
+    ("pnpm silent format", "pnpm --silent format", 11),
+    ("pnpm silent run format", "pnpm --silent run format", 11),
+    ("pnpm format script", "pnpm format", 11),
+    ("pnpm run silent format", "pnpm run --silent format", 11),
+    ("pnpm dir run format line", "pnpm --dir web run format", 11),
 )
 ACCEPT_CASES = (
     (
@@ -241,6 +297,29 @@ ACCEPT_CASES = (
     ),
     ("pnpm lint script", "`pnpm --dir web run lint`"),
     ("format word prose", "pnpm output keeps its format"),
+    (
+        "return file then period",
+        "Write .tmp/lane-return.md with the verdict.",
+    ),
+    (
+        "return file period then condition",
+        "Write .tmp/lane-return.md.\nIf the apply fails, stop.",
+    ),
+    (
+        "condition period then return file",
+        "If the apply fails, stop.\nWrite .tmp/lane-return.md",
+    ),
+    (
+        "condition list item then return file item",
+        "- If the apply fails, stop\n- write .tmp/lane-return.md",
+    ),
+    (
+        "make verbs in prose",
+        "Make sure; make the case fail; make each case red.",
+    ),
+    ("prettier comparison prose", "a prettier layout, prettier than before."),
+    ("env word prose", "env names the variable that make reads"),
+    ("pnpm silent lint script", "pnpm --silent run lint"),
 )
 TIMING_UNITS = (
     "`",
@@ -265,6 +344,12 @@ TIMING_UNITS = (
     "pnpm --a ",
     "black ",
     "lane-return.md if ",
+    "env ",
+    "&& env ",
+    "; make ",
+    "a/",
+    "if a\n",
+    "lane-return.md a\n",
 )
 TIMING_LENGTHS = (16384, 65536)
 
@@ -702,19 +787,6 @@ def timing_exceeded(timings: list[float]) -> bool:
     return timings[1] > 0.05 and ratio > 8
 
 
-def timing_regression_witness() -> int:
-    """Prove the timing gate detects the previously quadratic span pattern."""
-    pattern = re.compile(SLOW_SPAN_PATTERN)
-    timings: list[float] = []
-    for length in TIMING_LENGTHS:
-        text = adversarial_text(TIMING_UNITS[4], length)
-        timings.append(fastest_search([pattern], text))
-    caught = timing_exceeded(timings)
-    label = f"timing regression witness: {timings[0]:.6f}s -> {timings[1]:.6f}s"
-    print(f"{'ok   ' if caught else 'FAIL '} {label}")
-    return 0 if caught else 1
-
-
 def fastest_search(patterns: list[re.Pattern[str]], text: str) -> float:
     """Return the fastest of TIMING_REPEATS searches of text with every pattern."""
     best = float("inf")
@@ -767,60 +839,158 @@ def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
     return failed
 
 
-def timing_child_main(config: str, result: Synchronized) -> None:
-    """Child-process entry of timing_child: run the timing cases of config, store 0, 1 or 2 in result."""
+def replay_task(config: str) -> int:
+    """Child task: replay the planted cases against the patterns of config and print every case."""
     try:
         compiled = load_validated(Path(config), require_all=True)
     except ConfigError as err:
         print(f"FAIL configuration: {err}")
-        result.value = 2
-        return
-    result.value = 1 if guarded_section("timing", lambda: timing_cases(compiled)) else 0
+        return CHILD_CONFIG
+    return CHILD_FAILED if replay_cases(compiled) else CHILD_OK
 
 
-def timing_child(path: Path, deadline: float) -> int:
-    """Run the timing cases of path in a child process killed at deadline; 1 on a failure or the kill.
+def repository_replay_task() -> int:
+    """Child task: replay the current repository patterns against all planted cases."""
+    baseline = load_validated(DEFAULT_CONFIG, require_all=True)
+    baseline_failures = replay_cases(baseline, emit=False)
+    if baseline_failures:
+        print(f"FAIL repository replay: {baseline_failures[0]}")
+        return CHILD_FAILED
+    print("ok   repository replay")
+    return CHILD_OK
 
-    A separate process, not a thread: a catastrophic pattern holds the regex engine, and only
-    killing the process stops it.
+
+def mutation_task() -> int:
+    """Child task: run planted pattern mutations against the current repository config."""
+    return CHILD_FAILED if replay_mutation_checks(repository_patterns()) else CHILD_OK
+
+
+def timing_task(config: str) -> int:
+    """Child task: run the timing cases for the patterns of config."""
+    try:
+        compiled = load_validated(Path(config), require_all=True)
+    except ConfigError as err:
+        print(f"FAIL configuration: {err}")
+        return CHILD_CONFIG
+    return CHILD_FAILED if timing_cases(compiled) else CHILD_OK
+
+
+def regression_task(pattern: str, unit: str) -> int:
+    """Child task: time one pattern on one unit; CHILD_FAILED when the growth exceeds the bound."""
+    compiled = re.compile(pattern)
+    timings = [
+        fastest_search([compiled], adversarial_text(unit, length))
+        for length in TIMING_LENGTHS
+    ]
+    print(f"     measured {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s")
+    return CHILD_FAILED if timing_exceeded(timings) else CHILD_OK
+
+
+# Task name -> child entry. Only names and string arguments cross the process boundary.
+CHILD_TASKS: dict[str, Callable[..., int]] = {
+    "replay": replay_task,
+    "repository replay": repository_replay_task,
+    "replay mutation": mutation_task,
+    "timing": timing_task,
+    "regression": regression_task,
+}
+
+
+def line_buffered() -> None:
+    """Flush every printed line, so output printed before a kill or an outer timeout reaches the log."""
+    stream = sys.stdout
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(line_buffering=True)
+
+
+def child_main(task: str, args: tuple[str, ...], result: Synchronized) -> None:
+    """Child-process entry of run_child: run the named task and store its status code in result."""
+    line_buffered()
+    result.value = guarded_section(task, lambda: CHILD_TASKS[task](*args))
+
+
+def run_child(task: str, args: tuple[str, ...], deadline: float, label: str) -> int:
+    """Run one task of CHILD_TASKS in a child process joined at deadline and return its status code.
+
+    Every search with a configured or synthetic pattern goes through here: a catastrophic pattern holds
+    the regex engine, and only killing the process stops it. The status is CHILD_OK, CHILD_FAILED,
+    CHILD_CONFIG (the configuration is invalid), or CHILD_KILLED (the child outlived the deadline and was
+    killed); a child that dies without storing a result counts as CHILD_FAILED.
     """
     sys.stdout.flush()
-    # -1 until the child stores its result; a child that dies first leaves it there.
+    # -1 until the child stores its status; a child that dies first leaves it there.
     result = multiprocessing.Value("i", -1)
-    child = multiprocessing.Process(target=timing_child_main, args=(str(path), result))
+    child = multiprocessing.Process(target=child_main, args=(task, args, result))
     child.start()
     child.join(deadline)
     if child.is_alive():
         child.kill()
         child.join()
-        print(
-            f"FAIL timing: {path.name} did not finish within the {deadline:g} s deadline"
-        )
-        return 1
-    return 0 if child.exitcode == 0 and result.value == 0 else 1
+        print(f"FAIL {label}: did not finish within the {deadline:g} s deadline")
+        return CHILD_KILLED
+    if child.exitcode != 0 or result.value < 0:
+        print(f"FAIL {label}: child ended without a result (exit code {child.exitcode})")
+        return CHILD_FAILED
+    return int(result.value)
 
 
-def timing_deadline_witness() -> int:
-    """Prove the deadline stops a catastrophic pattern that the fixed timing units never reach."""
+def exit_status(codes: list[int]) -> int:
+    """Add up child status codes: 2 for an invalid configuration, 1 for any other failure, else 0."""
+    if CHILD_CONFIG in codes:
+        return 2
+    return 1 if any(code != CHILD_OK for code in codes) else 0
+
+
+def failure_count(code: int) -> int:
+    """Count one child status code as a failed section."""
+    return 0 if code == CHILD_OK else 1
+
+
+def timing_regression_witness(name: str, pattern: str, unit: str) -> int:
+    """Prove the timing bound or the deadline catches a pattern that was once too slow on unit."""
+    label = f"timing regression witness {name}"
+    status = run_child("regression", (pattern, unit), WITNESS_DEADLINE_S, label)
+    outcome = {
+        CHILD_FAILED: "growth over the bound",
+        CHILD_KILLED: "stopped at the deadline (the kill line above is expected)",
+    }
+    caught = status in outcome
+    print(f"{'ok   ' if caught else 'FAIL '} {label}: {outcome.get(status, 'not caught')}")
+    return 0 if caught else 1
+
+
+def deadline_witness(task: str, pattern: str) -> int:
+    """Prove the deadline stops a catastrophic pattern in the task, for a config that holds only it."""
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "lane-brief.yaml"
-        path.write_text(yaml_config(STAGES, [CATASTROPHIC_PATTERN]), encoding="utf-8")
-        caught = timing_child(path, WITNESS_DEADLINE_S) == 1
+        path.write_text(yaml_config(STAGES, [pattern]), encoding="utf-8")
+        status = run_child(task, (str(path),), WITNESS_DEADLINE_S, f"{task} witness")
+    caught = status == CHILD_KILLED
     print(
-        f"{'ok   ' if caught else 'FAIL '} timing deadline witness: {CATASTROPHIC_PATTERN} stopped (the kill line above is expected)"
+        f"{'ok   ' if caught else 'FAIL '} {task} deadline witness: {pattern} stopped (the kill line above is expected)"
     )
     return 0 if caught else 1
 
 
-def self_test() -> int:
-    """Run validator, replay mutation and timing self-checks."""
-    failed = guarded_section("validator", run_validator_cases)
-    failed += guarded_section("repository replay", repository_replay_check)
-    failed += guarded_section("replay mutation", repository_mutation_check)
-    failed += guarded_section("timing regression", timing_regression_witness)
-    failed += guarded_section("timing deadline", timing_deadline_witness)
-    failed += guarded_section("configured timing", configured_timing_check)
-    return 1 if failed else 0
+def repository_replay_check() -> int:
+    """Replay the current repository patterns in a child process, under the replay deadline."""
+    return failure_count(
+        run_child("repository replay", (), REPLAY_DEADLINE_S, "repository replay")
+    )
+
+
+def repository_mutation_check() -> int:
+    """Run the planted pattern mutations in a child process, under the replay deadline."""
+    return failure_count(
+        run_child("replay mutation", (), REPLAY_DEADLINE_S, "replay mutation")
+    )
+
+
+def configured_timing_check() -> int:
+    """Measure all configured patterns against the timing cases, under the deadline."""
+    return failure_count(
+        run_child("timing", (str(DEFAULT_CONFIG),), TIMING_DEADLINE_S, "timing")
+    )
 
 
 def guarded_section(section: str, operation: Callable[[], int]) -> int:
@@ -832,47 +1002,38 @@ def guarded_section(section: str, operation: Callable[[], int]) -> int:
         return 1
 
 
-def repository_replay_check() -> int:
-    """Replay the current repository patterns against all planted cases."""
-    baseline = load_validated(DEFAULT_CONFIG, require_all=True)
-    baseline_failures = replay_cases(baseline, emit=False)
-    if baseline_failures:
-        print(f"FAIL repository replay: {baseline_failures[0]}")
-        return 1
-    print("ok   repository replay")
-    return 0
-
-
-def repository_mutation_check() -> int:
-    """Run planted pattern mutations against the current repository config."""
-    return replay_mutation_checks(repository_patterns())
-
-
-def configured_timing_check() -> int:
-    """Measure all configured patterns against the timing cases, under the deadline."""
-    return timing_child(DEFAULT_CONFIG, TIMING_DEADLINE_S)
+def self_test() -> int:
+    """Run validator, replay, mutation and timing self-checks; every pattern search is in a child."""
+    failed = guarded_section("validator", run_validator_cases)
+    failed += repository_replay_check()
+    failed += repository_mutation_check()
+    failed += timing_regression_witness(
+        "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
+    )
+    failed += timing_regression_witness("env words", OLD_ENV_PATTERN, "env ")
+    failed += deadline_witness("timing", CATASTROPHIC_PATTERN)
+    failed += deadline_witness("replay", REPLAY_CATASTROPHIC_PATTERN)
+    failed += configured_timing_check()
+    return 1 if failed else 0
 
 
 def main() -> int:
-    """Run self-tests or replay the configured refusal cases."""
+    """Run self-tests or replay the configured refusal cases; the parent only starts children."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--timing-only", action="store_true")
     args = parser.parse_args()
+    line_buffered()
     if args.self_test:
         return self_test()
-    path = config_path(args.config)
-    try:
-        compiled = load_validated(path, require_all=True)
-    except ConfigError as err:
-        print(f"FAIL configuration: {err}")
-        return 2
-    if args.timing_only:
-        return 1 if guarded_section("timing", lambda: timing_cases(compiled)) else 0
-    failures = guarded_section("replay", lambda: len(replay_cases(compiled)))
-    timing_failures = timing_child(path, TIMING_DEADLINE_S)
-    return 1 if failures or timing_failures else 0
+    path = str(config_path(args.config))
+    codes: list[int] = []
+    if not args.timing_only:
+        codes.append(run_child("replay", (path,), REPLAY_DEADLINE_S, "replay"))
+    if CHILD_CONFIG not in codes:
+        codes.append(run_child("timing", (path,), TIMING_DEADLINE_S, "timing"))
+    return exit_status(codes)
 
 
 if __name__ == "__main__":

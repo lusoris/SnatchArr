@@ -1,10 +1,12 @@
 # Brief restrictions enforced by the host lane runner before launch.
-# A line starting with the lowercase word make counts as a command, also after a shell prefix
-# (cd DIR &&, sudo, a subshell parenthesis).
+# A brief may not hold: the engine script path; a make command, alone on a line, after a shell prefix
+# (cd DIR &&, sudo, env, timeout, a subshell parenthesis) or between backticks; praetorctl audit or gate;
+# lefthook run; pre-commit run; a formatter named as a command or as a module or package-script form
+# (python -m black, prettier on a file, pnpm run format).
+# A brief may not make the launcher return file .tmp/lane-return.md conditional ("if", "when", "unless",
+# "whether"), also when the condition sits on the neighbouring line.
+# Every gap between two words is bounded, so each pattern runs in linear time on the brief length.
 # tools/ci/lane_brief_config.py checks this configuration in CI.
-# Briefs name the launcher return file with no condition attached.
-# Briefs name formatters in words, also module and package-script forms (python -m black, pnpm run format).
-# Gaps between two words are bounded so every pattern stays linear in the brief length.
 forbidden_by_stage:
   audit: &brief_refusal_patterns
     - '\.config/lefthook/engine\.sh'
@@ -13,12 +15,15 @@ forbidden_by_stage:
     - '\bpraetorctl[ \t]+(?:audit|gate)\b'
     - '\blefthook[ \t]+run\b'
     - '\bpre-commit[ \t]+run\b'
-    - '(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)'
+    - '(?m)^[ \t]*+(?:\$ )?+(?:(?:\w++=\S*+|sudo|nice|nohup|command|exec|time|env|timeout|-[uC][ \t]++\S++|-\S++|\d++[smhd]?+)[ \t]++){0,12}+(?:[\w./-]*/)?g?make(?=[ \t]|$)'
     - 'lane-return\.md\b[^\n]{0,80}?\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b|\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b[^\n]{0,40}?lane-return\.md'
     - '\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b'
-    - '(?m)^[ \t]*+(?:\$ )?+\(?+[ \t]*+(?:(?:cd|pushd)[ \t]+\S+[ \t]*(?:&&|;)[ \t]*|(?:sudo|nice|nohup|command|exec|time)[ \t]+(?:-\S+[ \t]+)*)+g?make(?=[ \t)]|$)'
+    - '(?m)(?:&&|\|\|?|;|\()[ \t]*+(?:(?:\w++=\S*+|env|sudo|exec|time|timeout|nice|-\S++|\d++\w?+)[ \t]++){0,9}+(?:[\w./-]*/)?g?make(?![ \t]+(?:sure|the|an?|it|each|every|this|that|all)\b)(?=[ \t)]|$)'
     - '\bprettier\b[^\n`]{0,80}?[ \t]-|\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
-    - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++[^\s`-]\S*+)?){0,8}+[ \t]++(?:run[ \t]++)?format\b'
+    - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++(?!(?:run|format)\b)[^\s`-]\S*+)?+){0,8}+[ \t]++(?:run[ \t]++(?:-[\w-]++[ \t]++){0,4}+)?+format\b'
+    - '\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*+(?:/|(?<=\.)(?:[cm]?[jt]sx?|svelte|css|json|md|ya?ml|html)\b))|-m[ \t]++black\b'
+    - 'lane-return\.md\b[^\n]{0,80}(?<![.:;])\n[ \t]*+(?![-*#|\d`])[^\n.]{0,20}?\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b'
+    - '\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b[^\n.;]{0,80}\n[ \t]*+(?![-*#|\d`])[^\n]{0,40}?lane-return\.md'
   fix: *brief_refusal_patterns
   impl: *brief_refusal_patterns
   research: *brief_refusal_patterns
