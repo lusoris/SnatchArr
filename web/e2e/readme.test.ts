@@ -88,7 +88,9 @@ test.afterAll(async () => {
 		return;
 	}
 	await new Promise<void>((resolve) => {
-		server.close(() => resolve());
+		server.close(() => {
+			resolve();
+		});
 		server.closeAllConnections();
 	});
 });

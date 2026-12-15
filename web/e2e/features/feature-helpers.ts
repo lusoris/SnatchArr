@@ -68,7 +68,8 @@ export function listenLocal(server: net.Server | http.Server, timeout = 10_000):
 			clearTimeout(timer);
 			server.off('listening', onListening);
 			server.off('error', onError);
-			reject(err);
+			// A thrown non-Error value is wrapped so the promise always rejects with an Error.
+			reject(err instanceof Error ? err : new Error(`listenLocal: listen threw ${String(err)}`));
 		}
 	});
 }
@@ -79,7 +80,15 @@ export async function listenStub(server: http.Server, path = ''): Promise<StubHa
 	const suffix = path && !path.startsWith('/') ? `/${path}` : path;
 	// Close the server and resolve once all connections terminate.
 	const close = () =>
-		new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
+		new Promise<void>((resolve, reject) => {
+			server.close((err) => {
+				if (err) {
+					reject(err);
+				} else {
+					resolve();
+				}
+			});
+		});
 	return {
 		url: `http://127.0.0.1:${port}${suffix}`,
 		close

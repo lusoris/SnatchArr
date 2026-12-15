@@ -55,3 +55,20 @@ test('negative: replaced listen emitting error event causes listenLocal rejectio
 		await new Promise<void>((resolve) => server.close(() => resolve()));
 	}
 });
+
+// Verify that a non-Error thrown by listen still makes listenLocal reject with an Error naming it.
+test('negative: listen throwing a string causes listenLocal to reject with an Error', async () => {
+	const server = http.createServer();
+	const throwingListen = function () {
+		// Planted non-Error throw.
+		throw 'planted string';
+	} as typeof server.listen;
+	server.listen = throwingListen;
+
+	const rejection = await listenLocal(server).then(
+		() => undefined,
+		(err: unknown) => err
+	);
+	expect(rejection).toBeInstanceOf(Error);
+	expect((rejection as Error).message).toContain('planted string');
+});
