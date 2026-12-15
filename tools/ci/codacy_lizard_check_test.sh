@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Plant stale and incomplete Lizard cache entries; the wrapper must replace both. Also check that its
-# pip call sets a socket timeout and a retry count, and that workflows-verify takes the base ref of the
-# shrink check from LIZARD_BASE_REF, which CI sets as it sets OPENGREP_BASE_REF.
+# Plant unusable Lizard cache entries; the wrapper must rebuild each one and reuse a usable one without
+# a write. Planted interpreters and a planted `python3 -m venv` keep every case but the first offline:
+# two wrappers on one empty cache must leave one environment, and a failed or interrupted install must
+# leave nothing behind. Also check that its pip call sets a socket timeout and a retry count, and that
+# workflows-verify takes the base ref of the shrink check from LIZARD_BASE_REF, which CI sets as it
+# sets OPENGREP_BASE_REF. Every wait runs under tools/ci/run_bounded.py.
 set -euo pipefail
 
 # Keep the Windows POSIX patterns in sync with codacy_lizard_check.sh.
@@ -24,80 +27,224 @@ trap 'rm -rf "$work"' EXIT
 
 requirements_hash=$(python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "$requirements")
 
-# Old requirements-only cache contains a broken interpreter that must never run.
-old_cache=$work/old-cache
-old_venv=$old_cache/lizard-$requirements_hash
-mkdir -p "$old_venv/bin"
-printf '%s\n' '#!/bin/sh' 'exit 1' > "$old_venv/bin/python"
-chmod +x "$old_venv/bin/python"
-touch "$old_venv/.installed"
-if output=$(sh "$wrapper" "$old_cache" --self-test 2>&1); then
-    printf '%s\n' "$output"
-    echo 'ok   requirements-only cache ignored'
-else
-    status=$?
-    printf '%s\n' "$output"
-    echo "codacy_lizard_check_test: stale cache case failed ($status)" >&2
-    exit "$status"
-fi
+# fail MESSAGE: print MESSAGE on stderr and end the suite with exit 1.
+fail() {
+    echo "codacy_lizard_check_test: $*" >&2
+    exit 1
+}
+# bounded SECONDS COMMAND...: run COMMAND through run_bounded.py, which ends it after the limit.
+bounded() {
+    python3 -I "$HERE/run_bounded.py" "$@"
+}
+# Names directly inside a cache directory, dot entries included.
+entries() {
+    (cd "$1" && ls -A)
+}
+# usable_env DIR: true when the interpreter of the environment DIR imports every required module.
+usable_env() {
+    "$1/bin/python" -I -c 'import lizard, pathspec, pygments, yaml' > /dev/null 2>&1
+}
 
-set -- "$old_cache"/lizard-*
-if [ "$#" -ne 2 ]; then
-    echo "codacy_lizard_check_test: expected one current cache, found: $*" >&2
-    exit 1
+# Planted tooling: `python3 -m venv DIR` writes DIR/bin/python from $fake/interpreter, which stands
+# for a venv. Its imports succeed once its planted pip ran; the planted pip logs its arguments, waits
+# for FAKE_PEERS peers to arrive, and then succeeds, fails (FAKE_PIP=fail) or hangs (FAKE_PIP=hang).
+real_python3=$(command -v python3)
+fake=$work/fake
+mkdir -p "$fake/bin"
+cat > "$fake/bin/python3" <<'SH'
+#!/bin/sh
+if [ "$1 $2" = '-m venv' ]; then
+  mkdir -p "$3/bin"
+  cp "$FAKE_INTERPRETER" "$3/bin/python"
+  chmod +x "$3/bin/python"
+  exit 0
 fi
-old_name=lizard-$requirements_hash
-first_name=${1##*/}
-second_name=${2##*/}
-if [ "$first_name" = "$old_name" ]; then
-    discovered_venv=$2
-elif [ "$second_name" = "$old_name" ]; then
-    discovered_venv=$1
-else
-    echo "codacy_lizard_check_test: expected $old_name and one current cache, found: $first_name $second_name" >&2
-    exit 1
+exec "$REAL_PYTHON3" "$@"
+SH
+cat > "$fake/interpreter" <<'SH'
+#!/bin/sh
+env_dir=${0%/*}/..
+if [ "$2" = -c ]; then
+  test -f "$env_dir/ready"
+  exit "$?"
 fi
-if [ ! -d "$discovered_venv" ] || [ ! -x "$discovered_venv/bin/python" ] || [ ! -f "$discovered_venv/.installed" ]; then
-    echo "codacy_lizard_check_test: incomplete current cache: ${discovered_venv##*/}" >&2
-    exit 1
+if [ "$2" = -m ]; then
+  echo "$*" >> "$FAKE_LOG"
+  : > "$FAKE_RV/$$"
+  waited=0
+  while [ "$(ls "$FAKE_RV" | wc -l)" -lt "${FAKE_PEERS:-1}" ] && [ "$waited" -lt 50 ]; do
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  [ "${FAKE_PIP:-ok}" != hang ] || sleep 60
+  [ "${FAKE_PIP:-ok}" = ok ] || exit 3
+  : > "$env_dir/ready"
 fi
-cache_key=${discovered_venv##*/}
-cache_key=${cache_key#lizard-}
+exit 0
+SH
+chmod +x "$fake/bin/python3" "$fake/interpreter"
 
-# Current cache key with an install marker but no interpreter must be rebuilt.
-incomplete_cache=$work/incomplete-cache
-incomplete_venv=$incomplete_cache/lizard-$cache_key
-mkdir -p "$incomplete_venv"
-touch "$incomplete_venv/.installed"
-if output=$(sh "$wrapper" "$incomplete_cache" --self-test 2>&1); then
-    printf '%s\n' "$output"
-    echo 'ok   incomplete current cache recreated'
-else
-    status=$?
-    printf '%s\n' "$output"
-    echo "codacy_lizard_check_test: incomplete cache case failed ($status)" >&2
-    exit "$status"
-fi
+# planted CACHE [NAME=VALUE...]: run the wrapper under the planted tooling with its own pip log.
+planted() {
+    local cache=$1
+    shift
+    mkdir -p "$cache.rv"
+    bounded 60 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+        FAKE_LOG="$cache.log" FAKE_RV="$cache.rv" "$@" sh "$wrapper" "$cache" --self-test
+}
+# planted_ok LABEL CACHE [NAME=VALUE...]: the run must exit 0.
+planted_ok() {
+    local label=$1 status=0
+    shift
+    planted "$@" > "$work/out" 2>&1 || status=$?
+    if [ "$status" -ne 0 ]; then
+        cat "$work/out"
+        fail "$label: wrapper exited $status"
+    fi
+}
+# only_env CACHE LABEL: the cache holds exactly one environment, rebuilt from the plant, and no marker
+# or private directory; echoes its path.
+only_env() {
+    local names
+    names=$(entries "$1")
+    case "$names" in
+        lizard-*-*.*) ;;
+        *) fail "$2: expected one environment in $1, found: $names" ;;
+    esac
+    case "$names" in
+        *$'\n'*) fail "$2: expected one environment in $1, found: $names" ;;
+    esac
+    [ -f "$1/$names/ready" ] || fail "$2: environment was not rebuilt"
+    [ ! -e "$1/$names/.installed" ] || fail "$2: the .installed marker remains"
+    printf '%s\n' "$1/$names"
+}
+# pip_runs CACHE: print how many times the planted pip ran for CACHE.
+pip_runs() {
+    wc -l < "$1.log" | tr -d ' '
+}
 
-# A pip that records its arguments and fails: the install must name its network bounds.
-bounds_cache=$work/bounds-cache
-bounds_venv=$bounds_cache/lizard-$cache_key
-mkdir -p "$bounds_venv/bin"
-printf '%s\n' '#!/bin/sh' 'exit 0' > "$bounds_venv/bin/python"
-# shellcheck disable=SC2016 # $* expands in the planted pip, not here
-printf '%s\n' '#!/bin/sh' 'echo "$*" > "${0%/*}/pip-args"' 'exit 3' > "$bounds_venv/bin/pip"
-chmod +x "$bounds_venv/bin/python" "$bounds_venv/bin/pip"
-if sh "$wrapper" "$bounds_cache" --self-test > "$work/bounds-out" 2>&1; then
-    echo 'codacy_lizard_check_test: a failed pip install passed' >&2
-    exit 1
-fi
-case " $(cat "$bounds_venv/bin/pip-args") " in
-  *' --timeout 15 --retries 2 '*) echo 'ok   pip install names a socket timeout and a retry count' ;;
-  *)
-    echo "codacy_lizard_check_test: pip install without --timeout 15 --retries 2: $(cat "$bounds_venv/bin/pip-args")" >&2
-    exit 1
-    ;;
+# A new cache builds one environment with a bounded pip run in its private directory.
+fresh=$work/fresh
+planted_ok 'fresh cache' "$fresh"
+fresh_venv=$(only_env "$fresh" 'fresh cache')
+cache_key=${fresh_venv##*/lizard-}
+[ "$(pip_runs "$fresh")" = 1 ] || fail "fresh cache: expected one pip run, got $(pip_runs "$fresh")"
+case " $(cat "$fresh.log") " in
+    *' -I -m pip install '*' --timeout 15 --retries 2'*' --require-hashes '*)
+        echo 'ok   pip install runs through bin/python -I and names a socket timeout and a retry count' ;;
+    *) fail "pip install without -I -m pip, --timeout 15 --retries 2 or --require-hashes: $(cat "$fresh.log")" ;;
 esac
+
+# A usable environment is reused without any write.
+touch "$work/stamp"
+sleep 1
+before=$(find "$fresh" | sort)
+planted_ok 'usable cache' "$fresh"
+[ "$(pip_runs "$fresh")" = 1 ] || fail 'usable cache: pip ran again'
+[ "$(find "$fresh" | sort)" = "$before" ] || fail 'usable cache: the cache listing changed'
+[ -z "$(find "$fresh" -newer "$work/stamp" -print)" ] || fail 'usable cache: something was written'
+echo 'ok   usable environment reused without a write'
+
+# An executable interpreter that cannot import lizard, with a finished-looking install, is rebuilt.
+cannot_import=$work/cannot-import
+mkdir -p "$cannot_import/lizard-$cache_key/bin"
+cat > "$cannot_import/lizard-$cache_key/bin/python" <<'SH'
+#!/bin/sh
+[ "$2" != -c ] || exit 1
+exit 0
+SH
+chmod +x "$cannot_import/lizard-$cache_key/bin/python"
+touch "$cannot_import/lizard-$cache_key/.installed" "$cannot_import/lizard-$cache_key/stale"
+planted_ok 'interpreter without lizard' "$cannot_import"
+only_env "$cannot_import" 'interpreter without lizard' > /dev/null
+[ ! -e "$cannot_import/lizard-$cache_key/stale" ] || fail 'interpreter without lizard: stale files remain'
+[ "$(pip_runs "$cannot_import")" = 1 ] || fail 'interpreter without lizard: expected one pip run'
+echo 'ok   executable interpreter that cannot import lizard rebuilt'
+
+# A real venv without pip, as a failed earlier install leaves it, is rebuilt.
+no_pip=$work/no-pip
+mkdir -p "$no_pip"
+"$real_python3" -m venv --without-pip "$no_pip/lizard-$cache_key"
+planted_ok 'environment without pip' "$no_pip"
+no_pip_venv=$(only_env "$no_pip" 'environment without pip')
+[ ! -e "$no_pip_venv/pyvenv.cfg" ] || fail 'environment without pip: the old environment remains'
+echo 'ok   environment without pip rebuilt'
+
+# Two wrappers started together on an empty cache both pass and leave one environment.
+parallel=$work/parallel
+mkdir -p "$parallel.rv"
+bounded 90 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+    FAKE_LOG="$parallel.log" FAKE_RV="$parallel.rv" FAKE_PEERS=2 \
+    sh "$wrapper" "$parallel" --self-test > "$work/first" 2>&1 &
+first_pid=$!
+bounded 90 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+    FAKE_LOG="$parallel.log" FAKE_RV="$parallel.rv" FAKE_PEERS=2 \
+    sh "$wrapper" "$parallel" --self-test > "$work/second" 2>&1 &
+second_pid=$!
+first_status=0
+second_status=0
+wait "$first_pid" || first_status=$?
+wait "$second_pid" || second_status=$?
+if [ "$first_status" -ne 0 ] || [ "$second_status" -ne 0 ]; then
+    cat "$work/first" "$work/second"
+    fail "parallel wrappers exited $first_status and $second_status"
+fi
+only_env "$parallel" 'parallel wrappers' > /dev/null
+echo "ok   two wrappers on one empty cache: one environment, no private directory ($(pip_runs "$parallel") installs)"
+
+# A failed install exits non-zero and leaves nothing in the cache.
+failing=$work/failing
+status=0
+planted "$failing" FAKE_PIP=fail > "$work/out" 2>&1 || status=$?
+[ "$status" -ne 0 ] || fail 'a failed pip install passed'
+[ -z "$(entries "$failing")" ] || fail "failed install left: $(entries "$failing")"
+[ "$(pip_runs "$failing")" = 1 ] || fail 'failed install: pip did not run'
+echo 'ok   failed install exits non-zero and leaves no environment'
+
+# TERM during the install removes the private directory. run_bounded.py runs directly here: its pid
+# receives the signal and passes it to the wrapper's process group.
+interrupted=$work/interrupted
+mkdir -p "$interrupted.rv"
+python3 -I "$HERE/run_bounded.py" 60 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+    FAKE_LOG="$interrupted.log" FAKE_RV="$interrupted.rv" FAKE_PIP=hang \
+    sh "$wrapper" "$interrupted" --self-test > "$work/out" 2>&1 &
+wrapper_pid=$!
+waited=0
+while [ ! -s "$interrupted.log" ] && [ "$waited" -lt 100 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+done
+[ -s "$interrupted.log" ] || fail 'interrupted install: pip never started'
+[ -n "$(entries "$interrupted")" ] || fail 'interrupted install: no private directory to remove'
+kill -TERM "$wrapper_pid"
+status=0
+wait "$wrapper_pid" || status=$?
+[ "$status" -ne 0 ] || fail 'interrupted install exited 0'
+[ -z "$(entries "$interrupted")" ] || fail "interrupted install left: $(entries "$interrupted")"
+echo 'ok   TERM during the install removes the private directory'
+
+# Real install: a broken interpreter at the current key is rebuilt, and an old requirements-only
+# directory is left alone and never run.
+real=$work/real
+old_venv=$real/lizard-$requirements_hash
+broken_venv=$real/lizard-$cache_key
+mkdir -p "$old_venv/bin" "$broken_venv/bin"
+for dir in "$old_venv" "$broken_venv"; do
+    printf '%s\n' '#!/bin/sh' 'exit 1' > "$dir/bin/python"
+    chmod +x "$dir/bin/python"
+    touch "$dir/.installed"
+done
+status=0
+bounded 300 sh "$wrapper" "$real" --self-test > "$work/out" 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then
+    cat "$work/out"
+    fail "broken interpreter case failed ($status)"
+fi
+usable_env "$broken_venv" || fail 'broken interpreter: the rebuilt environment cannot import lizard'
+[ ! -e "$broken_venv/.installed" ] || fail 'broken interpreter: the .installed marker remains'
+[ "$(entries "$real" | wc -l | tr -d ' ')" = 2 ] || fail "broken interpreter: expected two directories, found: $(entries "$real")"
+[ -f "$old_venv/.installed" ] || fail 'requirements-only cache was changed'
+echo 'ok   broken interpreter rebuilt; requirements-only cache ignored'
 
 # The shrink check of workflows-verify compares against LIZARD_BASE_REF. Read as text: make -n would run the
 # recipe, since .ONESHELL joins it with its $(MAKE) line.

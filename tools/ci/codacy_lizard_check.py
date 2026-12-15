@@ -4,7 +4,8 @@
 """Mirror Codacy's two enabled Lizard 1.24.0 patterns over tracked source files.
 
 The baseline is a dated, shrink-only record. A missing or larger measured finding,
-expired exception, or stale record fails. --base-ref compares the baseline with a
+expired exception, or stale record fails. A tracked file absent from the worktree is
+skipped and counted, so its record is stale. --base-ref compares the baseline with a
 commit's baseline; --self-test replays strict threshold boundaries offline.
 """
 
@@ -13,14 +14,19 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import subprocess  # nosec B404  # fixed git argv, no shell or network
 import sys
+import tempfile
+from collections import Counter
+from collections.abc import Iterable
 from contextlib import redirect_stderr
 from datetime import UTC, date, datetime, timedelta
 from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import lizard
 import yaml
@@ -128,18 +134,42 @@ def select_names(names: list[str], patterns: list[str]) -> list[str]:
     return sorted(selected)
 
 
-def selected_files() -> list[str]:
-    """Select every tracked regular file Codacy sends to Lizard."""
-    names = [
-        name.decode("utf-8") for name in git("ls-files", "-z").split(b"\0") if name
-    ]
-    selected = select_names(names, exclusions())
-    for name in selected:
-        if not (ROOT / name).is_file():
-            raise CheckError(f"tracked source missing: {name}")
-    if not selected:
+def decode_names(raw: bytes) -> list[str]:
+    """Decode NUL-separated git paths, refusing a name that is not UTF-8."""
+    names = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        try:
+            names.append(item.decode("utf-8"))
+        except UnicodeDecodeError as err:
+            shown = item.decode("utf-8", errors="backslashreplace")
+            raise CheckError(f"tracked path is not valid UTF-8: {shown}") from err
+    return names
+
+
+def present_files(root: Path, names: Iterable[str]) -> tuple[list[str], int]:
+    """Split names into regular files and a count of names absent from root."""
+    present = []
+    absent = 0
+    for name in names:
+        path = root / name
+        if not os.path.lexists(path):
+            absent += 1
+        elif path.is_file():
+            present.append(name)
+        else:
+            raise CheckError(f"tracked source is not a regular file: {name}")
+    return present, absent
+
+
+def selected_files() -> tuple[list[str], int]:
+    """Select every tracked regular file Codacy sends to Lizard, and count absent ones."""
+    selected = select_names(decode_names(git("ls-files", "-z")), exclusions())
+    files, absent = present_files(ROOT, selected)
+    if not files:
         raise CheckError("no tracked Lizard source files selected")
-    return selected
+    return files, absent
 
 
 def source_findings(name: str, source: str) -> list[dict[str, object]]:
@@ -159,17 +189,29 @@ def source_findings(name: str, source: str) -> list[dict[str, object]]:
                 "value": info.nloc,
             }
         )
-    for function in info.function_list:
-        if function.parameter_count > LIMITS[PARAM_PATTERN]:
-            findings.append(
-                {
-                    "patternId": PARAM_PATTERN,
-                    "filePath": name,
-                    "functionName": function.name,
-                    "value": function.parameter_count,
-                }
-            )
-    return findings
+    return findings + parameter_findings(name, info.function_list)
+
+
+def parameter_findings(name: str, functions: Iterable) -> list[dict[str, object]]:
+    """Report functions above the parameter limit with an identity unique per file.
+
+    A name shared by several findings of the file is replaced by Lizard's long name, which
+    carries the parameter list; findings that still collide keep the largest value.
+    """
+    over = [f for f in functions if f.parameter_count > LIMITS[PARAM_PATTERN]]
+    shared = {n for n, count in Counter(f.name for f in over).items() if count > 1}
+    found: dict[str, dict[str, object]] = {}
+    for function in over:
+        label = function.long_name if function.name in shared else function.name
+        known = found.get(label)
+        if known is None or function.parameter_count > known["value"]:
+            found[label] = {
+                "patternId": PARAM_PATTERN,
+                "filePath": name,
+                "functionName": label,
+                "value": function.parameter_count,
+            }
+    return list(found.values())
 
 
 def key(item: dict[str, object]) -> tuple[str, str, str]:
@@ -177,9 +219,9 @@ def key(item: dict[str, object]) -> tuple[str, str, str]:
     return str(item["patternId"]), str(item["filePath"]), str(item["functionName"])
 
 
-def measure() -> tuple[dict[tuple[str, str, str], dict[str, object]], int]:
-    """Analyze selected files, refusing duplicate function identities."""
-    files = selected_files()
+def measure() -> tuple[dict[tuple[str, str, str], dict[str, object]], int, int]:
+    """Analyze selected files; return findings, files read and absent files skipped."""
+    files, absent = selected_files()
     found = {}
     for name in files:
         try:
@@ -192,7 +234,7 @@ def measure() -> tuple[dict[tuple[str, str, str], dict[str, object]], int]:
             if identity in found:
                 raise CheckError(f"duplicate Lizard function identity: {identity}")
             found[identity] = item
-    return found, len(files)
+    return found, len(files), absent
 
 
 def baseline_items(raw: object) -> list[object]:
@@ -473,11 +515,87 @@ def self_test_thresholds() -> None:
         print(f"ok   {label}: {want} new finding")
 
 
+def self_test_overloads() -> None:
+    """Replay identities of overloaded functions above the parameter limit."""
+
+    def params(count: int, kind: str) -> str:
+        """Return count Java parameters of type kind, comma separated."""
+        return ", ".join(f"{kind} p{i}" for i in range(count))
+
+    source = (
+        f"class A {{\n void f({params(13, 'int')}) {{}}\n"
+        f" void f({params(14, 'String')}) {{}}\n"
+        f" void g({params(13, 'int')}) {{}}\n}}\n"
+    )
+    found = source_findings("Planted.java", source)
+    names = sorted(str(item["functionName"]) for item in found)
+    if len(found) != 3 or len(set(names)) != 3 or "A::g" not in names:
+        raise CheckError(
+            f"self-test overloads: want 2 long names and A::g, got {names}"
+        )
+    print("ok   two overloads above 12 parameters: two findings, single name kept")
+    twin = SimpleNamespace(name="f", long_name="f(int a)", parameter_count=13)
+    larger = SimpleNamespace(name="f", long_name="f(int a)", parameter_count=15)
+    other = SimpleNamespace(name="f", long_name="f(long a)", parameter_count=14)
+    merged = parameter_findings("planted.cpp", [twin, larger, other])
+    if sorted(item["value"] for item in merged) != [14, 15]:
+        raise CheckError(
+            f"self-test equal long names: want values 14, 15, got {merged}"
+        )
+    print("ok   equal long names: one finding with the largest value")
+
+
+def self_test_names_and_files() -> None:
+    """Replay a non-UTF-8 tracked name and a tracked file absent from the worktree."""
+    try:
+        decode_names(b"planted.go\0bad-\xff.go\0")
+    except CheckError as err:
+        if "bad-\\xff.go" not in str(err):
+            raise CheckError(
+                f"self-test non-UTF-8 name: unescaped message: {err}"
+            ) from err
+        print(f"ok   non-UTF-8 tracked name: refused ({err})")
+    else:
+        raise CheckError("self-test non-UTF-8 name: accepted")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "present.go").write_text("package planted\n", encoding="utf-8")
+        (root / "folder.go").mkdir()
+        files, absent = present_files(root, ["present.go", "absent.go"])
+        if files != ["present.go"] or absent != 1:
+            raise CheckError(f"self-test absent file: got {files}, {absent} absent")
+        try:
+            present_files(root, ["folder.go"])
+        except CheckError:
+            print("ok   non-regular tracked path: refused")
+        else:
+            raise CheckError("self-test non-regular tracked path: accepted")
+    print("ok   absent tracked file: skipped and counted")
+
+
+def self_test_base_compare(recorded: dict[str, object], baseline: dict) -> None:
+    """Replay baseline shrinking: lower values and removed entries are accepted."""
+    identity = key(recorded)
+    previous = parse_baseline(
+        {"version": 1, "findings": [{**recorded, "value": 1002}]}, date(2026, 11, 15)
+    )
+    for label, current in (("lower value", baseline), ("removed entry", {})):
+        if problems := compare_base(current, previous):
+            raise CheckError(f"self-test {label}: refused {problems}")
+        print(f"ok   baseline {label}: accepted")
+    stale = compare_scan({}, {identity: previous[identity]})
+    if not stale or not stale[0].startswith("stale "):
+        raise CheckError("self-test absent file: baseline entry not stale")
+    print("ok   absent file: its baseline entry is stale")
+
+
 def self_test() -> None:
     """Replay strict boundaries, lockfile selection, and baseline failures."""
     self_test_thresholds()
     self_test_exclusions()
     self_test_skipped_source()
+    self_test_overloads()
+    self_test_names_and_files()
     planted = {
         "patternId": FILE_PATTERN,
         "filePath": "planted.go",
@@ -498,6 +616,7 @@ def self_test() -> None:
         {"version": 1, "findings": [recorded]}, date(2026, 11, 15)
     )
     self_test_metadata(recorded)
+    self_test_base_compare(recorded, baseline)
     if not compare_scan({identity: planted}, baseline)[0].startswith("grew "):
         raise CheckError("self-test: measured growth was accepted")
     if not compare_scan({}, baseline)[0].startswith("stale "):
@@ -511,6 +630,12 @@ def self_test() -> None:
     else:
         raise CheckError("self-test: expired baseline entry was accepted")
     print("ok   grown, stale, added and expired baseline entries refused")
+
+
+def summary(count: int, findings: int, absent: int) -> str:
+    """Name the files and findings counted, and the absent files skipped when any."""
+    line = f"codacy-lizard: {count} tracked source files, {findings} recorded findings, 0 new/grown/stale"
+    return f"{line}, {absent} absent tracked files skipped" if absent else line
 
 
 def main() -> int:
@@ -530,12 +655,10 @@ def main() -> int:
         if args.base_ref:
             problems = base_ref_problems(args.base_ref, baseline)
         else:
-            measured, count = measure()
+            measured, count, absent = measure()
             problems = compare_scan(measured, baseline)
             if not problems:
-                print(
-                    f"codacy-lizard: {count} tracked source files, {len(measured)} recorded findings, 0 new/grown/stale"
-                )
+                print(summary(count, len(measured), absent))
         for problem in problems:
             print(f"codacy-lizard: {problem}", file=sys.stderr)
         return 1 if problems else 0

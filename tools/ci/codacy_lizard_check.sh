@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
 # Install the Codacy-pinned Lizard in a requirements-keyed cache, then check the worktree.
+# An environment is reused only when it imports its modules; a new one is built privately and renamed in.
 # Usage: codacy_lizard_check.sh CACHE_DIR [check arguments]
 set -eu
 
@@ -22,15 +23,69 @@ mkdir -p "$cache"
 cache="$(cd "$cache" && pwd)"
 venv_key="$(python3 -I -c 'import hashlib, sys; digest = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12]; print(digest + "-" + sys.implementation.name + "-" + str(sys.version_info.major) + "." + str(sys.version_info.minor))' "$requirements")"
 venv="$cache/lizard-$venv_key"
-if [ ! -x "$venv/bin/python" ]; then
-  rm -f "$venv/.installed"
-  python3 -m venv "$venv"
-fi
-if [ ! -f "$venv/.installed" ]; then
+build=""
+aside=""
+# Remove the private build directory and any displaced environment; also runs on INT and TERM.
+cleanup() {
+  [ -z "$build" ] || rm -rf "$build"
+  [ -z "$aside" ] || rm -rf "$aside"
+  build=""
+  aside=""
+}
+# An environment is usable only when its own interpreter imports every module the check needs.
+usable() {
+  "$1/bin/python" -I -c 'import lizard, pathspec, pygments, yaml' >/dev/null 2>&1
+}
+# rename(2): fails when the target is a non-empty directory, where mv would move into it.
+rename() {
+  python3 -I -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$1" "$2"
+}
+# Build and verify a venv in a private directory beside the final path. Its console scripts keep the
+# private path in their shebangs, so every step goes through bin/python.
+install_env() {
+  build="$(mktemp -d "$cache/.lizard-build.XXXXXX")"
+  python3 -m venv "$build"
   # A 15 s socket timeout and 2 retries bound each download, as in pyyaml_venv.sh.
-  "$venv/bin/pip" install --quiet --disable-pip-version-check --timeout 15 --retries 2 \
+  "$build/bin/python" -I -m pip install --quiet --disable-pip-version-check --timeout 15 --retries 2 \
     --require-hashes -r "$requirements"
-  touch "$venv/.installed"
+  if ! usable "$build"; then
+    echo "codacy-lizard: the new environment cannot import its requirements" >&2
+    return 1
+  fi
+}
+# Publish the verified build at the final path. An unusable environment there is renamed away first;
+# an environment another process published in the meantime wins and the own copy is dropped.
+publish() {
+  if usable "$venv"; then
+    return 0
+  fi
+  if [ -e "$venv" ] || [ -L "$venv" ]; then
+    aside="$(mktemp -d "$cache/.lizard-old.XXXXXX")"
+    if rename "$venv" "$aside/env" 2>/dev/null && usable "$aside/env"; then
+      # A usable environment appeared between the check and the move; put it back. When that fails,
+      # the own build and the check below decide.
+      if rename "$aside/env" "$venv" 2>/dev/null; then
+        return 0
+      fi
+    fi
+  fi
+  if rename "$build" "$venv" 2>/dev/null; then
+    build=""
+    return 0
+  fi
+  if ! usable "$venv"; then
+    echo "codacy-lizard: cannot publish $venv" >&2
+    return 1
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+if ! usable "$venv"; then
+  install_env
+  publish
 fi
+# exec skips the EXIT trap.
+cleanup
 cd "$root"
 exec "$venv/bin/python" -I tools/ci/codacy_lizard_check.py "$@"
