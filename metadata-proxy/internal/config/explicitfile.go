@@ -133,14 +133,24 @@ func handOverExplicitFile(
 	// path would read it again after the check and could overwrite the checked values.
 	o.Files = append(withoutPath(o.Files, envFile), envFile)
 	o.RequiredFiles = append(withoutPath(o.RequiredFiles, envFile), envFile)
-	o.ReadFile = (&checkedReader{explicit: filepath.Clean(envFile), first: data, seams: seams}).read
+	o.ReadFile = (&checkedReader{explicit: pathKey(envFile), first: data, seams: seams}).read
 	return o, nil
 }
 
-// withoutPath returns a copy of paths without the entries equal to path after filepath.Clean.
+// pathKey returns a cleaned absolute path for comparison. If Abs fails (for example,
+// when the working directory is unavailable), it falls back to cleaning the original path.
+func pathKey(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	return abs
+}
+
+// withoutPath returns a copy of paths excluding entries with the same key as path.
 func withoutPath(paths []string, path string) []string {
-	want := filepath.Clean(path)
-	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return filepath.Clean(p) == want })
+	want := pathKey(path)
+	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return pathKey(p) == want })
 }
 
 // checkedReader is the golusoris core/config ReadFile hook. The first load of the explicit file gets the
@@ -156,11 +166,12 @@ type checkedReader struct {
 
 // read returns the bytes for path: the checked explicit bytes once, otherwise a fresh checked read.
 func (r *checkedReader) read(path string) ([]byte, error) {
-	if data, ok := r.takeFirst(path); ok {
+	key := pathKey(path)
+	if data, ok := r.takeFirst(key); ok {
 		return data, nil
 	}
 	subject := "config file"
-	if filepath.Clean(path) == r.explicit {
+	if key == r.explicit {
 		subject = ConfigFileEnv
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.seams.timeout)
@@ -169,8 +180,8 @@ func (r *checkedReader) read(path string) ([]byte, error) {
 }
 
 // takeFirst hands out the checked explicit bytes on the first request for the explicit path only.
-func (r *checkedReader) takeFirst(path string) ([]byte, bool) {
-	if filepath.Clean(path) != r.explicit {
+func (r *checkedReader) takeFirst(key string) ([]byte, bool) {
+	if key != r.explicit {
 		return nil, false
 	}
 	r.mu.Lock()

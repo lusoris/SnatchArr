@@ -452,29 +452,72 @@ func TestExplicitFileHandover(t *testing.T) {
 	}
 }
 
-// TestExplicitFileNamesDefaultPath covers the explicit file naming the default path: it is loaded once, from
-// the bytes checked at decorate time, so a rewrite before the loader cannot replace mode enforce with log.
+// TestExplicitFileNamesDefaultPath checks that aliases load once and a distinct default stays in both lists.
 func TestExplicitFileNamesDefaultPath(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "metadata-proxy.yaml")
-	writeFixtureFile(t, path, "metadata_proxy:\n  mode: enforce\n  max_tunnels: 42\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n")
-	t.Setenv(config.ConfigFileEnv, path)
-	decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
-		Options: gconfig.Options{EnvPrefix: testEnvPrefix, Delimiter: "."},
-		Override: &config.CoreOptionsOverride{
-			Files:        []string{path},
-			DisableWatch: true,
-			ReadFunc:     os.ReadFile,
-		},
-	})
-	if err != nil {
-		t.Fatalf("DecorateCoreOptionsFX: %v", err)
+	const listeners = "  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n"
+	dir := t.TempDir()
+	base := filepath.Base(config.DefaultConfigFile)
+	defaultFile := filepath.Join(dir, base)
+	other := filepath.Join(dir, "other.yaml")
+	for _, tc := range []struct {
+		name     string
+		explicit string
+		want     []string
+	}{
+		{"identical absolute", defaultFile, []string{defaultFile}},
+		{"dot relative", "./" + base, []string{defaultFile}},
+		{"plain relative", base, []string{defaultFile}},
+		{"different file", filepath.Base(other), []string{defaultFile, other}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(dir)
+			t.Setenv(config.ConfigFileEnv, tc.explicit)
+			writeFixtureFile(t, defaultFile, defaultFixtureYAML)
+			writeFixtureFile(t, tc.explicit, explicitEnforceYAML+"  max_tunnels: 42\n"+listeners)
+			decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
+				Options: gconfig.Options{
+					EnvPrefix:     testEnvPrefix,
+					Delimiter:     ".",
+					Files:         []string{defaultFile},
+					RequiredFiles: []string{defaultFile},
+				},
+			})
+			if err != nil {
+				t.Fatalf("DecorateCoreOptionsFX: %v", err)
+			}
+			assertFileEntries(t, "Files", decorated.Files, tc.want, tc.explicit)
+			assertFileEntries(t, "RequiredFiles", decorated.RequiredFiles, tc.want, tc.explicit)
+			writeFixtureFile(t, tc.explicit, "metadata_proxy:\n  mode: log\n  max_tunnels: 7\n"+listeners)
+			assertCheckedConfig(t, decorated)
+		})
 	}
-	for _, list := range [][]string{decorated.Files, decorated.RequiredFiles} {
-		if n := len(slices.DeleteFunc(slices.Clone(list), func(p string) bool { return p != path })); n != 1 {
-			t.Fatalf("%q listed %d times in %v, want once", path, n, list)
+}
+
+// assertFileEntries counts each expected absolute path independently of the loader's comparison key.
+func assertFileEntries(t *testing.T, name string, list, want []string, explicit string) {
+	t.Helper()
+	counts := make(map[string]int)
+	for _, path := range list {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			t.Fatalf("Abs(%q): %v", path, err)
+		}
+		counts[abs]++
+	}
+	for _, path := range want {
+		if n := counts[path]; n != 1 {
+			t.Errorf("%s lists %q %d times, want once", name, path, n)
+			return
 		}
 	}
-	writeFixtureFile(t, path, "metadata_proxy:\n  mode: log\n  max_tunnels: 7\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n")
+	if len(list) != len(want) || !slices.Contains(list, explicit) {
+		t.Errorf("%s = %q, want %d entries including %q", name, list, len(want), explicit)
+	}
+}
+
+// assertCheckedConfig verifies that the loader gets the checked values even after a rewrite to log mode.
+func assertCheckedConfig(t *testing.T, decorated gconfig.Options) {
+	t.Helper()
 	coreCfg, err := gconfig.New(decorated)
 	if err != nil {
 		t.Fatalf("gconfig.New: %v", err)
@@ -626,6 +669,7 @@ func isExplicitFixture(path string) bool {
 // the same checks, and a named pipe in its place is refused within the deadline instead of blocking the watcher.
 func TestExplicitFileReloadHook(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	defaultFile := filepath.Join(dir, "default.yaml")
 	writeFixtureFile(t, defaultFile, defaultFixtureYAML)
 	explicitFile := filepath.Join(dir, "explicit.yaml")
@@ -645,7 +689,7 @@ func TestExplicitFileReloadHook(t *testing.T) {
 		t.Fatalf("RequiredFiles = %v, want it to hold %q", decorated.RequiredFiles, explicitFile)
 	}
 	writeFixtureFile(t, explicitFile, explicitPaddedYAML)
-	assertHookRead(t, decorated.ReadFile, explicitFile, explicitEnforceYAML)
+	assertHookRead(t, decorated.ReadFile, filepath.Base(explicitFile), explicitEnforceYAML)
 	assertHookRead(t, decorated.ReadFile, explicitFile, explicitPaddedYAML)
 	assertHookRead(t, decorated.ReadFile, defaultFile, defaultFixtureYAML)
 	assertReloadRefusals(t, decorated.ReadFile, dir, explicitFile)
@@ -658,8 +702,10 @@ func assertReloadRefusals(t *testing.T, read func(string) ([]byte, error), dir, 
 	if err := os.Remove(explicitFile); err != nil {
 		t.Fatalf("remove %s: %v", explicitFile, err)
 	}
-	if _, err := read(explicitFile); !errors.Is(err, os.ErrNotExist) {
+	if _, err := read(filepath.Base(explicitFile)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("reload of a removed file: err = %v, want errors.Is(_, os.ErrNotExist)", err)
+	} else if !strings.Contains(err.Error(), config.ConfigFileEnv) {
+		t.Fatalf("reload of explicit file: err = %v, want mention of %s", err, config.ConfigFileEnv)
 	}
 	createNamedPipeOrSkip(t, dir, "explicit.yaml")
 	start := time.Now()
