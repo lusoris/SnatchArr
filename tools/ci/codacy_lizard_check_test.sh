@@ -257,12 +257,15 @@ else
     exit 1
 fi
 
-# CI gives the Lizard check the base commit it gives the Opengrep check.
+# CI gives both shrink checks the pull request base commit, falling back to the pushed commit on a push.
+# Equal values alone are not enough: both set to the head commit would compare the baseline with itself.
 ci=$root/.github/workflows/ci.yml
+# shellcheck disable=SC2016 # the GitHub Actions expression is matched as text
+want_base='${{ github.event.pull_request.base.sha || github.sha }}'
 opengrep_base=$(sed -n 's/^ *OPENGREP_BASE_REF: //p' "$ci")
 lizard_base=$(sed -n 's/^ *LIZARD_BASE_REF: //p' "$ci")
-if [ -z "$opengrep_base" ] || [ "$lizard_base" != "$opengrep_base" ]; then
-    echo "codacy_lizard_check_test: ci.yml LIZARD_BASE_REF '$lizard_base' differs from OPENGREP_BASE_REF '$opengrep_base'" >&2
+if [ "$opengrep_base" != "$want_base" ] || [ "$lizard_base" != "$want_base" ]; then
+    echo "codacy_lizard_check_test: ci.yml base refs differ from '$want_base': OPENGREP_BASE_REF '$opengrep_base', LIZARD_BASE_REF '$lizard_base'" >&2
     exit 1
 fi
-echo 'ok   CI passes the same base commit to both shrink checks'
+echo 'ok   CI passes the pull request base commit to both shrink checks'
