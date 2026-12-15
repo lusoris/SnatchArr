@@ -97,22 +97,23 @@ type liveSweep struct {
 	svc     *queue.Service
 	store   *memStore
 	metrics *recMetrics
+	events  *recEvents
 	arr     *recArr
 }
 
-// newLiveSweep builds a queue.Service over the production client with one instance for
-// the case, an in-memory store and the real clock.
-func newLiveSweep(t *testing.T, p *arrclient.GoenvoyProber, c liveStalled) liveSweep {
+// newLiveSweep builds a queue.Service over arr (the recording wrapper of the production
+// client) with one instance of kind at url, an in-memory store serving cfg and the real clock.
+func newLiveSweep(t *testing.T, arr *recArr, kind domain.AppKind, url string, cfg queue.Settings) liveSweep {
 	t.Helper()
 	inst := queue.Instance{
 		ID:      uuid.New(),
-		Name:    string(c.Kind),
-		Kind:    c.Kind,
-		BaseURL: c.URL,
-		APIKey:  liveKey(t, c.Kind),
+		Name:    string(kind),
+		Kind:    kind,
+		BaseURL: url,
+		APIKey:  liveKey(t, kind),
 	}
-	ls := liveSweep{store: newMemStore(stalledSettings(c)), metrics: &recMetrics{}, arr: &recArr{ArrClient: p}}
-	ls.svc = queue.NewService(ls.store, oneInstance{inst: inst}, ls.arr, liveClock(), nopEvents{}, ls.metrics, slog.New(slog.DiscardHandler))
+	ls := liveSweep{store: newMemStore(cfg), metrics: &recMetrics{}, events: &recEvents{}, arr: arr}
+	ls.svc = queue.NewService(ls.store, oneInstance{inst: inst}, ls.arr, liveClock(), ls.events, ls.metrics, slog.New(slog.DiscardHandler))
 	return ls
 }
 
@@ -123,7 +124,7 @@ func checkLiveStalled(t *testing.T, p *arrclient.GoenvoyProber, c liveStalled) {
 	defer cancel()
 	li := liveImport{Kind: c.Kind, URL: c.URL, APIKey: liveKey(t, c.Kind), DownloadID: c.DownloadID}
 	stalledItem(ctx, t, p, li)
-	ls := newLiveSweep(t, p, c)
+	ls := newLiveSweep(t, &recArr{ArrClient: p}, c.Kind, c.URL, stalledSettings(c))
 	sweepStalled(ctx, t, ls, c)
 	waitRemoved(ctx, t, p, li)
 }

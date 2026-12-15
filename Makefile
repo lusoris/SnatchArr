@@ -404,10 +404,11 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 .NOTPARALLEL: arr-forceimport-live
 arr-forceimport-live: arr-forceimport-live-qbittorrent arr-forceimport-live-transmission ## Real Sonarr and Radarr, every download client: force import, stalled removal, planted cases refused (needs Docker)
 
-arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, client of each target, host lock)
+arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, API key check, client of each target, host lock)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
+	bash tools/e2e/forceimport_keys_test.sh
 	bash tools/e2e/forceimport_targets_test.sh
 	bash tools/e2e/forceimport_lock_test.sh
 
@@ -782,6 +783,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	bash tools/ci/guard_definition_check_test.sh
 	bash tools/ci/release_body_check_test.sh
 	bash tools/e2e/live_lib_test.sh
+	bash tools/e2e/forceimport_keys_test.sh
 	python3 -I tools/release/dogfood_gate.py --self-test
 	python3 -I tools/release/dogfood_pass.py --self-test
 	python3 -I tools/ci/release_publish_order_check.py --self-test
