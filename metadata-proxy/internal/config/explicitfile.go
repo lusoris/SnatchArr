@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -128,10 +129,18 @@ func handOverExplicitFile(
 	if err != nil {
 		return gconfig.Options{}, err
 	}
-	o.Files = append(o.Files, envFile)
-	o.RequiredFiles = append(o.RequiredFiles, envFile)
+	// Drop an equal earlier entry (the default path named as the explicit file): a second load of the same
+	// path would read it again after the check and could overwrite the checked values.
+	o.Files = append(withoutPath(o.Files, envFile), envFile)
+	o.RequiredFiles = append(withoutPath(o.RequiredFiles, envFile), envFile)
 	o.ReadFile = (&checkedReader{explicit: filepath.Clean(envFile), first: data, seams: seams}).read
 	return o, nil
+}
+
+// withoutPath returns a copy of paths without the entries equal to path after filepath.Clean.
+func withoutPath(paths []string, path string) []string {
+	want := filepath.Clean(path)
+	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return filepath.Clean(p) == want })
 }
 
 // checkedReader is the golusoris core/config ReadFile hook. The first load of the explicit file gets the

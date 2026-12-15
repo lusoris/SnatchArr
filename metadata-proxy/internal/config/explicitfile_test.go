@@ -452,6 +452,43 @@ func TestExplicitFileHandover(t *testing.T) {
 	}
 }
 
+// TestExplicitFileNamesDefaultPath covers the explicit file naming the default path: it is loaded once, from
+// the bytes checked at decorate time, so a rewrite before the loader cannot replace mode enforce with log.
+func TestExplicitFileNamesDefaultPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "metadata-proxy.yaml")
+	writeFixtureFile(t, path, "metadata_proxy:\n  mode: enforce\n  max_tunnels: 42\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n")
+	t.Setenv(config.ConfigFileEnv, path)
+	decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
+		Options: gconfig.Options{EnvPrefix: testEnvPrefix, Delimiter: "."},
+		Override: &config.CoreOptionsOverride{
+			Files:        []string{path},
+			DisableWatch: true,
+			ReadFunc:     os.ReadFile,
+		},
+	})
+	if err != nil {
+		t.Fatalf("DecorateCoreOptionsFX: %v", err)
+	}
+	for _, list := range [][]string{decorated.Files, decorated.RequiredFiles} {
+		if n := len(slices.DeleteFunc(slices.Clone(list), func(p string) bool { return p != path })); n != 1 {
+			t.Fatalf("%q listed %d times in %v, want once", path, n, list)
+		}
+	}
+	writeFixtureFile(t, path, "metadata_proxy:\n  mode: log\n  max_tunnels: 7\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n")
+	coreCfg, err := gconfig.New(decorated)
+	if err != nil {
+		t.Fatalf("gconfig.New: %v", err)
+	}
+	compiled, err := config.Load(coreCfg)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if compiled.Options.Mode != config.ModeEnforce || compiled.Options.MaxTunnels != 42 {
+		t.Fatalf("got (mode=%q, max_tunnels=%d), want the checked (enforce, 42)",
+			compiled.Options.Mode, compiled.Options.MaxTunnels)
+	}
+}
+
 func consumptionCases() []consumptionCase {
 	fullExplicitLogYAML := "metadata_proxy:\n  mode: log\n  max_tunnels: 42\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n"
 	return []consumptionCase{
