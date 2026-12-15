@@ -417,20 +417,20 @@ type appExplicitFileCase struct {
 
 func TestAppExplicitConfigFileOnStart(t *testing.T) {
 	cases := []appExplicitFileCase{
-		{name: "positive: explicit file present and unchanged across load", wantMode: config.ModeEnforce, wantStats: 2},
+		{name: "positive: explicit file present and unchanged across load", wantMode: config.ModeEnforce, wantStats: 1},
 		{
-			name: "negative: explicit file removed after decorate stat",
+			name: "negative: explicit file removed between the stat and the read",
 			mutateAfter: func(t *testing.T, path string) {
 				t.Helper()
 				if err := os.Remove(path); err != nil {
 					t.Errorf("remove %s: %v", path, err)
 				}
 			},
-			wantErr:   config.ErrConfigFileChanged,
-			wantStats: 2,
+			wantErr:   os.ErrNotExist,
+			wantStats: 1,
 		},
 		{
-			name: "negative: explicit file replaced with new inode between stats",
+			name: "positive: a file renamed over it before the read: the bytes read load",
 			mutateAfter: func(t *testing.T, path string) {
 				t.Helper()
 				rep := filepath.Join(filepath.Dir(path), "rep.yaml")
@@ -442,8 +442,8 @@ func TestAppExplicitConfigFileOnStart(t *testing.T) {
 					t.Errorf("rename %s -> %s: %v", rep, path, err)
 				}
 			},
-			wantErr:   config.ErrConfigFileChanged,
-			wantStats: 2,
+			wantMode:  config.ModeLog,
+			wantStats: 1,
 		},
 		{name: "boundary: ConfigFileEnv unset skips stat and keeps default optional", unsetEnv: true, wantMode: config.ModeLog, wantStats: 0},
 	}
@@ -489,6 +489,9 @@ func runAppExplicitFileCase(t *testing.T, tc appExplicitFileCase, files []string
 			Files:        files,
 			DisableWatch: true,
 			StatFunc: func(path string) (os.FileInfo, error) {
+				if path != explicitFile {
+					return os.Stat(path) // the loader stats the default file through the same seam; count the explicit file only
+				}
 				call := statCalls.Add(1)
 				info, err := os.Stat(path)
 				if err == nil && call == 1 && tc.mutateAfter != nil {

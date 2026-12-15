@@ -10,7 +10,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 ## Configuration
 
-Settings load through `golusoris/core/config` under the `metadata_proxy` key tree from `/etc/snatcharr/metadata-proxy.yaml` (if present), an optional file named by `APP_METADATA_PROXY_CONFIG_FILE`, and `APP_*` environment variables (highest precedence).
+Settings load through `golusoris/core/config` under the `metadata_proxy` key tree from `/etc/snatcharr/metadata-proxy.yaml` (if present), the file named by `APP_METADATA_PROXY_CONFIG_FILE` (required when set; it is checked and read once, and those bytes are what loads, so a later change to the path cannot reach startup), and `APP_*` environment variables (highest precedence).
 
 | YAML key | Environment variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -26,7 +26,7 @@ Settings load through `golusoris/core/config` under the `metadata_proxy` key tre
 | `metadata_proxy.max_tunnel` | `APP_METADATA_PROXY_MAX_TUNNEL` | `30m` | Positive maximum lifetime of any single established `CONNECT` tunnel. |
 | `metadata_proxy.max_tunnels` | `APP_METADATA_PROXY_MAX_TUNNELS` | `256` | Positive upper bound on concurrent open tunnels per listener (`503` when full). |
 
-Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or is removed, replaced, modified, or left unconsumed during load, or any timeout or concurrency bound is non-positive.
+Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive.
 
 ## Running locally
 

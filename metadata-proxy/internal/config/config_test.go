@@ -537,24 +537,22 @@ type explicitFileCase struct {
 
 func TestExplicitConfigFileCheck(t *testing.T) {
 	cases := []explicitFileCase{
-		{name: "positive: explicit file present and unchanged across load", wantMode: config.ModeEnforce, wantStats: 2},
+		{name: "positive: explicit file present and unchanged across load", wantMode: config.ModeEnforce, wantStats: 1},
 		{
-			name:         "negative: explicit file removed after decorate stat",
-			onFirstStat:  removeConfigFileAfterStat,
-			wantErr:      config.ErrConfigFileChanged,
-			wantExtraErr: os.ErrNotExist,
-			wantStats:    2,
+			name:        "negative: explicit file removed between the stat and the read",
+			onFirstStat: removeConfigFileAfterStat,
+			wantErr:     os.ErrNotExist,
+			wantStats:   1,
 		},
-		{name: "negative: explicit file replaced with new inode between stats", onFirstStat: replaceConfigFileInodeAfterStat, wantErr: config.ErrConfigFileChanged, wantStats: 2},
-		{name: "negative: explicit file size changed in place between stats", onFirstStat: truncateConfigFileAfterStat, wantErr: config.ErrConfigFileChanged, wantStats: 2},
-		{name: "negative: explicit file mtime changed in place between stats", onFirstStat: touchConfigFileAfterStat, wantErr: config.ErrConfigFileChanged, wantStats: 2},
+		{name: "positive: a file renamed over it before the read: the bytes read load", onFirstStat: replaceConfigFileInodeAfterStat, wantMode: config.ModeLog, wantStats: 1},
+		{name: "positive: a file rewritten in place before the read: the bytes read load", onFirstStat: truncateConfigFileAfterStat, wantMode: config.ModeLog, wantStats: 1},
+		{name: "positive: an mtime change before the read: the bytes read load", onFirstStat: touchConfigFileAfterStat, wantMode: config.ModeEnforce, wantStats: 1},
 		{
-			name:         "negative: stalled post-load stat times out",
-			statTimeout:  20 * time.Millisecond,
-			stallSecond:  true,
-			wantErr:      config.ErrConfigFileChanged,
-			wantExtraErr: context.DeadlineExceeded,
-			wantStats:    2,
+			name:        "boundary: no second stat after the load, so a stall there never happens",
+			statTimeout: 20 * time.Millisecond,
+			stallSecond: true,
+			wantMode:    config.ModeEnforce,
+			wantStats:   1,
 		},
 		{name: "boundary: ConfigFileEnv unset skips stat and keeps default optional", unsetEnv: true, wantMode: config.ModeLog, wantStats: 0},
 		{name: "boundary: DisableEnv true skips explicit file stat", disableEnv: true, wantMode: config.ModeLog, wantStats: 0},
@@ -647,18 +645,22 @@ func prepareExplicitFileFixture(
 		DisableEnv:   tc.disableEnv,
 		DisableWatch: true,
 		StatTimeout:  tc.statTimeout,
-		StatFunc:     makeCountingStatFunc(t, tc, statCalls, release),
+		StatFunc:     makeCountingStatFunc(t, tc, explicitFile, statCalls, release),
 	}, explicitFile, envVal, statCalls
 }
 
 func makeCountingStatFunc(
 	t *testing.T,
 	tc explicitFileCase,
+	explicitFile string,
 	calls *atomic.Int32,
 	release <-chan struct{},
 ) func(string) (os.FileInfo, error) {
 	t.Helper()
 	return func(path string) (os.FileInfo, error) {
+		if path != explicitFile {
+			return os.Stat(path) // the loader stats the default file through the same seam; count the explicit file only
+		}
 		callNum := calls.Add(1)
 		if callNum == 2 && tc.stallSecond {
 			timer := time.NewTimer(250 * time.Millisecond)

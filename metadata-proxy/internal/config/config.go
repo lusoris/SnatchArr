@@ -49,7 +49,6 @@ const (
 
 // Validation sentinel errors.
 var (
-	ErrConfigFileChanged    = errors.New("config: explicit config file changed during load")
 	ErrConfigFileNotRegular = errors.New("config: explicit config file must be a regular file")
 	ErrNoListeners          = errors.New("config: at least one listener is required")
 	ErrBadAppName           = errors.New("config: invalid listener app name")
@@ -518,5 +517,5 @@ func compileDeniedPrefixes(rawPrefixes []string) ([]netip.Prefix, []netip.Prefix
 	return v4, v6, nil
 }
 
-// Module provides *ExplicitFileCheck and *Compiled to the fx graph.
-var Module = fx.Module("metadata_proxy.config", fx.Provide(NewExplicitFileCheck, LoadChecked))
+// Module provides *Compiled to the fx graph.
+var Module = fx.Module("metadata_proxy.config", fx.Provide(Load))
