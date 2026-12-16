@@ -221,10 +221,10 @@ github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3 h1:T8SyxLRdqtO0Wa
 github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3/go.mod h1:MsbpRIwCoKhSzWJGGp6P27aWziFPX4WQmlk2cwgAgo8=
 github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9 h1:d2TdmHsEOIb9iwQDd2CHo/aZD276Wmyk3hCUjYsfVRs=
 github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9/go.mod h1:I77CqF0fGcE+qvw0Jv6Oc6zSn7YI2TPl/f8STqGKT0o=
-github.com/golusoris/golusoris v0.22.6 h1:aIMZ5mjfaQUT94qG9SNIxg/U3XdCd1oygAaIpSJ2MNs=
-github.com/golusoris/golusoris v0.22.6/go.mod h1:cMc12HrBbjBgNWjS7If0z73a7wq7Beju9BD1sYLGKn8=
-github.com/golusoris/golusoris/core v0.12.4 h1:hp83q3/KccP2XDKXEmiwit2fET5lelgIwA63QoXBQlw=
-github.com/golusoris/golusoris/core v0.12.4/go.mod h1:7ZsqbteJ+7ix5BGWKd0XqcW5LQ9K9tpFnCtMlg+8eNE=
+github.com/golusoris/golusoris v0.22.7 h1:+1epxF+t17j44S7QuvSJtsx7c/W4OCYkZahqEJNTA1U=
+github.com/golusoris/golusoris v0.22.7/go.mod h1:gcTUa81GNCPxl+bhsEq4mluEugIMTvl6OIg5QobA514=
+github.com/golusoris/golusoris/core v0.12.5 h1:QkOvfvBE7UMcw20eAYaHPJk91Bv9vYKI7mHCkNSlOfk=
+github.com/golusoris/golusoris/core v0.12.5/go.mod h1:4ccx0P+Ao2yarpr5Ws7v9KB0ipvkjzO6hKMMQqorVQ0=
 github.com/google/brotli/go/cbrotli v0.0.0-20230829110029-ed738e842d2f h1:jopqB+UTSdJGEJT8tEqYyE29zN91fi2827oLET8tl7k=
 github.com/google/brotli/go/cbrotli v0.0.0-20230829110029-ed738e842d2f/go.mod h1:nOPhAkwVliJdNTkj3gXpljmWhjc4wCaVqbMJcPKWP4s=
 github.com/google/gnostic-models v0.7.1 h1:SisTfuFKJSKM5CPZkffwi6coztzzeYUhc3v4yxLWH8c=
