@@ -50,9 +50,9 @@ GOMODCACHE       = $(subst \,/,$(shell go env GOMODCACHE))
 GOLUSORIS_VER    = $(shell go list -m -f '{{.Version}}' github.com/golusoris/golusoris)
 GOLUSORIS_SHARED = $(GOMODCACHE)/github.com/golusoris/golusoris@$(GOLUSORIS_VER)/tools/Makefile.shared
 
-.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
+.PHONY: help verify-all api-verify worker-verify worker-cover e2e-smoke e2e-image-smoke e2e-soak e2e-compose-smoke e2e-compose-pg-upgrade e2e-compose-app-upgrade e2e-dev-compose-smoke dlclients-live arr-forceimport-live arr-forceimport-live-selftest arr-forceimport-live-qbittorrent arr-forceimport-live-transmission arr-pushtitle-live integrations-live e2e-cnpg-pg-upgrade e2e-cnpg-backup-restore e2e-chart-install web-verify web-e2e web-e2e-api web-visual web-visual-update proto-verify deploy-verify chart-package governance-verify hooks-verify contracts-verify workflows-verify workflows-lint tools-opengrep release-e2e-check release-dogfood-check release-closes-check semgrep-scan secret-scan py-lint docs-verify licences licences-check logos logos-check \
 	images kind-up kind-deploy kind-keda-proof kind-down \
-        api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
+        api-latency api-gen api-gosec api-vuln gosec-install govulncheck-install sqlc-install tools-verify tools-lint tools-test tools-gosec web-gen proto-gen dev hooks setup api-openapi-breaking settings-parity settings-parity-check roadmap-check
 
 help: ## Show this help
 	@grep -hE '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -95,6 +95,7 @@ api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + ge
 	go run ./tools/gennosec check
 	$(MAKE) tools-verify
 	$(MAKE) api-cover
+	$(MAKE) api-latency
 	sh tools/spectral/lint_test.sh
 	sh tools/spectral/lint.sh api/openapi/openapi.yaml
 	$(MAKE) api-openapi-breaking
@@ -191,6 +192,15 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 	pct=$$(go tool cover -func=tmp/cover.filtered.out | awk '/^total:/ {gsub("%","",$$3); print $$3}')
 	echo "coverage (non-generated): $${pct}% (min $(API_COVER_MIN)%)"
 	sh ../tools/cover/floor.sh "$$pct" "$(API_COVER_MIN)"
+
+# The latency tests bound wall-clock time, so they skip under -race and under -cover: the coverage
+# run shares the host with every Postgres-backed package. This target runs them alone. A skip exits
+# 0, so latency_step.sh also checks the log for a PASS line per test (#1297). Both tests call
+# t.Parallel(), so -parallel=1 runs them one after the other: neither load skews the other's bound.
+api-latency: ## Wall-clock latency tests alone: no race, no coverage, no other package (#1297)
+	sh tools/cover/latency_step_test.sh
+	mkdir -p api/tmp
+	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
 
 # ── tools/ (Go, root module) ─────────────────────────────────────────────────
 # The gate code under tools/ gets the gate it applies to api/: the same .golangci.yml, go vet,
@@ -379,16 +389,39 @@ dlclients-live: ## Real qBittorrent, Transmission, Deluge, rTorrent, SABnzbd, NZ
 
 # Rule id_matched (ADR-0013) on real Sonarr and Radarr (tools/e2e/forceimport): each grabs a
 # release by ID under a title it cannot parse, and the production client force-imports it and
-# reads the queue back. The planted cases (no audio track, only unmapped files, a second
-# status line, no import sent) must each fail. Not in verify-all (slow, needs Docker and the
+# reads the queue back. A second release per app whose data qBittorrent never finds stays
+# downloading without progress: the stalled rule removes it with the blocklist through the
+# queue service (queue.Service.SweepAll twice: queue read, strike, removal with the rule's
+# flags; then read-back; qBittorrent dropped the torrent, the *arr blocklist holds the
+# release). Rule failed is not driven here. The planted
+# cases (no audio track, only unmapped files, a second status line, no import sent, no
+# removal sent, stalled data that completes, removal without blocklist) must each fail. A
+# run per download client (CI: one job leg each) repeats the import and removal with
+# Transmission (SNATCHARR_FORCEIMPORT_CLIENT=transmission) and one planted case (the removed
+# torrent back in Transmission) that must fail. Not in verify-all (slow, needs Docker and the
 # metadata lookups of both apps).
-arr-forceimport-live: ## Real Sonarr and Radarr: ID-matched release force-imported, planted cases refused (needs Docker)
+# Serial prerequisites: make -j would start both client stacks at once on the fixed ports 18201-18204.
+.NOTPARALLEL: arr-forceimport-live
+arr-forceimport-live: arr-forceimport-live-qbittorrent arr-forceimport-live-transmission ## Real Sonarr and Radarr, every download client: force import, stalled removal, planted cases refused (needs Docker)
+
+arr-forceimport-live-selftest: ## Self-tests shared by the force-import runs (pull retry, planted-case runner, live helpers, client of each target, host lock)
 	bash tools/e2e/pull_retry_test.sh
 	bash tools/e2e/planted_test.sh
 	bash tools/e2e/live_lib_test.sh
-	bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
+	bash tools/e2e/forceimport_targets_test.sh
+	bash tools/e2e/forceimport_lock_test.sh
+
+# Each client target sets SNATCHARR_FORCEIMPORT_CLIENT itself, so a value the caller exported
+# cannot swap the client of a leg (tools/e2e/forceimport_targets_test.sh checks this).
+arr-forceimport-live-qbittorrent: arr-forceimport-live-selftest ## Real Sonarr and Radarr with qBittorrent: the seven planted cases, then the clean run (needs Docker)
+	SNATCHARR_FORCEIMPORT_CLIENT=qbittorrent bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT tools/e2e/forceimport_live.sh \
 	  "audio:no clean, mapped manual-import candidate" "unmapped:no clean, mapped manual-import candidate" \
-	  "second-line:is not id-matched" "skip:is still in the queue"
+	  "second-line:is not id-matched" "skip:is still in the queue" \
+	  "keep:was not removed from the queue" "seeded:is not stalled" "noblock:is not on the blocklist"
+
+arr-forceimport-live-transmission: arr-forceimport-live-selftest ## Real Sonarr and Radarr with Transmission: the planted case held, then the clean run (needs Docker)
+	SNATCHARR_FORCEIMPORT_CLIENT=transmission bash tools/e2e/planted.sh SNATCHARR_FORCEIMPORT_PLANT \
+	  tools/e2e/forceimport_live.sh "held:Transmission still holds"
 
 SNATCHARR_PUSHTITLE_EVIDENCE_DIR ?= .cache/pushtitle-evidence
 
@@ -438,6 +471,7 @@ e2e-cnpg-backup-restore: ## Chart on CloudNativePG: base backup, database lost, 
 # on until the API and worker are Available and /readyz answers, after a planted install the API
 # refuses (#144). Needs a cluster with the CloudNativePG operator, like e2e-cnpg-pg-upgrade.
 e2e-chart-install: ## Chart install + upgrade from the last published chart until Ready (needs a cluster with the operator)
+	bash tools/e2e/chart_drain_test.sh
 	bash tools/e2e/chart_install.sh
 
 # ── web/ (SvelteKit + sveltesentio) ───────────────────────────────────────────
@@ -531,6 +565,7 @@ deploy-verify: ## helm unittest + render.sh + chart_checks.sh planted cases + he
 	python3 -I tools/deploy/unittest_lint.py
 	helm unittest deploy/helm/snatcharr
 	sh tools/deploy/render_test.sh
+	bash tools/e2e/chart_drain_test.sh
 	helm lint --strict deploy/helm/snatcharr
 	render=$$(mktemp -d)
 	trap 'rm -rf "$$render"' EXIT
@@ -684,7 +719,8 @@ py-lint: ## ruff over every tracked Python file, pinned, config shared with Coda
 	bash tools/ci/ruff_check_test.sh
 	sh tools/ci/ruff_check.sh .cache/ruff
 
-docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases
+docs-verify: ## mkdocs --strict build with the pinned docs toolchain, with planted cases, and the lock it shares (tools/ci/file_lock.sh)
+	bash tools/ci/file_lock_test.sh
 	bash tools/ci/docs_check_test.sh .cache/docs
 	sh tools/ci/docs_check.sh .cache/docs
 

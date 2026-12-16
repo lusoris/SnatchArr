@@ -44,6 +44,7 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "description",
     "extends",
     "gitIgnoredAuthors",
+    "gomod",
     "ignorePaths",
     "minimumReleaseAge",
     "nuget",
@@ -59,6 +60,12 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
 ALLOWED_DASHBOARD_KEYS = frozenset({"enabled"})
 
 ALLOWED_NUGET_KEYS = frozenset({"ignorePaths"})
+
+# gomod is not a Docker-capable manager; horistes sets only the range strategy of Go
+# vulnerability fixes there, and every other gomod key stays refused.
+ALLOWED_GOMOD_KEYS = frozenset({"vulnerabilityAlerts"})
+
+ALLOWED_GOMOD_VULN_KEYS = frozenset({"rangeStrategy"})
 
 ALLOWED_PRESET_VULN_KEYS = frozenset({
     "addLabels",
@@ -104,6 +111,7 @@ MEASURED_RULE_KEYS = frozenset({
     "replacementVersion",
     "schedule",
     "semanticCommitType",
+    "updateNotScheduled",
     "versionCompatibility",
     "versioning",
 })
@@ -115,6 +123,9 @@ FORBIDDEN_DOCKER_RULE_KEYS: tuple[str, ...] = (
 )
 
 KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
+
+# Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
+BOOLEAN_RULE_KEYS: tuple[str, ...] = ("enabled", "updateNotScheduled")
 
 EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
 
@@ -274,8 +285,9 @@ def validate_rule_keys(where: str, obj: dict[str, object]) -> None:
     for key in obj:
         if key not in KNOWN_RULE_KEYS:
             raise RefusedError(f"{where}: unknown rule key {key!r}")
-    if "enabled" in obj and not isinstance(obj["enabled"], bool):
-        raise ConfigError(f"{where}: key 'enabled' must be a boolean")
+    for key in BOOLEAN_RULE_KEYS:
+        if key in obj and not isinstance(obj[key], bool):
+            raise ConfigError(f"{where}: key {key!r} must be a boolean")
 
 
 def append_unique_strings(bucket: list[str], items: object) -> None:
@@ -531,7 +543,7 @@ def require_allowed_subdict(
 
 
 def judge_top_subobjects(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
-    """Validate nested dictionaries allowed at top level of a preset (`nuget`, etc.)."""
+    """Validate nested dictionaries allowed at top level of a preset (`nuget`, `gomod`, etc.)."""
     if "dependencyDashboard" in body:
         require_allowed_subdict(
             preset_ref, "dependencyDashboard", body["dependencyDashboard"], ALLOWED_DASHBOARD_KEYS
@@ -544,6 +556,15 @@ def judge_top_subobjects(preset_ref: str, body: dict[str, object], repo: RepoCon
         nuget = require_allowed_subdict(preset_ref, "nuget", body["nuget"], ALLOWED_NUGET_KEYS)
         if "ignorePaths" in nuget:
             judge_ignore_paths(f"{preset_ref}.nuget", nuget["ignorePaths"], repo)
+    if "gomod" in body:
+        gomod = require_allowed_subdict(preset_ref, "gomod", body["gomod"], ALLOWED_GOMOD_KEYS)
+        if "vulnerabilityAlerts" in gomod:
+            require_allowed_subdict(
+                f"{preset_ref}.gomod",
+                "vulnerabilityAlerts",
+                gomod["vulnerabilityAlerts"],
+                ALLOWED_GOMOD_VULN_KEYS,
+            )
 
 
 def check_top_disable_and_redirects(preset_ref: str, body: dict[str, object]) -> None:

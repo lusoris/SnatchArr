@@ -393,6 +393,14 @@ expect_preset_case "rule-registry-urls" 3 "packageRules[0]: key 'registryUrls' i
 expect_preset_case "top-registry-aliases" 3 "top-level key 'registryAliases' is not allowed" \
   '{"registryAliases":{"a":"b"}}'
 
+# gomod block: only the range strategy of Go vulnerability fixes (horistes PR 275) passes.
+expect_preset_case "gomod-vulnerability-range" 0 "renovate_presets: ok" \
+  '{"gomod":{"vulnerabilityAlerts":{"rangeStrategy":"auto"}}}'
+expect_preset_case "gomod-package-rules" 3 "key 'gomod' has unmodeled subkeys" \
+  '{"gomod":{"packageRules":[{"enabled":false}]}}'
+expect_preset_case "gomod-vulnerability-enabled" 3 "key 'vulnerabilityAlerts' has unmodeled subkeys" \
+  '{"gomod":{"vulnerabilityAlerts":{"enabled":false}}}'
+
 # 3. enabled: false refusals (all exit 3).
 expect_preset_case "disable-docker-datasource" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"matchDatasources":["docker"],"enabled":false}]}'
@@ -496,6 +504,16 @@ expect_preset_case "unknown-top-key" 3 "unknown top-level key 'mysteryTopOption'
   '{"mysteryTopOption":true}'
 expect_preset_case "unknown-rule-key" 3 "packageRules[0]: unknown rule key 'mysteryRuleOption'" \
   '{"packageRules":[{"mysteryRuleOption":1}]}'
+# updateNotScheduled (Renovate 44.234.0: boolean, branch stage) only decides whether branches
+# update outside the schedule: accepted, and it never makes a forbidden Docker key pass.
+expect_preset_case "rule-key-update-not-scheduled" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":false}]}'
+expect_preset_case "rule-enabled-not-boolean" 1 "packageRules[0]: key 'enabled' must be a boolean" \
+  '{"packageRules":[{"matchManagers":["npm"],"enabled":"false"}]}'
+expect_preset_case "update-not-scheduled-not-boolean" 1 "packageRules[0]: key 'updateNotScheduled' must be a boolean" \
+  '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":"false"}]}'
+expect_preset_case "update-not-scheduled-forbidden-docker-key" 3 "packageRules[0]: key 'overridePackageName' is not allowed on a Docker-reachable rule" \
+  '{"packageRules":[{"updateNotScheduled":false,"overridePackageName":"x"}]}'
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
   '{"dockerfile":{"enabled":false}}'
 expect_preset_case "top-enabled-managers" 3 "top-level key 'enabledManagers' is not allowed" \
