@@ -14,6 +14,7 @@ import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 MANIFEST = ".release-please-manifest.json"
 CONFIG = "release-please-config.json"
@@ -232,7 +233,16 @@ def check_block(
 def check_marked(text: str, name: str, version: str, findings: list[str]) -> int:
     """Compare every version on inline-marked lines and within paired blocks."""
     count = 0
-    numbered = enumerate(lines(text, name), 1)
+    rows = lines(text, name)
+    root_indent = min(
+        (
+            len(line) - len(line.lstrip(" "))
+            for line in rows
+            if re.match(r"^ *[A-Za-z_][A-Za-z0-9_.-]*:", line)
+        ),
+        default=0,
+    )
+    numbered = enumerate(rows, 1)
     for number, line in numbered:
         kind = marker(line)
         where = f"{name}:{number}"
@@ -242,7 +252,7 @@ def check_marked(text: str, name: str, version: str, findings: list[str]) -> int
             count += compare_line(line, where, version, findings)
         elif kind:
             findings.append(f"{where}: invalid or unmatched release marker")
-        elif unmarked_value(line):
+        elif unmarked_value(line, root_indent):
             findings.append(
                 f"{where}: release version field without a release-please marker"
             )
@@ -251,12 +261,13 @@ def check_marked(text: str, name: str, version: str, findings: list[str]) -> int
     return count
 
 
-def unmarked_value(line: str) -> bool:
-    """Identify an unmarked release field, excluding indented YAML child keys."""
+def unmarked_value(line: str, root_indent: int) -> bool:
+    """Identify an unmarked release field at the root mapping indentation."""
     text = line.strip()
     if not VALUE_LINE.match(text):
         return False
-    return not (line[:1].isspace() and text.startswith(("version:", "appVersion:")))
+    indent = len(line) - len(line.lstrip(" "))
+    return not (indent > root_indent and text.startswith(("version:", "appVersion:")))
 
 
 def compare_line(line: str, where: str, version: str, findings: list[str]) -> int:
@@ -423,6 +434,81 @@ def evaluate(root: Path, tag_version: str | None = None) -> tuple[int, str]:
 SELF_TEST_MODULE = "release_version_selftest"
 
 
+def write_fixture(root: Path, files: dict[str, str]) -> None:
+    """Write a bounded release input copy for the planted self-test."""
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def badge_mutation_failure(
+    copy: Path, files: dict[str, str], badge: str, version: str
+) -> str:
+    """Check three negative cases against the badge's original query layout."""
+    original = files[badge]
+    old = "0.0.0" if version != "0.0.0" else "0.0.1"
+    needle = f"message=v{version}"
+    line = original.partition(needle)[0].count("\n") + 1
+    cases = (
+        ("stale", f"message=v{old}", f"{badge}:{line}: {old} != {version}"),
+        (
+            "malformed",
+            f"message=unknown&other=v{version}",
+            "expected a chart version, image tag or release badge",
+        ),
+        ("two versions", f"{needle}&old=v{old}", f"{old} != {version}"),
+    )
+    for label, replacement, expected in cases:
+        write_fixture(copy, files | {badge: original.replace(needle, replacement, 1)})
+        rejected, diagnostic = evaluate(copy)
+        if rejected != 1 or expected not in diagnostic:
+            return f"self-test: {label} badge mutation missed: {diagnostic}"
+    return ""
+
+
+def badge_self_test(root: Path, module: object) -> tuple[int, str]:
+    """Replay the existing cases and a stale value for accepted badge layouts."""
+    status, message = evaluate(root)
+    if status:
+        return status, message
+    version = release_version(root)
+    names, changelog = release_files(root)
+    files = {name: read(root, name) for name in (MANIFEST, CONFIG, *names, changelog)}
+    badge = next(
+        (
+            name
+            for name in names
+            if re.search(rf"[?&]message=v{re.escape(version)}(?=[&)])", files[name])
+        ),
+        None,
+    )
+    if badge is None:
+        return module.self_test(root)
+    original = files[badge]
+    canonical = re.sub(
+        rf"\?message=v{re.escape(version)}(?=[&)])",
+        f"?label=release&message=v{version}",
+        original,
+        count=1,
+    )
+    canonical = re.sub(
+        rf"(&message=v{re.escape(version)})(?=\))",
+        r"\1&color=blue",
+        canonical,
+        count=1,
+    )
+    if canonical == original:
+        return module.self_test(root)
+    with TemporaryDirectory() as tmp:
+        copy = Path(tmp)
+        if failure := badge_mutation_failure(copy, files, badge, version):
+            return 1, failure
+        write_fixture(copy, files | {badge: canonical})
+        result, details = module.self_test(copy)
+        return result, details if result else f"{details}, 3 badge mutations"
+
+
 def run_self_test(root: Path) -> tuple[int, str]:
     """Load the sibling self-test module and run its planted cases."""
     sys.modules.setdefault("release_version_check", sys.modules[__name__])
@@ -432,7 +518,7 @@ def run_self_test(root: Path) -> tuple[int, str]:
         raise ValueError(f"cannot load self-test cases from {path}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.self_test(root)
+    return badge_self_test(root, module)
 
 
 def parse_arguments(argv: list[str] | None) -> argparse.Namespace:

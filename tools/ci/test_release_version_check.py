@@ -188,6 +188,74 @@ class ReleaseSelfTest(unittest.TestCase):
 
 
 class ReleaseConsistencyRegressions(unittest.TestCase):
+    def test_indented_root_chart_fields_need_markers(self) -> None:
+        """Reject unmarked root fields even when every chart key is indented."""
+        for field in ("version", "appVersion"):
+            for quote in ("", "'", '"'):
+                for indent in (1, 2, 4):
+                    with self.subTest(field=field, quote=quote, indent=indent):
+                        pad = " " * indent
+                        other = "appVersion" if field == "version" else "version"
+                        chart = (
+                            f"{pad}{field}: {quote}1.2.2{quote}\n"
+                            f"{pad}name: snatcharr\n"
+                            f"{pad}dependencies:\n"
+                            f"{pad}  - name: other\n"
+                            f'{pad}    version: "1.2.2"\n'
+                            f"{pad}{other}: 1.2.3 # x-release-please-version\n"
+                        )
+                        findings: list[str] = []
+                        check.check_marked(chart, "Chart.yaml", "1.2.3", findings)
+                        self.assertEqual(
+                            findings,
+                            [
+                                "Chart.yaml:1: release version field without a release-please marker"
+                            ],
+                        )
+
+    def test_first_badge_parameter_self_test(self) -> None:
+        """Run planted cases when message is the badge's first parameter."""
+        history = {label: text for label, text, _ in _history_cases()}[
+            "linked predecessor"
+        ]
+        for suffix in ("&color=blue", ""):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _write_fixture(root, "", "", history)
+                badge = root / "README.md"
+                badge.write_text(
+                    badge.read_text(encoding="utf-8").replace(
+                        "?label=release&message=v1.2.3&color=blue",
+                        f"?message=v1.2.3{suffix}",
+                        1,
+                    ),
+                    encoding="utf-8",
+                )
+                self.assertEqual(_check_release(root)[0], 0)
+                status, out, err = _check_release(root, "--self-test")
+                self.assertEqual(status, 0, err)
+                self.assertIn("self-test ok 56 cases, 3 badge mutations", out)
+
+    def test_final_badge_parameter_self_test(self) -> None:
+        """Run planted cases when message is the badge's final parameter."""
+        history = {label: text for label, text, _ in _history_cases()}[
+            "linked predecessor"
+        ]
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fixture(root, "", "", history)
+            badge = root / "README.md"
+            badge.write_text(
+                badge.read_text(encoding="utf-8").replace(
+                    "&message=v1.2.3&color=blue", "&message=v1.2.3", 1
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(_check_release(root)[0], 0)
+            status, out, err = _check_release(root, "--self-test")
+            self.assertEqual(status, 0, err)
+            self.assertIn("self-test ok 56 cases, 3 badge mutations", out)
+
     def test_changelog_ignores_backtick_and_tilde_fences(self) -> None:
         """Verify that fenced changelog blocks are properly excluded."""
         for fence in ("```", "~~~"):
