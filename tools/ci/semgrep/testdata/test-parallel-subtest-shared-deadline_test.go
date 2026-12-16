@@ -278,3 +278,212 @@ func testParallelSubtestParentDerivedDeadline(t *testing.T) {
 		_ = useSharedDeadline(plain)
 	})
 }
+
+// testParallelSubtestFuncValue: a parallel subtest written as a func value,
+// declared or assigned before t.Run receives it, with a *testing.T name of
+// its own, captures the parent deadline the same way a func literal does.
+// A func value that runs in sequence, or makes its own deadline after
+// t.Parallel(), stays allowed.
+func testParallelSubtestFuncValue(tt *testing.T) {
+	ctx, cancel := context.WithTimeout(tt.Context(), 30*time.Second)
+	defer cancel()
+
+	sub := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("func value", sub)
+
+	var assigned func(*testing.T)
+	assigned = func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("func value assigned", assigned)
+
+	sequential := func(st *testing.T) {
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("func value sequential", sequential)
+
+	own := func(st *testing.T) {
+		st.Parallel()
+		ctx, cancel := context.WithTimeout(st.Context(), 30*time.Second)
+		defer cancel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("func value own deadline", own)
+}
+
+// testParallelSubtestLaterDeclaration: a same-named declaration in one
+// subtest, or in a nested block of the same subtest, hides only its own
+// uses; the sibling subtest and the uses after the block still reach the
+// parent deadline.
+func testParallelSubtestLaterDeclaration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	t.Run("own", func(t *testing.T) {
+		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	})
+
+	t.Run("sibling", func(t *testing.T) {
+		t.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	})
+
+	t.Run("after nested declaration", func(t *testing.T) {
+		t.Parallel()
+		if t.Name() != "" {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			// ok: test-parallel-subtest-shared-deadline
+			_ = useSharedDeadline(ctx)
+		}
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	})
+}
+
+// testParallelSubtestFuncValueForms: a parallel func value declared with var
+// or with a type, or handed to t.Run in a loop, still hands the parent
+// deadline to a parallel subtest.
+func testParallelSubtestFuncValueForms(tt *testing.T) {
+	ctx, cancel := context.WithTimeout(tt.Context(), 30*time.Second)
+	defer cancel()
+
+	var viaVar = func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("var", viaVar)
+
+	var viaTypedVar func(*testing.T) = func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	tt.Run("typed var", viaTypedVar)
+
+	looped := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	for _, name := range []string{"a", "b"} {
+		tt.Run(name, looped)
+	}
+}
+
+// testParallelSubtestFuncValueAlias: a parallel func value that reaches t.Run
+// through an alias, written three ways, each with a callback of its own so a
+// miss in one alias form shows.
+func testParallelSubtestFuncValueAlias(tt *testing.T) {
+	ctx, cancel := context.WithTimeout(tt.Context(), 30*time.Second)
+	defer cancel()
+
+	short := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	alias := short
+	tt.Run("alias", alias)
+
+	long := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	var varAlias = long
+	tt.Run("var alias", varAlias)
+
+	typed := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	var typedAlias func(*testing.T) = typed
+	tt.Run("typed var alias", typedAlias)
+}
+
+// testParallelSubtestFuncValueNotRun: a parallel func value that no t.Run
+// receives never waits in t.Parallel, and a parent use of the deadline
+// before or after t.Run is not a subtest use.
+func testParallelSubtestFuncValueNotRun(tt *testing.T) {
+	ctx, cancel := context.WithTimeout(tt.Context(), 30*time.Second)
+	defer cancel()
+
+	unused := func(st *testing.T) {
+		st.Parallel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	_ = unused
+
+	between := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	// ok: test-parallel-subtest-shared-deadline
+	_ = useSharedDeadline(ctx)
+	tt.Run("between", between)
+	// ok: test-parallel-subtest-shared-deadline
+	_ = useSharedDeadline(ctx)
+}
+
+// testParallelSubtestRunInCondition: t.Run may stand in an if condition, as
+// the operand of ! or &&, directly or through an alias; a parallel func value
+// that an if condition only compares with nil is never run.
+func testParallelSubtestRunInCondition(tt *testing.T) {
+	ctx, cancel := context.WithTimeout(tt.Context(), 30*time.Second)
+	defer cancel()
+
+	ifNot := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	if !tt.Run("if not", ifNot) {
+		return
+	}
+
+	viaAlias := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	ifNotAlias := viaAlias
+	if !tt.Run("if not alias", ifNotAlias) {
+		return
+	}
+
+	ifAnd := func(st *testing.T) {
+		st.Parallel()
+		// ruleid: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	if tt.Name() != "" && !tt.Run("if and", ifAnd) {
+		return
+	}
+
+	nilCheck := func(st *testing.T) {
+		st.Parallel()
+		// ok: test-parallel-subtest-shared-deadline
+		_ = useSharedDeadline(ctx)
+	}
+	if nilCheck == nil {
+		tt.Fatal("missing subtest")
+	}
+}
