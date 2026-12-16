@@ -7,7 +7,7 @@
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
-check=$HERE/func_headers_check.py
+check=${FUNC_HEADERS_CHECK:-$HERE/func_headers_check.py}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
@@ -36,9 +36,14 @@ sed_edit() {
     sed "$1" "$2" >"$2.tmp" && mv "$2.tmp" "$2"
 }
 
+# replace_once FILE OLD NEW: change one fixture fragment without sed dialect differences.
+replace_once() {
+    python3 -c 'from pathlib import Path; import sys; p = Path(sys.argv[1]); s = p.read_text(); old = sys.argv[2]; assert s.count(old) == 1; p.write_text(s.replace(old, sys.argv[3]))' "$1" "$2" "$3"
+}
+
 # expect NAME WANT_STATUS WANT_TEXT EDIT [BASE]: the function EDIT changes the repository in $repo, then the check runs.
 expect() {
-    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} out status
+    local name=$1 want=$2 text=$3 edit=$4 base=${5:-main} forbidden=${6:-} out status bad=0
     repo="$work/$(printf '%s' "$name" | tr -c 'a-z0-9' '-')"
     seed_repo "$repo"
     (cd "$repo" && "$edit")
@@ -46,7 +51,13 @@ expect() {
     out=$(python3 -I "$check" --root "$repo" "--base=$base" 2>&1)
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
+    if [ "$status" -ne "$want" ] || ! grep -qF -- "$text" <<<"$out"; then
+        bad=1
+    fi
+    if [ -n "$forbidden" ] && grep -qF -- "$forbidden" <<<"$out"; then
+        bad=1
+    fi
+    if [ "$bad" -ne 0 ]; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -252,9 +263,9 @@ edit_36() {
 
 # edit_37: deletion inside a bare Go function refused.
 edit_37() {
-    printf '%s\n' '' 'func bare2() int {' '    x := 1' '    return x' '}' >>lib.go
+    printf '%s\n' '' 'func bare2() int {' '    _ = 1' '    return 2' '}' >>lib.go
     git add lib.go && git commit -q -m bare2
-    sed_edit "/x := 1/d; s/return x$/return 1/" lib.go
+    sed_edit '/    _ = 1/d' lib.go
 }
 
 # edit_38: generated marker after the package clause does not skip the file.
@@ -337,9 +348,9 @@ edit_52() {
 
 # edit_53: deletion inside a bare Rust function refused.
 edit_53() {
-    printf '%s\n' '' 'fn bare2() -> u8 {' '    let x = 1;' '    x' '}' >>lib.rs
+    printf '%s\n' '' 'fn bare2() -> u8 {' '    let _unused = 1;' '    2' '}' >>lib.rs
     git add lib.rs && git commit -q -m bare2
-    sed_edit "/let x = 1;/d; s/^    x$/    1/" lib.rs
+    sed_edit '/    let _unused = 1;/d' lib.rs
 }
 
 # edit_54: Rust visibility and const qualifiers still name the function.
@@ -427,7 +438,7 @@ edit_69() {
 }
 # edit_70: brace inside a Rust raw string does not end a bodyless declaration.
 edit_70() {
-    printf '%s\n' '' 'fn broken()' 'fn raw() {' '    let s = r#"text' '    }' '    more"#;' '}' >>lib.rs
+    printf '%s\n' '' 'trait Broken {' '    fn broken();' '}' 'fn raw() {' '    let s = r#"text' '    }' '    more"#;' '}' >>lib.rs
     git add lib.rs && git commit -q -m raw
     sed_edit 's/more/much/' lib.rs;
 }
@@ -527,11 +538,11 @@ edit_91() {
 }
 # edit_92: inserted documented function and blank separator leave bare function untouched.
 edit_92() {
-    sed_edit '5i\/// New.\npub fn new_fn() {}\n' lib.rs;
+    replace_once lib.rs $'\nfn bare()' $'\n/// New.\npub fn new_fn() {}\n\nfn bare()'
 }
 # edit_93: added plain comment in bare Rust header touches the function.
 edit_93() {
-    sed_edit '4c\\// note' lib.rs;
+    replace_once lib.rs $'}\n\nfn bare()' $'}\n// note\nfn bare()'
 }
 # edit_94: @generated inside a Rust string does not skip the file.
 edit_94() {
@@ -570,6 +581,152 @@ edit_100() {
     printf '%s\n' '' "fn chars<'a>(value: &'a str) {" "    let brace = '{';" "    let quote = '\\'';" '    let changed = value.len();' '}' >>lib.rs
     git add lib.rs && git commit -q -m chars
     sed_edit 's/changed = value.len()/changed = value.len() + 1/' lib.rs
+}
+
+# edit_101: same-line Rust attributes do not hide an undocumented function.
+edit_101() {
+    printf '%s\n' '' '#[inline] fn inline_bare() {}' >>lib.rs
+}
+
+# edit_102: same-line text doc attributes document the function.
+edit_102() {
+    printf '%s\n' '' '#[doc = "Runs."] fn inline_doc() {}' >>lib.rs
+}
+
+# edit_103: patch payload +++ count is not a file header.
+edit_103() {
+    printf '%s\n' '' '// Raw is documented.' 'func Raw() string {' '    return `text' '    more`' '}' '' 'func later() int {' '    return 2' '}' >>lib.go
+    git add lib.go && git commit -q -m payload
+    replace_once lib.go '    more`' $'++ count\n    more`'
+    replace_once lib.go $'func later() int {\n    return 2' $'func later() int {\n    return 3'
+}
+
+# edit_104: replacing Rust docs with an empty row still touches the function.
+edit_104() {
+    replace_once lib.rs '/// Says hi.' ' '
+}
+
+# edit_105: a Rust string continuation escapes its newline, not its next quote.
+edit_105() {
+    printf '%s\n' '' $'const TEXT: &str = "text \\' '";' 'fn continued() {' '    let _value = 1;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m continued
+    replace_once lib.rs 'let _value = 1' 'let _value = 2'
+}
+
+# edit_106: a lifetime apostrophe does not consume a later string quote.
+edit_106() {
+    printf '%s\n' '' "fn lifetime<'a>() {" "    let _: &'a str = \"' }\";" '    let _value = 1;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m lifetime
+    replace_once lib.rs 'let _value = 1' 'let _value = 2'
+}
+
+# edit_107: a deleted multiline doc attribute touches its Rust function.
+edit_107() {
+    printf '%s\n' '#[doc = concat!(' '    "Old docs"' ')]' 'fn old() {}' >new.rs
+    git add new.rs && git commit -q -m multi-doc
+    sed_edit '1,3d' new.rs
+}
+
+# edit_108: a Go line directive in a block is not documentation.
+edit_108() {
+    printf '%s\n' '' '/*line old.go:10*/' 'func Directed() {}' >>lib.go
+}
+
+# edit_109: generated text inside a Go block does not skip the file.
+edit_109() {
+    printf '%s\n' '/*' '// Code generated example. DO NOT EDIT.' '*/' 'package lib' '' 'func BlockGenerated() {}' >new.go
+}
+
+# edit_110: a Rust doc-like row inside a plain block is not documentation.
+edit_110() {
+    printf '%s\n' '' '/* ordinary' '/// not docs */' 'fn block_line() {}' >>lib.rs
+}
+
+# edit_111: const-generic braces are part of the Rust signature.
+edit_111() {
+    printf '%s\n' '' 'trait Bound<const N: usize> {}' 'fn const_generic<T: Bound<{ 1 }>>() {' '    let _value = 1;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m const-generic
+    replace_once lib.rs 'let _value = 1' 'let _value = 2'
+}
+
+# edit_112: macro_rules body can begin after the name row.
+edit_112() {
+    printf '%s\n' '' 'macro_rules! make' '{' '    () => {' '        fn made() {}' '    };' '}' >>lib.rs
+}
+
+# edit_113: Rust generated text in a raw string does not skip the file.
+edit_113() {
+    printf '%s\n' 'const TEXT: &str = r#"' '// @generated by tool' '"#;' 'fn raw_generated() {}' >new.rs
+}
+
+# edit_114: oversized Go source fails closed instead of reporting success.
+edit_114() {
+    printf '%s\n' 'package lib' >large.go
+    for ((i = 0; i < 20000; i++)); do printf '\n'; done >>large.go
+    printf '%s\n' 'func AfterLimit() {}' >>large.go
+}
+
+# edit_115: an actual Go block comment remains documentation.
+edit_115() {
+    printf '%s\n' '' '/* Docs. */' 'func BlockDocs() {}' >>lib.go
+}
+
+# edit_116: Rust docs after a separate attribute remain attached.
+edit_116() {
+    printf '%s\n' '' '#[inline]' '/// Documented.' 'fn after_attribute() {}' >>lib.rs
+}
+
+# edit_117: replacing a Go doc line with a blank still touches the function.
+edit_117() {
+    replace_once lib.go '// Old says hi.' ' '
+}
+
+# edit_119: a Rust same-line metadata attribute does not document the function.
+edit_119() {
+    printf '%s\n' '' '#[doc(hidden)] fn metadata() {}' >>lib.rs
+}
+
+# edit_120: const-expression comparison does not close Rust generic arguments.
+edit_120() {
+    printf '%s\n' '' 'trait Bound<const N: bool> {}' 'fn compare<T: Bound<{ 2 > 1 }>>() {' '    let _value = 1;' '}' >>lib.rs
+    git add lib.rs && git commit -q -m generic-compare
+    replace_once lib.rs 'let _value = 1' 'let _value = 2'
+}
+
+# edit_121: a parenthesized macro_rules body can begin on the next line.
+edit_121() {
+    printf '%s\n' '' 'macro_rules! paren' '(' '    () => {' '        fn made_paren() {}' '    };' ');' >>lib.rs
+}
+
+# edit_122: Rust generated text in a normal multiline string is not a marker.
+edit_122() {
+    printf '%s\n' 'const TEXT: &str = "' '// @generated by tool' '";' 'fn normal_generated() {}' >new.rs
+}
+
+# edit_123: oversized Rust source fails closed.
+edit_123() {
+    printf '%s\n' '// source' >large.rs
+    for ((i = 0; i < 20000; i++)); do printf '\n'; done >>large.rs
+    printf '%s\n' 'fn after_limit() {}' >>large.rs
+}
+
+# edit_124: a less-than comparison inside a const generic stays in that argument.
+edit_124() {
+    printf '%s\n' '' 'trait Bound<const N: bool> {}' 'fn before<T: Bound<{ 1 < 2 }>>() {}' '/// Documented.' 'fn after() {}' >>lib.rs
+    git add lib.rs && git commit -q -m generic-less
+    replace_once lib.rs 'fn after() {}' 'fn after() { let _x = 1; }'
+}
+
+# edit_125: a bracketed macro_rules body can begin on the next line.
+edit_125() {
+    printf '%s\n' '' 'macro_rules! brackets' '[' '    () => {' '        fn made_bracket() {}' '    };' '];' >>lib.rs
+}
+
+# edit_126: exactly twenty thousand Go lines still receive a complete scan.
+edit_126() {
+    printf '%s\n' 'package lib' >large.go
+    for ((i = 0; i < 19998; i++)); do printf '\n'; done >>large.go
+    printf '%s\n' 'func AtLimit() {}' >>large.go
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -630,7 +787,7 @@ expect "Rust doc comment ending in a bracket passes" 0 "ok (" edit_55
 expect "attribute with trailing comment above doc passes" 0 "ok (" edit_56
 expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_57
 expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_58
-expect "Go raw string brace does not end bodyless declaration" 1 "lib.go:12: Go function raw has no doc comment" edit_59
+expect "Go raw string brace does not end bodyless declaration" 1 "lib.go:12: Go function raw has no doc comment" edit_59 main 'Go function declaration'
 expect "Go opening brace with trailing comment starts body" 1 "lib.go:12: Go function Open has no doc comment" edit_60
 expect "Unicode Go function name reported" 1 "lib.go:12: Go function Grüße has no doc comment" edit_61
 expect "bodyless Go declaration followed by documented function" 0 "ok (" edit_62
@@ -641,7 +798,7 @@ expect "Go nolint directive with reason refused" 1 "lib.go:13: Go function NoLin
 expect "Go doc above nolint passes" 0 "ok (" edit_67
 expect "deleting Go doc comment touches function" 1 "lib.go:3: Go function Old has no doc comment" edit_68
 expect "deleting Go separator blank passes" 0 "ok (" edit_69
-expect "Rust raw string brace does not end bodyless declaration" 1 "lib.rs:11: Rust function raw has no doc comment" edit_70
+expect "Rust raw string brace does not end bodyless declaration" 1 "Rust function raw has no doc comment" edit_70 main 'Rust function broken'
 expect "Rust raw identifier reported" 1 "lib.rs:10: Rust function r#match has no doc comment" edit_71
 expect "Unicode Rust name reported" 1 "lib.rs:10: Rust function grüße has no doc comment" edit_72
 expect "four slash Rust comment refused" 1 "lib.rs:11: Rust function four_slash has no doc comment" edit_73
@@ -673,6 +830,31 @@ expect "Rust multiline normal string brace preserves function span" 1 "lib.rs:10
 expect "Rust multiline normal string hides function text" 0 "ok (" edit_98
 expect "Rust multiline byte string hides function text" 0 "ok (" edit_99
 expect "Rust char literal braces and quotes preserve function span" 1 "lib.rs:10: Rust function chars has no doc comment" edit_100
+expect "same-line Rust plain attribute leaves function bare" 1 "Rust function inline_bare has no doc comment" edit_101
+expect "same-line Rust doc attribute counts" 0 "ok (" edit_102
+expect "diff payload resembling target header keeps active path" 1 "Go function later has no doc comment" edit_103
+expect "replacing Rust docs with blank touches function" 1 "Rust function old has no doc comment" edit_104
+expect "Rust string continuation preserves next function body" 1 "Rust function continued has no doc comment" edit_105
+expect "Rust lifetime before quote preserves body" 1 "Rust function lifetime has no doc comment" edit_106
+expect "deleted multiline Rust doc attribute touches function" 1 "Rust function old has no doc comment" edit_107
+expect "Go block line directive is not documentation" 1 "Go function Directed has no doc comment" edit_108
+expect "Go generated marker inside block is ignored" 1 "Go function BlockGenerated has no doc comment" edit_109
+expect "Rust line doc inside plain block is ignored" 1 "Rust function block_line has no doc comment" edit_110
+expect "Rust const-generic braces stay in signature" 1 "Rust function const_generic has no doc comment" edit_111
+expect "Rust macro_rules next-line body is ignored" 0 "ok (" edit_112
+expect "Rust raw string generated marker is ignored" 1 "Rust function raw_generated has no doc comment" edit_113
+expect "oversized Go source fails closed" 2 "cannot run" edit_114
+expect "ordinary Go block doc passes" 0 "ok (" edit_115
+expect "Rust docs after another attribute pass" 0 "ok (" edit_116
+expect "replacing Go docs with blank touches function" 1 "Go function Old has no doc comment" edit_117
+expect "same-line Rust metadata remains bare" 1 "Rust function metadata has no doc comment" edit_119
+expect "Rust const comparison stays in signature" 1 "Rust function compare has no doc comment" edit_120
+expect "Rust parenthesized macro next-line body ignored" 0 "ok (" edit_121
+expect "Rust normal string generated marker ignored" 1 "Rust function normal_generated has no doc comment" edit_122
+expect "oversized Rust source fails closed" 2 "cannot run" edit_123
+expect "Rust less-than const expression does not absorb next function" 0 "ok (" edit_124
+expect "Rust bracketed macro next-line body ignored" 0 "ok (" edit_125
+expect "Go function at scan limit is checked" 1 "Go function AtLimit has no doc comment" edit_126
 
 if [ "$failed" -ne 0 ]; then
     exit 1

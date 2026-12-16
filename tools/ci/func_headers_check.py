@@ -56,7 +56,7 @@ GO_GENERATED = re.compile(r"^// Code generated .* DO NOT EDIT\.$")
 # Rust function item; rustfmt indents methods inside impl, trait and mod blocks: group 1 is the
 # indent, group 2 the name.
 RUST_FN = re.compile(
-    r"^(?P<indent>\s*)(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|safe|unsafe)\s+)*"
+    r"^(?P<indent>\s*)(?:#\[[^]]+\]\s*)*(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|safe|unsafe)\s+)*"
     r'(?:extern(?:\s+(?:"[^"]*"|r#*"[^"]*"#*))?\s+)?fn\s+'
     r"(?P<name>(?:r#)?[^\W\d]\w*)",
     re.UNICODE,
@@ -115,22 +115,29 @@ def changed_lines(
     current = None
     gap = None
     deleted: list[str] = []
+    in_hunk = False
     for line in diff.splitlines():
-        path = diff_path(line)
-        if line.startswith("+++ "):
-            current = path
-            if path is not None:
-                touched.setdefault(path, set())
-                gaps.setdefault(path, set())
-                tails.setdefault(path, {})
+        if line.startswith("diff --git "):
+            if current is not None and gap is not None and deleted:
+                tails[current][gap] = "\n".join(deleted)
+            current, gap, deleted, in_hunk = None, None, [], False
+            continue
+        if not in_hunk and line.startswith("+++ "):
+            current = diff_path(line)
+            if current is not None:
+                touched.setdefault(current, set())
+                gaps.setdefault(current, set())
+                tails.setdefault(current, {})
             continue
         m = HUNK.match(line)
         if m and current is not None:
+            in_hunk = True
             gap, deleted = record_hunk(m, current, touched, gaps, tails, gap, deleted)
             continue
-        gap, deleted = record_deleted(line, current, tails, gap, deleted)
+        if in_hunk:
+            gap, deleted = record_deleted(line, current, gaps, gap, deleted)
     if current is not None and gap is not None and deleted:
-        tails[current][gap] = deleted[-1]
+        tails[current][gap] = "\n".join(deleted)
     return touched, gaps, tails
 
 
@@ -154,30 +161,27 @@ def record_hunk(
     """Record changed lines or deletion gap for a file and finalize the prior hunk tail."""
     start, count = int(match.group(1)), int(match.group(2) or "1")
     if gap is not None and deleted:
-        tails[current][gap] = deleted[-1]
+        tails[current][gap] = "\n".join(deleted)
     if count:
         touched[current].update(range(start, start + count))
-        return None, []
-    gaps[current].add(start)
+    else:
+        gaps[current].add(start)
     return start, []
 
 
 def record_deleted(
     line: str,
     current: str | None,
-    tails: dict[str, dict[int, str]],
+    gaps: dict[str, set[int]],
     gap: int | None,
     deleted: list[str],
 ) -> tuple[int | None, list[str]]:
-    """Collect deleted lines for the current deletion gap and finalize on hunk context."""
+    """Collect deleted lines in a hunk, including replacement hunks."""
     if current is None or gap is None:
         return gap, deleted
-    if line.startswith("-") and not line.startswith("--- "):
+    if line.startswith("-"):
+        gaps[current].add(gap)
         deleted.append(line[1:])
-        return gap, deleted
-    if deleted:
-        tails[current][gap] = deleted[-1]
-        return None, []
     return gap, deleted
 
 
@@ -319,6 +323,8 @@ def rust_scan_line(
         else:
             fragment, i = rust_code_fragment(line, i, row, state)
         out.append(fragment)
+    if state.mode == "string":
+        state.escaped = False
     return "".join(out)
 
 
@@ -395,15 +401,11 @@ def rust_block_kind(line: str, i: int) -> str:
 
 def rust_char_literal_end(line: str, start: int) -> int | None:
     """Find a same-line Rust character literal end, distinguishing lifetimes."""
-    escaped = False
-    for end in range(start + 1, min(len(line), start + 16)):
-        char = line[end]
-        if char == "'" and not escaped:
-            return end + 1
-        escaped = char == "\\" and not escaped
-        if char != "\\":
-            escaped = False
-    return None
+    literal = re.match(
+        r"'(?:[^\\'\n]|\\(?:[nrt0\\'\"]|x[0-7][0-9A-Fa-f]|u\{[0-9A-Fa-f_]+\}))'",
+        line[start:],
+    )
+    return start + literal.end() if literal else None
 
 
 def shell_header(lines: list[str], def_idx: int) -> tuple[bool, int]:
@@ -525,7 +527,10 @@ def function_touched(
         "rust": ("//", "/*", "*", "#["),
     }[language]
     return any(
-        header - 1 <= gap < first and tails.get(gap, "").lstrip().startswith(markers)
+        header - 1 <= gap <= first
+        and any(
+            row.lstrip().startswith(markers) for row in tails.get(gap, "").splitlines()
+        )
         for gap in gaps
     )
 
@@ -559,9 +564,11 @@ def go_header(
     if i < 0:
         return False, i + 2
     above = lines[i].strip()
-    comment = (above.startswith("//") and states[i] == "code") or (
-        not masked[i].strip() and i in endings and endings[i][0] >= 0
-    )
+    block_doc = not masked[i].strip() and i in endings and endings[i][0] >= 0
+    if block_doc:
+        opener = lines[endings[i][0]].lstrip()
+        block_doc = not opener.startswith("/*line ")
+    comment = (above.startswith("//") and states[i] == "code") or block_doc
     return comment, i + 1 if comment else i + 2
 
 
@@ -605,10 +612,10 @@ def go_signature_step(char: str, paren: int, bracket: int) -> tuple[int, int, bo
     return paren, bracket, char == "{" and paren == bracket == 0
 
 
-def go_generated(lines: list[str]) -> bool:
+def go_generated(lines: list[str], states: list[str]) -> bool:
     """Report whether a generated-code marker precedes the package clause."""
-    for text in lines:
-        if GO_GENERATED.match(text):
+    for row, text in enumerate(lines):
+        if states[row] == "code" and GO_GENERATED.match(text):
             return True
         if text.startswith("package "):
             return False
@@ -623,9 +630,9 @@ def go_findings(
     tails: dict[int, str],
 ) -> list[str]:
     """List touched Go functions and methods in path that lack a doc comment."""
-    if go_generated(lines):
-        return []
     states, masked, endings = go_scan(lines)
+    if go_generated(lines, states):
+        return []
     found = []
     for idx, text in enumerate(masked):
         m = GO_FUNC.match(text) if states[idx] == "code" else None
@@ -687,13 +694,13 @@ def rust_header_item(
     raw, code = lines[i].strip(), masked[i].strip()
     if not raw:
         return "skip", i
-    line_doc = rust_line_doc(raw)
-    if line_doc is not None:
-        return ("doc" if line_doc else "skip"), i
     block = rust_header_block(code, i, endings)
     if block is not None:
         valid, start = block
         return ("doc" if valid else "skip"), start
+    line_doc = rust_line_doc(raw)
+    if line_doc is not None:
+        return ("doc" if line_doc else "skip"), i
     if raw.startswith("/*"):
         return "stop_at", i
     if code.endswith("]"):
@@ -730,7 +737,7 @@ def rust_header_block(
 
 def rust_function_end(masked: list[str], idx: int) -> int:
     """Find Rust body or declaration end while balancing signature and body delimiters."""
-    state = [0, 0, 0, False]
+    state = [0, 0, 0, False, 0, 0]
     for row in range(idx, min(len(masked), idx + MAX_FILE_LINES)):
         for char in masked[row]:
             ended = rust_function_step(char, state)
@@ -741,41 +748,83 @@ def rust_function_end(masked: list[str], idx: int) -> int:
 
 def rust_function_step(char: str, state: list[int | bool]) -> bool:
     """Advance Rust signature or body delimiter state and report a completed item."""
-    paren, bracket, _brace, body = state
-    if not body and char == "(":
-        state[0] += 1
-    elif not body and char == ")":
-        state[0] = max(0, paren - 1)
-    elif not body and char == "[":
-        state[1] += 1
-    elif not body and char == "]":
-        state[1] = max(0, bracket - 1)
-    elif not body and paren == bracket == 0 and char == ";":
+    if state[3]:
+        if char == "{":
+            state[2] += 1
+        elif char == "}":
+            state[2] -= 1
+            return state[2] == 0
+        return False
+    if rust_generic_step(char, state):
+        return False
+    return rust_signature_step(char, state)
+
+
+def rust_generic_step(char: str, state: list[int | bool]) -> bool:
+    """Consume angle arguments and const-expression braces in a Rust signature."""
+    if state[5] and char in "<>":
         return True
-    elif not body and paren == bracket == 0 and char == "{":
+    if char == "<":
+        state[4] += 1
+    elif state[4] and char == "{":
+        state[5] += 1
+    elif state[5] and char == "}":
+        state[5] -= 1
+    elif state[4] and not state[5] and char == ">":
+        state[4] -= 1
+    else:
+        return False
+    return True
+
+
+def rust_signature_step(char: str, state: list[int | bool]) -> bool:
+    """Consume Rust signature parentheses, brackets, body opening, or declaration end."""
+    paren, bracket = state[:2]
+    if char == "(":
+        state[0] += 1
+    elif char == ")":
+        state[0] = max(0, paren - 1)
+    elif char == "[":
+        state[1] += 1
+    elif char == "]":
+        state[1] = max(0, bracket - 1)
+    elif paren == bracket == state[4] == state[5] == 0 and char == ";":
+        return True
+    elif paren == bracket == state[4] == state[5] == 0 and char == "{":
         state[2], state[3] = 1, True
-    elif body and char == "{":
-        state[2] += 1
-    elif body and char == "}":
-        state[2] -= 1
-        return state[2] == 0
     return False
+
+
+def rust_macro_opening(
+    masked: list[str], idx: int, offset: int
+) -> tuple[int, int, str] | None:
+    """Find a macro_rules delimiter after its name and intervening whitespace."""
+    for row in range(idx, min(len(masked), idx + MAX_FILE_LINES)):
+        for pos in range(offset if row == idx else 0, len(masked[row])):
+            char = masked[row][pos]
+            if char in "{([":
+                return row, pos, char
+            if not char.isspace():
+                return None
+    return None
 
 
 def rust_macro_spans(masked: list[str]) -> list[tuple[int, int]]:
     """Find macro_rules definitions and skip their balanced delimiter bodies."""
     spans = []
     for idx, text in enumerate(masked):
-        if not re.search(r"\bmacro_rules!\s*[A-Za-z_]\w*\s*[$]?", text):
+        macro = re.search(r"\bmacro_rules!\s*[A-Za-z_]\w*", text)
+        if macro is None:
             continue
-        opener = next((pos for pos, char in enumerate(text) if char in "{(["), -1)
-        if opener < 0:
+        opening = rust_macro_opening(masked, idx, macro.end())
+        if opening is None:
             continue
-        close = {"{": "}", "(": ")", "[": "]"}[text[opener]]
+        first_row, opener, opening_char = opening
+        close = {"{": "}", "(": ")", "[": "]"}[opening_char]
         depth = 0
-        for row in range(idx, min(len(masked), idx + MAX_FILE_LINES)):
-            for char in masked[row][opener:] if row == idx else masked[row]:
-                if char == text[opener]:
+        for row in range(first_row, min(len(masked), idx + MAX_FILE_LINES)):
+            for char in masked[row][opener:] if row == first_row else masked[row]:
+                if char == opening_char:
                     depth += 1
                 elif char == close:
                     depth -= 1
@@ -795,12 +844,13 @@ def rust_findings(
     tails: dict[int, str],
 ) -> list[str]:
     """List touched Rust functions lacking docs, honoring source context and generated markers."""
+    states, masked, endings = rust_scan(lines)
     if any(
-        text.strip().startswith(("// @generated", "//! @generated"))
-        for text in lines[:RUST_GENERATED_LINES]
+        states[row] == "code"
+        and text.strip().startswith(("// @generated", "//! @generated"))
+        for row, text in enumerate(lines[:RUST_GENERATED_LINES])
     ):
         return []
-    states, masked, endings = rust_scan(lines)
     macros = rust_macro_spans(masked)
     found = []
     for idx, text in enumerate(masked):
@@ -813,6 +863,8 @@ def rust_findings(
             continue
         first, last = idx + 1, rust_function_end(masked, idx) + 1
         has_header, header = rust_header(lines, masked, endings, idx)
+        inline = lines[idx][: m.start("name")]
+        has_header = has_header or re.search(r"#\s*\[\s*doc\s*=", inline) is not None
         if (
             function_touched(first, last, header, touched, gaps, tails, "rust", lines)
             and not has_header
@@ -834,9 +886,11 @@ def file_findings(
         source = full.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise CheckError(f"{path}: {exc}") from exc
-    lines = source.splitlines()[:MAX_FILE_LINES]
+    lines = source.splitlines()
     if path.endswith(".py"):
         return python_findings(path, source, touched, gaps)
+    if len(lines) > MAX_FILE_LINES:
+        raise CheckError(f"{path}: exceeds {MAX_FILE_LINES} lines; scan incomplete")
     if path.endswith(".go"):
         return go_findings(path, lines, touched, gaps, tails)
     if path.endswith(".rs"):
