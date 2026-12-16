@@ -396,7 +396,7 @@ func TestPurgeRemovesOnlyExpiredRows(t *testing.T) {
 
 	// 24h - 1s: not yet expired
 	f.clk.Advance(24*time.Hour - time.Second)
-	purged, err := f.q.Purge(t.Context(), 100)
+	purged, err := f.q.Purge(testctx.Deadline(t, storetest.DBTimeout), 100)
 	if err != nil {
 		t.Fatalf("Purge(24h-1s) = %v", err)
 	}
@@ -410,7 +410,7 @@ func TestPurgeRemovesOnlyExpiredRows(t *testing.T) {
 
 	// Advance 2s more -> 24h + 1s from insertion: now expired
 	f.clk.Advance(2 * time.Second)
-	purged, err = f.q.Purge(t.Context(), 100)
+	purged, err = f.q.Purge(testctx.Deadline(t, storetest.DBTimeout), 100)
 	if err != nil {
 		t.Fatalf("Purge(24h+1s) = %v", err)
 	}

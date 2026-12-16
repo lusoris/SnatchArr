@@ -283,24 +283,40 @@ rules:
         - "*_test.go"
         - "api/internal/store/storetest/*.go"
     message: >-
-      a database call on bare t.Context() has no deadline, so a stuck query
-      hangs until the go test timeout; pass testctx.Deadline(t,
-      storetest.DBTimeout) (golusoris testutil/testctx).
-    pattern-either:
-      - pattern: $X.Exec($T.Context(), ...)
-      - pattern: $X.Query($T.Context(), ...)
-      - pattern: $X.QueryRow($T.Context(), ...)
-      - pattern: $X.Begin($T.Context(), ...)
-      - pattern: $X.BeginTx($T.Context(), ...)
-      - pattern: $X.SendBatch($T.Context(), ...)
-      - pattern: $X.CopyFrom($T.Context(), ...)
-      - pattern: $X.Ping($T.Context(), ...)
-      - pattern: $X.Acquire($T.Context(), ...)
-      - pattern: $S.Q().$M($T.Context(), ...)
-    fix-regex:
-      regex: '\(\s*(\w+)\.Context\(\)'
-      replacement: '(testctx.Deadline(\1, storetest.DBTimeout)'
-      count: 1
+      a database call on a test context without a deadline can hang until the
+      go test timeout; derive a deadline context before the call.
+    mode: taint
+    pattern-sources:
+      - pattern: '($T : *testing.T).Context()'
+      - pattern: '($B : *testing.B).Context()'
+      - pattern: '($TB : testing.TB).Context()'
+    pattern-sanitizers:
+      - pattern: context.WithTimeout(...)
+      - pattern: context.WithDeadline(...)
+      - pattern: context.WithTimeoutCause(...)
+      - pattern: context.WithDeadlineCause(...)
+      - pattern: testctx.Deadline(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $X.Exec($CTX, ...)
+              - pattern: $X.Query($CTX, ...)
+              - pattern: $X.QueryRow($CTX, ...)
+              - pattern: $X.Begin($CTX, ...)
+              - pattern: $X.BeginTx($CTX, ...)
+              - pattern: $X.SendBatch($CTX, ...)
+              - pattern: $X.CopyFrom($CTX, ...)
+              - pattern: $X.Ping($CTX, ...)
+              - pattern: $X.Acquire($CTX, ...)
+              - pattern: $X.AcquireItems($CTX, ...)
+              - pattern: $X.Quote($CTX, ...)
+              - pattern: $X.QuoteItems($CTX, ...)
+              - pattern: $X.Used($CTX, ...)
+              - pattern: $X.GlobalUsed($CTX, ...)
+              - pattern: $X.Purge($CTX, ...)
+              - pattern: $S.Q().$M($CTX, ...)
+              - pattern: '($S : *Service).Get($CTX, ...)'
+          - focus-metavariable: $CTX
 
   # ── HISS-02 · no sub-second HTTP client timeout in tests ───────────────────
   # Client.Timeout starts before the handler holds the request: dial latency

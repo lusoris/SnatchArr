@@ -102,19 +102,18 @@ func newVariantFixture(t *testing.T) variantFixture {
 
 func (f variantFixture) seedBudget(t *testing.T, linkCap, globalCap, linkUsed, globalUsed int32) {
 	t.Helper()
-	ctx := t.Context()
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = $1 WHERE id = $2", linkCap, f.linkID); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = $1 WHERE id = $2", linkCap, f.linkID); err != nil {
 		t.Fatalf("link cap: %v", err)
 	}
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE settings SET global_hourly_cap = $1", globalCap); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET global_hourly_cap = $1", globalCap); err != nil {
 		t.Fatalf("global cap: %v", err)
 	}
-	if err := f.st.Q().AddProwlarrBucketUsed(ctx, sqlcgen.AddProwlarrBucketUsedParams{
+	if err := f.st.Q().AddProwlarrBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddProwlarrBucketUsedParams{
 		LinkID: f.linkID, WindowStart: snatch.Minute(f.clk.Now()), Used: linkUsed,
 	}); err != nil {
 		t.Fatalf("seed link usage: %v", err)
 	}
-	if err := f.st.Q().AddGlobalBucketUsed(ctx, sqlcgen.AddGlobalBucketUsedParams{
+	if err := f.st.Q().AddGlobalBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddGlobalBucketUsedParams{
 		WindowStart: snatch.Minute(f.clk.Now()), Used: globalUsed,
 	}); err != nil {
 		t.Fatalf("seed global usage: %v", err)

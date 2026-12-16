@@ -111,7 +111,6 @@ func (f fixture) remaining(t *testing.T) Counts {
 // sessions, matching the queries.
 func (f fixture) seed(t *testing.T) {
 	t.Helper()
-	ctx := t.Context()
 	now := f.clk.Now()
 	cutoff := now.Add(-defaultRetention)
 	f.event(t, cutoff.Add(-time.Second)) // purged
@@ -126,15 +125,15 @@ func (f fixture) seed(t *testing.T) {
 		($1, 'missing', 'episode', 1, $2), ($1, 'missing', 'episode', 2, $3)`, f.instance, grace, grace.Add(time.Second))
 	bucket := snatch.Minute(now).Add(-snatch.BucketKeep)
 	for _, w := range []time.Time{bucket.Add(-time.Minute), bucket} { // first purged, second kept
-		if err := f.st.Q().AddBucketUsed(ctx, sqlcgen.AddBucketUsedParams{InstanceID: f.instance, WindowStart: w, Used: 1}); err != nil {
+		if err := f.st.Q().AddBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddBucketUsedParams{InstanceID: f.instance, WindowStart: w, Used: 1}); err != nil {
 			t.Fatalf("seed bucket: %v", err)
 		}
-		if err := f.st.Q().AddGlobalBucketUsed(ctx, sqlcgen.AddGlobalBucketUsedParams{WindowStart: w, Used: 1}); err != nil {
+		if err := f.st.Q().AddGlobalBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddGlobalBucketUsedParams{WindowStart: w, Used: 1}); err != nil {
 			t.Fatalf("seed global bucket: %v", err)
 		}
 	}
 	for i, exp := range []time.Time{now, now.Add(time.Second)} { // first purged, second kept
-		err := f.st.Q().SaveSession(ctx, sqlcgen.SaveSessionParams{ID: uuid.NewString(), Data: []byte(`{}`), ExpiresAt: exp})
+		err := f.st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{ID: uuid.NewString(), Data: []byte(`{}`), ExpiresAt: exp})
 		if err != nil {
 			t.Fatalf("seed session %d: %v", i, err)
 		}

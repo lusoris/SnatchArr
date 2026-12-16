@@ -307,7 +307,7 @@ func TestPlanner_DryRunPolicyCreatesDryRunRun(t *testing.T) {
 	ctx := t.Context()
 	instanceID := storetest.Instance(t, f.st, f.clk.Now())
 
-	_, err := f.st.Pool().Exec(ctx, `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_policies (instance_id, dry_run, updated_at)
 		VALUES ($1, true, now())
 		ON CONFLICT (instance_id) DO UPDATE SET dry_run = true`, instanceID)
@@ -320,7 +320,7 @@ func TestPlanner_DryRunPolicyCreatesDryRunRun(t *testing.T) {
 		t.Fatalf("Tick() = %d, %v; want 2 queued", queued, err)
 	}
 
-	rows, err := f.st.Pool().Query(ctx, `SELECT dry_run, seed FROM snatch_runs WHERE instance_id = $1`, instanceID)
+	rows, err := f.st.Pool().Query(testctx.Deadline(t, storetest.DBTimeout), `SELECT dry_run, seed FROM snatch_runs WHERE instance_id = $1`, instanceID)
 	if err != nil {
 		t.Fatalf("query snatch_runs: %v", err)
 	}
@@ -455,7 +455,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	now := f.clk.Now()
 	sonarrID := storetest.Instance(t, f.st, now)
 	stashID := uuid.New()
-	_, err := f.st.Q().CreateInstance(ctx, sqlcgen.CreateInstanceParams{
+	_, err := f.st.Q().CreateInstance(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateInstanceParams{
 		ID:        stashID,
 		Kind:      string(domain.KindStash),
 		Name:      "stash-companion",
@@ -468,7 +468,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInstance(stash): %v", err)
 	}
-	if _, err = f.st.Q().EnsureDefaultPolicy(ctx, sqlcgen.EnsureDefaultPolicyParams{InstanceID: stashID, UpdatedAt: now}); err != nil {
+	if _, err = f.st.Q().EnsureDefaultPolicy(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.EnsureDefaultPolicyParams{InstanceID: stashID, UpdatedAt: now}); err != nil {
 		t.Fatalf("EnsureDefaultPolicy(stash): %v", err)
 	}
 
@@ -481,7 +481,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	}
 	assertQueued(t, f.st, queued)
 	var stashRuns int
-	if err := f.st.Pool().QueryRow(ctx, `SELECT count(*) FROM snatch_runs WHERE instance_id = $1`, stashID).Scan(&stashRuns); err != nil {
+	if err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM snatch_runs WHERE instance_id = $1`, stashID).Scan(&stashRuns); err != nil {
 		t.Fatalf("count stash runs: %v", err)
 	}
 	if stashRuns != 0 {

@@ -2142,7 +2142,7 @@ func TestHourlyCapsDetails(t *testing.T) {
 	if _, updateErr := f.h.policies.Update(ctx, pol); updateErr != nil {
 		t.Fatalf("policies.Update() = %v", updateErr)
 	}
-	grant, err := f.h.budget.Acquire(ctx, instID, 40, 0, 15)
+	grant, err := f.h.budget.Acquire(testctx.Deadline(t, storetest.DBTimeout), instID, 40, 0, 15)
 	if err != nil || grant.Granted != 15 {
 		t.Fatalf("budget.Acquire() = %+v, %v; want 15 granted", grant, err)
 	}

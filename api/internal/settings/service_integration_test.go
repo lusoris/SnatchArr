@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/settings"
@@ -193,7 +194,7 @@ func TestLLMMirrorWithModules(t *testing.T) {
 		t.Fatalf("Update().LLMEnabled = false, want true")
 	}
 
-	mod, err := st.Q().GetModule(ctx, domain.ModuleLLM)
+	mod, err := st.Q().GetModule(testctx.Deadline(t, storetest.DBTimeout), domain.ModuleLLM)
 	if err != nil {
 		t.Fatalf("GetModule(%s) error = %v", domain.ModuleLLM, err)
 	}
@@ -202,7 +203,7 @@ func TestLLMMirrorWithModules(t *testing.T) {
 	}
 
 	// 2. modules llm set false directly -> settings Get reports false
-	_, err = st.Pool().Exec(ctx, "UPDATE modules SET enabled = false WHERE id = $1", domain.ModuleLLM)
+	_, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE modules SET enabled = false WHERE id = $1", domain.ModuleLLM)
 	if err != nil {
 		t.Fatalf("direct UPDATE modules failed: %v", err)
 	}
@@ -224,7 +225,7 @@ func TestUserPreferences(t *testing.T) {
 	ctx := t.Context()
 
 	userID := uuid.New()
-	_, err := st.Q().CreateUser(ctx, sqlcgen.CreateUserParams{
+	_, err := st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID:           userID,
 		Username:     "prefuser",
 		PasswordHash: "hash",

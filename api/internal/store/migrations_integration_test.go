@@ -405,8 +405,7 @@ func TestMigration000028Modules(t *testing.T) {
 
 	stepDownToVersion(t, m, 27)
 
-	ctx := t.Context()
-	_, err := st.Pool().Exec(ctx, "UPDATE settings SET llm_enabled = TRUE WHERE singleton")
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET llm_enabled = TRUE WHERE singleton")
 	if err != nil {
 		t.Fatalf("set settings.llm_enabled = true: %v", err)
 	}
@@ -416,7 +415,7 @@ func TestMigration000028Modules(t *testing.T) {
 	}
 
 	var enabled bool
-	err = st.Pool().QueryRow(ctx, "SELECT enabled FROM modules WHERE id = 'llm'").Scan(&enabled)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT enabled FROM modules WHERE id = 'llm'").Scan(&enabled)
 	if err != nil {
 		t.Fatalf("query modules llm: %v", err)
 	}
@@ -429,7 +428,7 @@ func TestMigration000028Modules(t *testing.T) {
 	}
 
 	var restoredLLM bool
-	err = st.Pool().QueryRow(ctx, "SELECT llm_enabled FROM settings WHERE singleton").Scan(&restoredLLM)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT llm_enabled FROM settings WHERE singleton").Scan(&restoredLLM)
 	if err != nil {
 		t.Fatalf("query settings.llm_enabled after down: %v", err)
 	}
@@ -438,7 +437,7 @@ func TestMigration000028Modules(t *testing.T) {
 	}
 
 	var tableExists bool
-	err = st.Pool().QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='modules')").Scan(&tableExists)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='modules')").Scan(&tableExists)
 	if err != nil {
 		t.Fatalf("check modules table exists: %v", err)
 	}
@@ -456,14 +455,13 @@ func TestMigration000030DownloadClientsMaxQueued(t *testing.T) {
 
 	stepDownToVersion(t, m, 29)
 
-	ctx := t.Context()
 	clientID := uuid.New()
 	const insert29 = `INSERT INTO download_clients (
 		id, kind, name, base_url, secret_enc, max_active, created_at, updated_at
 	) VALUES (
 		$1, 'qbittorrent', 'qbit-m30', 'http://127.0.0.1:8080', '\x0102', 5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
 	)`
-	if _, err := st.Pool().Exec(ctx, insert29, clientID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insert29, clientID); err != nil {
 		t.Fatalf("insert download client at v29: %v", err)
 	}
 
@@ -472,7 +470,7 @@ func TestMigration000030DownloadClientsMaxQueued(t *testing.T) {
 	}
 
 	var maxQueued int
-	err := st.Pool().QueryRow(ctx, "SELECT max_queued FROM download_clients WHERE id = $1", clientID).Scan(&maxQueued)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT max_queued FROM download_clients WHERE id = $1", clientID).Scan(&maxQueued)
 	if err != nil {
 		t.Fatalf("query max_queued after up: %v", err)
 	}
@@ -480,10 +478,10 @@ func TestMigration000030DownloadClientsMaxQueued(t *testing.T) {
 		t.Fatalf("max_queued = %d, want 0", maxQueued)
 	}
 
-	if _, err = st.Pool().Exec(ctx, "UPDATE download_clients SET max_queued = 1001 WHERE id = $1", clientID); err == nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE download_clients SET max_queued = 1001 WHERE id = $1", clientID); err == nil {
 		t.Fatalf("expected error updating max_queued = 1001, got nil")
 	}
-	if _, err = st.Pool().Exec(ctx, "UPDATE download_clients SET max_queued = -1 WHERE id = $1", clientID); err == nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE download_clients SET max_queued = -1 WHERE id = $1", clientID); err == nil {
 		t.Fatalf("expected error updating max_queued = -1, got nil")
 	}
 
@@ -492,7 +490,7 @@ func TestMigration000030DownloadClientsMaxQueued(t *testing.T) {
 	}
 
 	var colExists bool
-	err = st.Pool().QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='download_clients' AND column_name='max_queued')").Scan(&colExists)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='download_clients' AND column_name='max_queued')").Scan(&colExists)
 	if err != nil {
 		t.Fatalf("check column exists after down: %v", err)
 	}
@@ -510,7 +508,6 @@ func TestMigration000033UserRoleRequester(t *testing.T) {
 	m := storetest.Migrator(t, st)
 
 	stepDownToVersion(t, m, 32)
-	ctx := t.Context()
 
 	reqID := uuid.New()
 	const insertUser = `INSERT INTO users (
@@ -520,7 +517,7 @@ func TestMigration000033UserRoleRequester(t *testing.T) {
 	)`
 
 	// At v32, inserting role 'requester' must be rejected by check constraint.
-	if _, err := st.Pool().Exec(ctx, insertUser, reqID, "req-user-m33", "requester"); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insertUser, reqID, "req-user-m33", "requester"); err == nil {
 		t.Fatalf("expected error inserting role 'requester' at v32, got nil")
 	}
 
@@ -530,7 +527,7 @@ func TestMigration000033UserRoleRequester(t *testing.T) {
 	}
 
 	// At v33, inserting role 'requester' succeeds.
-	if _, err := st.Pool().Exec(ctx, insertUser, reqID, "req-user-m33", "requester"); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insertUser, reqID, "req-user-m33", "requester"); err != nil {
 		t.Fatalf("insert user with role 'requester' at v33: %v", err)
 	}
 
@@ -540,7 +537,7 @@ func TestMigration000033UserRoleRequester(t *testing.T) {
 	}
 
 	var role string
-	err := st.Pool().QueryRow(ctx, "SELECT role FROM users WHERE id = $1", reqID).Scan(&role)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT role FROM users WHERE id = $1", reqID).Scan(&role)
 	if err != nil {
 		t.Fatalf("query user role after down migration: %v", err)
 	}
@@ -550,7 +547,7 @@ func TestMigration000033UserRoleRequester(t *testing.T) {
 
 	// At v32 again, inserting role 'requester' must fail.
 	otherID := uuid.New()
-	if _, err := st.Pool().Exec(ctx, insertUser, otherID, "req-user-2", "requester"); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insertUser, otherID, "req-user-2", "requester"); err == nil {
 		t.Fatalf("expected error inserting role 'requester' after step down to v32, got nil")
 	}
 
@@ -569,14 +566,13 @@ func TestMigration000034WatchAwareTvdb(t *testing.T) {
 
 	stepDownToVersion(t, m, 33)
 
-	ctx := t.Context()
 	srcID := uuid.New()
 	const insertSrc = `INSERT INTO watchaware_sources (
 		id, kind, name, url, api_key_enc, enabled, created_at, updated_at
 	) VALUES (
 		$1, 'jellyfin', 'jf-m34', 'http://127.0.0.1:8096', '\x0102', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
 	)`
-	if _, err := st.Pool().Exec(ctx, insertSrc, srcID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insertSrc, srcID); err != nil {
 		t.Fatalf("insert watchaware source at v33: %v", err)
 	}
 
@@ -586,7 +582,7 @@ func TestMigration000034WatchAwareTvdb(t *testing.T) {
 	) VALUES (
 		$1, 'u1', 'it1', 'Alice', 'Episode', 's1', 1, 1, true, CURRENT_TIMESTAMP
 	)`
-	if _, err := st.Pool().Exec(ctx, insert33, srcID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insert33, srcID); err != nil {
 		t.Fatalf("insert watch item at v33: %v", err)
 	}
 
@@ -595,7 +591,7 @@ func TestMigration000034WatchAwareTvdb(t *testing.T) {
 	}
 
 	var tvdbID string
-	err := st.Pool().QueryRow(ctx, "SELECT provider_tvdb_id FROM watchaware_item_watches WHERE source_id = $1 AND user_id = 'u1' AND item_id = 'it1'", srcID).Scan(&tvdbID)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT provider_tvdb_id FROM watchaware_item_watches WHERE source_id = $1 AND user_id = 'u1' AND item_id = 'it1'", srcID).Scan(&tvdbID)
 	if err != nil {
 		t.Fatalf("query provider_tvdb_id after up: %v", err)
 	}
@@ -608,7 +604,7 @@ func TestMigration000034WatchAwareTvdb(t *testing.T) {
 	}
 
 	var colExists bool
-	err = st.Pool().QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='watchaware_item_watches' AND column_name='provider_tvdb_id')").Scan(&colExists)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='watchaware_item_watches' AND column_name='provider_tvdb_id')").Scan(&colExists)
 	if err != nil {
 		t.Fatalf("check column exists after down: %v", err)
 	}
@@ -655,25 +651,24 @@ func assertAdultTables(t *testing.T, st *store.Store, want bool) {
 
 func testAdultMigrationPositive(t *testing.T, st *store.Store, ids adultModuleIDs) {
 	t.Helper()
-	ctx := t.Context()
 	const insInst = `INSERT INTO adult_stashbox_instances (
 		id, name, endpoint, api_key_enc, priority, created_at, updated_at
 	) VALUES ($1, 'stashbox-m36', 'https://stashdb.org/graphql', '\x0102', 10, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, insInst, ids.instanceID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, ids.instanceID); err != nil {
 		t.Fatalf("insert adult_stashbox_instances: %v", err)
 	}
 
 	const insPerf = `INSERT INTO adult_favorite_performers (
 		id, canonical_name, disambiguation, created_at, updated_at
 	) VALUES ($1, 'Jane Doe', 'Star', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, insPerf, ids.performerID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPerf, ids.performerID); err != nil {
 		t.Fatalf("insert adult_favorite_performers: %v", err)
 	}
 
 	const insLink = `INSERT INTO adult_performer_links (
 		favorite_id, instance_id, foreign_id, is_favorite, last_synced_at
 	) VALUES ($1, $2, 'foreign-p1', true, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, insLink, ids.performerID, ids.instanceID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insLink, ids.performerID, ids.instanceID); err != nil {
 		t.Fatalf("insert adult_performer_links: %v", err)
 	}
 
@@ -681,7 +676,7 @@ func testAdultMigrationPositive(t *testing.T, st *store.Store, ids adultModuleID
 		id, title, directory_path, whisparr_scene_foreign_id, performer_id,
 		item_count, total_size_bytes, cover_image_path, created_at, updated_at
 	) VALUES ($1, 'Gallery 1', '/media/imagesets/set1', 'scene-1', $2, 1, 1024, '/media/imagesets/set1/cover.jpg', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, insSet, ids.setID, ids.performerID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insSet, ids.setID, ids.performerID); err != nil {
 		t.Fatalf("insert adult_image_sets: %v", err)
 	}
 
@@ -689,34 +684,33 @@ func testAdultMigrationPositive(t *testing.T, st *store.Store, ids adultModuleID
 		id, image_set_id, file_path, file_name, file_size_bytes, mime_type,
 		width, height, sha256_checksum, sort_order, created_at
 	) VALUES ($1, $2, '/media/imagesets/set1/img1.jpg', 'img1.jpg', 1024, 'image/jpeg', 1920, 1080, '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 0, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, insItem, ids.itemID, ids.setID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insItem, ids.itemID, ids.setID); err != nil {
 		t.Fatalf("insert adult_image_items: %v", err)
 	}
 
 	var instName, foreignID, title, fileName string
-	if err := st.Pool().QueryRow(ctx, "SELECT name FROM adult_stashbox_instances WHERE id = $1", ids.instanceID).Scan(&instName); err != nil || instName != "stashbox-m36" {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT name FROM adult_stashbox_instances WHERE id = $1", ids.instanceID).Scan(&instName); err != nil || instName != "stashbox-m36" {
 		t.Fatalf("query instance: %v (got %q)", err, instName)
 	}
-	if err := st.Pool().QueryRow(ctx, "SELECT foreign_id FROM adult_performer_links WHERE favorite_id = $1 AND instance_id = $2", ids.performerID, ids.instanceID).Scan(&foreignID); err != nil || foreignID != "foreign-p1" {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT foreign_id FROM adult_performer_links WHERE favorite_id = $1 AND instance_id = $2", ids.performerID, ids.instanceID).Scan(&foreignID); err != nil || foreignID != "foreign-p1" {
 		t.Fatalf("query performer link: %v (got %q)", err, foreignID)
 	}
-	if err := st.Pool().QueryRow(ctx, "SELECT title FROM adult_image_sets WHERE id = $1", ids.setID).Scan(&title); err != nil || title != "Gallery 1" {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT title FROM adult_image_sets WHERE id = $1", ids.setID).Scan(&title); err != nil || title != "Gallery 1" {
 		t.Fatalf("query image set: %v (got %q)", err, title)
 	}
-	if err := st.Pool().QueryRow(ctx, "SELECT file_name FROM adult_image_items WHERE id = $1", ids.itemID).Scan(&fileName); err != nil || fileName != "img1.jpg" {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT file_name FROM adult_image_items WHERE id = $1", ids.itemID).Scan(&fileName); err != nil || fileName != "img1.jpg" {
 		t.Fatalf("query image item: %v (got %q)", err, fileName)
 	}
 }
 
 func testAdultMigrationNegative(t *testing.T, st *store.Store, ids adultModuleIDs) {
 	t.Helper()
-	ctx := t.Context()
 
 	unknownInstID := uuid.New()
 	const badLink = `INSERT INTO adult_performer_links (
 		favorite_id, instance_id, foreign_id, is_favorite, last_synced_at
 	) VALUES ($1, $2, 'foreign-unknown', true, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, badLink, ids.performerID, unknownInstID); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), badLink, ids.performerID, unknownInstID); err == nil {
 		t.Fatalf("expected error inserting link with unknown instance_id, got nil")
 	}
 
@@ -725,7 +719,7 @@ func testAdultMigrationNegative(t *testing.T, st *store.Store, ids adultModuleID
 		id, image_set_id, file_path, file_name, file_size_bytes, mime_type,
 		width, height, sha256_checksum, sort_order, created_at
 	) VALUES ($1, $2, '/media/imagesets/set1/bad.jpg', 'bad.jpg', 1024, 'image/jpeg', 1920, 1080, 'xyz', 0, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, badCheck, badItem, ids.setID); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), badCheck, badItem, ids.setID); err == nil {
 		t.Fatalf("expected error inserting item with checksum 'xyz', got nil")
 	}
 
@@ -733,20 +727,19 @@ func testAdultMigrationNegative(t *testing.T, st *store.Store, ids adultModuleID
 	const badCount = `INSERT INTO adult_image_sets (
 		id, title, directory_path, item_count, total_size_bytes, created_at, updated_at
 	) VALUES ($1, 'Bad Set', '/media/imagesets/bad', -1, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`
-	if _, err := st.Pool().Exec(ctx, badCount, badSet); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), badCount, badSet); err == nil {
 		t.Fatalf("expected error inserting image set with item_count -1, got nil")
 	}
 }
 
 func testAdultMigrationBoundary(t *testing.T, st *store.Store, ids adultModuleIDs) {
 	t.Helper()
-	ctx := t.Context()
 
-	if _, err := st.Pool().Exec(ctx, "DELETE FROM adult_stashbox_instances WHERE id = $1", ids.instanceID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM adult_stashbox_instances WHERE id = $1", ids.instanceID); err != nil {
 		t.Fatalf("delete instance: %v", err)
 	}
 	var linkCount int
-	err := st.Pool().QueryRow(ctx, "SELECT count(*) FROM adult_performer_links WHERE instance_id = $1", ids.instanceID).Scan(&linkCount)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT count(*) FROM adult_performer_links WHERE instance_id = $1", ids.instanceID).Scan(&linkCount)
 	if err != nil {
 		t.Fatalf("count performer links: %v", err)
 	}
@@ -754,11 +747,11 @@ func testAdultMigrationBoundary(t *testing.T, st *store.Store, ids adultModuleID
 		t.Fatalf("linkCount = %d after deleting instance, want 0", linkCount)
 	}
 
-	if _, err = st.Pool().Exec(ctx, "DELETE FROM adult_favorite_performers WHERE id = $1", ids.performerID); err != nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM adult_favorite_performers WHERE id = $1", ids.performerID); err != nil {
 		t.Fatalf("delete performer: %v", err)
 	}
 	var perfID *uuid.UUID
-	err = st.Pool().QueryRow(ctx, "SELECT performer_id FROM adult_image_sets WHERE id = $1", ids.setID).Scan(&perfID)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT performer_id FROM adult_image_sets WHERE id = $1", ids.setID).Scan(&perfID)
 	if err != nil {
 		t.Fatalf("query image_set performer_id: %v", err)
 	}
@@ -977,14 +970,13 @@ func TestMigration000043ProwlarrLinkCap(t *testing.T) {
 	stepDownToVersion(t, m, 42)
 	assertTableExists(t, st, "prowlarr_rate_buckets", false)
 
-	ctx := t.Context()
 	linkID := uuid.New()
 	const insertV42 = `INSERT INTO prowlarr_links (
 		id, name, base_url, api_key_enc, enabled, created_at, updated_at
 	) VALUES (
 		$1, 'prowlarr-m43', 'http://127.0.0.1:9696', '\x0102', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
 	)`
-	if _, err := st.Pool().Exec(ctx, insertV42, linkID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insertV42, linkID); err != nil {
 		t.Fatalf("insert prowlarr link at v42: %v", err)
 	}
 
@@ -995,7 +987,7 @@ func TestMigration000043ProwlarrLinkCap(t *testing.T) {
 
 	// Check default 15 on existing row
 	var capVal int
-	err := st.Pool().QueryRow(ctx, "SELECT hourly_cap FROM prowlarr_links WHERE id = $1", linkID).Scan(&capVal)
+	err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT hourly_cap FROM prowlarr_links WHERE id = $1", linkID).Scan(&capVal)
 	if err != nil {
 		t.Fatalf("query hourly_cap after up: %v", err)
 	}
@@ -1004,28 +996,28 @@ func TestMigration000043ProwlarrLinkCap(t *testing.T) {
 	}
 
 	// CHECK constraint rejects 0 and 501
-	if _, err = st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 0 WHERE id = $1", linkID); err == nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 0 WHERE id = $1", linkID); err == nil {
 		t.Fatal("expected error updating hourly_cap = 0, got nil")
 	}
-	if _, err = st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 501 WHERE id = $1", linkID); err == nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 501 WHERE id = $1", linkID); err == nil {
 		t.Fatal("expected error updating hourly_cap = 501, got nil")
 	}
 
 	// Boundary values 1 and 500 accepted
-	if _, err = st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 1 WHERE id = $1", linkID); err != nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 1 WHERE id = $1", linkID); err != nil {
 		t.Fatalf("update hourly_cap = 1: %v", err)
 	}
-	if _, err = st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 500 WHERE id = $1", linkID); err != nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 500 WHERE id = $1", linkID); err != nil {
 		t.Fatalf("update hourly_cap = 500: %v", err)
 	}
 
 	// prowlarr_rate_buckets: FK constraint and cascade delete
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	const insBucket = `INSERT INTO prowlarr_rate_buckets (link_id, window_start, used) VALUES ($1, $2, $3)`
-	if _, err = st.Pool().Exec(ctx, insBucket, uuid.New(), now, 1); err == nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insBucket, uuid.New(), now, 1); err == nil {
 		t.Fatal("insert bucket with unknown link_id succeeded, want fk violation")
 	}
-	if _, err = st.Pool().Exec(ctx, insBucket, linkID, now, 1); err != nil {
+	if _, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insBucket, linkID, now, 1); err != nil {
 		t.Fatalf("insert bucket: %v", err)
 	}
 
@@ -1036,7 +1028,7 @@ func TestMigration000043ProwlarrLinkCap(t *testing.T) {
 	assertTableExists(t, st, "prowlarr_rate_buckets", false)
 
 	var colExists bool
-	err = st.Pool().QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='prowlarr_links' AND column_name='hourly_cap')").Scan(&colExists)
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name='prowlarr_links' AND column_name='hourly_cap')").Scan(&colExists)
 	if err != nil {
 		t.Fatalf("check column exists after down: %v", err)
 	}
@@ -1090,27 +1082,26 @@ func TestMigration000044BrandMark(t *testing.T) {
 
 func testBrandMarkSettingsConstraints(t *testing.T, st *store.Store) {
 	t.Helper()
-	ctx := t.Context()
 	var bm, sm string
-	if err := st.Pool().QueryRow(ctx, "SELECT brand_mark, sfw_mode FROM settings WHERE singleton").Scan(&bm, &sm); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT brand_mark, sfw_mode FROM settings WHERE singleton").Scan(&bm, &sm); err != nil {
 		t.Fatalf("query settings brand_mark/sfw_mode: %v", err)
 	}
 	if bm != "vulva" || sm != "auto" {
 		t.Fatalf("settings defaults = (%q, %q), want (vulva, auto)", bm, sm)
 	}
-	if _, err := st.Pool().Exec(ctx, "UPDATE settings SET brand_mark = 'invalid' WHERE singleton"); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET brand_mark = 'invalid' WHERE singleton"); err == nil {
 		t.Fatal("expected error updating settings.brand_mark = 'invalid', got nil")
 	}
-	if _, err := st.Pool().Exec(ctx, "UPDATE settings SET sfw_mode = 'invalid' WHERE singleton"); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET sfw_mode = 'invalid' WHERE singleton"); err == nil {
 		t.Fatal("expected error updating settings.sfw_mode = 'invalid', got nil")
 	}
 	for _, validMark := range []string{"vulva", "penis", "hand"} {
-		if _, err := st.Pool().Exec(ctx, "UPDATE settings SET brand_mark = $1 WHERE singleton", validMark); err != nil {
+		if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET brand_mark = $1 WHERE singleton", validMark); err != nil {
 			t.Fatalf("update settings.brand_mark = %q: %v", validMark, err)
 		}
 	}
 	for _, validMode := range []string{"auto", "on", "off"} {
-		if _, err := st.Pool().Exec(ctx, "UPDATE settings SET sfw_mode = $1 WHERE singleton", validMode); err != nil {
+		if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET sfw_mode = $1 WHERE singleton", validMode); err != nil {
 			t.Fatalf("update settings.sfw_mode = %q: %v", validMode, err)
 		}
 	}
@@ -1118,30 +1109,29 @@ func testBrandMarkSettingsConstraints(t *testing.T, st *store.Store) {
 
 func testUsersPrefsConstraints(t *testing.T, st *store.Store, userID uuid.UUID) {
 	t.Helper()
-	ctx := t.Context()
 	now := time.Date(2026, 10, 26, 12, 0, 0, 0, time.UTC)
 	const insUser = `INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, 'pref-m44', 'unused', 'requester', $2, $2)`
-	if _, err := st.Pool().Exec(ctx, insUser, userID, now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insUser, userID, now); err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
 	const insPref = `INSERT INTO users_prefs (user_id, brand_mark, sfw_mode, updated_at) VALUES ($1, $2, $3, $4)`
-	if _, err := st.Pool().Exec(ctx, insPref, uuid.New(), nil, nil, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPref, uuid.New(), nil, nil, now); err == nil {
 		t.Fatal("insert users_prefs with unknown user_id succeeded, want fk violation")
 	}
-	if _, err := st.Pool().Exec(ctx, insPref, userID, "invalid", nil, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPref, userID, "invalid", nil, now); err == nil {
 		t.Fatal("insert users_prefs with invalid brand_mark succeeded, want check violation")
 	}
-	if _, err := st.Pool().Exec(ctx, insPref, userID, nil, "invalid", now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPref, userID, nil, "invalid", now); err == nil {
 		t.Fatal("insert users_prefs with invalid sfw_mode succeeded, want check violation")
 	}
-	if _, err := st.Pool().Exec(ctx, insPref, userID, "hand", "on", now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPref, userID, "hand", "on", now); err != nil {
 		t.Fatalf("insert valid users_prefs: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, "DELETE FROM users WHERE id = $1", userID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM users WHERE id = $1", userID); err != nil {
 		t.Fatalf("delete user: %v", err)
 	}
 	var count int
-	if err := st.Pool().QueryRow(ctx, "SELECT count(*) FROM users_prefs WHERE user_id = $1", userID).Scan(&count); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT count(*) FROM users_prefs WHERE user_id = $1", userID).Scan(&count); err != nil {
 		t.Fatalf("count users_prefs: %v", err)
 	}
 	if count != 0 {
@@ -1153,12 +1143,11 @@ func TestMigration000045InstanceKindStash(t *testing.T) {
 	t.Parallel()
 	st := storetest.New(t)
 	m := storetest.Migrator(t, st)
-	ctx := t.Context()
 	now := time.Date(2026, 10, 27, 1, 0, 0, 0, time.UTC)
 
 	stepDownToVersion(t, m, 44)
 	const insInst = `INSERT INTO instances (id, kind, name, base_url, api_key_enc, enabled, source, created_at, updated_at) VALUES ($1, $2, $3, $4, '\x0102', true, 'manual', $5, $5)`
-	if _, err := st.Pool().Exec(ctx, insInst, uuid.New(), "stash", "stash-v44", "http://stash:9999", now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, uuid.New(), "stash", "stash-v44", "http://stash:9999", now); err == nil {
 		t.Fatal("insert kind=stash at v44 succeeded, want check violation")
 	}
 
@@ -1168,25 +1157,25 @@ func TestMigration000045InstanceKindStash(t *testing.T) {
 
 	stashID := uuid.New()
 	sonarrID := uuid.New()
-	if _, err := st.Pool().Exec(ctx, insInst, stashID, "stash", "stash-v45", "http://stash:9999", now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, stashID, "stash", "stash-v45", "http://stash:9999", now); err != nil {
 		t.Fatalf("insert kind=stash at v45: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, insInst, sonarrID, "sonarr", "sonarr-v45", "http://sonarr:8989", now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, sonarrID, "sonarr", "sonarr-v45", "http://sonarr:8989", now); err != nil {
 		t.Fatalf("insert kind=sonarr at v45: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, insInst, uuid.New(), "plex", "plex-v45", "http://plex:32400", now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, uuid.New(), "plex", "plex-v45", "http://plex:32400", now); err == nil {
 		t.Fatal("insert kind=plex at v45 succeeded, want check violation")
 	}
 
 	assertStashSkippedByArrQueries(t, st, sonarrID, stashID)
 
-	if _, err := st.Pool().Exec(ctx, "DELETE FROM instances WHERE id = $1", stashID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM instances WHERE id = $1", stashID); err != nil {
 		t.Fatalf("delete stash instance before down migration: %v", err)
 	}
 	if err := m.Steps(-1); err != nil {
 		t.Fatalf("Steps(-1) down to 44: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, insInst, uuid.New(), "stash", "stash-after-down", "http://stash:9999", now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, uuid.New(), "stash", "stash-after-down", "http://stash:9999", now); err == nil {
 		t.Fatal("insert kind=stash after down migration succeeded, want check violation")
 	}
 	if err := m.Steps(1); err != nil {
@@ -1196,15 +1185,14 @@ func TestMigration000045InstanceKindStash(t *testing.T) {
 
 func assertStashSkippedByArrQueries(t *testing.T, st *store.Store, sonarrID, stashID uuid.UUID) {
 	t.Helper()
-	ctx := t.Context()
-	enabled, err := st.Q().ListEnabledInstances(ctx)
+	enabled, err := st.Q().ListEnabledInstances(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("ListEnabledInstances: %v", err)
 	}
 	if len(enabled) != 1 || enabled[0].ID != sonarrID {
 		t.Fatalf("ListEnabledInstances returned %d rows (first=%v), want only sonarr %v (stash %v skipped)", len(enabled), enabled, sonarrID, stashID)
 	}
-	toPlan, err := st.Q().ListInstancesToPlan(ctx)
+	toPlan, err := st.Q().ListInstancesToPlan(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("ListInstancesToPlan: %v", err)
 	}
@@ -1224,7 +1212,6 @@ type adultNormalizedSeed struct {
 
 func seedPre000046AdultData(t *testing.T, st *store.Store) adultNormalizedSeed {
 	t.Helper()
-	ctx := t.Context()
 	seed := adultNormalizedSeed{
 		instID:      uuid.New(),
 		perfFavID:   uuid.New(),
@@ -1236,43 +1223,43 @@ func seedPre000046AdultData(t *testing.T, st *store.Store) adultNormalizedSeed {
 	const insInst = `INSERT INTO adult_stashbox_instances (
 		id, name, endpoint, api_key_enc, priority, created_at, updated_at
 	) VALUES ($1, 'stashbox-m46', 'https://stashbox.example.org/graphql', '\x0102', 10, $2, $2)`
-	if _, err := st.Pool().Exec(ctx, insInst, seed.instID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insInst, seed.instID, seed.syncedAt); err != nil {
 		t.Fatalf("insert instance: %v", err)
 	}
 	const insPerf = `INSERT INTO adult_favorite_performers (
 		id, canonical_name, disambiguation, urls, created_at, updated_at
 	) VALUES ($1, $2, $3, $4, $5, $5)`
-	if _, err := st.Pool().Exec(ctx, insPerf, seed.perfFavID, "Performer A", "Alpha", []string{"https://example.org/performer-a"}, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPerf, seed.perfFavID, "Performer A", "Alpha", []string{"https://example.org/performer-a"}, seed.syncedAt); err != nil {
 		t.Fatalf("insert performer A: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, insPerf, seed.perfUnfavID, "Performer B", nil, []string{}, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPerf, seed.perfUnfavID, "Performer B", nil, []string{}, seed.syncedAt); err != nil {
 		t.Fatalf("insert performer B: %v", err)
 	}
 	const insPerfLink = `INSERT INTO adult_performer_links (
 		favorite_id, instance_id, foreign_id, is_favorite, last_synced_at
 	) VALUES ($1, $2, $3, $4, $5)`
-	if _, err := st.Pool().Exec(ctx, insPerfLink, seed.perfFavID, seed.instID, "sb-perf-a", true, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPerfLink, seed.perfFavID, seed.instID, "sb-perf-a", true, seed.syncedAt); err != nil {
 		t.Fatalf("insert performer A link: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, insPerfLink, seed.perfUnfavID, seed.instID, "sb-perf-b", false, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insPerfLink, seed.perfUnfavID, seed.instID, "sb-perf-b", false, seed.syncedAt); err != nil {
 		t.Fatalf("insert performer B link: %v", err)
 	}
 	const insStudio = `INSERT INTO adult_favorite_studios (
 		id, canonical_name, urls, created_at, updated_at
 	) VALUES ($1, 'Studio B', $2, $3, $3)`
-	if _, err := st.Pool().Exec(ctx, insStudio, seed.studioFavID, []string{"https://example.org/studio-b"}, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insStudio, seed.studioFavID, []string{"https://example.org/studio-b"}, seed.syncedAt); err != nil {
 		t.Fatalf("insert studio B: %v", err)
 	}
 	const insStudioLink = `INSERT INTO adult_studio_links (
 		favorite_id, instance_id, foreign_id, is_favorite, last_synced_at
 	) VALUES ($1, $2, 'sb-studio-b', true, $3)`
-	if _, err := st.Pool().Exec(ctx, insStudioLink, seed.studioFavID, seed.instID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insStudioLink, seed.studioFavID, seed.instID, seed.syncedAt); err != nil {
 		t.Fatalf("insert studio B link: %v", err)
 	}
 	const insSet = `INSERT INTO adult_image_sets (
 		id, title, directory_path, performer_id, item_count, total_size_bytes, created_at, updated_at
 	) VALUES ($1, 'Gallery M46', '/media/imagesets/m46', $2, 0, 0, $3, $3)`
-	if _, err := st.Pool().Exec(ctx, insSet, seed.setID, seed.perfFavID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insSet, seed.setID, seed.perfFavID, seed.syncedAt); err != nil {
 		t.Fatalf("insert image set: %v", err)
 	}
 	return seed
@@ -1280,7 +1267,6 @@ func seedPre000046AdultData(t *testing.T, st *store.Store) adultNormalizedSeed {
 
 func assertPost000046Up(t *testing.T, st *store.Store, seed adultNormalizedSeed) {
 	t.Helper()
-	ctx := t.Context()
 	for _, oldTbl := range []string{"adult_favorite_performers", "adult_performer_links", "adult_favorite_studios", "adult_studio_links"} {
 		assertTableExists(t, st, oldTbl, false)
 	}
@@ -1289,13 +1275,13 @@ func assertPost000046Up(t *testing.T, st *store.Store, seed adultNormalizedSeed)
 	}
 
 	var favA, favB, favStudio bool
-	if err := st.Pool().QueryRow(ctx, "SELECT is_favorite FROM adult_performers WHERE id = $1", seed.perfFavID).Scan(&favA); err != nil || !favA {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT is_favorite FROM adult_performers WHERE id = $1", seed.perfFavID).Scan(&favA); err != nil || !favA {
 		t.Fatalf("performer A is_favorite = %v, want true (err: %v)", favA, err)
 	}
-	if err := st.Pool().QueryRow(ctx, "SELECT is_favorite FROM adult_performers WHERE id = $1", seed.perfUnfavID).Scan(&favB); err != nil || favB {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT is_favorite FROM adult_performers WHERE id = $1", seed.perfUnfavID).Scan(&favB); err != nil || favB {
 		t.Fatalf("performer B is_favorite = %v, want false (err: %v)", favB, err)
 	}
-	if err := st.Pool().QueryRow(ctx, "SELECT is_favorite FROM adult_studios WHERE id = $1", seed.studioFavID).Scan(&favStudio); err != nil || !favStudio {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT is_favorite FROM adult_studios WHERE id = $1", seed.studioFavID).Scan(&favStudio); err != nil || !favStudio {
 		t.Fatalf("studio B is_favorite = %v, want true (err: %v)", favStudio, err)
 	}
 
@@ -1304,30 +1290,29 @@ func assertPost000046Up(t *testing.T, st *store.Store, seed adultNormalizedSeed)
 	var fetchedAt, lastSeenAt time.Time
 	const qRef = `SELECT is_favorite, match_method, fetched_at, last_seen_at FROM adult_external_refs
 		WHERE entity_type = $1 AND entity_id = $2 AND source_kind = 'stashbox' AND source_instance_id = $3 AND foreign_id = $4`
-	if err := st.Pool().QueryRow(ctx, qRef, "performer", seed.perfFavID, seed.instID, "sb-perf-a").Scan(&refFav, &matchMethod, &fetchedAt, &lastSeenAt); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), qRef, "performer", seed.perfFavID, seed.instID, "sb-perf-a").Scan(&refFav, &matchMethod, &fetchedAt, &lastSeenAt); err != nil {
 		t.Fatalf("query migrated performer A ref: %v", err)
 	}
 	if !refFav || matchMethod != "migrated" || !fetchedAt.Equal(seed.syncedAt) || !lastSeenAt.Equal(seed.syncedAt) {
 		t.Fatalf("migrated performer A ref = (fav=%v, method=%q, fetched=%v, seen=%v)", refFav, matchMethod, fetchedAt, lastSeenAt)
 	}
-	if err := st.Pool().QueryRow(ctx, qRef, "studio", seed.studioFavID, seed.instID, "sb-studio-b").Scan(&refFav, &matchMethod, &fetchedAt, &lastSeenAt); err != nil || !refFav || matchMethod != "migrated" {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), qRef, "studio", seed.studioFavID, seed.instID, "sb-studio-b").Scan(&refFav, &matchMethod, &fetchedAt, &lastSeenAt); err != nil || !refFav || matchMethod != "migrated" {
 		t.Fatalf("query migrated studio B ref: %v (fav=%v, method=%q)", err, refFav, matchMethod)
 	}
 
 	var setPerfID uuid.UUID
-	if err := st.Pool().QueryRow(ctx, "SELECT performer_id FROM adult_image_sets WHERE id = $1", seed.setID).Scan(&setPerfID); err != nil || setPerfID != seed.perfFavID {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT performer_id FROM adult_image_sets WHERE id = $1", seed.setID).Scan(&setPerfID); err != nil || setPerfID != seed.perfFavID {
 		t.Fatalf("image set performer_id = %v, want %v (err: %v)", setPerfID, seed.perfFavID, err)
 	}
 }
 
 func testMigration000046NegativeRefs(t *testing.T, st *store.Store, seed adultNormalizedSeed) {
 	t.Helper()
-	ctx := t.Context()
 
 	const insNullRef = `INSERT INTO adult_external_refs (
 		id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, is_favorite, fetched_at, last_seen_at
 	) VALUES ($1, 'performer', $2, 'tpdb_rest', NULL, 'tpdb-p-1', false, $3, $3)`
-	if _, err := st.Pool().Exec(ctx, insNullRef, uuid.New(), seed.perfFavID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insNullRef, uuid.New(), seed.perfFavID, seed.syncedAt); err != nil {
 		t.Fatalf("insert valid tpdb_rest ref: %v", err)
 	}
 
@@ -1368,7 +1353,7 @@ func testMigration000046NegativeRefs(t *testing.T, st *store.Store, seed adultNo
 		},
 	}
 	for _, tc := range negCases {
-		if _, err := st.Pool().Exec(ctx, tc.query, tc.args...); err == nil {
+		if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), tc.query, tc.args...); err == nil {
 			t.Fatalf("%s: expected error, got nil", tc.name)
 		}
 	}
@@ -1376,7 +1361,6 @@ func testMigration000046NegativeRefs(t *testing.T, st *store.Store, seed adultNo
 
 func testMigration000046NegativeSelfFKs(t *testing.T, st *store.Store, seed adultNormalizedSeed) {
 	t.Helper()
-	ctx := t.Context()
 	selfCases := []struct {
 		name  string
 		query string
@@ -1388,7 +1372,7 @@ func testMigration000046NegativeSelfFKs(t *testing.T, st *store.Store, seed adul
 		{"studios self network_studio_id", `UPDATE adult_studios SET network_studio_id = id WHERE id = $1`, seed.studioFavID},
 	}
 	for _, tc := range selfCases {
-		if _, err := st.Pool().Exec(ctx, tc.query, tc.id); err == nil {
+		if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), tc.query, tc.id); err == nil {
 			t.Fatalf("%s: expected error, got nil", tc.name)
 		}
 	}
@@ -1396,31 +1380,30 @@ func testMigration000046NegativeSelfFKs(t *testing.T, st *store.Store, seed adul
 
 func testMigration000046BoundaryTriggers(t *testing.T, st *store.Store, seed adultNormalizedSeed) {
 	t.Helper()
-	ctx := t.Context()
 
 	// Boundary: confidence_score 0 and 100 accepted
 	for i, score := range []int16{0, 100} {
 		const insScore = `INSERT INTO adult_external_refs (
 			id, entity_type, entity_id, source_kind, foreign_id, confidence_score, is_favorite, fetched_at, last_seen_at
 		) VALUES ($1, 'performer', $2, 'tpdb_rest', $3, $4, false, $5, $5)`
-		if _, err := st.Pool().Exec(ctx, insScore, uuid.New(), seed.perfFavID, "tpdb-bound-"+string(rune('0'+i)), score, seed.syncedAt); err != nil {
+		if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), insScore, uuid.New(), seed.perfFavID, "tpdb-bound-"+string(rune('0'+i)), score, seed.syncedAt); err != nil {
 			t.Fatalf("insert boundary confidence_score=%d: %v", score, err)
 		}
 	}
 
 	// Boundary: deleting a performer deletes its polymorphic adult_external_refs via trigger
 	tempPerfID := uuid.New()
-	if _, err := st.Pool().Exec(ctx, `INSERT INTO adult_performers (id, canonical_name, created_at, updated_at) VALUES ($1, 'Performer Temp', $2, $2)`, tempPerfID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `INSERT INTO adult_performers (id, canonical_name, created_at, updated_at) VALUES ($1, 'Performer Temp', $2, $2)`, tempPerfID, seed.syncedAt); err != nil {
 		t.Fatalf("insert temp performer: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, `INSERT INTO adult_external_refs (id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, is_favorite, fetched_at, last_seen_at) VALUES ($1, 'performer', $2, 'stashbox', $3, 'sb-temp-p', true, $4, $4)`, uuid.New(), tempPerfID, seed.instID, seed.syncedAt); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `INSERT INTO adult_external_refs (id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, is_favorite, fetched_at, last_seen_at) VALUES ($1, 'performer', $2, 'stashbox', $3, 'sb-temp-p', true, $4, $4)`, uuid.New(), tempPerfID, seed.instID, seed.syncedAt); err != nil {
 		t.Fatalf("insert temp performer ref: %v", err)
 	}
-	if _, err := st.Pool().Exec(ctx, `DELETE FROM adult_performers WHERE id = $1`, tempPerfID); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DELETE FROM adult_performers WHERE id = $1`, tempPerfID); err != nil {
 		t.Fatalf("delete temp performer: %v", err)
 	}
 	var count int
-	if err := st.Pool().QueryRow(ctx, `SELECT count(*) FROM adult_external_refs WHERE entity_type = 'performer' AND entity_id = $1`, tempPerfID).Scan(&count); err != nil || count != 0 {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM adult_external_refs WHERE entity_type = 'performer' AND entity_id = $1`, tempPerfID).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("refs after deleting performer = %d, want 0 (err: %v)", count, err)
 	}
 }
@@ -1478,23 +1461,22 @@ func TestMigration000048RequestsSettings(t *testing.T) {
 	}
 	assertTableExists(t, st, "requests_settings", true)
 
-	ctx := t.Context()
 	now := time.Date(2026, 10, 27, 20, 0, 0, 0, time.UTC)
 	const ins = `INSERT INTO requests_settings (singleton, voting_mode, allow_viewer_votes, visibility, voting_ttl_days, updated_at) VALUES (TRUE, 'upvotes_only', TRUE, 'public_attributed', 0, $1)`
-	if _, err := st.Pool().Exec(ctx, ins, now); err != nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), ins, now); err != nil {
 		t.Fatalf("insert requests_settings: %v", err)
 	}
 
-	if _, err := st.Pool().Exec(ctx, `UPDATE requests_settings SET voting_mode = 'invalid' WHERE singleton`); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `UPDATE requests_settings SET voting_mode = 'invalid' WHERE singleton`); err == nil {
 		t.Fatal("expected error updating invalid voting_mode, got nil")
 	}
-	if _, err := st.Pool().Exec(ctx, `UPDATE requests_settings SET visibility = 'invalid' WHERE singleton`); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `UPDATE requests_settings SET visibility = 'invalid' WHERE singleton`); err == nil {
 		t.Fatal("expected error updating invalid visibility, got nil")
 	}
-	if _, err := st.Pool().Exec(ctx, `UPDATE requests_settings SET voting_ttl_days = -1 WHERE singleton`); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `UPDATE requests_settings SET voting_ttl_days = -1 WHERE singleton`); err == nil {
 		t.Fatal("expected error updating negative voting_ttl_days, got nil")
 	}
-	if _, err := st.Pool().Exec(ctx, `INSERT INTO requests_settings (singleton, voting_mode, allow_viewer_votes, visibility, voting_ttl_days, updated_at) VALUES (FALSE, 'upvotes_only', TRUE, 'public_attributed', 0, $1)`, now); err == nil {
+	if _, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `INSERT INTO requests_settings (singleton, voting_mode, allow_viewer_votes, visibility, voting_ttl_days, updated_at) VALUES (FALSE, 'upvotes_only', TRUE, 'public_attributed', 0, $1)`, now); err == nil {
 		t.Fatal("expected error inserting singleton=FALSE, got nil")
 	}
 

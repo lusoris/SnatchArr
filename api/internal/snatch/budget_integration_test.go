@@ -80,7 +80,7 @@ func TestRollingCapAcrossBoundary(t *testing.T) {
 	if got := grantConcurrently(t, straddling(st, 12), []uuid.UUID{instanceID}, capacity, 0); got != capacity-4 {
 		t.Fatalf("12 concurrent requests across the boundary granted %d, want %d", got, capacity-4)
 	}
-	used, resets, err := budgetAt(st, spendStart.Add(59*time.Minute+31*time.Second)).Used(t.Context(), instanceID)
+	used, resets, err := budgetAt(st, spendStart.Add(59*time.Minute+31*time.Second)).Used(testctx.Deadline(t, storetest.DBTimeout), instanceID)
 	if want := FreesAt(Minute(spendStart)); err != nil || used != capacity || !resets.Equal(want) {
 		t.Fatalf("Used() = %d, %v, %v; want %d, %v", used, resets, err, capacity, want)
 	}
@@ -106,7 +106,7 @@ func TestRollingGlobalCapAcrossBoundary(t *testing.T) {
 	if got := grantConcurrently(t, straddling(st, requests), instances, capacity, globalCap); got != globalCap-2 {
 		t.Fatalf("%d concurrent requests on %d instances granted %d, want %d", requests, requests, got, globalCap-2)
 	}
-	used, _, err := budgetAt(st, spendStart.Add(59*time.Minute+31*time.Second)).GlobalUsed(t.Context())
+	used, _, err := budgetAt(st, spendStart.Add(59*time.Minute+31*time.Second)).GlobalUsed(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil || used != globalCap {
 		t.Fatalf("GlobalUsed() = %d, %v; want %d", used, err, globalCap)
 	}
@@ -141,14 +141,14 @@ func TestAcquireItemsDebitsOnlyWhatItGrants(t *testing.T) {
 			st := storetest.New(t)
 			instanceID := newInstance(t, st)
 			b := budgetAt(st, spendStart)
-			g, err := b.AcquireItems(t.Context(), instanceID, capacity, tc.globalCap, tc.items)
+			g, err := b.AcquireItems(testctx.Deadline(t, storetest.DBTimeout), instanceID, capacity, tc.globalCap, tc.items)
 			if err != nil || !slices.Equal(g.GrantedItems, tc.want) || g.Granted != tc.used {
 				t.Fatalf("AcquireItems() = %+v, %v; want items %v", g, err, tc.want)
 			}
-			if used, _, usedErr := b.Used(t.Context(), instanceID); usedErr != nil || used != tc.used {
+			if used, _, usedErr := b.Used(testctx.Deadline(t, storetest.DBTimeout), instanceID); usedErr != nil || used != tc.used {
 				t.Fatalf("Used() = %d, %v; want %d", used, usedErr, tc.used)
 			}
-			if used, _, usedErr := b.GlobalUsed(t.Context()); usedErr != nil || used != tc.used {
+			if used, _, usedErr := b.GlobalUsed(testctx.Deadline(t, storetest.DBTimeout)); usedErr != nil || used != tc.used {
 				t.Fatalf("GlobalUsed() = %d, %v; want %d", used, usedErr, tc.used)
 			}
 		})
@@ -164,10 +164,10 @@ func TestAcquireRejectsNegativeCost(t *testing.T) {
 	if _, err := b.Acquire(testctx.Deadline(t, storetest.DBTimeout), instanceID, 10, 0, -1); err == nil {
 		t.Error("Acquire(requested -1) = nil error")
 	}
-	if _, err := b.AcquireItems(t.Context(), instanceID, 10, 0, []BudgetItem{{Cost: 1}, {Cost: -1, Atomic: true}}); err == nil {
+	if _, err := b.AcquireItems(testctx.Deadline(t, storetest.DBTimeout), instanceID, 10, 0, []BudgetItem{{Cost: 1}, {Cost: -1, Atomic: true}}); err == nil {
 		t.Error("AcquireItems(cost -1) = nil error")
 	}
-	if used, _, err := b.Used(t.Context(), instanceID); err != nil || used != 0 {
+	if used, _, err := b.Used(testctx.Deadline(t, storetest.DBTimeout), instanceID); err != nil || used != 0 {
 		t.Fatalf("Used() = %d, %v; want 0", used, err)
 	}
 }
