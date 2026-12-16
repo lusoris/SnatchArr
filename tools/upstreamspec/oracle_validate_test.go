@@ -105,10 +105,11 @@ func oracleMultiples(root *jsonschema.Schema) ([]float64, error) {
 	return multiples, nil
 }
 
-// oracleNumbers collects float64 values from a decoded JSON instance without recursion.
-func oracleNumbers(instance any) []float64 {
+// oracleNumbers collects float64 values without scheduling more than maxOracleNodes child nodes.
+func oracleNumbers(instance any) ([]float64, error) {
 	var numbers []float64
 	stack := []any{instance}
+	scheduled := 1
 	for len(stack) > 0 {
 		v := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -116,14 +117,22 @@ func oracleNumbers(instance any) []float64 {
 		case float64:
 			numbers = append(numbers, value)
 		case []any:
+			if len(value) > maxOracleNodes+1-scheduled {
+				return nil, errOutsideOracle
+			}
+			scheduled += len(value)
 			stack = append(stack, value...)
 		case map[string]any:
+			if len(value) > (maxOracleNodes+1-scheduled)/2 {
+				return nil, errOutsideOracle
+			}
+			scheduled += 2 * len(value)
 			for _, child := range value {
 				stack = append(stack, child)
 			}
 		}
 	}
-	return numbers
+	return numbers, nil
 }
 
 // exactOracleMultiples refuses rounded divisibility verdicts and more than maxOracleNodes pairs.
@@ -132,8 +141,14 @@ func exactOracleMultiples(root *jsonschema.Schema, instance any) error {
 	if err != nil {
 		return err
 	}
-	numbers := oracleNumbers(instance)
-	if len(multiples) > 0 && len(numbers) > maxOracleNodes/len(multiples) {
+	if len(multiples) == 0 {
+		return nil
+	}
+	numbers, err := oracleNumbers(instance)
+	if err != nil {
+		return err
+	}
+	if len(numbers) > maxOracleNodes/len(multiples) {
 		return errOutsideOracle
 	}
 	for _, x := range numbers {
@@ -158,14 +173,17 @@ type oracleInstance struct {
 	items      []*oracleInstance
 }
 
-// expand creates immediate instance children without recursing into their values.
-func (n *oracleInstance) expand() {
+// expand reserves immediate children before allocating their memoized values or property names.
+func (n *oracleInstance) expand(remaining *int) error {
 	if n.expanded {
-		return
+		return nil
 	}
-	n.expanded = true
 	switch value := n.value.(type) {
 	case map[string]any:
+		if len(value) > *remaining/2 {
+			return errOutsideOracle
+		}
+		*remaining -= 2 * len(value)
 		n.properties = make(map[string]*oracleInstance, len(value))
 		n.names = make(map[string]*oracleInstance, len(value))
 		for key, child := range value {
@@ -173,11 +191,17 @@ func (n *oracleInstance) expand() {
 			n.names[key] = &oracleInstance{value: key}
 		}
 	case []any:
+		if len(value) > *remaining {
+			return errOutsideOracle
+		}
+		*remaining -= len(value)
 		n.items = make([]*oracleInstance, len(value))
 		for i, child := range value {
 			n.items[i] = &oracleInstance{value: child}
 		}
 	}
+	n.expanded = true
+	return nil
 }
 
 // oracleVisit identifies a schema application to one instance node, including string property names.
@@ -254,41 +278,88 @@ func oraclePropertyVisitsFit(s *jsonschema.Schema, n *oracleInstance, remaining 
 	return remaining >= 0
 }
 
-// oracleItemVisits counts item constraints at every index and prefix constraints at their index.
-func oracleItemVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance) []oracleVisit {
+// oracleItemVisits checks the full item fan-out before appending schema visits.
+func oracleItemVisits(dst []oracleVisit, s *jsonschema.Schema, n *oracleInstance, remaining int) ([]oracleVisit, error) {
+	fixed := 0
+	for _, schema := range []*jsonschema.Schema{s.Items, s.Contains, s.UnevaluatedItems} {
+		if schema != nil {
+			fixed++
+		}
+	}
+	if fixed > 0 && len(n.items) > remaining/fixed {
+		return dst, errOutsideOracle
+	}
+	remaining -= fixed * len(n.items)
+	for _, schema := range s.PrefixItems[:min(len(s.PrefixItems), len(n.items))] {
+		if schema != nil {
+			remaining--
+		}
+	}
+	if remaining < 0 {
+		return dst, errOutsideOracle
+	}
 	for i, child := range n.items {
 		dst = appendOracleVisits(dst, child, s.Items, s.Contains, s.UnevaluatedItems)
 		if i < len(s.PrefixItems) {
 			dst = appendOracleVisits(dst, child, s.PrefixItems[i])
 		}
 	}
-	return dst
+	return dst, nil
 }
 
-// oracleVisitChildren bounds every schema application made by jsonschema-go's 2020-12 validator.
-// It includes all in-place branches and over-counts items, contains and unevaluatedItems at each
-// element. Property fan-out must fit the remaining allowance after the in-place visits.
-func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema, remaining int) ([]oracleVisit, error) {
-	s, n := v.schema, v.instance
-	children := appendOracleVisits(nil, n, s.Not, s.If, s.Then, s.Else)
-	for _, group := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf} {
-		children = appendOracleVisits(children, n, group...)
-	}
-	for _, dependent := range s.DependentSchemas {
-		children = appendOracleVisits(children, n, dependent)
-	}
+// oracleInPlaceVisits counts all same-instance branches before allocating their visit list.
+func oracleInPlaceVisits(s *jsonschema.Schema, n *oracleInstance, defs map[string]*jsonschema.Schema, remaining int) ([]oracleVisit, error) {
+	groups := [][]*jsonschema.Schema{{s.Not, s.If, s.Then, s.Else}, s.AllOf, s.AnyOf, s.OneOf}
 	if s.Ref != "" {
 		target, err := oracleRefTarget(s.Ref, defs)
 		if err != nil {
 			return nil, err
 		}
-		children = appendOracleVisits(children, n, target)
+		groups = append(groups, []*jsonschema.Schema{target})
 	}
-	n.expand()
+	count := 0
+	for _, group := range groups {
+		for _, child := range group {
+			if child != nil {
+				count++
+				if count > remaining {
+					return nil, errOutsideOracle
+				}
+			}
+		}
+	}
+	for _, child := range s.DependentSchemas {
+		if child != nil {
+			count++
+			if count > remaining {
+				return nil, errOutsideOracle
+			}
+		}
+	}
+	children := make([]oracleVisit, 0, count)
+	for _, group := range groups {
+		children = appendOracleVisits(children, n, group...)
+	}
+	for _, child := range s.DependentSchemas {
+		children = appendOracleVisits(children, n, child)
+	}
+	return children, nil
+}
+
+// oracleVisitChildren bounds schema applications and instance expansion under shared allowances.
+func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema, remaining int, nodes *int) ([]oracleVisit, error) {
+	s, n := v.schema, v.instance
+	children, err := oracleInPlaceVisits(s, n, defs, remaining)
+	if err != nil {
+		return nil, err
+	}
+	if err := n.expand(nodes); err != nil {
+		return nil, err
+	}
 	if len(n.properties) > 0 {
 		return oraclePropertyVisits(children, s, n, remaining-len(children))
 	}
-	return oracleItemVisits(children, s, n), nil
+	return oracleItemVisits(children, s, n, remaining-len(children))
 }
 
 // sumOracleVisits adds completed child counts, saturating at budget + 1 before addition overflows.
@@ -315,6 +386,7 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 	memo, active := make(map[oracleVisit]int), make(map[oracleVisit]bool)
 	stack := []oracleVisitFrame{{visit: first}}
 	pushed := 1
+	nodes := maxOracleNodes
 	for len(stack) > 0 {
 		frame := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -333,7 +405,7 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 		if active[frame.visit] {
 			return 0, errOutsideOracle
 		}
-		children, err := oracleVisitChildren(frame.visit, root.Defs, budget-pushed)
+		children, err := oracleVisitChildren(frame.visit, root.Defs, budget-pushed, &nodes)
 		if err != nil {
 			return 0, err
 		}
@@ -347,12 +419,15 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 	return memo[first], nil
 }
 
-// validateExample checks example against resolved, refusing numbers float64 cannot hold exactly,
+// validateExample checks example against resolved, refusing oversized input or inexact numbers,
 // rounded multipleOf verdicts that disagree with exact divisibility, and more than maxOracleNodes
 // number/divisor pairs with errOutsideOracle. decodeSpec applies the same exact-number domain to
 // the schema, keeping equal values equal and distinct values distinct. Validation also refuses
 // in-place cycles, unknown references and visit counts above maxOracleVisits.
 func validateExample(resolved *jsonschema.Resolved, example []byte) error {
+	if len(example) > maxOracleBytes {
+		return errOutsideOracle
+	}
 	if err := exactExampleNumbers(example); err != nil {
 		return err
 	}
@@ -460,7 +535,7 @@ func TestExampleOracleValidationBudget(t *testing.T) {
 		want   error
 	}{
 		{"boundary count at the budget passes", 4, nil},
-		{"boundary count past the budget refuses", 3, errOutsideOracle},
+		{"boundary count past the budget refuses before allocation", 3, errOutsideOracle},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -471,8 +546,12 @@ func TestExampleOracleValidationBudget(t *testing.T) {
 				t.Fatalf("exampleSchema: %v", err)
 			}
 			count, err := countOracleVisits(resolved.Schema(), float64(1), tc.budget)
-			if count != 4 || !errors.Is(err, tc.want) {
-				t.Errorf("countOracleVisits = (%d, %v), want (4, %v)", count, err, tc.want)
+			wantCount := 4
+			if tc.want != nil {
+				wantCount = 0
+			}
+			if count != wantCount || !errors.Is(err, tc.want) {
+				t.Errorf("countOracleVisits = (%d, %v), want (%d, %v)", count, err, wantCount, tc.want)
 			}
 		})
 	}
@@ -512,6 +591,54 @@ func TestExampleOracleVisitAllocation(t *testing.T) {
 	})
 }
 
+// TestOracleInstanceNodeBudget refuses children before traversal or expansion exceeds the allowance.
+func TestOracleInstanceNodeBudget(t *testing.T) {
+	t.Parallel()
+	multiple := float64(1)
+	array := slices.Repeat([]any{nil}, maxOracleNodes+1)
+	if err := exactOracleMultiples(&jsonschema.Schema{MultipleOf: &multiple}, array); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("exactOracleMultiples oversized array = %v, want %v", err, errOutsideOracle)
+	}
+	if _, err := countOracleVisits(&jsonschema.Schema{}, array, maxOracleVisits); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("countOracleVisits oversized array = %v, want %v", err, errOutsideOracle)
+	}
+	object := make(map[string]any, maxOracleNodes/2+1)
+	for i := range maxOracleNodes/2 + 1 {
+		object[strconv.Itoa(i)] = nil
+	}
+	if _, err := countOracleVisits(&jsonschema.Schema{}, object, maxOracleVisits); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("countOracleVisits oversized object = %v, want %v", err, errOutsideOracle)
+	}
+	if err := validateExample(&jsonschema.Resolved{}, []byte(strings.Repeat(" ", maxOracleBytes+1))); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("validateExample oversized bytes = %v, want %v", err, errOutsideOracle)
+	}
+}
+
+// TestOracleBranchVisitAllocation checks visit fan-out before any child list is allocated.
+func TestOracleBranchVisitAllocation(t *testing.T) {
+	t.Parallel()
+	child := &jsonschema.Schema{}
+	instance := &oracleInstance{value: slices.Repeat([]any{nil}, 100)}
+	remaining := maxOracleNodes
+	if err := instance.expand(&remaining); err != nil {
+		t.Fatalf("expand instance: %v", err)
+	}
+	schema := &jsonschema.Schema{Items: child}
+	visits, err := oracleItemVisits(nil, schema, instance, 99)
+	if !errors.Is(err, errOutsideOracle) || len(visits) != 0 || cap(visits) != 0 {
+		t.Errorf("item visits below allowance = (len %d, cap %d, %v)", len(visits), cap(visits), err)
+	}
+	visits, err = oracleItemVisits(nil, schema, instance, 100)
+	if err != nil || len(visits) != 100 {
+		t.Errorf("item visits at allowance = (len %d, %v), want (100, nil)", len(visits), err)
+	}
+	schema = &jsonschema.Schema{AnyOf: slices.Repeat([]*jsonschema.Schema{child}, 100)}
+	visits, err = oracleInPlaceVisits(schema, instance, nil, 99)
+	if !errors.Is(err, errOutsideOracle) || len(visits) != 0 || cap(visits) != 0 {
+		t.Errorf("branch visits below allowance = (len %d, cap %d, %v)", len(visits), cap(visits), err)
+	}
+}
+
 // oraclePatternProduct builds a decoded patternProperties schema and an expanded object instance.
 func oraclePatternProduct(t *testing.T, properties, patterns int) (*jsonschema.Schema, *oracleInstance) {
 	t.Helper()
@@ -528,7 +655,10 @@ func oraclePatternProduct(t *testing.T, properties, patterns int) (*jsonschema.S
 		object["p"+strconv.Itoa(i)] = nil
 	}
 	instance := &oracleInstance{value: object}
-	instance.expand()
+	remaining := maxOracleNodes
+	if err := instance.expand(&remaining); err != nil {
+		t.Fatalf("expand instance: %v", err)
+	}
 	return &schema, instance
 }
 

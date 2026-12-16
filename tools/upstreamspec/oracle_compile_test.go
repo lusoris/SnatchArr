@@ -138,7 +138,9 @@ func (c *schemaCompiler) convertOne(job compileJob) error {
 	if err != nil {
 		return err
 	}
-	c.enqueueChildren(job.src, target, job.open, job.unguarded, true)
+	if hasCompositionSibling(job.src) {
+		c.enqueueChildren(job.src, target, job.open, job.unguarded, true)
+	}
 	return nil
 }
 
@@ -390,33 +392,49 @@ func oracleValueType(value any) oracleTypes {
 	}
 }
 
-// convertComponentRef copies keywords and rewrites $ref for a known component schema reference.
+// convertComponentRef ignores siblings of a known reference unless the builder rejects the combination.
 func (c *schemaCompiler) convertComponentRef(job compileJob, name string) (map[string]any, error) {
 	if job.exactMode {
-		if err := copyKeywords(job.dst, job.src); err != nil {
-			return nil, err
+		if hasCompositionSibling(job.src) {
+			if err := copyKeywords(job.dst, job.src); err != nil {
+				return nil, err
+			}
 		}
 		job.dst["$ref"] = "#/$defs/" + c.exactKey(name, insertSorted(job.unguarded, name))
 		return job.dst, nil
 	}
 	if slices.Contains(job.open, name) {
 		inner := make(map[string]any, len(job.src))
-		if err := copyKeywords(inner, job.src); err != nil {
-			return nil, err
+		if hasCompositionSibling(job.src) {
+			if err := copyKeywords(inner, job.src); err != nil {
+				return nil, err
+			}
 		}
 		c.exactKey(name, []string{name})
 		inner["$ref"] = "#/$defs/" + c.variantKey(name, []string{name}, []string{name})
 		job.dst["anyOf"] = []any{inner, map[string]any{"type": "null"}}
 		return inner, nil
 	}
-	if err := copyKeywords(job.dst, job.src); err != nil {
-		return nil, err
+	if hasCompositionSibling(job.src) {
+		if err := copyKeywords(job.dst, job.src); err != nil {
+			return nil, err
+		}
 	}
 	c.exactKey(name, []string{name})
 	nextOpen := insertSorted(job.open, name)
 	nextUnguarded := insertSorted(job.unguarded, name)
 	job.dst["$ref"] = "#/$defs/" + c.variantKey(name, nextOpen, nextUnguarded)
 	return job.dst, nil
+}
+
+// hasCompositionSibling identifies reference combinations the builder explicitly refuses.
+func hasCompositionSibling(src map[string]any) bool {
+	for _, key := range []string{"allOf", "anyOf", "oneOf"} {
+		if _, present := src[key]; present {
+			return true
+		}
+	}
+	return false
 }
 
 // exactKey returns the synthetic $defs key for the exact copy of name for one unguarded set,
@@ -757,9 +775,9 @@ func TestExampleOracleCycleKeys(t *testing.T) {
 	items := "{A: {type: array, items: {$ref: '#/components/schemas/A'}}}"
 	refSiblings := "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', properties: {p: " + refASchema + "}}}}, B: {type: object, properties: {p: {}}}}"
 	runOracleCases(t, []oracleCase{
-		{"negative ref siblings keep their target exact", refASchema, refSiblings, `{"child":{"p":null}}`, false},
+		{"positive ref siblings ignore nested properties", refASchema, refSiblings, `{"child":{"p":null}}`, true},
 		{"positive ref siblings accept their target", refASchema, refSiblings, `{"child":{"p":{}}}`, true},
-		{"negative additionalProperties beside a ref keeps its target exact", refASchema, additional, `{"child":{"p":null}}`, false},
+		{"positive additionalProperties beside a ref is ignored", refASchema, additional, `{"child":{"p":null}}`, true},
 		{"positive additionalProperties beside a ref accepts its target", refASchema, additional, `{"child":{"p":{}}}`, true},
 		{"positive items cycle keeps its cut", refASchema, items, `[null]`, true},
 		{"negative items cycle keeps its type check", refASchema, items, `[1]`, false},

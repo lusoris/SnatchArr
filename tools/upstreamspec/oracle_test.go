@@ -185,6 +185,27 @@ func TestExampleOracleRefusals(t *testing.T) {
 	})
 }
 
+// TestExampleOracleRefSiblings checks builder examples against ignored reference siblings.
+func TestExampleOracleRefSiblings(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ name, response, schemas string }{
+		{"root contradictory type", "{$ref: '#/components/schemas/A', type: string}", "{A: {type: integer}}"},
+		{"root contradictory enum", "{$ref: '#/components/schemas/A', enum: [9]}", "{A: {type: integer}}"},
+		{"root contradictory minimum", "{$ref: '#/components/schemas/A', minimum: 9}", "{A: {type: integer}}"},
+		{"root ignored items", "{$ref: '#/components/schemas/A', items: {type: string}}", "{A: {type: integer}}"},
+		{"nested contradictory type", "{type: object, properties: {n: {$ref: '#/components/schemas/A', type: string}}}", "{A: {type: integer}}"},
+		{"recursive contradictory type", "{$ref: '#/components/schemas/A'}", "{A: {type: object, properties: {self: {$ref: '#/components/schemas/A', type: string}}}}"},
+		{"nested ignored properties", "{$ref: '#/components/schemas/A'}", "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', properties: {p: {type: string}}}}}, B: {type: object, properties: {p: {}}}}"},
+		{"nested ignored additionalProperties", "{$ref: '#/components/schemas/A'}", "{A: {type: object, properties: {child: {$ref: '#/components/schemas/B', additionalProperties: {type: string}}}}, B: {type: object, properties: {p: {}}}}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			spec := fmt.Sprintf(schemaDocument(tc.response, tc.schemas), "")
+			checkExampleValid(t, spec, buildGETXExample(t, spec))
+		})
+	}
+}
+
 // TestExampleOracle checks core constraints, non-cyclic and cyclic oneOf, and path-dependent cuts.
 func TestExampleOracle(t *testing.T) {
 	t.Parallel()

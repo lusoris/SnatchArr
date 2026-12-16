@@ -22,8 +22,14 @@ type yamlStep struct {
 	put  func(any)
 }
 
+// maxOracleBytes bounds YAML and JSON source allocation before their parsers build value trees.
+const maxOracleBytes = 1 << 20
+
 // decodeSpec parses spec into a yaml.Node and converts the document mapping with decodeYAMLNode.
 func decodeSpec(spec string) (map[string]any, error) {
+	if len(spec) > maxOracleBytes {
+		return nil, errOutsideOracle
+	}
 	var doc yaml.Node
 	if err := yaml.Unmarshal([]byte(spec), &doc); err != nil {
 		return nil, fmt.Errorf("decode spec: %w", err)
@@ -272,5 +278,17 @@ func TestYAMLDecoderBudget(t *testing.T) {
 				t.Errorf("decodeYAMLNode error = %v, want %v", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+// TestOracleYAMLInputBytes refuses oversized source before YAML parsing.
+func TestOracleYAMLInputBytes(t *testing.T) {
+	t.Parallel()
+	if _, err := decodeSpec(strings.Repeat("x", maxOracleBytes+1)); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("decodeSpec oversized source = %v, want %v", err, errOutsideOracle)
+	}
+	spec := fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")
+	if _, err := decodeSpec(spec + strings.Repeat(" ", maxOracleBytes-len(spec))); err != nil {
+		t.Errorf("decodeSpec at byte boundary = %v, want nil", err)
 	}
 }
