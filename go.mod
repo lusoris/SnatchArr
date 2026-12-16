@@ -1,6 +1,6 @@
 module github.com/lusoris/SnatchArr
 
-go 1.27.4
+go 1.27.5
 
 // pnpm installs packages that ship stray .go files (flatted/golang); keep ./... off them.
 ignore ./web/node_modules
@@ -31,8 +31,8 @@ require (
 	github.com/golusoris/goenvoy/metadata v1.4.5
 	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3
 	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9
-	github.com/golusoris/golusoris v0.22.6
-	github.com/golusoris/golusoris/core v0.12.4
+	github.com/golusoris/golusoris v0.22.7
+	github.com/golusoris/golusoris/core v0.12.5
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -54,7 +54,7 @@ require (
 	go.uber.org/fx v1.24.0
 	go.uber.org/mock v0.6.0
 	golang.org/x/image v0.48.0
-	golang.org/x/net v0.63.0
+	golang.org/x/net v0.64.0
 	golang.org/x/oauth2 v0.38.0
 	golang.org/x/text v0.44.0
 	google.golang.org/grpc v1.85.0
@@ -172,7 +172,7 @@ require (
 	go.uber.org/multierr v1.11.0 // indirect
 	go.uber.org/zap v1.28.0 // indirect
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
-	golang.org/x/crypto v0.59.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
 	golang.org/x/exp v0.0.0-20261119141654-b15d094f3610 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
