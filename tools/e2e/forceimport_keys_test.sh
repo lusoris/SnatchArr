@@ -13,6 +13,10 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 setup="$root/tools/e2e/forceimport/arr_setup.py"
+python_bin=python3
+if command -v mise >/dev/null 2>&1; then
+    python_bin=$(mise which python3)
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0
@@ -36,7 +40,7 @@ check() {
     local name=$1 want=$2 needle=$3 work=$4 got=0 out
     shift 4
     [ "$#" -gt 0 ] || set -- SNATCHARR_LIVE_KEY_SONARR="$sonarr_key" SNATCHARR_LIVE_KEY_RADARR="$radarr_key"
-    out=$(env "$@" python3 -I "$setup" "$work" --check-keys 2>&1) || got=$?
+    out=$(env "$@" "$python_bin" -I "$setup" "$work" --check-keys 2>&1) || got=$?
     if [[ "$out" == *"$sonarr_key"* || "$out" == *"$radarr_key"* || "$out" == *"$long_key"* ]]; then
         echo "FAIL $name: output holds a key" >&2
         failed=1
@@ -64,6 +68,31 @@ check key_in_live_json 1 "live.json holds an *arr API key" "$work"
 work=$(fresh subfolder)
 printf 'x %s y\n' "$radarr_key" >"$work/stalled/title/notes.txt"
 check key_in_subfolder 1 "stalled/title/notes.txt holds an *arr API key" "$work"
+
+work=$(fresh key_named_file)
+printf '%s\n' "$sonarr_key" >"$work/stalled/$sonarr_key"
+check key_named_file 1 "stalled/<key> holds an *arr API key" "$work"
+
+work=$(fresh ordinary_named_file)
+printf '%s\n' "$sonarr_key" >"$work/stalled/ordinary.txt"
+check ordinary_name_visible 1 "stalled/ordinary.txt holds an *arr API key" "$work"
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "skip unreadable_key_folder: root can list chmod 000 folders"
+    echo "skip unreadable_key_file: root can read chmod 000 files"
+else
+    work=$(fresh unreadable_key_folder)
+    mkdir "$work/stalled/$radarr_key"
+    chmod 000 "$work/stalled/$radarr_key"
+    check unreadable_key_folder 1 "cannot list $work/stalled/<key>" "$work"
+    chmod 700 "$work/stalled/$radarr_key"
+
+    work=$(fresh unreadable_key_file)
+    : >"$work/stalled/$sonarr_key"
+    chmod 000 "$work/stalled/$sonarr_key"
+    check unreadable_key_file 1 "cannot read $work/stalled/<key>" "$work"
+    chmod 600 "$work/stalled/$sonarr_key"
+fi
 
 # The key starts 10 bytes before the end of the first 65536-byte block.
 work=$(fresh boundary)

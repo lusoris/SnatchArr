@@ -78,7 +78,7 @@ def wait_ready(base, key):
         try:
             with urllib.request.urlopen(req, timeout=5):
                 return
-        except (urllib.error.URLError, OSError):
+        except urllib.error.URLError, OSError:
             time.sleep(1)
     raise SetupError(f"forceimport-live: {base} did not serve its API within 90 s")
 
@@ -349,29 +349,47 @@ def stalled_cases(state, plant):
     ]
 
 
-def walk_error(err):
+# Replace longer keys first so overlapping values cannot leave a suffix.
+def redact(text, keys):
+    """Hide non-empty API key values in diagnostic text."""
+    for key in sorted((key for key in keys if key), key=len, reverse=True):
+        text = text.replace(key, "<key>")
+    return text
+
+
+def walk_error(err, keys):
     """Raise SetupError for a folder below WORK that cannot be listed."""
-    raise SetupError(f"forceimport-live: cannot list {err.filename}: {err.strerror}")
+    raise SetupError(
+        f"forceimport-live: cannot list {redact(str(err.filename), keys)}: {err.strerror}"
+    )
 
 
-def key_files(work):
+def key_files(work, keys):
     """Return the regular files below work, dl left out; raise SetupError past KEY_SCAN_MAX_FILES."""
     found = []
-    for top, dirs, files in os.walk(work, onerror=walk_error):
+    for top, dirs, files in os.walk(work, onerror=lambda err: walk_error(err, keys)):
         if top == work:
             dirs[:] = [d for d in dirs if d != "dl"]
         dirs.sort()
         for name in sorted(files):
             path = os.path.join(top, name)
-            if not stat.S_ISREG(os.lstat(path).st_mode):
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as err:
+                raise SetupError(
+                    f"forceimport-live: cannot stat {redact(path, keys)}: {err.strerror}"
+                ) from None
+            if not stat.S_ISREG(mode):
                 continue
             found.append(path)
             if len(found) > KEY_SCAN_MAX_FILES:
-                raise SetupError(f"forceimport-live: more than {KEY_SCAN_MAX_FILES} files below {work}")
+                raise SetupError(
+                    f"forceimport-live: more than {KEY_SCAN_MAX_FILES} files below {redact(work, keys)}"
+                )
     return found
 
 
-def file_holds(path, needles):
+def file_holds(path, needles, keys):
     """Report whether the file holds one of needles; blocks overlap by the longest needle minus one."""
     overlap = max(len(n) for n in needles) - 1
     tail = b""
@@ -386,16 +404,21 @@ def file_holds(path, needles):
                     return True
                 tail = window[-overlap:] if overlap else b""
     except OSError as err:
-        raise SetupError(f"forceimport-live: cannot read {path}: {err.strerror}") from None
-    raise SetupError(f"forceimport-live: {path} grew while it was read")
+        raise SetupError(
+            f"forceimport-live: cannot read {redact(path, keys)}: {err.strerror}"
+        ) from None
+    raise SetupError(f"forceimport-live: {redact(path, keys)} grew while it was read")
 
 
 def check_keys(work, keys):
     """Raise SetupError naming the first file below work that holds an API key, never the key."""
-    needles = [k.encode() for k in keys.values()]
-    for path in key_files(work):
-        if file_holds(path, needles):
-            raise SetupError(f"forceimport-live: {os.path.relpath(path, work)} holds an *arr API key")
+    values = tuple(keys.values())
+    needles = [key.encode() for key in values]
+    for path in key_files(work, values):
+        if file_holds(path, needles, values):
+            raise SetupError(
+                f"forceimport-live: {redact(os.path.relpath(path, work), values)} holds an *arr API key"
+            )
 
 
 def main():
@@ -404,7 +427,9 @@ def main():
     With --check-keys in place of PLANT, run only the API key check of work.
     """
     if len(sys.argv) != 3:
-        raise SetupError("usage: arr_setup.py WORK PLANT | arr_setup.py WORK --check-keys")
+        raise SetupError(
+            "usage: arr_setup.py WORK PLANT | arr_setup.py WORK --check-keys"
+        )
     work, plant = sys.argv[1], sys.argv[2]
     if plant == "--check-keys":
         check_keys(work, read_keys())
