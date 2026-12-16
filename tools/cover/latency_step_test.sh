@@ -12,6 +12,11 @@
 # Exit status: 0 every case behaved as recorded, 1 otherwise.
 set -eu
 
+if ! command -v timeout >/dev/null 2>&1; then
+  printf '%s\n' 'latency_step_test: skipped: timeout(1) not found; the fixtures need a deadline (HISS-02)' >&2
+  exit 0
+fi
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
@@ -69,6 +74,33 @@ check() {
   done
   echo "ok   $name: exit $got"
 }
+
+# Keep only the tools needed to enter the harness; timeout must be absent from this PATH.
+if [ "${LATENCY_STEP_SKIP_FIXTURE:-}" != 1 ]; then
+  no_timeout="$tmp/no-timeout"
+  mkdir -p "$no_timeout"
+  for tool in sh mkdir chmod printf rm mktemp dirname; do
+    search=$PATH:
+    while [ -n "$search" ]; do
+      base=${search%%:*}
+      search=${search#*:}
+      [ -n "$base" ] || base=.
+      if [ -x "$base/$tool" ] && [ ! -d "$base/$tool" ]; then
+        ln -s "$(cd "$base" && pwd)/$tool" "$no_timeout/$tool"
+        break
+      fi
+    done
+    if [ ! -e "$no_timeout/$tool" ]; then
+      echo "FAIL timeout_missing: cannot isolate $tool" >&2
+      failed=1
+    fi
+  done
+  got=0
+  timeout_bin=$(command -v timeout)
+  out=$(PATH="$no_timeout" LATENCY_STEP_SKIP_FIXTURE=1 "$timeout_bin" -k 5 15 sh "$0" 2>&1) || got=$?
+  check 0 timeout_missing "$got" "$out" \
+    'latency_step_test: skipped: timeout(1) not found; the fixtures need a deadline (HISS-02)'
+fi
 
 # expect WANT NAME OUTPUT NEEDLE...: check the step over a command printing OUTPUT.
 expect() {
