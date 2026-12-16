@@ -6,6 +6,7 @@ go 1.27.5
 ignore ./web/node_modules
 
 require (
+	code.dny.dev/ssrf v0.3.0
 	github.com/gen2brain/webp v0.6.4
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-faster/errors v0.8.0
@@ -32,7 +33,7 @@ require (
 	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3
 	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9
 	github.com/golusoris/golusoris v0.22.6
-	github.com/golusoris/golusoris/core v0.12.4
+	github.com/golusoris/golusoris/core v0.12.6-0.20261214235531-12b095d7580a
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.13.0
@@ -116,6 +117,7 @@ require (
 	github.com/knadh/koanf/providers/env/v2 v2.0.2 // indirect
 	github.com/knadh/koanf/providers/file v1.2.1 // indirect
 	github.com/knadh/koanf/v2 v2.3.8 // indirect
+	github.com/kylelemons/godebug v1.1.0 // indirect
 	github.com/leodido/go-urn v1.5.0 // indirect
 	github.com/lmittmann/tint v1.2.1 // indirect
 	github.com/lufia/plan9stats v0.0.0-20260802145828-341c2f0c90b5 // indirect
