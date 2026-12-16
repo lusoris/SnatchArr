@@ -15,15 +15,41 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
+	"google.golang.org/grpc"
 
 	"github.com/golusoris/golusoris/core/clock"
 
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
+	"github.com/lusoris/SnatchArr/api/internal/config"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	snatcharrv1 "github.com/lusoris/SnatchArr/api/internal/gen/snatcharr/v1"
 	"github.com/lusoris/SnatchArr/api/internal/settings"
+	"github.com/lusoris/SnatchArr/api/internal/snatch"
 	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
+
+// The production module must construct and start without an optional User-Agent provider.
+func TestModuleWithoutUserAgentProviderLeasesDefault(t *testing.T) {
+	t.Parallel()
+	f := newPriorityFixture(t)
+	info := buildinfo.Info{Version: "4.2.0"}
+	var srv *Server
+	app := fxtest.New(t,
+		fx.Supply(f.srv.runs, f.srv.workers, f.srv.memory, f.srv.rec, f.srv.instances,
+			f.srv.policies, f.srv.seerr, f.srv.m, f.st, info, config.Options{},
+			slog.New(slog.DiscardHandler), grpc.NewServer(), new(snatch.Budget), new(snatch.Planner)),
+		fx.Provide(func() clock.Clock { return f.clk }, settings.New),
+		Module,
+		fx.Populate(&srv),
+	)
+	app.RequireStart()
+	t.Cleanup(app.RequireStop)
+	instID := seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-graph-ua", nil)
+	got, _ := leaseInstanceUserAgent(t, completeFixture{srv: srv, st: f.st, clk: f.clk}, instID)
+	if want := useragent.Default(info); got != want {
+		t.Errorf("lease User-Agent = %q, want %q", got, want)
+	}
+}
 
 // TestLeaseRunUserAgent checks the User-Agent a worker receives with a lease end to end: the run
 // is queued in Postgres and leased through LeaseRun.

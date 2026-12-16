@@ -9,9 +9,31 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/fx"
+	"go.uber.org/fx/fxtest"
+
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
+
+// TestOptionsWithoutUserAgentProvider checks the fx dependency is optional.
+func TestOptionsWithoutUserAgentProvider(t *testing.T) {
+	t.Parallel()
+	info := buildinfo.Info{Version: "3"}
+	var srv *Server
+	app := fxtest.New(t,
+		fx.Supply(info),
+		fx.Provide(func(opts Options) *Server {
+			return &Server{userAgentProvider: opts.UserAgent, info: opts.Info}
+		}),
+		fx.Populate(&srv),
+	)
+	app.RequireStart()
+	t.Cleanup(app.RequireStop)
+	if got, want := srv.userAgent(t.Context()), useragent.Default(info); got != want {
+		t.Errorf("User-Agent without provider = %q, want %q", got, want)
+	}
+}
 
 type stubUserAgent struct {
 	ctx   context.Context

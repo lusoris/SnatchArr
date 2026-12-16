@@ -91,6 +91,7 @@ func TestGetCreatesTheDefaults(t *testing.T) {
 	}
 }
 
+// TestUpdate checks settings persistence and validation at the service boundary.
 func TestUpdate(t *testing.T) {
 	t.Parallel()
 	preset := domain.MediaFirstPreset()
@@ -107,10 +108,10 @@ func TestUpdate(t *testing.T) {
 			nil,
 		},
 		{
-			"positive trailing newline user agent is trimmed",
+			"negative trailing newline user agent is refused",
 			domain.Settings{HistoryRetentionDays: 30, UserAgent: "Foo/1\n", GlobalHourlyCap: 100, SearchPriorityPreset: preset, DownloadPriorityPreset: preset},
-			domain.Settings{HistoryRetentionDays: 30, UserAgent: "Foo/1", GlobalHourlyCap: 100, SearchPriorityPreset: preset, DownloadPriorityPreset: preset},
-			nil,
+			defaults,
+			domain.ErrInvalid,
 		},
 		{
 			"boundary lowest values",
@@ -157,6 +158,12 @@ func TestUpdate(t *testing.T) {
 		{"negative retention of zero days", domain.Settings{HistoryRetentionDays: 0, UserAgent: "a", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"positive empty user agent", domain.Settings{HistoryRetentionDays: 90, UserAgent: "   ", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, nil},
 		{"negative user agent over two lines", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\nb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent NUL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x00b", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent DEL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x7fb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent CTL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x01b", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"positive user agent HTAB", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\tb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\tb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, nil},
+		{"positive user agent obs-text", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\u0080\u00ff", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\u0080\u00ff", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, nil},
+		{"boundary user agent 201 bytes", domain.Settings{HistoryRetentionDays: 30, UserAgent: strings.Repeat("a", 201), SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"negative global cap above the limit", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a", GlobalHourlyCap: domain.GlobalHourlyCapLimit + 1, SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"negative missing priority preset", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a"}, defaults, domain.ErrInvalid},
 		{"negative unknown llm write tool", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a", LLMWriteTools: []string{"unknown_tool"}, SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrBadRequest},

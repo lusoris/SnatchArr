@@ -37,16 +37,32 @@ func Default(info buildinfo.Info) string {
 	return buildinfo.Name + "/" + version + " (+https://github.com/lusoris/SnatchArr)"
 }
 
-// Effective uses a trimmed override, falling back to the build identity.
+// Effective uses a trimmed, valid override, falling back to the build identity.
 func Effective(setting string, info buildinfo.Info) string {
 	return effective(setting, Default(info))
 }
 
+// effective guards the lease against invalid values already present in storage.
 func effective(setting, fallback string) string {
-	if value := strings.TrimSpace(setting); value != "" {
+	if !ValidFieldValue(setting) {
+		return fallback
+	}
+	if value := strings.TrimSpace(setting); value != "" && len(value) <= 200 {
 		return value
 	}
 	return fallback
+}
+
+// ValidFieldValue applies RFC 9110 section 5.5: HTAB, SP, VCHAR and obs-text are
+// allowed in field content; other control bytes and DEL are not.
+func ValidFieldValue(value string) bool {
+	for i := range len(value) {
+		b := value[i]
+		if b != '\t' && (b < ' ' || b == 0x7f) {
+			return false
+		}
+	}
+	return true
 }
 
 // Reader is the settings read needed by Source; it avoids a settings import cycle.

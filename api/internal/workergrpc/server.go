@@ -63,7 +63,7 @@ type Options struct {
 	// Logs takes the records workers send with ReportLogs; without it they are discarded.
 	Logs *logring.Ring `optional:"true"`
 	// UserAgent resolves the identity sent to workers for their outbound requests.
-	UserAgent useragent.Provider
+	UserAgent useragent.Provider `optional:"true"`
 	// Info provides the build version used by the User-Agent fallback.
 	Info buildinfo.Info
 }
