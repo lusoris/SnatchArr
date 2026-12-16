@@ -56,3 +56,50 @@ one request.
 | `resolved` | Mapped to an instance and a library entity; snatched first |
 | `unresolved_reason` | What is missing when `resolved` is false |
 | `last_snatched_at` | Last time a snatch searched for it |
+
+## Upgrading and rolling back
+
+Earlier API versions could match a Seerr TVDB identifier to an unrelated Whisparr v2
+entity with the same numeric TPDB identifier. Drain older API processes before running
+the corrected sync against the same database. Both scheduled and manual syncs write links.
+
+- On Helm upgrades, the API Deployment uses `Recreate`. The API and UI are unavailable
+  between revisions. Workers can reconnect once the API returns. If multiple releases
+  share the database, drain every old API across those releases first. A pre-upgrade hook
+  moves a Deployment that an earlier chart created from `RollingUpdate` to `Recreate`; see
+  [API Deployment strategy migration](deployment.md#api-deployment-strategy-migration).
+- For Compose or other deployments, stop every old API process and wait for its database
+  sessions to close before starting the new API.
+- The corrected sync ships with API 0.9.0. A released chart runs the API image of its own
+  version, but a chart from a checkout before that release still says `appVersion: 0.8.1`
+  and runs the older API, whose sync keeps the incorrect associations. On such a checkout,
+  set `image.api.tag` to 0.9.0 or later before the sync.
+- After the upgrade, sync each Seerr link using `POST /api/v1/seerr/{linkId}/sync`.
+  A successful sync removes the incorrect association while preserving the request.
+
+For a Helm rollback to an older chart, pause any GitOps reconciliation or API autoscaler
+that could restore replicas during the drain.
+
+1. For each release sharing the database, find its API Deployment in the release namespace
+   by the labels `app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api`.
+   Take the intended replica count from `helm get manifest <release> --revision <N>` in
+   that namespace. Target revisions can specify different counts.
+2. Scale all those API Deployments to zero. Wait for all matching pods to terminate and
+   their database sessions to close before running `helm rollback <release> <N>`.
+3. Restore the target replica count for each release, verify the API rollout completes,
+   and resume reconciliation against the intended revision.
+
+A rollback across a database migration does not complete this way. When the upgrade applied
+a migration, the older API refuses to start on the newer schema (its log names
+`no migration found for version <N>`) and changes nothing, so its rollout never finishes.
+Either upgrade to the newer chart again, or restore the database to a point before the upgrade
+and install the older chart on it, as
+[Restore to a point before an upgrade](deployment.md#restore-to-a-point-before-an-upgrade)
+describes. A restore without a recovery target replays the upgrade's migration too, and the
+older API still refuses the schema.
+
+A rollback to an earlier chart keeps `Recreate` when the release uses server-side apply and
+returns to `RollingUpdate` when it uses client-side apply. Either way the drain above keeps
+older and newer API processes apart, and the next upgrade's hook migrates the Deployment again.
+
+The previous version can recreate incorrect links. Drain and resync again when rolling forward.

@@ -20,8 +20,8 @@ Every image and the chart are signed with cosign (keyless, GitHub OIDC) and carr
 build provenance attestation in the registry. The GitHub release holds the chart archive, an
 SPDX SBOM per image, a checksum file `snatcharr-<version>-SHA256SUMS` over those files, and
 `snatcharr-<version>-provenance.sigstore.json`: one provenance attestation that names every
-file of the page, the checksum file included, as its subject. Tags are semver only: there is
-no `latest`.
+file of the page, the checksum file included, as its subject. Images carry version tags only
+(see [Image tags](#image-tags)); `latest` stopped moving at 0.8.1.
 
 Verify an artifact before you deploy it. The check needs only `cosign` (2.4 or later) and no
 forge login. It requires the signing certificate to name one of this repository's release
@@ -87,6 +87,98 @@ the charts up to 0.1.4 are signed only. 0.1.1 was rebuilt by hand from `main`: v
 tag it builds (`gh workflow run release.yml --ref v0.2.1 -f tag=v0.2.1`); the workflow
 refuses to start on any other ref.
 
+## Releases
+
+### Image tags
+
+Each release tags both images with these names and no others:
+
+| Release | Image tags |
+| --- | --- |
+| Stable, `vX.Y.Z` | `X.Y.Z`, `X.Y` |
+| Prerelease, `vX.Y.Z-rc.N` | `X.Y.Z-rc.N` |
+
+`X.Y.Z` always names the same image. `X.Y` moves to the newest patch of that minor release, a
+backport included; a prerelease never moves it. Pin `X.Y.Z`, ideally with its digest, when a
+deployment must not change on its own. The chart is published under its version only.
+
+`.github/workflows/release-build.yml` sets `flavor: latest=false` on `docker/metadata-action`
+and runs `tools/release/image_tags_check.py` on its output before the build pushes anything:
+the release stops when the tags are not exactly the set above. The CI `workflows` job and
+`make workflows-verify` run the same script on every pull request. It replays the tag sets
+measured from the pinned action
+(`tools/release/testdata/image_tags/metadata-action-v6.2.0.jsonl`; the default flavor adds
+`latest` to every stable release) and refuses a workflow that drops the flavor, adds a tag
+pattern, or lets the build run without the check. The check step must run the script and
+nothing else, with no `if:`, no `continue-on-error` and the default shell, and a step that
+reads the tags after it must not run on failure (`always()`, `failure()`, `cancelled()`):
+
+```sh
+python3 -I tools/release/image_tags_check.py --self-test
+python3 -I tools/release/image_tags_check.py
+```
+
+Exit 0 means the tags or workflows pass, 3 lists each refusal, 1 is an input or parse error.
+
+Releases up to 0.8.1 also tagged both images `latest`. Later releases do not push it, so it
+stays on 0.8.1:
+
+| Image | `latest`, `0.8.1` and `0.8` resolve to |
+| --- | --- |
+| `ghcr.io/lusoris/snatcharr-api` | `sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49` |
+| `ghcr.io/lusoris/snatcharr-worker` | `sha256:6f1649ba6f905b1fb6f1895af1ad1d2866987cc0b158fb9fb8cc2d0b9df8226c` |
+
+`latest` stays rather than being deleted. The registry deletes a whole package version, not a
+single tag, and the version that carries `latest` also carries `0.8.1` and `0.8`: deleting it
+would break every pull of `0.8.1`, `0.8` and those digests, including deployments that already
+pinned them. Moving `latest` to each new release would bring back the floating tag this change
+removes.
+
+#### Migrate off latest
+
+A deployment that pulls `latest` keeps running 0.8.1 and gets no later release. To move it:
+
+1. Confirm what it runs. A container keeps the image it started from, so one that started
+   before 0.8.1 still runs an older release although `latest` now names 0.8.1. Read the
+   image of the running container, not the tag in the registry. Each command prints the
+   registry digest; Docker also prints the version label of the image:
+
+   ```sh
+   # Docker and Compose, in the directory of compose.yaml (worker likewise)
+   docker image inspect --format '{{json .RepoDigests}} {{index .Config.Labels "org.opencontainers.image.version"}}' \
+     "$(docker inspect --format '{{.Image}}' "$(docker compose ps -q api)")"
+   # Kubernetes, release snatcharr (component worker likewise)
+   kubectl get pods -l app.kubernetes.io/instance=snatcharr,app.kubernetes.io/component=api \
+     -o jsonpath='{range .items[*]}{.status.containerStatuses[0].imageID}{"\n"}{end}'
+   ```
+
+   When the digest is the 0.8.1 one in the table above, step 2 changes nothing on restart.
+   Any other digest is an older release, and a restart that pulls `latest` moves it to 0.8.1:
+   pin the version the label names instead, or read the release notes up to 0.8.1 first.
+   The tag itself resolves in the registry with
+   `skopeo inspect --format '{{.Digest}}' docker://ghcr.io/lusoris/snatcharr-api:latest`.
+
+2. Pin the same image by version and digest:
+   - Docker and Compose: `image: ghcr.io/lusoris/snatcharr-api:0.8.1@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49`,
+     and the worker likewise. Docker pulls by the digest and keeps the tag for reading.
+   - Helm: set `image.api.tag` and `image.worker.tag` to `0.8.1@sha256:<digest>` with the
+     digests above. An empty tag takes the `appVersion` of the chart you install instead: the
+     same image only with the 0.8.1 chart, and the newer release with any later chart. The
+     chart fails the render for `latest`, with or without a digest, and names this section
+     (`deploy/helm/snatcharr/tests/image_test.yaml`).
+   - skopeo and other tools that refuse a tag and a digest together: use the digest alone,
+     `docker://ghcr.io/lusoris/snatcharr-api@sha256:555df7419e647ea4f0bc25bfed0e6890dab43ed0e3250dc311897d5074006d49`.
+
+3. Upgrade as usual: [Compose](install-compose.md#upgrade) or [Helm](#helm).
+   `deploy/homelab/compose.yaml` pins both images by version and digest, and Renovate can
+   move a `X.Y.Z@sha256:` pin from release to release. The chart renders
+   `<repository>:<appVersion>` without a digest when the tags are empty. To keep a digest pin
+   across an upgrade, set both tags to `X.Y.Z@sha256:<digest>` of the new release. Releases
+   after 0.8.1 list those digests in the `artifacthub.io/images` annotation of the chart
+   (step `inject image digests into Chart.yaml annotations` of
+   `.github/workflows/release-build.yml`; the 0.8.1 chart lists tags only):
+   `helm show chart oci://ghcr.io/lusoris/charts/snatcharr --version X.Y.Z`.
+
 ### Release notes closing claims
 
 Release pull requests also run `make release-closes-check` in the `release-e2e-map` CI job. After offline planted cases, `tools/ci/release_closes_check.py` checks linked or bare `closes #N` claims in the newest `CHANGELOG.md` version section against GitHub issue states (`--repository` or `GITHUB_REPOSITORY`; `--api-dir` for offline fixtures). Exit 0 means all claimed issues are closed or no claims exist; exit 3 lists each open issue with its changelog line and the commit that line links to; exit 1 means an input or API failure, including more than 500 closing claims.
@@ -130,6 +222,8 @@ Exit codes:
 
 ## Helm
 
+For installations with Seerr links, follow the [Seerr upgrade and rollback procedure](seerr.md#upgrading-and-rolling-back).
+
 Requirements: Kubernetes 1.29+, and the
 [CloudNativePG](https://cloudnative-pg.io/) operator unless you bring your own Postgres.
 
@@ -155,7 +249,8 @@ attempts by any client will lock out the proxy IP and block all users from loggi
 
 CI installs the chart on every pull request that touches `deploy/` or a Dockerfile
 (`make e2e-chart-install`, `tools/e2e/chart_install.sh`): the defaults on CloudNativePG and an
-upgrade from the last published chart, each until the API and worker Deployments are Available
+upgrade from published chart 0.8.1 (`CHART_ROLLING_VERSION`) and from the newest published
+chart when that differs, each until the API and worker Deployments are Available
 and `/readyz` answers 200, and the upgrade must keep the generated Secret. A planted install
 whose Secret holds the published development crypto key must be refused first, with the API's
 error named.
@@ -164,7 +259,8 @@ error named.
 
 | Resource | Notes |
 | --- | --- |
-| Deployment `-api` | probes on `/startupz`, `/livez`, `/readyz` (readiness: Postgres and the leader gate, which is down while the election fails or a periodic loop failed to start); `/tmp` is a memory-backed emptyDir; `replicaCount` may exceed 1, periodic work runs on the elected replica |
+| Job `-api-strategy-migration` | pre-install and pre-upgrade hook with its own ServiceAccount, Role and RoleBinding; see [API Deployment strategy migration](#api-deployment-strategy-migration) |
+| Deployment `-api` | `Recreate` strategy; probes on `/startupz`, `/livez`, `/readyz` (readiness: Postgres and the leader gate, which is down while the election fails or a periodic loop failed to start); `/tmp` is a memory-backed emptyDir; `replicaCount` may exceed 1, periodic work runs on the elected replica |
 | Deployment `-worker` | dials `<release>-api:9090`; liveness probe on `/livez` (port `worker.httpPort`, 8081), which fails once no API call succeeded for `worker.staleSecs` (180 s); readiness probe on `/readyz`, which also fails until the first successful API call (a lease long-poll returns within `worker.leaseWaitSecs`), so the Deployment is Available only once its workers reached the API; `/metrics` there counts failed API calls per call in `snatcharr_worker_api_failures_total`; optional HPA 1..4 on CPU, or a KEDA ScaledObject on queued runs (below) |
 | Service `-api` | `http` 8080, `grpc` 9090 (h2c) |
 | Ingress or HTTPRoute | `api.ingress.*` or `api.httpRoute.*` |
@@ -180,6 +276,94 @@ the worker probes need a worker image newer than 0.2.1. The minimum per componen
 `snatcharr.minImageVersion` (`templates/_helpers.tpl`); `tests/image_test.yaml` holds the planted
 case, chart 0.1.8 with worker image 0.1.5. A tag that is no release, such as a commit build, is
 not compared.
+
+### API Deployment strategy migration
+
+Chart 0.9.0 runs the API Deployment with `Recreate`, so an older API process never writes Seerr
+links next to a newer one ([Seerr upgrade and rollback](seerr.md#upgrading-and-rolling-back)).
+A Deployment that an earlier chart created under `RollingUpdate` still carries the
+`spec.strategy.rollingUpdate` block the API server defaulted. Server-side apply cannot remove it,
+because no field manager owns it, so the upgrade fails:
+
+```text
+spec.strategy.rollingUpdate: Forbidden: may not be specified when strategy `type` is 'Recreate'
+```
+
+Server-side apply is the Helm 4 default for `helm install`; `helm upgrade` and `helm rollback`
+default to `--server-side auto`, which keeps the release's previous method. The ArgoCD
+`Application` in `deploy/argocd/` applies server-side too.
+
+The chart therefore runs a pre-install and pre-upgrade hook first
+(`templates/api-strategy-migration.yaml`, on by default through `api.strategyMigration.enabled`).
+Its Job runs `snatcharr-api migrate-deployment-strategy <api-deployment>` and sends one JSON
+merge patch with field manager `snatcharr-strategy-migration`:
+
+```json
+{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}
+```
+
+- RBAC: the hook's own ServiceAccount, Role and RoleBinding grant `patch` on the one API
+  Deployment by name and nothing else. Helm deletes them and the Job once the hook succeeds.
+  When the Job fails, Helm still deletes the ServiceAccount, Role and RoleBinding, which
+  succeeded before it, and keeps the failed Job for its log until the next hook run.
+- Names: the hook objects take the chart's full name plus `-api-strategy-migration`. A full
+  name longer than 40 characters becomes its first 31 characters, a hyphen and 8 hex digits
+  of its SHA-256, so the Job name stays within the 63-character label limit and two releases
+  in one namespace whose long full names share a prefix keep separate hook objects. When the
+  31st character is a hyphen, it is dropped, so the prefix has 30 characters and the name
+  carries one hyphen before the digits.
+- Deadline: the Job has 240 seconds, image pull included, and retries twice.
+- Fresh install: the API Deployment does not exist yet, the API server answers 404, and the
+  Job exits 0 without a change.
+- ArgoCD runs the hook as a `PreSync` hook.
+- Image: the subcommand ships from API image 0.9.0. Both the `Recreate` strategy and the hook
+  apply from API image 0.9.0 (`snatcharr.apiStrategyMigration` in `templates/_helpers.tpl`) or a
+  pinned non-release build tag; while `Chart.yaml` still carries `appVersion: 0.8.1` and
+  `image.api.tag` is empty, the chart omits both and keeps the default `RollingUpdate` strategy. A
+  pinned release `image.api.tag` whose version number is older than 0.9.0 fails the render; the
+  check compares only the version number, so it accepts 0.9.0 prereleases such as `0.9.0-rc.1` and
+  turns on the strategy and the hook for them. Operators must not rely on the check to reject such
+  a prerelease, and should pin one only if it ships the `migrate-deployment-strategy` subcommand.
+- Scheduling: the hook Job takes `nodeSelector`, `tolerations` and only `nodeAffinity` from
+  `api.affinity`; `podAffinity` and `podAntiAffinity` stay on the API Deployment so a required pod
+  affinity cannot hold the hook pod `Pending` before any API pod exists.
+- NetworkPolicy: the chart's policies select only the API and worker pods. In a namespace with
+  its own default-deny egress policy, allow pods labelled
+  `app.kubernetes.io/component=api-strategy-migration` to reach the Kubernetes API server.
+- Without hooks (`helm upgrade --no-hooks`, `api.strategyMigration.enabled=false`, or a tool
+  that drops Helm hooks), send the same patch once before the upgrade:
+
+```sh
+kubectl -n <namespace> get deployment \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=api
+kubectl -n <namespace> patch deployment <api-deployment> --type merge \
+  --field-manager snatcharr-strategy-migration \
+  -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'
+```
+
+A rollback to an earlier chart keeps `Recreate` under server-side apply, because the migration's
+field manager still owns `spec.strategy.type`, and returns to `RollingUpdate` under client-side
+apply. Drain the API before every rollback as the
+[Seerr rollback procedure](seerr.md#upgrading-and-rolling-back) describes; the next upgrade's
+hook migrates the Deployment again. A rollback across a database migration also needs the
+database restored to a point before the upgrade
+([Restore to a point before an upgrade](#restore-to-a-point-before-an-upgrade)): the older API
+refuses the newer schema at start and writes nothing.
+
+Checks: `tests/api_strategy_test.yaml` and `tests/api_strategy_migration_test.yaml` in the chart
+hold the image version gate, the rendered hook, its RBAC, the `nodeAffinity`-only rule and the
+opt-out; `api/internal/strategymigrate` tests DNS-1123 subdomain name validation, CA verification,
+the patch, the 404 path and refused answers, including a 200 answer for another object;
+`tools/e2e/chart_drain_test.sh` tests `tools/e2e/chart_drain.sh` against failed pod listings and
+request-timeout bounds. `tools/e2e/chart_install.sh` (CI job `e2e-chart-install`) installs chart
+0.8.1, the last published chart on `RollingUpdate`, fails unless its Deployment persisted
+`rollingUpdate`, upgrades with that original Deployment, then drains, rolls back, restores
+replicas and upgrades again, and requires the strategy to be exactly `{"type":"Recreate"}` after
+each upgrade. It reads the schema version before and after the upgrade: when the upgrade moved
+it, the rolled-back API must crash-loop with golang-migrate's `no migration found for version`
+error, no API pod may be ready, and the version and dirty flag must stay unchanged; without a
+move the rollback must become Ready. It repeats the same steps from the newest published chart
+when that is another version.
 
 ### Worker autoscaling
 
@@ -420,6 +604,39 @@ the setup, takes a base backup, uninstalls the release and its database, and res
 checks that every table reads back unchanged, that archiving runs again under the new
 `serverName`, and that the API starts with the setup complete and the old password. A planted
 reinstall without the recovery bootstrap must be refused first.
+
+##### Restore to a point before an upgrade
+
+To return to the database as it was before an upgrade, for example to roll back across a
+migration, stop the recovery before the upgrade with a `recoveryTarget`. Without one the
+operator replays the archived WAL to its end, the upgrade's migration included, and the older
+API still refuses the schema. CloudNativePG offers two targets for this (upstream
+`docs/src/recovery.md`, "Recovery targets"):
+
+- `targetTime`: a time after the pre-upgrade base backup and before the upgrade started, with an
+  explicit zone (RFC 3339). The operator picks the closest base backup before that time.
+- `backupID` of the pre-upgrade backup with `targetImmediate: true`: the recovery stops where
+  that backup ended.
+
+```yaml
+postgres:
+  cnpg:
+    bootstrap:
+      recovery:
+        source: backup
+        database: snatcharr
+        owner: snatcharr
+        recoveryTarget:
+          targetTime: "2026-12-08T09:00:00Z"
+```
+
+The operator runs a bootstrap only when it creates the cluster, so the restore replaces the
+database. Uninstall the release with `helm uninstall <release> --wait` (the chart keeps the
+`<release>-secrets` Secret), wait until no pod or PersistentVolumeClaim labelled
+`cnpg.io/cluster=<release>-db` is left, then install the older chart version under the same
+release name with this bootstrap and the `externalClusters` entry above. Give archiving a new
+`serverName` as above. `make e2e-cnpg-backup-restore` runs the uninstall and the restore
+without a recovery target.
 
 #### Postgres major upgrade
 

@@ -58,6 +58,37 @@ MANAGED_PROCESS_ENV = {
     "GOWORK": "off",
     "PYTHONDONTWRITEBYTECODE": "1",
 }
+# run() starts Git and nothing else: every caller in these scripts names "git", and the
+# program position stays a literal so no caller-chosen value reaches it.
+RUN_PROGRAM = "git"
+# The only caller environment run() hands Git. Git reads its repository selection and
+# configuration through GIT_*, its messages through LANG/LC_*, and finds its user configuration
+# and temporary directory through the home and temp keys of each supported platform; Windows
+# also needs its system keys to start a process at all. Every other key stays behind.
+RUN_ENV_KEYS = frozenset(
+    {
+        "APPDATA",
+        "COMSPEC",
+        "HOME",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "LANG",
+        "LANGUAGE",
+        "LOCALAPPDATA",
+        "PATH",
+        "PATHEXT",
+        "PROGRAMDATA",
+        "SYSTEMDRIVE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "USERPROFILE",
+        "WINDIR",
+        "XDG_CONFIG_HOME",
+    }
+)
+RUN_ENV_PREFIXES = ("GIT_", "LC_")
 
 
 def _kill_bounded(process, sig=signal.SIGTERM, grace=None):
@@ -318,15 +349,41 @@ def run_bounded(
         ) from error
 
 
+def run_env(env=None):
+    """Return the RUN_ENV_KEYS and RUN_ENV_PREFIXES entries of env (default: os.environ).
+
+    Windows matches names without case, as its environment does; POSIX names match exactly.
+    """
+    source = os.environ if env is None else env
+    if len(source) > MAX_PROCESS_ENV_ENTRIES:
+        raise HookError(
+            f"process environment exceeds {MAX_PROCESS_ENV_ENTRIES} entries"
+        )
+    settings = {}
+    for key, value in tuple(source.items())[:MAX_PROCESS_ENV_ENTRIES]:
+        name = key.upper() if os.name == "nt" else key
+        if name in RUN_ENV_KEYS or name.startswith(RUN_ENV_PREFIXES):
+            settings[key] = value
+    settings["PYTHONDONTWRITEBYTECODE"] = MANAGED_PROCESS_ENV["PYTHONDONTWRITEBYTECODE"]
+    return settings
+
+
 def run(
     args, cwd=None, *, data=None, timeout=180, capture=True, env=None, allowed=(0,)
 ):
-    """Execute argv without a shell; preserve failures and bound every process."""
-    settings = dict(os.environ if env is None else env)
-    settings["PYTHONDONTWRITEBYTECODE"] = MANAGED_PROCESS_ENV["PYTHONDONTWRITEBYTECODE"]
+    """Execute git argv without a shell; preserve failures and bound every process.
+
+    argv[0] must be RUN_PROGRAM and the child sees only run_env(env); both are checked before
+    any process starts.
+    """
+    if not args or args[0] != RUN_PROGRAM:
+        program = args[0] if args else ""
+        raise HookError(f"{program!r}: run() starts {RUN_PROGRAM} alone")
+    rest = [*args[1:]]
+    settings = run_env(env)
     try:
         with subprocess.Popen(
-            args,
+            ["git", *rest],
             cwd=cwd,
             env=settings,
             start_new_session=True,

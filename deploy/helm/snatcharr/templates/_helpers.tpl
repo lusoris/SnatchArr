@@ -73,10 +73,12 @@ app.kubernetes.io/component: {{ .component }}
 Oldest image release the templates work with, per component, as a semver constraint. Raise it
 in the same change that makes a template depend on something an image did not always have.
 Worker: /livez from 0.1.6 (#201), /readyz after 0.2.1 (#329). A chart with the worker probes
-and a worker image older than that restarts or never turns ready.
+and a worker image older than that restarts or never turns ready. API: the
+migrate-deployment-strategy hook subcommand from 0.9.0 (#1359); an older image would start the
+server in the hook Job instead and fail the upgrade at the Job deadline.
 */}}
 {{- define "snatcharr.minImageVersion" -}}
-{{- get (dict "api" ">=0.1.0" "worker" ">0.2.1") . -}}
+{{- get (dict "api" ">=0.9.0-0" "worker" ">0.2.1") . -}}
 {{- end -}}
 
 {{/*
@@ -84,11 +86,16 @@ snatcharr.image renders repository:tag for one component: pass (dict "root" . "c
 An empty tag takes the chart's appVersion. A pinned release tag (0.2.1, v0.2.1, 0.2, with or
 without a pre-release, build or @digest suffix) older than snatcharr.minImageVersion fails the
 render; any other pinned tag (a branch or commit build) is not a release and is not compared.
+`latest`, with or without @digest, fails the render: it stopped moving at 0.8.1, so it would pair
+these templates with 0.8.1 images and hide the version this check compares.
 */}}
 {{- define "snatcharr.image" -}}
 {{- $image := get .root.Values.image .component -}}
 {{- $tag := $image.tag | default "" | toString -}}
 {{- if $tag -}}
+{{- if eq (first (splitList "@" $tag)) "latest" -}}
+{{- fail (printf "image.%s.tag: latest stopped moving at 0.8.1; leave the tag empty for appVersion %s, or pin a release such as 0.8.1@sha256:<digest> (https://lusoris.github.io/SnatchArr/deployment/#migrate-off-latest)" .component .root.Chart.AppVersion) -}}
+{{- end -}}
 {{- $core := regexFind "^v?[0-9]+(\\.[0-9]+){1,2}" (first (splitList "@" $tag)) -}}
 {{- $min := include "snatcharr.minImageVersion" .component -}}
 {{- if and $core (not (semverCompare $min (trimPrefix "v" $core))) -}}
@@ -100,6 +107,21 @@ render; any other pinned tag (a branch or commit build) is not a release and is 
 
 {{- define "snatcharr.apiImage" -}}
 {{- include "snatcharr.image" (dict "root" . "component" "api") -}}
+{{- end -}}
+
+{{/*
+snatcharr.apiStrategyMigration prints "true" when the rendered API image carries the
+migrate-deployment-strategy subcommand (#1359): any non-empty image.api.tag (a pinned release tag
+below snatcharr.minImageVersion already fails in snatcharr.image; a non-release build tag is not a
+release), or an empty tag when Chart.AppVersion satisfies snatcharr.minImageVersion for api.
+*/}}
+{{- define "snatcharr.apiStrategyMigration" -}}
+{{- $tag := ((.Values.image).api).tag | default "" | toString -}}
+{{- if $tag -}}
+true
+{{- else if semverCompare (include "snatcharr.minImageVersion" "api") (trimPrefix "v" (.Chart.AppVersion | toString)) -}}
+true
+{{- end -}}
 {{- end -}}
 
 {{- define "snatcharr.workerImage" -}}

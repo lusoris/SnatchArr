@@ -43,7 +43,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -52,6 +51,11 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from exe_lookup import which_absolute
 
 ALLOWED_DOCKER = ("docker",)
 IMAGE_RE = re.compile(r"^[a-z0-9./-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$")
@@ -147,7 +151,7 @@ def parse_args():
 def lookup_docker(value: str) -> str | None:
     """Read-only filesystem lookup for --docker: PATH search or absolute file check."""
     if value in ALLOWED_DOCKER:
-        return shutil.which(value) or None
+        return which_absolute(value) or None
     p = pathlib.Path(value)
     if (
         os.path.isabs(value)

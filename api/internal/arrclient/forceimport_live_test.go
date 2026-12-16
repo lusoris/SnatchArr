@@ -24,11 +24,12 @@ const forceImportLiveEnv = "SNATCHARR_FORCEIMPORT_LIVE"
 // liveImport is one ID-matched download on a real *arr. Files is the number of files the
 // import must send. ExtraLine and SkipImport are the harness's planted cases: an extra
 // status line must keep the item out of id_matched, and an import never sent must leave
-// the item in the queue.
+// the item in the queue. APIKey is not in the harness file: liveKey reads it from the
+// environment.
 type liveImport struct {
 	Kind       domain.AppKind `json:"kind"`
 	URL        string         `json:"url"`
-	APIKey     string         `json:"api_key"`
+	APIKey     string         `json:"-"`
 	DownloadID string         `json:"download_id"`
 	Files      int            `json:"files"`
 	ExtraLine  string         `json:"extra_line"`
@@ -69,10 +70,12 @@ func TestLiveForceImport(t *testing.T) {
 	}
 }
 
+// checkLiveImport reads the queue, sweeps in act mode, sends the import and reads the queue back.
 func checkLiveImport(t *testing.T, p *arrclient.GoenvoyProber, c liveImport) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
+	c.APIKey = liveKey(t, c.Kind)
 	items := liveItems(ctx, t, p, c)
 	if len(items) == 0 {
 		t.Fatalf("download %s is not in the queue", c.DownloadID)
@@ -85,7 +88,7 @@ func checkLiveImport(t *testing.T, p *arrclient.GoenvoyProber, c liveImport) {
 	s := queue.DefaultSettings()
 	s.Enabled, s.Grace, s.ForceImport = true, 0, queue.SupportsForceImport(c.Kind)
 	s.Rules[queue.RuleIDMatched] = queue.RuleSettings{Mode: queue.ModeAct, Threshold: 1, Blocklist: nil}
-	ds := queue.Sweep(s, items, nil, time.Now())
+	ds := queue.Sweep(s, items, nil, liveClock().Now())
 	if len(ds) == 0 || !ds[0].Import {
 		t.Fatalf("download %s is not id-matched: decisions %+v, status lines %q", c.DownloadID, ds, items[0].StatusLines)
 	}
@@ -121,6 +124,7 @@ func waitImported(ctx context.Context, t *testing.T, p *arrclient.GoenvoyProber,
 	t.Fatalf("download %s is still in the queue %s after the import", c.DownloadID, polls*every)
 }
 
+// liveItems returns the queue items of the case's download.
 func liveItems(ctx context.Context, t *testing.T, p *arrclient.GoenvoyProber, c liveImport) []queue.Item {
 	t.Helper()
 	all, err := p.Queue(ctx, c.Kind, c.URL, c.APIKey, 5, 50)

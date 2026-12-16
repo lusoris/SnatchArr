@@ -16,7 +16,11 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/healthprobe"
 	"github.com/lusoris/SnatchArr/api/internal/mcpstdio"
+	"github.com/lusoris/SnatchArr/api/internal/strategymigrate"
 )
+
+// serviceAccountDir is where Kubernetes mounts the pod's service account token, CA and namespace.
+const serviceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 // Build metadata injected by -ldflags (see Dockerfile / GoReleaser).
 //
@@ -35,6 +39,12 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == mcpstdio.Command {
 		os.Exit(mcpstdio.Run(context.Background(), os.Args[2:], os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+	}
+	// `snatcharr-api migrate-deployment-strategy <name>` is the chart's pre-install/pre-upgrade
+	// hook: it clears a defaulted rollingUpdate so the Recreate strategy applies (#1359).
+	if len(os.Args) > 1 && os.Args[1] == strategymigrate.Command {
+		os.Exit(strategymigrate.Run(context.Background(), os.Args[2:], os.Getenv,
+			os.DirFS(serviceAccountDir), os.Stdout, os.Stderr))
 	}
 	fx.New(
 		fx.Supply(buildinfo.Info{Version: version, Commit: commit, Date: date}),
