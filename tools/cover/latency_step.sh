@@ -8,6 +8,7 @@
 # "--- PASS: NAME (1.23s)" as a whole line. Both tests call t.Parallel, so a go test command
 # without -parallel=1 is refused before it runs: their wall-clock workloads must not overlap.
 # Off Linux the step skips with its reason: the bounds are calibrated on the Linux CI runner.
+# LATENCY_STEP_TIMEOUT sets the test command's deadline in seconds (default 1800).
 #
 #   tools/cover/latency_step.sh LOG -- go test -parallel=1 -v -run '^(TestA|TestB)$' ./pkg/
 #
@@ -35,26 +36,102 @@ require_pass() {
   return 1
 }
 
-# is_go_test COMMAND...: succeed when the command is go test, also with go -C DIR before test.
+# is_go_test COMMAND...: locate the test subcommand after an optional -C DIR or -C=DIR.
 is_go_test() {
-  [ "$#" -ge 2 ] && [ "$(basename "$1")" = go ] || return 1
-  if [ "$2" = -C ]; then
-    [ "$#" -ge 4 ] && [ "$4" = test ]
-    return
-  fi
-  [ "$2" = test ]
+  [ "${1##*/}" = go ] || return 1
+  case "${2-}" in
+  -C|--C) test_arg=4 ;;
+  -C=*|--C=*) test_arg=3 ;;
+  *) test_arg=2 ;;
+  esac
+  [ "$#" -ge "$test_arg" ] || return 1
+  shift "$((test_arg - 1))"
+  [ "$1" = test ]
 }
 
-# serial COMMAND...: succeed when an argument is -parallel=1, or -parallel followed by 1.
+# classify_flag ARG: set flag_name and flag_kind, refusing flags of unknown arity.
+classify_flag() {
+  # Go 1.27.5, src/cmd/go/internal: test/testflag.go:32-81, work/build.go:312-374,
+  # base/flag.go:56-79. See work/build.go:402 and test/test.go:569 for boolean overrides.
+  flag_name=${1%%=*}
+  flag_name=${flag_name#-}
+  flag_name=${flag_name#-}
+  case "$flag_name" in
+  a|asan|buildvcs|c|cover|json|linkshared|modcacherw|msan|n|race|trimpath|work|x)
+    flag_kind=bool
+    return 0
+    ;;
+  C|asmflags|buildmode|compiler|covermode|coverpkg|debug-actiongraph|debug-runtime-trace|\
+  debug-trace|exec|gccgoflags|gcflags|installsuffix|ldflags|mod|modfile|o|overlay|p|pgo|\
+  pkgdir|tags|toolexec|vet)
+    flag_kind=value
+    return 0
+    ;;
+  esac
+
+  # Only flags forwarded to the test binary have test.* aliases (test/flagdefs.go:11-41).
+  flag_name=${flag_name#test.}
+  case "$flag_name" in
+  artifacts|benchmem|failfast|fullpath|short|v) flag_kind=bool ;;
+  bench|benchtime|blockprofile|blockprofilerate|count|coverprofile|cpu|cpuprofile|fuzz|\
+  fuzzminimizetime|fuzztime|list|memprofile|memprofilerate|mutexprofile|mutexprofilefraction|\
+  outputdir|parallel|run|shuffle|skip|timeout|trace) flag_kind=value ;;
+  *)
+    printf 'latency step: go test flag %s is not known to this check\n' "$1" >&2
+    exit 2
+    ;;
+  esac
+}
+
+# serial COMMAND...: require the last -parallel on either side of the package list to be exactly 1.
 serial() {
-  prev=
-  for arg in "$@"; do
-    if [ "$arg" = -parallel=1 ] || { [ "$prev" = -parallel ] && [ "$arg" = 1 ]; }; then
-      return 0
+  shift "$test_arg"
+  parallel=
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+    -args|--args|--) break ;;
+    -?*) classify_flag "$arg" ;;
+    *) continue ;;
+    esac
+    [ "$flag_kind" = bool ] && continue
+    # A split value is consumed even when it looks like a flag (cmdflag/flag.go:92-111).
+    case "$arg" in
+    *=*) value=${arg#*=} ;;
+    *)
+      [ "$#" -gt 0 ] || return 1
+      value=$1
+      shift
+      ;;
+    esac
+    if [ "$flag_name" = parallel ]; then
+      parallel=$value
     fi
-    prev=$arg
   done
-  return 1
+  [ "$parallel" = 1 ]
+}
+
+# with_timeout SECONDS LABEL COMMAND...: report deadline expiry and preserve the exit status.
+with_timeout() {
+  seconds=$1
+  label=$2
+  shift 2
+  rc=0
+  timeout -k 5 "$seconds" "$@" || rc=$?
+  case "$rc" in
+  124|137) echo "latency step: $label timed out after $seconds seconds" >&2 ;;
+  esac
+  return "$rc"
+}
+
+# platform: off Linux, timeout may be absent, so only uname may run unbounded.
+platform() {
+  if command -v timeout >/dev/null 2>&1; then
+    with_timeout 10 "uname -s" uname -s
+  else
+    uname -s
+  fi
 }
 
 if [ "$#" -lt 3 ] || [ "$2" != "--" ]; then
@@ -63,7 +140,11 @@ fi
 log="$1"
 shift 2
 
-os=$(uname -s)
+os=$(platform)
+if [ -z "$os" ]; then
+  echo "latency step: uname -s returned no output" >&2
+  exit 2
+fi
 if [ "$os" != Linux ]; then
   echo "latency step: skipped on $os: the wall-clock bounds are calibrated on the Linux CI runner" >&2
   exit 0
@@ -73,11 +154,12 @@ if is_go_test "$@" && ! serial "$@"; then
   exit 2
 fi
 
-rc=0
-sh "$(dirname "$0")/gotest.sh" "$log" -- "$@" || rc=$?
-if [ "$rc" -ne 0 ]; then
-  exit "$rc"
+limit=${LATENCY_STEP_TIMEOUT:-1800}
+if ! [ "$limit" -gt 0 ] 2>/dev/null; then
+  echo "latency step: LATENCY_STEP_TIMEOUT must be a positive number of seconds" >&2
+  exit 2
 fi
+with_timeout "$limit" gotest.sh sh "$(dirname "$0")/gotest.sh" "$log" -- "$@"
 
 missing=0
 for name in $tests; do
