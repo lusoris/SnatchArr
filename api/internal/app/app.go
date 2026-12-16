@@ -38,6 +38,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/httpapi"
 	"github.com/lusoris/SnatchArr/api/internal/instances"
 	"github.com/lusoris/SnatchArr/api/internal/jellyfin"
+	"github.com/lusoris/SnatchArr/api/internal/libraryprocessing"
 	"github.com/lusoris/SnatchArr/api/internal/llm"
 	"github.com/lusoris/SnatchArr/api/internal/logring"
 	"github.com/lusoris/SnatchArr/api/internal/metrics"
@@ -54,6 +55,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/snatch"
 	"github.com/lusoris/SnatchArr/api/internal/sso"
 	"github.com/lusoris/SnatchArr/api/internal/store"
+	"github.com/lusoris/SnatchArr/api/internal/useragent"
 	"github.com/lusoris/SnatchArr/api/internal/watchaware"
 	"github.com/lusoris/SnatchArr/api/internal/webui"
 	"github.com/lusoris/SnatchArr/api/internal/workergrpc"
@@ -93,6 +95,7 @@ var Module = fx.Options(
 	foreigntitles.Module,
 	modules.Module,
 	settings.Module,
+	useragent.Module,
 	requests.Module,
 	runtimesettings.Module,
 	auth.Module,
@@ -113,6 +116,7 @@ var Module = fx.Options(
 	llm.Module,
 	watchaware.Module,
 	adult.Module,
+	libraryprocessing.Module,
 	// After every module that registers a loop: the gate collects the leader_loops group.
 	gate.Module,
 	fx.Decorate(defaultLeaderName),
@@ -173,6 +177,7 @@ func registerHealthChecks(reg *statuspage.Registry, pool *pgxpool.Pool, startup 
 type httpDeps struct {
 	fx.In
 	LC     fx.Lifecycle
+	Server *http.Server
 	Router chi.Router
 	Logger *slog.Logger
 	Clock  clock.Clock
@@ -208,7 +213,12 @@ func mountHTTP(d httpDeps, api httpapi.MountParams) error {
 	if err := httpapi.Mount(d.Router, api); err != nil {
 		return err
 	}
-	return mountWebUI(d)
+	if err := mountWebUI(d); err != nil {
+		return err
+	}
+	// Install at the native server boundary, outside the router and its middleware.
+	d.Server.Handler = httpapi.WithNativeRulesWriteCancellation(d.Server.Handler)
+	return nil
 }
 
 func mountWebUI(d httpDeps) error {

@@ -1,0 +1,8 @@
+{"tag": "v0.9.0", "flavor": "(default)", "tags": ["ghcr.io/lusoris/snatcharr-api:0.9.0", "ghcr.io/lusoris/snatcharr-api:0.9", "ghcr.io/lusoris/snatcharr-api:latest"]}
+{"tag": "v0.9.0-rc.1", "flavor": "(default)", "tags": ["ghcr.io/lusoris/snatcharr-api:0.9.0-rc.1"]}
+{"tag": "v1.0.0", "flavor": "(default)", "tags": ["ghcr.io/lusoris/snatcharr-api:1.0.0", "ghcr.io/lusoris/snatcharr-api:1.0", "ghcr.io/lusoris/snatcharr-api:latest"]}
+{"tag": "v0.8.2", "flavor": "(default)", "tags": ["ghcr.io/lusoris/snatcharr-api:0.8.2", "ghcr.io/lusoris/snatcharr-api:0.8", "ghcr.io/lusoris/snatcharr-api:latest"]}
+{"tag": "v0.9.0", "flavor": "latest=false", "tags": ["ghcr.io/lusoris/snatcharr-api:0.9.0", "ghcr.io/lusoris/snatcharr-api:0.9"]}
+{"tag": "v0.9.0-rc.1", "flavor": "latest=false", "tags": ["ghcr.io/lusoris/snatcharr-api:0.9.0-rc.1"]}
+{"tag": "v1.0.0", "flavor": "latest=false", "tags": ["ghcr.io/lusoris/snatcharr-api:1.0.0", "ghcr.io/lusoris/snatcharr-api:1.0"]}
+{"tag": "v0.8.2", "flavor": "latest=false", "tags": ["ghcr.io/lusoris/snatcharr-api:0.8.2", "ghcr.io/lusoris/snatcharr-api:0.8"]}

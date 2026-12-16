@@ -193,7 +193,7 @@ Real clients behave in ways a fake did not show:
 
 ## Force import on Sonarr and Radarr
 
-The ManualImport write path of rule id_matched ([ADR-0013](adr/0013-force-import-id-matched-releases.md)) is checked against real releases by `make arr-forceimport-live`. It starts Sonarr, Radarr and qBittorrent from `tools/e2e/forceimport/compose.yaml` (pinned by digest, kept current by Renovate), adds one series and one movie, and pushes a release for each by tvdb or tmdb id under a title the parser cannot match (`tools/e2e/forceimport/arr_setup.py`). qBittorrent seeds the prepared files, so grab history is the only link and the queue item blocks with the ID-match note. `TestLiveForceImport` then runs the production queue read, sweep and `ManualImport` and waits until the download has left the queue. Four planted cases must fail first: videos without an audio track, a torrent whose two files map to no episode, a second status line and no import sent. The metadata lookups of both apps need internet access. CI runs it as the job `arr-forceimport-live`; it is not part of `make verify-all`.
+The ManualImport write path of rule id_matched ([ADR-0013](adr/0013-force-import-id-matched-releases.md)) is checked against real releases by `make arr-forceimport-live`. It starts Sonarr, Radarr and a download client (qBittorrent, or Transmission when `SNATCHARR_FORCEIMPORT_CLIENT=transmission`) from `tools/e2e/forceimport/compose.yaml` (pinned by digest, kept current by Renovate), adds one series and one movie, and pushes a release for each by tvdb or tmdb id under a title the parser cannot match (`tools/e2e/forceimport/arr_setup.py`). The download client of the run seeds the prepared files, so grab history is the only link and the queue item blocks with the ID-match note. `TestLiveForceImport` then runs the production queue read, sweep and `ManualImport` and waits until the download has left the queue. A second release per app whose data that client never finds stays downloading, and `TestLiveStalledRemoval` runs the production queue read, two sweeps of rule stalled, `RemoveQueueItem` with the blocklist and the read-back; the harness then checks over the client's API (the qBittorrent Web API, or the Transmission RPC) that it dropped the torrent and that the blocklist holds the release. Seven planted cases must fail first: videos without an audio track, a torrent whose two files map to no episode, a second status line, no import sent, no removal sent, stalled data that completes and a removal without the blocklist. The metadata lookups of both apps need internet access. A second pass runs the same import and stalled removal with Transmission as the download client of both apps (its download directory is the shared `/downloads`, set through the download client's directory field); `verify_removal.py` asks Transmission over its RPC (`torrent-get` by hash after the session-id handshake), and one planted case, the removed torrent added back, must fail with "Transmission still holds". Every run takes a host lock before its first container (`tools/ci/file_lock.sh`, a flock the kernel releases when the run ends, so a killed run leaves none), because all runs publish the same ports; `tools/e2e/forceimport_lock_test.sh` checks this without Docker. CI runs it as the job `arr-forceimport-live`, one leg per download client; it is not part of `make verify-all`.
 
 What the real releases showed:
 
@@ -210,8 +210,27 @@ What the real releases showed:
 The check says "the spec documents what the client uses". It does not say more than that.
 
 - The example of an array has one element, an enumeration its first value, `anyOf` and
-  `oneOf` their first alternative. `required` and `nullable` are not read, so a field the
-  spec documents as optional counts as present.
+  `oneOf` their first alternative, and an `allOf` with one entry that entry. The tool does
+  not merge schemas, so it refuses an `allOf` with more entries, an `allOf` with a keyword
+  beside it other than an annotation such as `description`, `nullable` or `readOnly` (a
+  constraint such as `maxLength` or `required` counts as no annotation), `anyOf` or `oneOf`
+  beside `type`, `format`, `enum`, `properties`, `items` or an assertion such as
+  `additionalProperties`, `anyOf` beside `oneOf`, and a `$ref` beside `allOf`, `anyOf` or
+  `oneOf`.
+- The first value of an enumeration is taken as it stands. The tool supports an `enum` beside
+  `type` and annotations only, and refuses one whose first value is not of the type: an
+  integer counts as a number, and an `enum` without `type` takes any first value.
+- The tool builds no value to fit a constraint. Where an example needs a schema, it refuses
+  one with a length, item, property or number bound (`minLength`, `maxItems`, `maximum`,
+  `exclusiveMinimum` and the like), `pattern`, `multipleOf` or another keyword it does not
+  read, also beside `anyOf` or `oneOf`, and one whose `required` names a property the schema
+  does not document. `additionalProperties` and `uniqueItems` hold for every example the tool
+  builds, since an object has the documented properties only and an array one element.
+- A keyword twice in one schema fails the parse, and so does a null value of any keyword but
+  `default`, `example`, `const` and the `x-` extensions, or an empty `allOf`, `anyOf`,
+  `oneOf` or `enum`. A list keyword may name its list by a YAML alias. `nullable` is not
+  read, and `required` only for that check, so a field the spec documents as optional counts
+  as present.
 - A command body is checked for field names only, not for value types or ranges. The class
   properties are read as text, not compiled: a property with `[JsonIgnore]`, a computed one,
   an override, a static one and one without a public setter are skipped.
