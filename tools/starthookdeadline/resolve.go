@@ -54,6 +54,16 @@ func (p *program) callees(target ast.Expr) []*types.Func {
 	return nil
 }
 
+// methodExpr reports whether a call target needs its receiver argument skipped.
+func (p *program) methodExpr(target ast.Expr) bool {
+	sel, ok := unwrap(target).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	selection := p.info.Selections[sel]
+	return selection != nil && selection.Kind() == types.MethodExpr
+}
+
 // methodTargets resolves a method selection: the method itself on a concrete receiver, or the
 // method of that name on every module type (or pointer to it) that implements the interface.
 func (p *program) methodTargets(sel *types.Selection) []*types.Func {
@@ -104,7 +114,7 @@ func funcKey(fn *types.Func) string {
 
 // isContext reports whether t is context.Context.
 func isContext(t types.Type) bool {
-	named, ok := t.(*types.Named)
+	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
 		return false
 	}

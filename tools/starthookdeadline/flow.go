@@ -28,8 +28,9 @@ var derived = map[string]map[string]int{
 
 // passing is one call argument position that receives a start context.
 type passing struct {
-	arg     int
-	callees []*types.Func
+	arg      int
+	position int
+	callees  []*types.Func
 }
 
 // flowResult is what one walk found: a fixed deadline on a start context, and the calls that
@@ -43,15 +44,45 @@ type flowResult struct {
 // context. Each block and closure works on its own copy of the set: a block's set at its end
 // joins the enclosing set, a closure's set is dropped.
 type flow struct {
-	prog  *program
-	sets  []map[types.Object]bool
-	nodes []ast.Node
-	res   flowResult
+	prog      *program
+	sets      []map[types.Object]bool
+	nodes     []ast.Node
+	res       flowResult
+	loopHeads map[ast.Node]map[types.Object]bool
+	changed   bool
 }
 
 // follow walks body with the start context held by start and reports what it reaches.
 func follow(prog *program, body *ast.BlockStmt, start types.Object) flowResult {
-	f := &flow{prog: prog, sets: []map[types.Object]bool{{start: true}}}
+	f := &flow{prog: prog, loopHeads: map[ast.Node]map[types.Object]bool{}}
+	for range f.roundBound(body) {
+		f.sets = []map[types.Object]bool{{start: true}}
+		f.nodes = nil
+		f.res = flowResult{}
+		f.changed = false
+		f.walk(body)
+		if !f.changed {
+			break
+		}
+	}
+	return f.res
+}
+
+// roundBound bounds loop-header propagation by the number of loops and variable definitions.
+func (f *flow) roundBound(body *ast.BlockStmt) int {
+	loops := 0
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.ForStmt, *ast.RangeStmt:
+			loops++
+		}
+		return true
+	})
+	return 1 + loops*len(f.prog.info.Defs)
+}
+
+// walk visits a function body once in source order using the current loop-header bindings.
+func (f *flow) walk(body *ast.BlockStmt) {
 	ast.Inspect(body, func(n ast.Node) bool {
 		if n == nil {
 			f.leave(f.nodes[len(f.nodes)-1])
@@ -62,7 +93,6 @@ func follow(prog *program, body *ast.BlockStmt, start types.Object) flowResult {
 		f.enter(n)
 		return true
 	})
-	return f.res
 }
 
 // current is the set of the innermost block or closure.
@@ -71,7 +101,12 @@ func (f *flow) current() map[types.Object]bool { return f.sets[len(f.sets)-1] }
 // enter opens a copy of the set for a block or closure and checks each call against the set.
 func (f *flow) enter(n ast.Node) {
 	switch t := n.(type) {
-	case *ast.BlockStmt, *ast.FuncLit:
+	case *ast.BlockStmt:
+		f.sets = append(f.sets, maps.Clone(f.current()))
+		if len(f.nodes) > 1 {
+			f.mergeLoopHead(f.nodes[len(f.nodes)-2])
+		}
+	case *ast.FuncLit:
 		f.sets = append(f.sets, maps.Clone(f.current()))
 	case *ast.CallExpr:
 		f.call(t)
@@ -90,6 +125,8 @@ func (f *flow) leave(n ast.Node) {
 		}
 	case *ast.FuncLit:
 		f.sets = f.sets[:len(f.sets)-1]
+	case *ast.ForStmt, *ast.RangeStmt:
+		f.recordLoopHead(n)
 	case *ast.AssignStmt:
 		f.assign(t.Lhs, t.Rhs)
 	case *ast.ValueSpec:
@@ -98,6 +135,26 @@ func (f *flow) leave(n ast.Node) {
 			lhs[i] = id
 		}
 		f.assign(lhs, t.Values)
+	}
+}
+
+// mergeLoopHead adds bindings found on a prior back edge when entering a loop body.
+func (f *flow) mergeLoopHead(parent ast.Node) {
+	for obj := range f.loopHeads[parent] {
+		f.current()[obj] = true
+	}
+}
+
+// recordLoopHead records bindings on the loop back edge for the next analysis round.
+func (f *flow) recordLoopHead(loop ast.Node) {
+	if f.loopHeads[loop] == nil {
+		f.loopHeads[loop] = map[types.Object]bool{}
+	}
+	for obj := range f.current() {
+		if !f.loopHeads[loop][obj] {
+			f.loopHeads[loop][obj] = true
+			f.changed = true
+		}
 	}
 }
 
@@ -112,7 +169,14 @@ func (f *flow) call(call *ast.CallExpr) {
 	}
 	for j, a := range call.Args {
 		if f.tracked(a) {
-			f.res.passings = append(f.res.passings, passing{arg: j, callees: callees})
+			arg := j
+			if f.prog.methodExpr(call.Fun) {
+				if j == 0 {
+					continue
+				}
+				arg--
+			}
+			f.res.passings = append(f.res.passings, passing{arg: arg, position: j + 1, callees: callees})
 		}
 	}
 }

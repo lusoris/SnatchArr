@@ -7,6 +7,197 @@ package starthookdeadline
 // resolveFixtures holds one module per resolution case of the go/types rewrite. Each red one
 // holds one start hook whose context reaches a fixed deadline; each green one a near miss.
 var resolveFixtures = map[string]map[string]string{
+	"loop-later-binding": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+func bounded(ctx context.Context) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error {
+	c := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := bounded(c); err != nil { return err }
+		c = ctx
+	}
+	return nil
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"range-later-binding": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+func bounded(ctx context.Context) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error {
+	c := context.Background()
+	for range []int{1, 2} {
+		if err := bounded(c); err != nil { return err }
+		c = ctx
+	}
+	return nil
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"loop-then-overwrite": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+func bounded(ctx context.Context) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error {
+	c := context.Background()
+	for range []int{1, 2} { c = ctx }
+	c = context.Background()
+	return bounded(c)
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"method-expression": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+type svc struct{}
+func (svc) start(ctx context.Context) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error {
+	return svc.start(svc{}, ctx)
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"shadowed-fx": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+var _ = fx.Hook{}
+type fakeFX struct{}
+func (fakeFX) StartHook(fn func(context.Context) error) any { return fn }
+func (fakeFX) StartStopHook(fn func(context.Context) error, stop func()) any { return fn }
+func register() {
+	fx := fakeFX{}
+	_ = fx.StartHook(func(ctx context.Context) error {
+		child, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return child.Err()
+	})
+	_ = fx.StartStopHook(func(ctx context.Context) error {
+		child, cancel := context.WithTimeout(ctx, time.Second)
+		defer cancel()
+		return child.Err()
+	}, func(){})
+}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"build-variants": {
+		"app.go": `package app
+import (
+	"context"
+	"go.uber.org/fx"
+)
+var hook = fx.Hook{OnStart: func(ctx context.Context) error { return probe(ctx) }}
+`,
+		"a.go": `//go:build !bounded
+
+package app
+import "context"
+func probe(ctx context.Context) error { return ctx.Err() }
+`,
+		"z.go": `//go:build bounded
+
+package app
+import (
+	"context"
+	"time"
+)
+func probe(ctx context.Context) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"alias-hook-context": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+type C = context.Context
+var hook = fx.Hook{OnStart: func(ctx C) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"alias-helper-context": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+type C = context.Context
+func bounded(ctx C) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error { return bounded(ctx) }}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
+	"defined-context": {
+		"app.go": `package app
+import (
+	"context"
+	"time"
+	"go.uber.org/fx"
+)
+type D context.Context
+var hook = fx.Hook{OnStart: func(ctx D) error {
+	child, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return child.Err()
+}}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
 	"package-level-hook": {
 		"app.go": `// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 //
@@ -469,6 +660,15 @@ var resolveCases = []struct {
 	dir  string
 	want []string
 }{
+	{"loop-later-binding", []string{"fx start hook passes its start context to example.com/m.bounded (argument 1)"}},
+	{"range-later-binding", []string{"fx start hook passes its start context to example.com/m.bounded (argument 1)"}},
+	{"loop-then-overwrite", []string{}},
+	{"method-expression", []string{"fx start hook passes its start context to example.com/m.svc.start (argument 2)"}},
+	{"shadowed-fx", []string{}},
+	{"build-variants", []string{"fx start hook passes its start context to example.com/m.probe (argument 1)"}},
+	{"alias-hook-context", []string{"fx start hook wraps its start context in a fixed deadline"}},
+	{"alias-helper-context", []string{"fx start hook passes its start context to example.com/m.bounded (argument 1)"}},
+	{"defined-context", []string{}},
 	{"package-level-hook", []string{"app.go:24: fx start hook passes its start context to example.com/m.svc.start (argument 1)"}},
 	{"sibling-block", []string{"app.go:31: fx start hook passes its start context to example.com/m.bounded.start (argument 1)"}},
 	{"local-closure", []string{}},

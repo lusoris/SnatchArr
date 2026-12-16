@@ -8,7 +8,7 @@
 // while the start deadline still has time left (issue 1499). The Semgrep rule
 // fx-start-hook-fixed-timeout (.semgrep.yml) sees a deadline written inside the hook only.
 //
-// The packages of the module are type-checked with go/types in dependency order, without the go
+// Each build-constrained variant is type-checked with go/types in dependency order, without the go
 // command: context and time are small checked stubs, every other package outside the module is
 // an empty package, so selectors on it resolve to nothing. Calls resolve by object identity:
 // functions, methods through their receiver's type and struct fields, and interface methods to
@@ -24,6 +24,7 @@ import (
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -63,11 +64,12 @@ type Finding struct {
 
 func (f Finding) String() string { return f.Pos + ": " + f.Message }
 
-// file is one parsed source file with its package path and import names.
+// file is one parsed source file with its package path, imports, and build expression.
 type file struct {
-	pkg     string
-	ast     *ast.File
-	imports map[string]string // local name -> import path
+	pkg       string
+	ast       *ast.File
+	imports   map[string]string // local name -> import path
+	buildExpr constraint.Expr
 }
 
 // scanResult carries the outcome of the scan goroutine.
@@ -107,9 +109,38 @@ func scan(ctx context.Context, root string) ([]Finding, error) {
 	if err != nil {
 		return nil, err
 	}
+	sets, err := variantSets(files)
+	if err != nil {
+		return nil, fmt.Errorf("build variants: %w", err)
+	}
+	var out []Finding
+	seen := map[string]bool{}
+	for _, variant := range sets {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("scan %s: %w", root, err)
+		}
+		found, err := scanVariant(fset, root, variant)
+		if err != nil {
+			return nil, fmt.Errorf("scan variant: %w", err)
+		}
+		for _, finding := range found {
+			if key := finding.String(); !seen[key] {
+				seen[key] = true
+				out = append(out, finding)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b Finding) int {
+		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.col, b.col))
+	})
+	return out, nil
+}
+
+// scanVariant checks one build-consistent file set and collects its hook findings.
+func scanVariant(fset *token.FileSet, root string, files []file) ([]Finding, error) {
 	prog, err := check(fset, files)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("type-check variant: %w", err)
 	}
 	idx := buildIndex(prog, files)
 	idx.propagate()
@@ -117,9 +148,6 @@ func scan(ctx context.Context, root string) ([]Finding, error) {
 	for i := range files {
 		out = append(out, idx.hookFindings(prog, fset, root, &files[i])...)
 	}
-	slices.SortFunc(out, func(a, b Finding) int {
-		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.col, b.col))
-	})
 	return out, nil
 }
 
@@ -185,9 +213,13 @@ func skipDir(path, root, name string) error {
 
 // parseFile parses one file and records its package path and import names.
 func parseFile(fset *token.FileSet, root, module, path string) (file, error) {
-	parsed, err := parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
+	parsed, err := parser.ParseFile(fset, path, nil, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return file{}, fmt.Errorf("parse %s: %w", path, err)
+	}
+	buildExpr, err := fileBuildExpr(parsed)
+	if err != nil {
+		return file{}, fmt.Errorf("build constraint in %s: %w", path, err)
 	}
 	rel, err := filepath.Rel(root, filepath.Dir(path))
 	if err != nil {
@@ -209,7 +241,7 @@ func parseFile(fset *token.FileSet, root, module, path string) (file, error) {
 		}
 		imports[name] = ipath
 	}
-	return file{pkg: pkg, ast: parsed, imports: imports}, nil
+	return file{pkg: pkg, ast: parsed, imports: imports, buildExpr: buildExpr}, nil
 }
 
 // newFinding places msg at pos as a root-relative file:line.
