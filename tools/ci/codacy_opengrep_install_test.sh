@@ -573,11 +573,13 @@ P10_DEST="$P10/.cache/codacy_opengrep/node_modules/plant"
 printf 'ok   P10 Go ./tools/... walk completes while real npm ci is in progress\n'
 
 # P11: bounded race, as issue #1325 asks: P11_ROUNDS real offline npm ci rounds rebuild the
-# cache tree while go test ./tools/... runs in three bounded rounds. The
-# tarball's Go file does not compile, so any go test whose walk enters the npm tree fails.
+# cache tree while go test ./tools/... runs in three bounded rounds. npm stays paused inside
+# extraction from before go test starts until after it exits, so the planted package sits in the
+# walked tree for the whole go run; its Go file does not compile, so any walk into it fails.
 P11="$WORK/p11"
 P11_ROUNDS=3
 P11_GO_DEADLINE=300
+P11_BARRIER_SECONDS=$((P11_GO_DEADLINE + 30))
 make_root "$P11"
 mkdir -p "$P11/package" "$P11/tools/ci/sentinel" "$P11/home"
 printf 'module example.com/race\n\ngo 1.21\n' >"$P11/go.mod"
@@ -607,6 +609,23 @@ const round = process.env.P11_ROUND;
 if (!round || !/^[0-9]+$/.test(round) || /^0+$/.test(round)) {
   throw new Error('P11_ROUND must be a positive decimal integer');
 }
+const barrierRaw = process.env.P11_BARRIER_SECONDS;
+if (!barrierRaw || !/^[0-9]+$/.test(barrierRaw) || /^0+$/.test(barrierRaw)) {
+  throw new Error('P11_BARRIER_SECONDS must be a positive decimal integer');
+}
+const barrierSeconds = Number(barrierRaw);
+if (!Number.isSafeInteger(barrierSeconds * 1000)) {
+  throw new Error('P11_BARRIER_SECONDS must be a positive decimal integer');
+}
+async function waitFor(file, seconds, what) {
+  const end = Date.now() + seconds * 1000;
+  while (!fs.existsSync(file)) {
+    if (Date.now() >= end) {
+      throw new Error(`P11 round ${round} waited ${seconds} s for ${what}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
 Module._load = function (id, ...args) {
   const pkg = load.call(this, id, ...args);
   if (id === 'pacote' && !pkg.extract.p11) {
@@ -615,12 +634,8 @@ Module._load = function (id, ...args) {
       fs.mkdirSync(dest, {recursive: true});
       fs.copyFileSync(path.join(root, 'package/p.go'), path.join(dest, 'p.go'));
       fs.writeFileSync(path.join(root, `paused.${round}`), dest + '\n');
-      const started = path.join(root, `go.started.${round}`);
-      const end = Date.now() + 60000;
-      while (!fs.existsSync(started)) {
-        if (Date.now() >= end) throw new Error(`P11 round ${round} waited 60 s for go test`);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      await waitFor(path.join(root, `go.started.${round}`), 60, 'go test');
+      await waitFor(path.join(root, `go.done.${round}`), barrierSeconds, `go.done.${round}`);
       fs.writeFileSync(path.join(root, `overlapped.${round}`), 'yes\n');
       return extract.call(this, spec, dest, ...opts);
     };
@@ -632,6 +647,63 @@ EOF
 P11_PRELOAD=$(printf '%s' "$P11/barrier.cjs" | sed 's/[\\"]/\\&/g')
 P11_NODE_OPTIONS="--require \"$P11_PRELOAD\""
 
+# P11-BARRIER: missing, zero or non-decimal P11_BARRIER_SECONDS is refused; once go.started.N
+# exists, extraction stays paused until go.done.N or fails at P11_BARRIER_SECONDS naming round
+# and bound.
+P11_BCHK="$P11/barrier-check"
+mkdir -p "$P11_BCHK/node_modules/pacote" "$P11_BCHK/package"
+cp "$P11/package/p.go" "$P11_BCHK/package/p.go"
+cat >"$P11_BCHK/node_modules/pacote/index.js" <<'EOF'
+const fs = require('node:fs');
+const path = require('node:path');
+exports.extract = async function (_spec, dest) {
+  fs.writeFileSync(path.join(dest, 'extracted'), 'yes\n');
+};
+EOF
+
+# p11_barrier_run OUT [ENV=VALUE...]: run a stub pacote.extract in P11_BCHK under the P11 barrier preload.
+p11_barrier_run() {
+  pbr_out=$1
+  shift
+  (
+    CDPATH='' cd -- "$P11_BCHK" &&
+      env -i PATH="$PATH" LC_ALL=C P11_ROOT="$P11_BCHK" NODE_OPTIONS="$P11_NODE_OPTIONS" "$@" \
+        node -e 'require("pacote").extract("spec", "./dest").catch((e) => { console.error(e.message); process.exit(1); })'
+  ) >"$pbr_out" 2>&1
+}
+
+if p11_barrier_run "$P11_BCHK/missing.out" P11_ROUND=1; then
+  fail P11-BARRIER "missing P11_BARRIER_SECONDS was accepted"
+fi
+grep -Fq 'P11_BARRIER_SECONDS' "$P11_BCHK/missing.out" ||
+  fail P11-BARRIER "missing P11_BARRIER_SECONDS error omitted variable name: $(cat "$P11_BCHK/missing.out")"
+for P11_BBAD in '' 0 00 abc -1 1.5; do
+  if p11_barrier_run "$P11_BCHK/bad.out" P11_ROUND=1 P11_BARRIER_SECONDS="$P11_BBAD"; then
+    fail P11-BARRIER "invalid P11_BARRIER_SECONDS '$P11_BBAD' was accepted"
+  fi
+  grep -Fq 'P11_BARRIER_SECONDS' "$P11_BCHK/bad.out" ||
+    fail P11-BARRIER "invalid '$P11_BBAD' error omitted P11_BARRIER_SECONDS: $(cat "$P11_BCHK/bad.out")"
+  [ ! -e "$P11_BCHK/dest" ] || fail P11-BARRIER "invalid '$P11_BBAD' ran extraction"
+done
+printf '7\n' >"$P11_BCHK/go.started.7"
+if p11_barrier_run "$P11_BCHK/timeout.out" P11_ROUND=7 P11_BARRIER_SECONDS=1; then
+  fail P11-BARRIER "missing go.done.7 passed the barrier"
+fi
+grep -Fq 'round 7' "$P11_BCHK/timeout.out" ||
+  fail P11-BARRIER "timeout omitted round: $(cat "$P11_BCHK/timeout.out")"
+grep -Fq '1 s' "$P11_BCHK/timeout.out" ||
+  fail P11-BARRIER "timeout omitted bound: $(cat "$P11_BCHK/timeout.out")"
+[ ! -e "$P11_BCHK/overlapped.7" ] || fail P11-BARRIER "overlapped.7 written without go.done.7"
+[ ! -e "$P11_BCHK/dest/extracted" ] || fail P11-BARRIER "real extract ran without go.done.7"
+printf '8\n' >"$P11_BCHK/go.started.8"
+printf '8\n' >"$P11_BCHK/go.done.8"
+p11_barrier_run "$P11_BCHK/ok.out" P11_ROUND=8 P11_BARRIER_SECONDS=5 ||
+  fail P11-BARRIER "barrier with go.done.8 failed: $(cat "$P11_BCHK/ok.out")"
+[ -f "$P11_BCHK/overlapped.8" ] || fail P11-BARRIER "barrier with go.done.8 did not write overlapped.8"
+[ -f "$P11_BCHK/dest/extracted" ] || fail P11-BARRIER "barrier with go.done.8 did not run extract"
+rm -rf "$P11_BCHK"
+printf 'ok   P11-BARRIER validates P11_BARRIER_SECONDS and holds extraction until go.done\n'
+
 # p11_env ROUND CMD...: run CMD with an empty environment and round-scoped offline caches.
 p11_env() {
   p11_round=$1
@@ -640,7 +712,8 @@ p11_env() {
     npm_config_cache="$P11/npm-cache" npm_config_userconfig="$P11/user.npmrc" \
     npm_config_globalconfig="$P11/global.npmrc" GOENV=off GOWORK=off GOFLAGS='' \
     GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOCACHE="$P11/go-cache" TMPDIR=../../.. \
-    P11_ROOT="$P11" P11_ROUND="$p11_round" NODE_OPTIONS="$P11_NODE_OPTIONS" "$@"
+    P11_ROOT="$P11" P11_ROUND="$p11_round" P11_BARRIER_SECONDS="$P11_BARRIER_SECONDS" \
+    NODE_OPTIONS="$P11_NODE_OPTIONS" "$@"
 }
 
 # p11_go_test OUT: run go test over ./tools/... in the P11 root, output to OUT, under a
@@ -696,11 +769,25 @@ P11_GO_DEADLINE=300
 rm -rf "$P11_STUB" "$P11/stall.pid" "$P11/stall.out"
 printf 'ok   P11-DEADLINE a stalled go test stops at the deadline with its children\n'
 
-# p11_race INSTALLER LABEL: make each npm extraction wait until a bounded Go test has started.
+# p11_wait_overlap PID ROUND: wait at most 30 s in 1 s steps while PID is alive for overlapped.ROUND.
+p11_wait_overlap() {
+  pwo_pid=$1
+  pwo_round=$2
+  pwo_wait=0
+  while [ ! -f "$P11/overlapped.$pwo_round" ] && [ "$pwo_wait" -lt 30 ]; do
+    kill -0 "$pwo_pid" 2>/dev/null || break
+    sleep 1
+    pwo_wait=$((pwo_wait + 1))
+  done
+  [ -f "$P11/overlapped.$pwo_round" ]
+}
+
+# p11_race INSTALLER LABEL: keep npm paused inside extraction from before go test starts until
+# after it exits, so the planted package sits in the walked tree for the whole go run.
 p11_race() {
   pr_installer=$1
   pr_label=$2
-  rm -f "$P11"/paused.* "$P11"/go.started.* "$P11"/overlapped.* "$P11"/install.failed
+  rm -f "$P11"/paused.* "$P11"/go.started.* "$P11"/go.done.* "$P11"/overlapped.* "$P11"/install.failed
   (
     pr_round=0
     while [ "$pr_round" -lt "$P11_ROUNDS" ]; do
@@ -728,11 +815,12 @@ p11_race() {
     P11_RACE_RUNS=$((P11_RACE_RUNS + 1))
     P11_GO_RC=0
     p11_go_test "$P11/$pr_label.go.$pr_round" || P11_GO_RC=$?
+    printf '%s\n' "$pr_round" >"$P11/go.done.$pr_round"
     if [ "$P11_GO_RC" -ne 0 ]; then
       pr_rc=$P11_GO_RC
       break
     fi
-    [ -f "$P11/overlapped.$pr_round" ] || { pr_rc=1; break; }
+    p11_wait_overlap "$pr_install" "$pr_round" || { pr_rc=1; break; }
     P11_RACE_OVERLAPS=$((P11_RACE_OVERLAPS + 1))
     pr_round=$((pr_round + 1))
   done
@@ -746,6 +834,7 @@ p11_race() {
 
 P11_PREFX="$P11/tools/ci/codacy_opengrep_install.sh"
 cp "$INSTALLER" "$P11_PREFX"
+cp "$HERE/exe_lookup.py" "$P11/tools/ci/exe_lookup.py"
 cp "$HERE/codacy_opengrep_lock.py" "$P11/tools/ci/codacy_opengrep_lock.py"
 python3 -I -B - "$P11_PREFX" <<'PY'
 import sys
@@ -847,45 +936,108 @@ wait "$P12C_HOLDER" || fail P12c "shared lock holder failed"
 grep -Fq "$P12C/.cache/codacy_opengrep.lock" "$P12C/err" || fail P12c "lock expiry omitted its path: $(cat "$P12C/err")"
 printf 'ok   P12c lock wait expiry names the lock path\n'
 
-# P12d: the CLI names an empty command after its requested mode and preserves command exit status.
-P12D_RC=0
-(CDPATH='' cd -- "$P12" && python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- >p12d-empty.out 2>&1) || P12D_RC=$?
-[ "$P12D_RC" -ne 0 ] || fail P12d "empty command was accepted"
-grep -Fq 'exclusive: command after -- is empty' "$P12/p12d-empty.out" ||
-  fail P12d "empty command diagnostic omitted mode: $(cat "$P12/p12d-empty.out")"
-P12D_RC=0
-(CDPATH='' cd -- "$P12" && python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'exit 7') || P12D_RC=$?
-[ "$P12D_RC" -eq 7 ] || fail P12d "command exit status was not preserved: got $P12D_RC"
-printf 'ok   P12d empty commands name the mode and preserve command status\n'
+# make_lock_stub FILE: write a stand-in installer for the lock CLI; it records the lock-held flag
+# and its ROOT argument beside itself as FILE.ran, sleeps STUB_SLEEP seconds if set, then exits
+# with STUB_EXIT.
+make_lock_stub() {
+  cat >"$1" <<'EOF'
+#!/bin/sh
+set -eu
+printf '%s|%s\n' "${CODACY_OPENGREP_LOCK_HELD-unset}" "$1" >"$0.ran"
+if [ -n "${STUB_SLEEP:-}" ]; then sleep "$STUB_SLEEP"; fi
+exit "${STUB_EXIT:-0}"
+EOF
+}
 
-# P12e: a command that exceeds its configured deadline exits with timeout(1)'s status.
+# P12 CLI fixture: the lock script runs the installer beside it, so this tree holds a stub there.
+P12CLI="$WORK/p12cli"
+make_root "$P12CLI"
+make_lock_stub "$P12CLI/tools/ci/codacy_opengrep_install.sh"
+P12CLI_RAN="$P12CLI/tools/ci/codacy_opengrep_install.sh.ran"
+
+# P12d: the CLI needs exactly one root argument; none is a usage error and nothing runs.
+P12D_RC=0
+(CDPATH='' cd -- "$P12CLI" && python3 -I -B tools/ci/codacy_opengrep_lock.py install >p12d.out 2>&1) || P12D_RC=$?
+[ "$P12D_RC" -eq 2 ] || fail P12d "missing root: exit $P12D_RC, want 2: $(cat "$P12CLI/p12d.out")"
+grep -Fq 'usage:' "$P12CLI/p12d.out" || fail P12d "missing root: no usage message: $(cat "$P12CLI/p12d.out")"
+[ ! -e "$P12CLI_RAN" ] || fail P12d "installer ran without a root argument"
+printf 'ok   P12d the CLI refuses a missing root with a usage error\n'
+
+# P12e: an installer that exceeds its configured deadline exits with timeout(1)'s status.
 P12E_RC=0
-(CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=1 \
-  python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'sleep 5') \
-  >"$P12/p12e.out" 2>&1 || P12E_RC=$?
-[ "$P12E_RC" -eq 124 ] || fail P12e "exit $P12E_RC, want 124: $(cat "$P12/p12e.out")"
-grep -Fq 'did not finish within 1 s' "$P12/p12e.out" ||
-  fail P12e "missing deadline diagnostic, want 'did not finish within 1 s': $(cat "$P12/p12e.out")"
-printf 'ok   P12e a command past its deadline exits 124 and names the deadline\n'
+(CDPATH='' cd -- "$P12CLI" && STUB_SLEEP=5 CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=1 \
+  python3 -I -B tools/ci/codacy_opengrep_lock.py install "$P12CLI") \
+  >"$P12CLI/p12e.out" 2>&1 || P12E_RC=$?
+[ "$P12E_RC" -eq 124 ] || fail P12e "exit $P12E_RC, want 124: $(cat "$P12CLI/p12e.out")"
+grep -Fq 'did not finish within 1 s' "$P12CLI/p12e.out" ||
+  fail P12e "missing deadline diagnostic, want 'did not finish within 1 s': $(cat "$P12CLI/p12e.out")"
+printf 'ok   P12e an installer past its deadline exits 124 and names the deadline\n'
 
-# P12f: zero and non-numeric command deadlines are rejected before the command runs.
+# P12f: zero and non-numeric command deadlines are rejected before the installer runs.
 for P12F_BAD in 0 abc; do
+  rm -f "$P12CLI_RAN"
   P12F_RC=0
-  (CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S="$P12F_BAD" \
-    python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- true) \
-    >"$P12/p12f.out" 2>&1 || P12F_RC=$?
-  [ "$P12F_RC" -ne 0 ] || fail P12f "deadline $P12F_BAD: got $P12F_RC, want non-zero: $(cat "$P12/p12f.out")"
-  grep -Fq 'CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S must be positive' "$P12/p12f.out" ||
-    fail P12f "deadline $P12F_BAD: missing named validation error: $(cat "$P12/p12f.out")"
+  (CDPATH='' cd -- "$P12CLI" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S="$P12F_BAD" \
+    python3 -I -B tools/ci/codacy_opengrep_lock.py install "$P12CLI") \
+    >"$P12CLI/p12f.out" 2>&1 || P12F_RC=$?
+  [ "$P12F_RC" -ne 0 ] || fail P12f "deadline $P12F_BAD: got $P12F_RC, want non-zero: $(cat "$P12CLI/p12f.out")"
+  grep -Fq 'CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S must be positive' "$P12CLI/p12f.out" ||
+    fail P12f "deadline $P12F_BAD: missing named validation error: $(cat "$P12CLI/p12f.out")"
+  [ ! -e "$P12CLI_RAN" ] || fail P12f "deadline $P12F_BAD: installer ran despite the invalid deadline"
 done
 printf 'ok   P12f an invalid command deadline is refused by name\n'
 
-# P12g: a command that finishes within its deadline keeps its own exit status.
+# P12g: an installer that finishes within its deadline keeps its own exit status (7).
+rm -f "$P12CLI_RAN"
 P12G_RC=0
-(CDPATH='' cd -- "$P12" && CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=5 \
-  python3 -I -B tools/ci/codacy_opengrep_lock.py exclusive -- sh -c 'exit 7') \
-  >"$P12/p12g.out" 2>&1 || P12G_RC=$?
-[ "$P12G_RC" -eq 7 ] || fail P12g "exit $P12G_RC, want 7: $(cat "$P12/p12g.out")"
-printf 'ok   P12g a command inside its deadline keeps its status\n'
+(CDPATH='' cd -- "$P12CLI" && STUB_EXIT=7 CODACY_OPENGREP_LOCK_COMMAND_DEADLINE_S=5 \
+  python3 -I -B tools/ci/codacy_opengrep_lock.py install "$P12CLI") \
+  >"$P12CLI/p12g.out" 2>&1 || P12G_RC=$?
+[ "$P12G_RC" -eq 7 ] || fail P12g "exit $P12G_RC, want 7: $(cat "$P12CLI/p12g.out")"
+printf 'ok   P12g an installer inside its deadline keeps its status\n'
+
+# P12h: exit status 0 passes through; the installer got ROOT and the lock-held flag.
+rm -f "$P12CLI_RAN"
+P12H_RC=0
+(CDPATH='' cd -- "$P12CLI" && python3 -I -B tools/ci/codacy_opengrep_lock.py install "$P12CLI") \
+  >"$P12CLI/p12h.out" 2>&1 || P12H_RC=$?
+[ "$P12H_RC" -eq 0 ] || fail P12h "exit $P12H_RC, want 0: $(cat "$P12CLI/p12h.out")"
+[ "$(cat "$P12CLI_RAN")" = "1|$P12CLI" ] || fail P12h "installer saw '$(cat "$P12CLI_RAN")', want '1|$P12CLI'"
+printf 'ok   P12h an installer exiting 0 passes through with ROOT and the lock-held flag\n'
+
+# P12i: negative case. An extra argument, or the old argument-vector form, is a usage error (exit 2)
+# and runs nothing, so no caller-supplied argument tail reaches a subprocess.
+# p12i_refuse ARG...: run the CLI with ARG... in the CLI fixture; it must exit 2 with a usage message
+# and run no program.
+p12i_refuse() {
+  rm -f "$P12CLI_RAN" "$P12CLI/p12i.ran"
+  p12i_rc=0
+  (CDPATH='' cd -- "$P12CLI" && python3 -I -B tools/ci/codacy_opengrep_lock.py "$@") \
+    >"$P12CLI/p12i.out" 2>&1 || p12i_rc=$?
+  [ "$p12i_rc" -eq 2 ] || fail P12i "'$*': exit $p12i_rc, want 2: $(cat "$P12CLI/p12i.out")"
+  grep -Fq 'usage:' "$P12CLI/p12i.out" || fail P12i "'$*': no usage message: $(cat "$P12CLI/p12i.out")"
+  [ ! -e "$P12CLI_RAN" ] && [ ! -e "$P12CLI/p12i.ran" ] || fail P12i "'$*': a program ran"
+}
+p12i_refuse install "$P12CLI" extra
+p12i_refuse exclusive -- touch p12i.ran
+printf 'ok   P12i an extra argument exits 2 with usage and runs no argument tail\n'
+
+# P12j: lock contention past the lock deadline exits 1 and runs nothing.
+rm -f "$P12CLI_RAN"
+p12_holder "$P12CLI" "$P12CLI/holder.stamps" &
+P12J_HOLDER=$!
+P12_WAIT=0
+while [ ! -f "$P12CLI/holder.ready" ] && [ "$P12_WAIT" -lt 10 ]; do sleep 1; P12_WAIT=$((P12_WAIT + 1)); done
+[ -f "$P12CLI/holder.ready" ] || fail P12j "shared lock holder did not start"
+P12J_RC=0
+(CDPATH='' cd -- "$P12CLI" && CODACY_OPENGREP_LOCK_DEADLINE_S=1 \
+  python3 -I -B tools/ci/codacy_opengrep_lock.py install "$P12CLI") \
+  >"$P12CLI/p12j.out" 2>&1 || P12J_RC=$?
+wait "$P12J_HOLDER" || fail P12j "shared lock holder failed"
+[ "$P12J_RC" -eq 1 ] || fail P12j "exit $P12J_RC, want 1: $(cat "$P12CLI/p12j.out")"
+grep -Fq "$P12CLI/.cache/codacy_opengrep.lock" "$P12CLI/p12j.out" ||
+  fail P12j "lock expiry omitted its path: $(cat "$P12CLI/p12j.out")"
+[ ! -e "$P12CLI_RAN" ] || fail P12j "installer ran without the lock"
+printf 'ok   P12j lock contention past the lock deadline exits 1 and runs nothing\n'
 
 printf 'codacy-opengrep install: all planted cases passed\n'

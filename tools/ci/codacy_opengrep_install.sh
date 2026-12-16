@@ -36,8 +36,7 @@ CACHE="$ROOT/.cache/codacy_opengrep"
 
 if [ "${CODACY_OPENGREP_LOCK_HELD-}" != 1 ]; then
   CDPATH='' cd -- "$ROOT"
-  exec python3 -I -B "$HERE/codacy_opengrep_lock.py" exclusive -- \
-    env CODACY_OPENGREP_LOCK_HELD=1 sh "$HERE/codacy_opengrep_install.sh" "$ROOT"
+  exec python3 -I -B "$HERE/codacy_opengrep_lock.py" install "$ROOT"
 fi
 
 mkdir -p "$CACHE"
