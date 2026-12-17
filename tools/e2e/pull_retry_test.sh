@@ -176,6 +176,7 @@ check_split_tool_dirs() (
         ln -s "$(builtin command -v "$tool")" "$work/split-bin/$tool"
     done
     # shellcheck disable=SC2329 # build_notimeout_dir calls this command lookup override.
+    # command: answer the sleep lookup with the split-bin copy, defer every other lookup to the builtin.
     command() {
         if [ "$*" = '-v sleep' ]; then
             printf '%s\n' "$work/split-bin/sleep"
@@ -198,6 +199,7 @@ check_split_tool_dirs() (
 check_inherited_timeout() (
     failed=0
     # shellcheck disable=SC2329 # pull_retry discovers this inherited function by name.
+    # timeout: stand in for an inherited GNU timeout by delegating to pull_retry_deadline.
     timeout() { pull_retry_deadline "$@"; }
     check_missing_timeout 'inherited timeout function removed'
     [ "$failed" -eq 0 ]
@@ -222,7 +224,7 @@ for mode, option in cases:
             _, err = child.communicate(timeout=2)
         except subprocess.TimeoutExpired:
             os.killpg(child.pid, signal.SIGKILL)
-            child.communicate()
+            _ = child.communicate()
             print(f'FAIL fallback missing operand {mode} {option}: hung', flush=True)
             failed = True
             continue
