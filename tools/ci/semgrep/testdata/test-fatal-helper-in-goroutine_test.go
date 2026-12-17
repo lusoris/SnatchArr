@@ -922,3 +922,120 @@ func o7UnnamedStoredB(b *testing.B) {
 	}
 	b.Run("c", f)
 }
+
+// f3DirectParentArgument passes the parent to a callback also used by a nested Run.
+func f3DirectParentArgument(t *testing.T, b *testing.B) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			u.FailNow()
+		}
+		st.Run("b", g)
+		g(t)
+	})
+	b.Run("a", func(sb *testing.B) {
+		g := func(ub *testing.B) {
+			// ruleid: test-fatal-helper-in-goroutine
+			ub.FailNow()
+		}
+		sb.Run("b", g)
+		g(b)
+	})
+}
+
+// f3DirectChildArgument passes the current test to a callback also used by a nested Run.
+func f3DirectChildArgument(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func(u *testing.T) {
+			// ok: test-fatal-helper-in-goroutine
+			u.FailNow()
+		}
+		st.Run("b", g)
+		g(st)
+	})
+}
+
+// f4ReplacedParameterless replaces a parameterless literal before its only call.
+func f4ReplacedParameterless(t *testing.T, b *testing.B) {
+	t.Run("a", func(st *testing.T) {
+		g := func() {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g = func() {}
+		g()
+	})
+	b.Run("a", func(*testing.B) {
+		g := func() {
+			// ok: test-fatal-helper-in-goroutine
+			b.FailNow()
+		}
+		g = func() {}
+		g()
+	})
+}
+
+// f4CalledBeforeReplacement runs the original parameterless literal before replacing it.
+func f4CalledBeforeReplacement(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func() {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g()
+		g = func() {}
+		g()
+	})
+}
+
+// f3AssignedDirectParent passes the parent through an assigned stored callback.
+func f3AssignedDirectParent(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		var g func(*testing.T)
+		g = func(u *testing.T) {
+			// ruleid: test-fatal-helper-in-goroutine
+			u.Fatal("parent")
+		}
+		st.Run("b", g)
+		g(t)
+	})
+}
+
+// f4AssignedParameterless replaces an assigned parameterless literal before its only call.
+func f4AssignedParameterless(t *testing.T) {
+	t.Run("a", func(*testing.T) {
+		var g func()
+		g = func() {
+			// ok: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		g = func() {}
+		g()
+	})
+}
+
+// f4DeferredBeforeReplacement defers the original parameterless literal before replacing it.
+func f4DeferredBeforeReplacement(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func() {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		defer g()
+		g = func() {}
+		g()
+	})
+}
+
+// f4GoroutineBeforeReplacement starts the original parameterless literal before replacing it.
+func f4GoroutineBeforeReplacement(t *testing.T) {
+	t.Run("a", func(st *testing.T) {
+		g := func() {
+			// ruleid: test-fatal-helper-in-goroutine
+			t.FailNow()
+		}
+		go g()
+		g = func() {}
+		g()
+	})
+}

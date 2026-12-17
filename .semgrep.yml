@@ -82,6 +82,7 @@ rules:
           $CALL(..., $SRV.Listener.Addr().String(), ...)
 
   # ── Test isolation · fatal helpers stay in their test goroutine ───────────
+  # Keep patterns expanded: Semgrep 1.180.0 rejects shared YAML aliases here.
   - id: test-fatal-helper-in-goroutine
     languages: [go]
     severity: ERROR
@@ -93,17 +94,17 @@ rules:
       allows fatal and skip methods only in that goroutine. Report with Errorf
       and return, or signal a channel that the test goroutine awaits.
       Issue 1531 tracks false positives when a helper fails the current subtest
-      through its parameter and missed calls that pass the parent to a callback
-      also passed to a nested Run or fail the subtest in the parent's Cleanup.
+      through its parameter and missed calls that fail the subtest in the
+      parent's Cleanup.
     pattern-either:
       - patterns:
           - pattern-either:
-              - pattern-either: &fatal_helpers
+              - pattern-either:
                   - pattern: await.Await($TB, ...)
                   - pattern: refuse.Listener($TB, ...)
                   - pattern: Listener($TB)
                   - pattern: listener($TB, ...)
-              - pattern-either: &fatal_methods
+              - pattern-either:
                   - pattern: $TB.Fatal(...)
                   - pattern: $TB.Fatalf(...)
                   - pattern: $TB.FailNow()
@@ -178,14 +179,24 @@ rules:
       # (inline function literal or stored in a local variable passed to Run)
       # whose receiver is not the callback's own parameter.
       - patterns:
-          - pattern-either: &run_fatal_calls
-              - pattern-either: *fatal_helpers
+          - pattern-either:
+              - pattern-either:
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
               - patterns:
-                  - pattern-either: *fatal_methods
+                  - pattern-either:
+                      - pattern: $TB.Fatal(...)
+                      - pattern: $TB.Fatalf(...)
+                      - pattern: $TB.FailNow()
+                      - pattern: $TB.Skip(...)
+                      - pattern: $TB.Skipf(...)
+                      - pattern: $TB.SkipNow()
                   - metavariable-type:
                       metavariable: $TB
                       types: ["*testing.T", "*testing.B"]
-          - pattern-inside: &named_run_callback
+          - pattern-inside:
               patterns:
                 - pattern-either:
                     - pattern: $R.Run($NAME, func($ST *testing.T) { $...BODY })
@@ -241,10 +252,10 @@ rules:
                 - focus-metavariable: $...BODY
           # A nested *testing.T or *testing.B Run checks its own callback body;
           # its name argument still runs in the enclosing callback.
-          - pattern-not-inside: &nested_run_body
+          - pattern-not-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
-                - pattern-either: &nested_run_callbacks
+                - pattern-either:
                     - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.T) { $...CHILD })
                     - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.B) { $...CHILD })
                     - pattern: |
@@ -263,15 +274,15 @@ rules:
                         $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
                         ...
                         <... $INNER.Run($INNER_NAME, $INNER_F) ...>
-                - metavariable-type: &nested_run_receiver_type
+                - metavariable-type:
                     metavariable: $INNER
                     types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...CHILD
           # Cleanup runs on the goroutine of the test used to register it.
-          - pattern-not-inside: &own_cleanup_body
+          - pattern-not-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
-                - pattern-either: &own_cleanup_registration
+                - pattern-either:
                     - pattern: $TB.Cleanup(func() { $...CLEANUP })
                     - patterns:
                         - pattern-either:
@@ -299,7 +310,7 @@ rules:
                                   $ALIAS.Cleanup(func() { ... })
                 - focus-metavariable: $...CLEANUP
           # Local alias copied from the original parameter and unchanged until the call.
-          - pattern-not-inside: &stable_callback_alias
+          - pattern-not-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
                 - pattern-either:
@@ -332,20 +343,20 @@ rules:
                           $TB = $RHS
                           ...
           # Exclude a literal replaced before its only calls in this callback.
-          - pattern-not-inside: &replaced_before_calls
+          - pattern-not-inside:
               patterns:
                 - pattern-either:
                     - pattern-inside: func($ST $TYPE) { ... }
-                    - pattern-inside: &unnamed_callback_literal func($TYPE) { ... }
+                    - pattern-inside: func($TYPE) { ... }
                 - pattern-either:
                     - pattern: |
-                        $G := func($U $UTYPE) { $...STALE_BODY }
+                        $G := func(...) { $...STALE_BODY }
                         ...
                         $G = $OTHER
                         ...
                         <... $G(...) ...>
                     - pattern: |
-                        $G = func($U $UTYPE) { $...STALE_BODY }
+                        $G = func(...) { $...STALE_BODY }
                         ...
                         $G = $OTHER
                         ...
@@ -354,14 +365,14 @@ rules:
                 - pattern-not-inside:
                     pattern-either:
                       - pattern: |
-                          $G := func($U $UTYPE) { ... }
+                          $G := func(...) { ... }
                           ...
                           <... $G(...) ...>;
                           ...
                           $G = $OTHER
                           ...
                       - pattern: |
-                          $G = func($U $UTYPE) { ... }
+                          $G = func(...) { ... }
                           ...
                           <... $G(...) ...>;
                           ...
@@ -374,11 +385,173 @@ rules:
       # Named Run callback whose body re-binds the parameter name to a
       # non-parameter value before the fatal-capable call.
       - patterns:
-          - pattern-either: *run_fatal_calls
-          - pattern-inside: *named_run_callback
-          - pattern-not-inside: *nested_run_body
-          - pattern-not-inside: *own_cleanup_body
-          - pattern-not-inside: *replaced_before_calls
+          - pattern-either:
+              - pattern-either:
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: $TB.Fatal(...)
+                      - pattern: $TB.Fatalf(...)
+                      - pattern: $TB.FailNow()
+                      - pattern: $TB.Skip(...)
+                      - pattern: $TB.Skipf(...)
+                      - pattern: $TB.SkipNow()
+                  - metavariable-type:
+                      metavariable: $TB
+                      types: ["*testing.T", "*testing.B"]
+          - pattern-inside:
+              patterns:
+                - pattern-either:
+                    - pattern: $R.Run($NAME, func($ST *testing.T) { $...BODY })
+                    - pattern: $R.Run($NAME, func($ST *testing.B) { $...BODY })
+                    - patterns:
+                        # Check for reassignment between this assignment and Run.
+                        - pattern-either:
+                            - pattern: |
+                                $F := func($ST *testing.T) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F := func($ST *testing.B) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F = func($ST *testing.T) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F = func($ST *testing.B) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                        - pattern-not:
+                            pattern-either:
+                              - pattern: |
+                                  $F := func($STALE_ST *testing.T) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.T) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F := func($STALE_ST *testing.B) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.B) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F = func($STALE_ST *testing.T) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.T) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F = func($STALE_ST *testing.B) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.B) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                - metavariable-type:
+                    metavariable: $R
+                    types: ["*testing.T", "*testing.B"]
+                - focus-metavariable: $...BODY
+          # A nested *testing.T or *testing.B Run checks its own callback body;
+          # its name argument still runs in the enclosing callback.
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.T) { $...CHILD })
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.B) { $...CHILD })
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                - metavariable-type:
+                    metavariable: $INNER
+                    types: ["*testing.T", "*testing.B"]
+                - focus-metavariable: $...CHILD
+          # Cleanup runs on the goroutine of the test used to register it.
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                    - patterns:
+                        - pattern-either:
+                            - pattern: |
+                                $ALIAS := $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                            - pattern: |
+                                $ALIAS = $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                        - pattern-not-inside:
+                            pattern-either:
+                              - pattern: |
+                                  $ALIAS := $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                              - pattern: |
+                                  $ALIAS = $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                - focus-metavariable: $...CLEANUP
+          # Local alias copied from the original parameter and unchanged until the call.
+          - pattern-not-inside:
+              patterns:
+                - pattern-either:
+                    - pattern-inside: func($ST $TYPE) { ... }
+                    - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $G := func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                # Direct, deferred and goroutine calls can use the original.
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                - focus-metavariable: $...STALE_BODY
           - pattern-not-inside:
               patterns:
                 - pattern-inside: func($ST $TYPE) { ... }
@@ -434,17 +607,205 @@ rules:
       # A call on the callback's parameter or on the literal's own parameter
       # stays allowed.
       - patterns:
-          - pattern-either: *run_fatal_calls
-          - pattern-inside: *named_run_callback
-          - pattern-not-inside: *own_cleanup_body
-          - pattern-not-inside: *stable_callback_alias
-          - pattern-not-inside: *replaced_before_calls
+          - pattern-either:
+              - pattern-either:
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: $TB.Fatal(...)
+                      - pattern: $TB.Fatalf(...)
+                      - pattern: $TB.FailNow()
+                      - pattern: $TB.Skip(...)
+                      - pattern: $TB.Skipf(...)
+                      - pattern: $TB.SkipNow()
+                  - metavariable-type:
+                      metavariable: $TB
+                      types: ["*testing.T", "*testing.B"]
+          - pattern-inside:
+              patterns:
+                - pattern-either:
+                    - pattern: $R.Run($NAME, func($ST *testing.T) { $...BODY })
+                    - pattern: $R.Run($NAME, func($ST *testing.B) { $...BODY })
+                    - patterns:
+                        # Check for reassignment between this assignment and Run.
+                        - pattern-either:
+                            - pattern: |
+                                $F := func($ST *testing.T) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F := func($ST *testing.B) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F = func($ST *testing.T) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                            - pattern: |
+                                $F = func($ST *testing.B) { $...BODY }
+                                ...
+                                <... $R.Run($NAME, $F) ...>
+                        - pattern-not:
+                            pattern-either:
+                              - pattern: |
+                                  $F := func($STALE_ST *testing.T) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.T) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F := func($STALE_ST *testing.B) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.B) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F = func($STALE_ST *testing.T) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.T) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                              - pattern: |
+                                  $F = func($STALE_ST *testing.B) { ... }
+                                  ...
+                                  $F = func($ACTIVE_ST *testing.B) { ... }
+                                  ...
+                                  <... $R.Run($NAME, $F) ...>
+                - metavariable-type:
+                    metavariable: $R
+                    types: ["*testing.T", "*testing.B"]
+                - focus-metavariable: $...BODY
+          # A nested *testing.T or *testing.B Run checks its own callback body;
+          # its name argument still runs in the enclosing callback.
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                    - patterns:
+                        - pattern-either:
+                            - pattern: |
+                                $ALIAS := $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                            - pattern: |
+                                $ALIAS = $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                        - pattern-not-inside:
+                            pattern-either:
+                              - pattern: |
+                                  $ALIAS := $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                              - pattern: |
+                                  $ALIAS = $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                - focus-metavariable: $...CLEANUP
+          # Local alias copied from the original parameter and unchanged until the call.
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $TB := $ST
+                        ...
+                    - pattern: |
+                        $TB = $ST
+                        ...
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $ST = $VALUE
+                          ...
+                          $TB := $ST
+                          ...
+                      - pattern: |
+                          $ST = $VALUE
+                          ...
+                          $TB = $ST
+                          ...
+                      - pattern: |
+                          $TB := $ST
+                          ...
+                          $TB = $RHS
+                          ...
+                      - pattern: |
+                          $TB = $ST
+                          ...
+                          $TB = $RHS
+                          ...
+          # Exclude a literal replaced before its only calls in this callback.
+          - pattern-not-inside:
+              patterns:
+                - pattern-either:
+                    - pattern-inside: func($ST $TYPE) { ... }
+                    - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $G := func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                # Direct, deferred and goroutine calls can use the original.
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                - focus-metavariable: $...STALE_BODY
           # Only exclude Run callbacks defined inside this called literal.
           - pattern-not-inside:
               patterns:
                 - pattern-inside: func($U $UTYPE) { ... }
-                - pattern-either: *nested_run_callbacks
-                - metavariable-type: *nested_run_receiver_type
+                - pattern-either:
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.T) { $...CHILD })
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.B) { $...CHILD })
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                - metavariable-type:
+                    metavariable: $INNER
+                    types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...CHILD
           - pattern-inside:
               patterns:
@@ -460,11 +821,185 @@ rules:
                 - focus-metavariable: $...GBODY
           - metavariable-comparison:
               comparison: str($TB) != str($ST) and str($TB) != str($U)
+      # A stored literal called with a different test than its Run callback.
+      - patterns:
+          - pattern-either:
+              - pattern-either:
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: $TB.Fatal(...)
+                      - pattern: $TB.Fatalf(...)
+                      - pattern: $TB.FailNow()
+                      - pattern: $TB.Skip(...)
+                      - pattern: $TB.Skipf(...)
+                      - pattern: $TB.SkipNow()
+                  - metavariable-type:
+                      metavariable: $TB
+                      types: ["*testing.T", "*testing.B"]
+          # Cleanup and a replaced literal do not run this stored body.
+          - pattern-not-inside:
+              patterns:
+                - pattern-inside: func($ST $TYPE) { ... }
+                - pattern-either:
+                    - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                    - patterns:
+                        - pattern-either:
+                            - pattern: |
+                                $ALIAS := $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                            - pattern: |
+                                $ALIAS = $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                        - pattern-not-inside:
+                            pattern-either:
+                              - pattern: |
+                                  $ALIAS := $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                              - pattern: |
+                                  $ALIAS = $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                - focus-metavariable: $...CLEANUP
+          - pattern-not-inside:
+              patterns:
+                - pattern-either:
+                    - pattern-inside: func($ST $TYPE) { ... }
+                    - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $G := func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                # Direct, deferred and goroutine calls can use the original.
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                - focus-metavariable: $...STALE_BODY
+          - pattern-inside:
+              patterns:
+                - pattern-either:
+                    - pattern: |
+                        $R.Run($NAME, func($ST *testing.T) {
+                          ...
+                          $G := func($U $UTYPE) { $...GBODY }
+                          ...
+                          <... $G($ARG) ...>
+                        })
+                    - pattern: |
+                        $R.Run($NAME, func($ST *testing.T) {
+                          ...
+                          $G = func($U $UTYPE) { $...GBODY }
+                          ...
+                          <... $G($ARG) ...>
+                        })
+                    - pattern: |
+                        $R.Run($NAME, func($ST *testing.B) {
+                          ...
+                          $G := func($U $UTYPE) { $...GBODY }
+                          ...
+                          <... $G($ARG) ...>
+                        })
+                    - pattern: |
+                        $R.Run($NAME, func($ST *testing.B) {
+                          ...
+                          $G = func($U $UTYPE) { $...GBODY }
+                          ...
+                          <... $G($ARG) ...>
+                        })
+                - metavariable-type:
+                    metavariable: $R
+                    types: ["*testing.T", "*testing.B"]
+                - focus-metavariable: $...GBODY
+          - metavariable-comparison:
+              comparison: str($TB) == str($U) and str($ARG) != str($ST)
       # Run callback with an unnamed *testing.T or *testing.B parameter: no own
       # parameter exists, so only nested Run callbacks and own Cleanup own calls.
       - patterns:
-          - pattern-either: *run_fatal_calls
-          - pattern-not-inside: *replaced_before_calls
+          - pattern-either:
+              - pattern-either:
+                  - pattern: await.Await($TB, ...)
+                  - pattern: refuse.Listener($TB, ...)
+                  - pattern: Listener($TB)
+                  - pattern: listener($TB, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: $TB.Fatal(...)
+                      - pattern: $TB.Fatalf(...)
+                      - pattern: $TB.FailNow()
+                      - pattern: $TB.Skip(...)
+                      - pattern: $TB.Skipf(...)
+                      - pattern: $TB.SkipNow()
+                  - metavariable-type:
+                      metavariable: $TB
+                      types: ["*testing.T", "*testing.B"]
+          - pattern-not-inside:
+              patterns:
+                - pattern-either:
+                    - pattern-inside: func($ST $TYPE) { ... }
+                    - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: |
+                        $G := func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                    - pattern: |
+                        $G = func(...) { $...STALE_BODY }
+                        ...
+                        $G = $OTHER
+                        ...
+                        <... $G(...) ...>
+                # Direct, deferred and goroutine calls can use the original.
+                - pattern-not-inside:
+                    pattern-either:
+                      - pattern: |
+                          $G := func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                      - pattern: |
+                          $G = func(...) { ... }
+                          ...
+                          <... $G(...) ...>;
+                          ...
+                          $G = $OTHER
+                          ...
+                - focus-metavariable: $...STALE_BODY
           - pattern-inside:
               patterns:
                 - pattern-either:
@@ -508,14 +1043,59 @@ rules:
                 - focus-metavariable: $...BODY
           - pattern-not-inside:
               patterns:
-                - pattern-inside: *unnamed_callback_literal
-                - pattern-either: *nested_run_callbacks
-                - metavariable-type: *nested_run_receiver_type
+                - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.T) { $...CHILD })
+                    - pattern: $INNER.Run($INNER_NAME, func($CHILD_ST *testing.B) { $...CHILD })
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F := func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.T) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                    - pattern: |
+                        $INNER_F = func($CHILD_ST *testing.B) { $...CHILD }
+                        ...
+                        <... $INNER.Run($INNER_NAME, $INNER_F) ...>
+                - metavariable-type:
+                    metavariable: $INNER
+                    types: ["*testing.T", "*testing.B"]
                 - focus-metavariable: $...CHILD
           - pattern-not-inside:
               patterns:
-                - pattern-inside: *unnamed_callback_literal
-                - pattern-either: *own_cleanup_registration
+                - pattern-inside: func($TYPE) { ... }
+                - pattern-either:
+                    - pattern: $TB.Cleanup(func() { $...CLEANUP })
+                    - patterns:
+                        - pattern-either:
+                            - pattern: |
+                                $ALIAS := $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                            - pattern: |
+                                $ALIAS = $TB
+                                ...
+                                $ALIAS.Cleanup(func() { $...CLEANUP })
+                        - pattern-not-inside:
+                            pattern-either:
+                              - pattern: |
+                                  $ALIAS := $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
+                              - pattern: |
+                                  $ALIAS = $TB
+                                  ...
+                                  $ALIAS = $OTHER
+                                  ...
+                                  $ALIAS.Cleanup(func() { ... })
                 - focus-metavariable: $...CLEANUP
       - pattern: go await.Await(...)
       - pattern: go refuse.Listener(...)
