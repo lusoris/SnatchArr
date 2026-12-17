@@ -149,13 +149,13 @@ describe('QueuePolicy', () => {
 			`${m.queue_rule_not_an_upgrade()} ${m.queue_rule_blocklist()}`
 		) as HTMLInputElement;
 		expect(threshold.value).toBe('1');
-		expect(blocklist.checked).toBe(false);
+		expect(blocklist.checked).toBe(true);
 		await fireEvent.input(threshold, { target: { value: '4' } });
 
 		await fireEvent.click(screen.getByRole('button', { name: m.queue_policy_save() }));
 
 		const body = (put.mock.calls[0]![1] as { body: QueuePolicyType }).body;
-		expect(body.rules.not_an_upgrade).toEqual({ mode: 'observe', threshold: 4, blocklist: false });
+		expect(body.rules.not_an_upgrade).toEqual({ mode: 'observe', threshold: 4, blocklist: true });
 	});
 
 	it('sends the duplicate rule with the policy', async () => {
@@ -228,7 +228,7 @@ describe('QueuePolicy', () => {
 		const body = (put.mock.calls[0]![1] as { body: QueuePolicyType }).body;
 		const fallback = { mode: 'observe', threshold: 1, blocklist: false };
 		expect(body.rules.metadata_stuck).toEqual({ mode: 'observe', threshold: 180, blocklist: true });
-		expect(body.rules.not_an_upgrade).toEqual(fallback);
+		expect(body.rules.not_an_upgrade).toEqual({ mode: 'observe', threshold: 1, blocklist: true });
 		expect(body.rules.duplicate).toEqual(fallback);
 		expect(body.rules.id_matched).toEqual(fallback);
 		expect(body.rules.import_fixable).toEqual({ mode: 'observe', threshold: 1, blocklist: true });

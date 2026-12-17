@@ -3070,7 +3070,7 @@ export interface components {
         QueueRuleSettings: {
             mode: components["schemas"]["QueueRuleMode"];
             threshold: number;
-            /** @description Blocklist the release when the rule removes the item. Left out on write, the rule keeps its default (every rule except not_an_upgrade, duplicate and unwanted_unmonitored blocklists); reads always return the effective value. */
+            /** @description Blocklist the release when the rule removes the item. Left out on write, the rule keeps its default (every rule except duplicate and unwanted_unmonitored blocklists); reads always return the effective value. */
             blocklist?: boolean;
         };
         QueueRules: {

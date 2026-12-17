@@ -17,8 +17,8 @@ SPDX-License-Identifier: EUPL-1.2
 	type QueueRules = Required<components['schemas']['QueueRules']>;
 	type RuleKey = keyof QueueRules;
 
-	// The API always returns not_an_upgrade, duplicate and id_matched; this
-	// mirrors their shared default for the type.
+	// The API always returns duplicate and id_matched; this mirrors their shared
+	// default for the type.
 	const optionalRuleDefault: components['schemas']['QueueRuleSettings'] = {
 		mode: 'observe',
 		threshold: 1,
@@ -37,6 +37,11 @@ SPDX-License-Identifier: EUPL-1.2
 	const optionalImportBrokenDefault: components['schemas']['QueueRuleSettings'] = {
 		mode: 'observe',
 		threshold: 2,
+		blocklist: true
+	};
+	const optionalNotAnUpgradeDefault: components['schemas']['QueueRuleSettings'] = {
+		mode: 'observe',
+		threshold: 1,
 		blocklist: true
 	};
 	const optionalImportNotWantedDefault: components['schemas']['QueueRuleSettings'] = {
@@ -93,7 +98,7 @@ SPDX-License-Identifier: EUPL-1.2
 					},
 					import_blocked: { ...query.data.rules.import_blocked },
 					unwanted_score: { ...query.data.rules.unwanted_score },
-					not_an_upgrade: { ...(query.data.rules.not_an_upgrade ?? optionalRuleDefault) },
+					not_an_upgrade: { ...(query.data.rules.not_an_upgrade ?? optionalNotAnUpgradeDefault) },
 					duplicate: { ...(query.data.rules.duplicate ?? optionalRuleDefault) },
 					unwanted_unmonitored: { ...query.data.rules.unwanted_unmonitored }
 				},

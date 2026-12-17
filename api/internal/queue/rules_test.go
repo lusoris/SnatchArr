@@ -182,7 +182,7 @@ func TestEveryRulePositive(t *testing.T) {
 		{"import_not_wanted", queue.RuleImportNotWanted, 1, true},
 		{"import_blocked", queue.RuleImportBlocked, 6, true},
 		{"unwanted_score", queue.RuleUnwantedScore, 1, true},
-		{"not_an_upgrade", queue.RuleNotAnUpgrade, 1, false},
+		{"not_an_upgrade", queue.RuleNotAnUpgrade, 1, true},
 		{"unwanted_unmonitored", queue.RuleUnwantedUnmonitored, 1, false},
 	}
 	for _, tt := range tests {
@@ -755,6 +755,8 @@ func TestRuleBlocklistSetting(t *testing.T) {
 		{"negative/failed switched off", queue.RuleFailed, &off, false},
 		{"negative/stalled switched off", queue.RuleStalled, &off, false},
 		{"boundary/unset keeps failed default", queue.RuleFailed, nil, true},
+		{"negative/not an upgrade switched off", queue.RuleNotAnUpgrade, &off, false},
+		{"boundary/unset keeps not an upgrade default", queue.RuleNotAnUpgrade, nil, true},
 		{"boundary/unset keeps unmonitored default", queue.RuleUnwantedUnmonitored, nil, false},
 		{"boundary/explicit value equal to default", queue.RuleFailed, &on, true},
 	}
@@ -790,7 +792,7 @@ func TestRuleBlocklistDefaultsMatchTable(t *testing.T) {
 		queue.RuleImportFixable:       true,
 		queue.RuleImportBlocked:       true,
 		queue.RuleUnwantedScore:       true,
-		queue.RuleNotAnUpgrade:        false,
+		queue.RuleNotAnUpgrade:        true,
 		queue.RuleDuplicate:           false,
 		queue.RuleUnwantedUnmonitored: false,
 	}
