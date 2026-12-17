@@ -569,18 +569,27 @@ func TestExampleOracleNumericExactness(t *testing.T) {
 	checkNumberExampleExactness(t)
 }
 
-// chainSchemasPastBound builds a component reference chain exceeding maxOracleNodes.
-func chainSchemasPastBound() string {
+// compilerChainLinks is the longest component chain C0 -> ... -> C<n> the compiler accepts: each
+// extra link adds one exact and one variant copy of every earlier open path, so a chain costs
+// (n+2)(n+3)/2 jobs: n = 178 stays within maxOracleNodes jobs, n = 179 exceeds it, and the text of
+// both stays near 8 KB, far inside the YAML budget.
+const compilerChainLinks = 178
+
+// chainSchemas builds the component schemas of a reference chain C0 -> C1 -> ... -> C<length>
+// whose last entry is an integer.
+func chainSchemas(length int) string {
 	var b strings.Builder
 	b.WriteByte('{')
-	for i := range maxOracleNodes {
-		if i > 0 {
-			b.WriteString(", ")
-		}
-		b.WriteString("C" + strconv.Itoa(i) + ": {$ref: '#/components/schemas/C" + strconv.Itoa(i+1) + "'}")
+	for i := range length {
+		b.WriteString("C" + strconv.Itoa(i) + ": {$ref: '#/components/schemas/C" + strconv.Itoa(i+1) + "'}, ")
 	}
-	b.WriteString(", C" + strconv.Itoa(maxOracleNodes) + ": {type: integer}}")
+	b.WriteString("C" + strconv.Itoa(length) + ": {type: integer}}")
 	return b.String()
+}
+
+// chainSpec returns a spec whose response references the head of a chain of length components.
+func chainSpec(length int) string {
+	return fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/C0'}", chainSchemas(length)), "")
 }
 
 // dagSchemasPastBound builds a small schema DAG whose path variants exceed maxOracleNodes.
@@ -607,16 +616,38 @@ func TestExampleOracleBounds(t *testing.T) {
 			t.Errorf("exampleSchema error = %v, want %v", err, errNoSchema)
 		}
 	})
-	t.Run("boundary chain past maxOracleNodes", func(t *testing.T) {
+	t.Run("negative YAML decoder refuses chain text past maxOracleNodes", func(t *testing.T) {
 		t.Parallel()
-		spec := fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/C0'}", chainSchemasPastBound()), "")
+		if _, err := decodeSpec(chainSpec(maxOracleNodes)); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("decodeSpec chain text error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+	t.Run("boundary chain at the compiler job bound", func(t *testing.T) {
+		t.Parallel()
+		spec := chainSpec(compilerChainLinks)
+		if _, err := decodeSpec(spec); err != nil {
+			t.Fatalf("decodeSpec error = %v, want nil", err)
+		}
+		if _, err := exampleSchema(spec); err != nil {
+			t.Errorf("chain at the compiler bound error = %v, want nil", err)
+		}
+	})
+	t.Run("negative chain past the compiler job bound", func(t *testing.T) {
+		t.Parallel()
+		spec := chainSpec(compilerChainLinks + 1)
+		if _, err := decodeSpec(spec); err != nil {
+			t.Fatalf("decodeSpec within the YAML budget error = %v, want nil", err)
+		}
 		if _, err := exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
-			t.Errorf("chain past maxOracleNodes error = %v, want %v", err, errOutsideOracle)
+			t.Errorf("compiler chain past the job bound error = %v, want %v", err, errOutsideOracle)
 		}
 	})
 	t.Run("boundary variant explosion past maxOracleNodes", func(t *testing.T) {
 		t.Parallel()
 		spec := fmt.Sprintf(schemaDocument("{$ref: '#/components/schemas/D0'}", dagSchemasPastBound()), "")
+		if _, err := decodeSpec(spec); err != nil {
+			t.Fatalf("decodeSpec within the YAML budget error = %v, want nil", err)
+		}
 		if _, err := exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
 			t.Errorf("variant bound error = %v, want %v", err, errOutsideOracle)
 		}
