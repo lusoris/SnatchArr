@@ -25,6 +25,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 [![Issues](https://img.shields.io/static/v1?label=issues&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/issues)
 [![Discussions](https://img.shields.io/static/v1?label=discussions&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/discussions)
 [![Security policy](https://img.shields.io/static/v1?label=security&message=policy&style=for-the-badge&color=e2a000&labelColor=141229)](SECURITY.md)
+[![Discord](https://img.shields.io/static/v1?label=Discord&message=join&style=for-the-badge&color=71c1f7&labelColor=141229&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
 
 **Keeps your \*arr libraries complete without hammering your indexers.**
 
