@@ -4500,7 +4500,7 @@
             "type": "string"
           },
           "user_agent": {
-            "description": "Empty sends the built-in default SnatchArr/\u003cversion\u003e.",
+            "description": "Empty sends SnatchArr/\u003cbuild version\u003e (+https://github.com/lusoris/SnatchArr), using dev when the build version is unset. Overrides are limited to 200 UTF-8 bytes after trimming and may contain HTTP field-value bytes (RFC 9110 section 5.5: HTAB, SP, VCHAR, obs-text); controls and DEL are rejected. Other replicas can serve the previous value for up to 30 seconds after an update.",
             "maxLength": 200,
             "minLength": 0,
             "type": "string"
