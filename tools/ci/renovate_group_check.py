@@ -40,6 +40,7 @@ OPEN_FLAGS = (
     | getattr(os, "O_BINARY", 0)
 )
 GLOB_CHARS = frozenset("*?[]{}()\\")
+ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 LIST_MATCHERS = (
     "matchDepNames",
     "matchDatasources",
@@ -228,7 +229,7 @@ def pattern_key(pattern: str) -> str:
     """Return PATTERN as Renovate compares it: as written for a regex, else without case."""
     if REGEX_PATTERN.fullmatch(pattern):
         return pattern
-    return pattern.casefold()
+    return ascii_fold(pattern)
 
 
 def split_patterns(
@@ -257,30 +258,59 @@ def covers_list(
     return bool(positive_i) and positive_i <= positive_j
 
 
-def restricted_literals(items: tuple[str, ...] | None) -> frozenset[str] | None:
-    """Return the literal keys ITEMS restricts a value to, or None when it restricts nothing."""
+def ascii_fold(text: str) -> str:
+    """Lower-case the ASCII letters of TEXT only; minimatch folds nothing else the way casefold() does."""
+    return text.translate(ASCII_LOWER)
+
+
+def restricts(items: tuple[str, ...] | None) -> bool:
+    """Report whether ITEMS positively restricts a value (a present list without `*`)."""
     if items is None:
-        return None
+        return False
     positive = [item for item in items if not item.startswith("!")]
-    if not positive or "*" in positive:
-        return None
-    return frozenset(item.casefold() for item in positive if is_literal(item))
+    return bool(positive) and "*" not in positive
 
 
-def names_value(literals: frozenset[str] | None, value: str | None) -> bool:
-    """Report whether the restriction LITERALS admits template VALUE."""
-    if literals is None:
+def excluded_or_unknown(items: tuple[str, ...], value: str | None) -> bool:
+    """Report whether a `!` item of ITEMS excludes VALUE or cannot be decided for it."""
+    for item in items:
+        if not item.startswith("!"):
+            continue
+        literal = item[1:]
+        if value is None or not literal.isascii() or not is_literal(literal):
+            return True
+        if ascii_fold(literal) == ascii_fold(value):
+            return True
+    return False
+
+
+def names_value(items: tuple[str, ...] | None, value: str | None) -> bool:
+    """Report whether the matcher ITEMS decidedly admits template VALUE; undecided is False."""
+    if items is None:
         return True
-    return value is not None and value.casefold() in literals
+    if value is not None and not value.isascii():
+        return False
+    if excluded_or_unknown(items, value):
+        return False
+    if not restricts(items):
+        return True
+    if value is None:
+        return False
+    literals = {
+        ascii_fold(item)
+        for item in items
+        if item.isascii() and is_literal(item)
+    }
+    return ascii_fold(value) in literals
 
 
 def names_custom_manager(
     rule_i: GroupRule, custom_managers: tuple[CustomManager, ...]
 ) -> bool:
     """Report whether RULE_I's datasource/depName matchers name a regex customManager."""
-    datasources = restricted_literals(rule_i.matchers.get("matchDatasources"))
-    dep_names = restricted_literals(rule_i.matchers.get("matchDepNames"))
-    if datasources is None and dep_names is None:
+    datasources = rule_i.matchers.get("matchDatasources")
+    dep_names = rule_i.matchers.get("matchDepNames")
+    if not restricts(datasources) and not restricts(dep_names):
         return False
     return any(
         names_value(datasources, manager.datasource_template)

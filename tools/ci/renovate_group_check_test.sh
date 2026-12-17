@@ -456,6 +456,236 @@ run_fixture_case "custom-regex-case-refused" 3 \
   ]
 }'
 
+# 11c2. Non-ASCII text is compared as written; casefold-style expansion (sharp s = ss) is undecided.
+run_fixture_case "sharp-s-not-equated-accepted" 0 \
+  'ok:' \
+  '{
+  "packageRules": [
+    {
+      "matchFileNames": ["straße/Cargo.toml"],
+      "groupName": "a"
+    },
+    {
+      "matchFileNames": ["strasse/Cargo.toml"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "ascii-case-with-non-ascii-refused" 3 \
+  'refused: packageRules[1] (groupName "b") covers packageRules[0] (groupName "a")' \
+  '{
+  "packageRules": [
+    {
+      "matchFileNames": ["Straße/Cargo.toml"],
+      "groupName": "a"
+    },
+    {
+      "matchFileNames": ["Straße/CARGO.toml", "Straße/Cargo.toml"],
+      "groupName": "b"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-non-ascii-template-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "straße",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["strasse"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-non-ascii-literal-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "strasse",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["straße"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+# 11e. Exclusions in matchDatasources/matchDepNames are honoured when a custom manager is named.
+run_fixture_case "custom-regex-datasource-regex-exclusion-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["rust"],
+      "matchDatasources": ["!/^rust-version$/"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-datasource-literal-exclusion-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDepNames": ["rust"],
+      "matchDatasources": ["*", "!Rust-Version"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-depname-literal-exclusion-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["rust-version"],
+      "matchDepNames": ["*", "!rust"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-depname-glob-exclusion-accepted" 0 \
+  'ok:' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["rust-version"],
+      "matchDepNames": ["*", "!ru*"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-other-exclusion-refused" 3 \
+  'refused: packageRules[1] (groupName "upstream specs") covers packageRules[0] (groupName "rust")' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["rust-version"],
+      "matchDepNames": ["*", "!tonic"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
+run_fixture_case "custom-regex-wildcard-refused" 3 \
+  'refused: packageRules[1] (groupName "upstream specs") covers packageRules[0] (groupName "rust")' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": ["rust-version"],
+      "matchDepNames": ["*"],
+      "groupName": "rust"
+    },
+    {
+      "matchManagers": ["custom.regex"],
+      "groupName": "upstream specs"
+    }
+  ]
+}'
+
 # 11d. A FIFO is an input error, and the checker must not block on it: run under a deadline.
 if command -v mkfifo >/dev/null 2>&1 && mkfifo "$work/pipe.json"; then
   rc=0
