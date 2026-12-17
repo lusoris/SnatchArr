@@ -138,8 +138,8 @@ func TestWhisparrMigrationRefusesAmbiguousReferences(t *testing.T) {
 		wantMsg    string
 		wantColumn bool
 	}{
-		{"upgrade", 59, 1, "ambiguous preexisting Whisparr source_instance_id references", false},
-		{"downgrade", 60, -1, "nonnull Whisparr references cannot be mapped back to StashBox", true},
+		{"upgrade", 63, 3, "ambiguous preexisting Whisparr source_instance_id references", true},
+		{"downgrade", 72, -1, "nonnull Whisparr references cannot be mapped back to StashBox", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -189,7 +189,7 @@ FROM adult_external_refs WHERE entity_id = $1 AND source_kind = 'whisparr_v3'`, 
 WHERE table_schema = current_schema() AND table_name = 'adult_external_refs'
 AND column_name = 'whisparr_instance_id')`).Scan(&hasCol)
 	if err != nil {
-		t.Fatalf("check generated column: %v", err)
+		t.Fatalf("check provider column: %v", err)
 	}
 	if hasCol != wantColumn {
 		t.Fatalf("whisparr_instance_id present = %v, want %v (migration not rolled back)", hasCol, wantColumn)

@@ -21,9 +21,8 @@ import (
 
 const lateDDLTimeout = 90 * time.Second
 
-// lateDDLCatalogFingerprint renders a sorted, deterministic snapshot of the
-// constraints, live columns and indexes of the two tables touched by
-// migration 60.
+// lateDDLCatalogFingerprint renders the constraints, columns and indexes
+// changed by one stage of the provider migration.
 const lateDDLCatalogFingerprint = `
 SELECT coalesce(string_agg(item, E'\n' ORDER BY item), '')
 FROM (
@@ -61,9 +60,9 @@ func TestWhisparrMigrationLateDDLFailure(t *testing.T) {
 	cases := []lateDDLCase{
 		{
 			name:      "upgrade_duplicate_index_relation",
-			startAt:   59,
+			startAt:   68,
 			steps:     1,
-			wantDirty: 60,
+			wantDirty: 69,
 			plantName: "idx_adult_external_refs_whisparr_instance",
 			plantSQL:  `CREATE TABLE idx_adult_external_refs_whisparr_instance (mark int)`,
 			plantQ: `SELECT count(*) FROM pg_class
@@ -73,9 +72,9 @@ func TestWhisparrMigrationLateDDLFailure(t *testing.T) {
 		},
 		{
 			name:      "downgrade_duplicate_fk_constraint",
-			startAt:   60,
+			startAt:   72,
 			steps:     -1,
-			wantDirty: 59,
+			wantDirty: 71,
 			plantName: "adult_external_refs_source_instance_id_fkey",
 			plantSQL: `ALTER TABLE adult_external_refs
 				ADD CONSTRAINT adult_external_refs_source_instance_id_fkey CHECK (true)`,
@@ -222,7 +221,7 @@ func TestWhisparrMigrationBoundsParentLockWait(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			lateDDLRequireState(ctx, t, conn, 59, true)
+			lateDDLRequireState(ctx, t, conn, 71, true)
 		})
 	}
 }
