@@ -4224,7 +4224,7 @@ components:
           maximum: 3650
         user_agent:
           type: string
-          description: "Empty sends SnatchArr/<build version> (+https://github.com/lusoris/SnatchArr), using dev when the build version is unset. The server is stricter than this schema: it trims surrounding white space, limits an override to 200 UTF-8 bytes, and accepts only HTTP field-value bytes (RFC 9110 section 5.5: HTAB, SP, VCHAR, obs-text), so a value holding an ASCII control character other than tab, or DEL, is refused with 422. Other replicas can serve the previous value for up to 30 seconds after an update."
+          description: "Empty sends SnatchArr/<build version> (+https://github.com/lusoris/SnatchArr), using dev when the build version is unset. The server is stricter than this schema: it refuses a submitted value with 422 if it contains an ASCII control character other than tab, or DEL. It accepts only HTTP field-value bytes (RFC 9110 section 5.5: HTAB, SP, VCHAR, obs-text); this check happens before trimming, so a trailing newline is refused too. It then trims surrounding white space and limits an override to 200 UTF-8 bytes. Other replicas can serve the previous value for up to 30 seconds after an update."
           minLength: 0
           maxLength: 200
         global_hourly_cap:

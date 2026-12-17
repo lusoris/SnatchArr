@@ -209,6 +209,7 @@ func TestEffective(t *testing.T) {
 		{"negative NUL", "bad\x00value", Default(info)},
 		{"negative CR", "bad\rvalue", Default(info)},
 		{"negative LF", "bad\nvalue", Default(info)},
+		{"negative trailing LF", "bad\n", Default(info)},
 		{"negative DEL", "bad\x7fvalue", Default(info)},
 		{"positive HTAB", "good\tvalue", "good\tvalue"},
 		{"positive obs-text", "good\x80\xff", "good\x80\xff"},

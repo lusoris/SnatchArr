@@ -212,9 +212,8 @@ func (s Settings) Validate() error {
 	if s.HistoryRetentionDays < 1 || s.HistoryRetentionDays > 3650 {
 		return fmt.Errorf("%w: history_retention_days must be between 1 and 3650", ErrInvalid)
 	}
-	ua := strings.TrimSpace(s.UserAgent)
-	if len(ua) > 200 || strings.IndexFunc(ua, isHeaderControl) >= 0 {
-		return fmt.Errorf("%w: user_agent must be 0-200 characters without control characters", ErrInvalid)
+	if !ValidUserAgent(s.UserAgent) {
+		return fmt.Errorf("%w: user_agent must be at most %d bytes after trimming and contain only HTTP field-value bytes before trimming", ErrInvalid, UserAgentMaxBytes)
 	}
 	if s.GlobalHourlyCap < 0 || s.GlobalHourlyCap > GlobalHourlyCapLimit {
 		return fmt.Errorf("%w: global_hourly_cap must be between 0 and %d", ErrInvalid, GlobalHourlyCapLimit)
@@ -222,10 +221,24 @@ func (s Settings) Validate() error {
 	return s.validateSelections()
 }
 
-// isHeaderControl reports a rune net/http refuses in a header value: an ASCII control other than tab, or DEL.
-// The resolver sends the user_agent setting as the outbound User-Agent, so one such rune would fail every request.
-func isHeaderControl(r rune) bool {
-	return (r < ' ' && r != '\t') || r == 0x7f
+// UserAgentMaxBytes is the longest user_agent override, in UTF-8 bytes, after trimming.
+const UserAgentMaxBytes = 200
+
+// ValidUserAgent checks submitted header bytes before trimming and the override's
+// UTF-8 byte limit after trimming. An empty value selects the built-in identity.
+func ValidUserAgent(value string) bool {
+	return ValidHeaderValue(value) && len(strings.TrimSpace(value)) <= UserAgentMaxBytes
+}
+
+// ValidHeaderValue applies RFC 9110 section 5.5: HTAB, SP, VCHAR and obs-text
+// are allowed in field content; every other control byte and DEL is refused.
+func ValidHeaderValue(value string) bool {
+	for i := range len(value) {
+		if b := value[i]; b != '\t' && (b < ' ' || b == 0x7f) {
+			return false
+		}
+	}
+	return true
 }
 
 // validateSelections checks the priority presets and the opted-in LLM write tools.

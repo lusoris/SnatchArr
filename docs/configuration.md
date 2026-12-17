@@ -298,7 +298,7 @@ for `history_retention_days`. It deletes at most 100,000 rows
 per table per pass and logs one `retention: purge pass` line with the counts. A larger
 backlog shrinks over the following hours.
 
-The User-Agent override accepts up to 200 bytes after trimming surrounding whitespace. HTTP field values permit HTAB, spaces, visible ASCII and obs-text bytes (RFC 9110 section 5.5); control bytes and DEL are refused. Each replica caches the effective value for up to 30 seconds. A successful update invalidates the writer's cache immediately, while another replica can continue leasing the previous value until its cache expires. The lease path does not query settings, and SnatchArr does not broadcast settings changes between replicas.
+The User-Agent override accepts up to 200 bytes after trimming surrounding whitespace. HTTP field values permit HTAB, spaces, visible ASCII and obs-text bytes (RFC 9110 section 5.5). The server checks the submitted value before trimming and refuses other control bytes and DEL with HTTP 422, so a trailing newline is refused too. Each replica caches the effective value for up to 30 seconds. A successful update invalidates the writer's cache immediately, while another replica can continue leasing the previous value until its cache expires. The lease path does not query settings, and SnatchArr does not broadcast settings changes between replicas.
 
 ## Configarr
 

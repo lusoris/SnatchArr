@@ -44,26 +44,18 @@ func Effective(setting string, info buildinfo.Info) string {
 
 // effective guards the lease against invalid values already present in storage.
 func effective(setting, fallback string) string {
-	if !ValidFieldValue(setting) {
+	if !domain.ValidUserAgent(setting) {
 		return fallback
 	}
-	if value := strings.TrimSpace(setting); value != "" && len(value) <= 200 {
+	if value := strings.TrimSpace(setting); value != "" {
 		return value
 	}
 	return fallback
 }
 
-// ValidFieldValue applies RFC 9110 section 5.5: HTAB, SP, VCHAR and obs-text are
-// allowed in field content; other control bytes and DEL are not.
-func ValidFieldValue(value string) bool {
-	for i := range len(value) {
-		b := value[i]
-		if b != '\t' && (b < ' ' || b == 0x7f) {
-			return false
-		}
-	}
-	return true
-}
+// ValidFieldValue reports whether value holds only HTTP field-value bytes. It delegates to
+// domain.ValidHeaderValue, the one implementation, for the settings save in internal/settings.
+func ValidFieldValue(value string) bool { return domain.ValidHeaderValue(value) }
 
 // Reader is the settings read needed by Source; it avoids a settings import cycle.
 type Reader interface {
