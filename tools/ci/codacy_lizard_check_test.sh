@@ -164,6 +164,7 @@ if [ "$status" -ne 0 ]; then
     cat "$work/out"
     fail "changed requirements: wrapper exited $status"
 fi
+# Print the first 12 hex digits of the SHA-256 of the file named by $1.
 file_hash() {
     python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "$1"
 }
