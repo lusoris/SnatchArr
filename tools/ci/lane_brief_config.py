@@ -17,6 +17,7 @@ catches two patterns that were once too slow.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import io
 import multiprocessing
 import re
@@ -54,7 +55,7 @@ CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
 MAX_CASES = 128
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 28
+MAX_TIMING_CASES = 30
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
@@ -65,11 +66,13 @@ MAX_RUN_CHARACTERS = 96
 TIMING_DEADLINE_S = 300
 REPLAY_DEADLINE_S = 60
 WITNESS_DEADLINE_S = 10
-# Child status codes: the task passed, failed, found an invalid configuration, or was killed at the deadline.
+# Child status codes: the task passed, failed, found an invalid configuration, was killed at the deadline,
+# or measured a violation of the timing bound (a result, unlike CHILD_FAILED, where the child gave none).
 CHILD_OK = 0
 CHILD_FAILED = 1
 CHILD_CONFIG = 2
 CHILD_KILLED = 3
+CHILD_VIOLATION = 4
 CATASTROPHIC_PATTERN = r"(?:a+)+b"
 REPLAY_CATASTROPHIC_PATTERN = r"(?:.*)+NEVER_MATCH_THIS"
 # The make-line pattern before its prefix words got one path each: exponential on repeated env words.
@@ -77,6 +80,9 @@ OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smh
 MAKE_LINE_INDEX = 6
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
+# The separator make-line pattern before its assignment values and options had a length bound:
+# every ";" restarted a scan of the rest of the brief.
+OLD_SEPARATOR_PATTERN = r"(?m)(?:&&|\|\|?|;|\()[ \t]*+(?:(?:\w++=\S*+|env|sudo|exec|time|timeout|nice|-\S++|\d++\w?+)[ \t]++){0,9}+(?:[\w./-]*/)?g?make(?![ \t]+(?:sure|the|an?|it|each|every|this|that|all)\b)(?=[ \t)]|$)"
 
 
 class ConfigError(ValueError):
@@ -199,6 +205,18 @@ REFUSE_CASES = (
         13,
     ),
     ("env unset make line", "env -u HOME make lint", 6),
+    ("env unset make after and", "cd api && env -u HOME make lint", 15),
+    ("env directory make line", "env -C api make lint", 6),
+    ("env directory make after semicolon", "cd x; env -C api make lint", 15),
+    ("sudo user make line", "sudo -u root make lint", 6),
+    ("sudo user make after or", "a || sudo -u root make lint", 15),
+    ("nohup make line", "nohup make lint", 6),
+    ("nohup make after and", "a && nohup make lint", 15),
+    ("command make line", "command make lint", 6),
+    ("command make after pipe", "a | command make lint", 15),
+    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 9),
+    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 9),
+    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 15),
     ("nice flag make line", "nice -n 5 make lint", 6),
     ("absolute make line", "/usr/bin/make lint", 6),
     ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 6),
@@ -319,6 +337,10 @@ ACCEPT_CASES = (
     ),
     ("prettier comparison prose", "a prettier layout, prettier than before."),
     ("env word prose", "env names the variable that make reads"),
+    ("env unset without make after and", "cd api && env -u HOME echo hi"),
+    ("redirect before make word", "the log of cmd 2>&1 make is empty"),
+    ("nohup prose after semicolon", "run it; nohup make sure it works"),
+    ("command make sure after and", "a && command make sure of it"),
     ("pnpm silent lint script", "pnpm --silent run lint"),
 )
 TIMING_UNITS = (
@@ -350,6 +372,8 @@ TIMING_UNITS = (
     "a/",
     "if a\n",
     "lane-return.md a\n",
+    ";X=",
+    ";-X",
 )
 TIMING_LENGTHS = (16384, 65536)
 
@@ -469,7 +493,7 @@ def load_validated(path: Path, require_all: bool) -> dict[str, list[re.Pattern[s
 
 def match_indexes(patterns: list[re.Pattern[str]], text: str) -> list[int]:
     """Return every matching index in a bounded pattern list."""
-    if len(patterns) > MAX_PATTERNS:
+    if len(patterns) > CASE_MAX_PATTERNS:
         raise ValueError("compiled pattern list exceeds bound")
     matches: list[int] = []
     for index, pattern in enumerate(patterns):
@@ -532,7 +556,7 @@ def witness_failures(
     if len(REFUSE_CASES) > MAX_CASES:
         return ["FAIL pattern witness coverage: case table exceeds bound"]
     for stage, patterns in compiled.items():
-        if len(patterns) > MAX_PATTERNS:
+        if len(patterns) > CASE_MAX_PATTERNS:
             failures.append(
                 f"FAIL pattern witness coverage {stage}: pattern list exceeds bound"
             )
@@ -876,14 +900,14 @@ def timing_task(config: str) -> int:
 
 
 def regression_task(pattern: str, unit: str) -> int:
-    """Child task: time one pattern on one unit; CHILD_FAILED when the growth exceeds the bound."""
+    """Child task: time one pattern on one unit; CHILD_VIOLATION when the growth exceeds the bound."""
     compiled = re.compile(pattern)
     timings = [
         fastest_search([compiled], adversarial_text(unit, length))
         for length in TIMING_LENGTHS
     ]
     print(f"     measured {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s")
-    return CHILD_FAILED if timing_exceeded(timings) else CHILD_OK
+    return CHILD_VIOLATION if timing_exceeded(timings) else CHILD_OK
 
 
 # Task name -> child entry. Only names and string arguments cross the process boundary.
@@ -914,8 +938,9 @@ def run_child(task: str, args: tuple[str, ...], deadline: float, label: str) -> 
 
     Every search with a configured or synthetic pattern goes through here: a catastrophic pattern holds
     the regex engine, and only killing the process stops it. The status is CHILD_OK, CHILD_FAILED,
-    CHILD_CONFIG (the configuration is invalid), or CHILD_KILLED (the child outlived the deadline and was
-    killed); a child that dies without storing a result counts as CHILD_FAILED.
+    CHILD_CONFIG (the configuration is invalid), CHILD_VIOLATION (the child measured a timing violation)
+    or CHILD_KILLED (the child outlived the deadline and was killed); a child that dies without storing
+    a result counts as CHILD_FAILED.
     """
     sys.stdout.flush()
     # -1 until the child stores its status; a child that dies first leaves it there.
@@ -951,12 +976,22 @@ def timing_regression_witness(name: str, pattern: str, unit: str) -> int:
     label = f"timing regression witness {name}"
     status = run_child("regression", (pattern, unit), WITNESS_DEADLINE_S, label)
     outcome = {
-        CHILD_FAILED: "growth over the bound",
+        CHILD_VIOLATION: "growth over the bound",
         CHILD_KILLED: "stopped at the deadline (the kill line above is expected)",
     }
     caught = status in outcome
     print(f"{'ok   ' if caught else 'FAIL '} {label}: {outcome.get(status, 'not caught')}")
     return 0 if caught else 1
+
+
+def unexpected_failure_check() -> int:
+    """Prove a child that dies without a measurement is no caught regression: the witness must fail."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        verdict = timing_regression_witness("broken child", "a", "x" * 33)
+    print(
+        f"{'ok   ' if verdict else 'FAIL '} unexpected child failure is not a caught regression"
+    )
+    return 0 if verdict else 1
 
 
 def deadline_witness(task: str, pattern: str) -> int:
@@ -1011,6 +1046,11 @@ def self_test() -> int:
         "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
     )
     failed += timing_regression_witness("env words", OLD_ENV_PATTERN, "env ")
+    for unit in (";X=", ";-X"):
+        failed += timing_regression_witness(
+            f"separator {unit}", OLD_SEPARATOR_PATTERN, unit
+        )
+    failed += unexpected_failure_check()
     failed += deadline_witness("timing", CATASTROPHIC_PATTERN)
     failed += deadline_witness("replay", REPLAY_CATASTROPHIC_PATTERN)
     failed += configured_timing_check()
