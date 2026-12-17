@@ -1384,12 +1384,46 @@ rules:
         to: $TO
     pattern-sinks:
       - patterns:
-          - pattern-inside: |
-              $R.Run($NAME, func($ST *testing.T) {
-                ...
-                $ST.Parallel()
-                ...
-              })
+          # The subtest is a func literal passed to t.Run, or a func value that
+          # reaches a t.Run call: declared with =, := or var (typed or not),
+          # then handed to t.Run directly or through one alias (fixture cases
+          # "func value", "var", "typed var", "loop", "alias", "var alias").
+          # t.Run may stand anywhere in a statement: a statement of its own, an
+          # assignment, an argument, a loop body or an if condition (fixture
+          # cases "if not", "if not alias", "if and"). A func value no t.Run
+          # receives stays allowed ("unused", "nil check"), as do uses of the
+          # context around the t.Run call. Not followed, so not reported: a
+          # chain of two aliases (m := l; n := m; t.Run("n", n)). $ST is the
+          # subtest's own *testing.T name, independent of the parent's.
+          - pattern-either:
+              - pattern-inside: |
+                  $R.Run($NAME, func($ST *testing.T) {
+                    ...
+                    $ST.Parallel()
+                    ...
+                  })
+              - patterns:
+                  - pattern-either:
+                      - pattern-inside: |
+                          $SUB = func($ST *testing.T) {
+                            ...
+                          }
+                          ...
+                          <... $R.Run($NAME, $SUB) ...>
+                      - pattern-inside: |
+                          $SUB = func($ST *testing.T) {
+                            ...
+                          }
+                          ...
+                          $ALIAS = $SUB
+                          ...
+                          <... $R.Run($NAME, $ALIAS) ...>
+                  - pattern-inside: |
+                      $SUB = func($ST *testing.T) {
+                        ...
+                        $ST.Parallel()
+                        ...
+                      }
           - pattern-inside: |
               $ST.Parallel()
               ...
