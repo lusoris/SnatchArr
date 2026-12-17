@@ -5,9 +5,13 @@
 package starthookdeadline
 
 import (
-	"go/ast"
+	"cmp"
+	"go/token"
 	"go/types"
-	"maps"
+	"slices"
+	"strings"
+
+	"golang.org/x/tools/go/ssa"
 )
 
 // fixedDeadline names the context constructors that set a fixed deadline.
@@ -26,216 +30,252 @@ var derived = map[string]map[string]int{
 	signalPath:   {"NotifyContext": 0},
 }
 
-// passing is one call argument position that receives a start context.
+// maxWalkSteps bounds the values one walk visits (HISS-02).
+const maxWalkSteps = 1 << 22
+
+// passing is one call that receives a start context: parameter arg of callee, written as argument
+// position at pos.
 type passing struct {
+	pos      token.Pos
 	arg      int
 	position int
-	callees  []*types.Func
+	callee   *ssa.Function
 }
 
 // flowResult is what one walk found: a fixed deadline on a start context, and the calls that
-// receive one.
+// receive one, in source order.
 type flowResult struct {
 	deadline bool
 	passings []passing
 }
 
-// flow walks a function body in source order with the set of variables that hold the start
-// context. Each block and closure works on its own copy of the set: a block's set at its end
-// joins the enclosing set, a closure's set is dropped.
-type flow struct {
-	prog      *program
-	sets      []map[types.Object]bool
-	nodes     []ast.Node
-	res       flowResult
-	loopHeads map[ast.Node]map[types.Object]bool
-	changed   bool
+// walker follows the SSA values that hold a start context. SSA joins the branches and loops of
+// the source with phi nodes, so no source-order walk is needed. A value joins the set when it is
+// the start parameter, a child of a member, a phi with a member among its edges, a captured copy
+// of a member, or a load from a local variable that a member was stored to. A call that takes a
+// member as an argument is a passing, or is followed into the callee when that is a function
+// literal or a wrapper.
+type walker struct {
+	prog    *program
+	members map[ssa.Value]bool
+	queue   []ssa.Value
+	site    map[ssa.Value]token.Pos
+	argPos  map[ssa.Value]int
+	res     flowResult
 }
 
-// follow walks body with the start context held by start and reports what it reaches.
-func follow(prog *program, body *ast.BlockStmt, start types.Object) flowResult {
-	f := &flow{prog: prog, loopHeads: map[ast.Node]map[types.Object]bool{}}
-	for range f.roundBound(body) {
-		f.sets = []map[types.Object]bool{{start: true}}
-		f.nodes = nil
-		f.res = flowResult{}
-		f.changed = false
-		f.walk(body)
-		if !f.changed {
-			break
-		}
-	}
-	return f.res
-}
-
-// roundBound bounds loop-header propagation by the number of loops and variable definitions.
-func (f *flow) roundBound(body *ast.BlockStmt) int {
-	loops := 0
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch n.(type) {
-		case *ast.ForStmt, *ast.RangeStmt:
-			loops++
-		}
-		return true
-	})
-	return 1 + loops*len(f.prog.info.Defs)
-}
-
-// walk visits a function body once in source order using the current loop-header bindings.
-func (f *flow) walk(body *ast.BlockStmt) {
-	ast.Inspect(body, func(n ast.Node) bool {
-		if n == nil {
-			f.leave(f.nodes[len(f.nodes)-1])
-			f.nodes = f.nodes[:len(f.nodes)-1]
-			return true
-		}
-		f.nodes = append(f.nodes, n)
-		f.enter(n)
-		return true
-	})
-}
-
-// current is the set of the innermost block or closure.
-func (f *flow) current() map[types.Object]bool { return f.sets[len(f.sets)-1] }
-
-// enter opens a copy of the set for a block or closure and checks each call against the set.
-func (f *flow) enter(n ast.Node) {
-	switch t := n.(type) {
-	case *ast.BlockStmt:
-		f.sets = append(f.sets, maps.Clone(f.current()))
-		if len(f.nodes) > 1 {
-			f.mergeLoopHead(f.nodes[len(f.nodes)-2])
-		}
-	case *ast.FuncLit:
-		f.sets = append(f.sets, maps.Clone(f.current()))
-	case *ast.CallExpr:
-		f.call(t)
-	}
-}
-
-// leave closes a block (its set joins the enclosing one) or a closure (its set is dropped), and
-// applies an assignment or declaration once its right side has been walked.
-func (f *flow) leave(n ast.Node) {
-	switch t := n.(type) {
-	case *ast.BlockStmt:
-		end := f.current()
-		f.sets = f.sets[:len(f.sets)-1]
-		for obj := range end {
-			f.current()[obj] = true
-		}
-	case *ast.FuncLit:
-		f.sets = f.sets[:len(f.sets)-1]
-	case *ast.ForStmt, *ast.RangeStmt:
-		f.recordLoopHead(n)
-	case *ast.AssignStmt:
-		f.assign(t.Lhs, t.Rhs)
-	case *ast.ValueSpec:
-		lhs := make([]ast.Expr, len(t.Names))
-		for i, id := range t.Names {
-			lhs[i] = id
-		}
-		f.assign(lhs, t.Values)
-	}
-}
-
-// mergeLoopHead adds bindings found on a prior back edge when entering a loop body.
-func (f *flow) mergeLoopHead(parent ast.Node) {
-	for obj := range f.loopHeads[parent] {
-		f.current()[obj] = true
-	}
-}
-
-// recordLoopHead records bindings on the loop back edge for the next analysis round.
-func (f *flow) recordLoopHead(loop ast.Node) {
-	if f.loopHeads[loop] == nil {
-		f.loopHeads[loop] = map[types.Object]bool{}
-	}
-	for obj := range f.current() {
-		if !f.loopHeads[loop][obj] {
-			f.loopHeads[loop][obj] = true
-			f.changed = true
-		}
-	}
-}
-
-// call records a fixed deadline on a start context and every argument that passes one on.
-func (f *flow) call(call *ast.CallExpr) {
-	if fixedDeadline[f.prog.packageCall(call, contextPath)] && len(call.Args) > 0 && f.tracked(call.Args[0]) {
-		f.res.deadline = true
-	}
-	callees := f.prog.callees(call.Fun)
-	if len(callees) == 0 {
-		return
-	}
-	for j, a := range call.Args {
-		if f.tracked(a) {
-			arg := j
-			if f.prog.methodExpr(call.Fun) {
-				if j == 0 {
-					continue
-				}
-				arg--
-			}
-			f.res.passings = append(f.res.passings, passing{arg: arg, position: j + 1, callees: callees})
-		}
-	}
-}
-
-// tracked reports whether expr is a variable that holds the start context.
-func (f *flow) tracked(expr ast.Expr) bool {
-	id, ok := ast.Unparen(expr).(*ast.Ident)
-	return ok && f.current()[f.prog.info.Uses[id]]
-}
-
-// assign updates the set for lhs = rhs: a target receiving a start context or a child of one
-// joins the set, any other target leaves it.
-func (f *flow) assign(lhs, rhs []ast.Expr) {
-	held := make([]bool, len(lhs))
-	switch {
-	case len(lhs) == len(rhs):
-		for i, r := range rhs {
-			held[i] = f.tracked(r) || f.childAt(r) == 0
-		}
-	case len(rhs) == 1:
-		if k := f.childAt(rhs[0]); k >= 0 && k < len(lhs) {
-			held[k] = true
-		}
-	}
-	for i, l := range lhs {
-		obj := f.target(l)
-		if obj == nil {
+// follow walks from start, a parameter or captured variable holding the start context.
+func (p *program) follow(start ssa.Value) flowResult {
+	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}}
+	w.add(start)
+	for step := 0; len(w.queue) > 0 && step < maxWalkSteps; step++ {
+		v := w.queue[0]
+		w.queue = w.queue[1:]
+		refs := v.Referrers()
+		if refs == nil {
 			continue
 		}
-		if held[i] {
-			f.current()[obj] = true
-		} else {
-			delete(f.current(), obj)
+		for _, ref := range *refs {
+			w.visit(v, ref)
+		}
+	}
+	slices.SortStableFunc(w.res.passings, func(a, b passing) int { return cmp.Compare(a.pos, b.pos) })
+	return w.res
+}
+
+// add puts v into the set once.
+func (w *walker) add(v ssa.Value) {
+	if v != nil && !w.members[v] {
+		w.members[v] = true
+		w.queue = append(w.queue, v)
+	}
+}
+
+// visit applies the effect of one instruction that uses member v.
+func (w *walker) visit(v ssa.Value, ref ssa.Instruction) {
+	switch t := ref.(type) {
+	case *ssa.Phi, *ssa.ChangeInterface, *ssa.ChangeType:
+		if val, ok := t.(ssa.Value); ok {
+			w.add(val)
+		}
+	case *ssa.MakeClosure:
+		w.capture(v, t)
+	case *ssa.Store, *ssa.UnOp:
+		w.cell(v, ref)
+	case ssa.CallInstruction:
+		w.call(v, t)
+	}
+}
+
+// cell follows a member through a local variable: a store of the member makes the variable a
+// member, and a load from a member variable yields a member.
+func (w *walker) cell(v ssa.Value, ref ssa.Instruction) {
+	switch t := ref.(type) {
+	case *ssa.Store:
+		if t.Val == v && isCell(t.Addr) {
+			w.add(t.Addr)
+		}
+	case *ssa.UnOp:
+		if t.Op == token.MUL && t.X == v {
+			w.add(t)
 		}
 	}
 }
 
-// childAt returns the result position of expr that holds a child of a start context, or -1.
-func (f *flow) childAt(expr ast.Expr) int {
-	call, ok := ast.Unparen(expr).(*ast.CallExpr)
-	if !ok || len(call.Args) == 0 || !f.tracked(call.Args[0]) {
-		return -1
+// isCell reports whether addr is a local variable, or a captured one, that can hold a context.
+func isCell(addr ssa.Value) bool {
+	switch addr.(type) {
+	case *ssa.Alloc, *ssa.FreeVar:
+		return true
 	}
-	for path, fns := range derived {
-		if k, isChild := fns[f.prog.packageCall(call, path)]; isChild {
-			return k
-		}
-	}
-	return -1
+	return false
 }
 
-// target returns the variable an assignment target names, or nil.
-func (f *flow) target(expr ast.Expr) types.Object {
-	id, ok := ast.Unparen(expr).(*ast.Ident)
-	if !ok || id.Name == "_" {
-		return nil
+// capture adds the free variable of a closure that a member is bound to.
+func (w *walker) capture(v ssa.Value, mc *ssa.MakeClosure) {
+	fn, ok := mc.Fn.(*ssa.Function)
+	if !ok {
+		return
 	}
-	if obj := f.prog.info.Defs[id]; obj != nil {
-		return obj
+	for i, b := range mc.Bindings {
+		if b == v && i < len(fn.FreeVars) {
+			w.add(fn.FreeVars[i])
+		}
 	}
-	return f.prog.info.Uses[id]
+}
+
+// call records what a call does with member v: a fixed deadline, a child of v, or a passing.
+func (w *walker) call(v ssa.Value, ci ssa.CallInstruction) {
+	common := ci.Common()
+	if common.IsInvoke() {
+		for j, a := range common.Args {
+			if a == v {
+				w.passInvoke(ci, v, j)
+			}
+		}
+		return
+	}
+	callee := common.StaticCallee()
+	if callee == nil {
+		return
+	}
+	for j, a := range common.Args {
+		if a == v {
+			w.passStatic(ci, v, callee, j)
+		}
+	}
+}
+
+// passStatic handles a member as argument j of a call to a known function.
+func (w *walker) passStatic(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Function, j int) {
+	callee = originOf(callee)
+	if obj, ok := callee.Object().(*types.Func); ok && obj.Pkg() != nil && !isWrapper(callee) && j == 0 {
+		path, name := obj.Pkg().Path(), obj.Name()
+		if path == contextPath && fixedDeadline[name] {
+			w.res.deadline = true
+			return
+		}
+		if k, isChild := derived[path][name]; isChild {
+			w.child(ci, k)
+			return
+		}
+	}
+	if w.inline(ci, v, callee, j) {
+		return
+	}
+	position := j + 1
+	if callee.Signature.Recv() != nil {
+		position = j
+	}
+	w.passed(ci, v, j, position, callee)
+}
+
+// passInvoke handles a member as argument j of an interface method call: every module type that
+// implements the interface receives it as parameter j+1 of its method.
+func (w *walker) passInvoke(ci ssa.CallInstruction, v ssa.Value, j int) {
+	for _, callee := range w.prog.implementers(ci.Common()) {
+		if !w.inline(ci, v, callee, j+1) {
+			w.passed(ci, v, j+1, j+1, callee)
+		}
+	}
+}
+
+// passed records one passing at the call's position, or at the call a wrapper was reached from.
+func (w *walker) passed(ci ssa.CallInstruction, v ssa.Value, arg, position int, callee *ssa.Function) {
+	pos := ci.Pos()
+	if !pos.IsValid() {
+		pos = w.site[v]
+	}
+	if written, ok := w.argPos[v]; ok {
+		position = written
+	}
+	w.res.passings = append(w.res.passings, passing{pos: pos, arg: arg, position: position, callee: callee})
+}
+
+// inline follows parameter j of a function literal or wrapper callee in this walk, since neither
+// is an entry of the index: a literal is part of the function that holds it, a wrapper forwards
+// its parameters to the method it stands for. It reports whether callee was followed.
+func (w *walker) inline(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Function, j int) bool {
+	if !isWrapper(callee) && isNamedFunc(callee) {
+		return false
+	}
+	if j < len(callee.Params) {
+		param := callee.Params[j]
+		if strings.HasPrefix(callee.Synthetic, "thunk for") {
+			w.argPos[param] = j + 1 // a method expression: the receiver counts as argument 1
+		}
+		if _, seen := w.site[param]; !seen {
+			if pos := ci.Pos(); pos.IsValid() {
+				w.site[param] = pos
+			} else {
+				w.site[param] = w.site[v]
+			}
+		}
+		w.add(param)
+	}
+	return true
+}
+
+// originOf returns the generic function fn was instantiated from, or fn itself.
+func originOf(fn *ssa.Function) *ssa.Function {
+	if o := fn.Origin(); o != nil {
+		return o
+	}
+	return fn
+}
+
+// isWrapper reports whether fn is a method wrapper, bound-method closure or method-expression
+// thunk that SSA synthesizes: it forwards its parameters to the method it stands for.
+func isWrapper(fn *ssa.Function) bool {
+	s := fn.Synthetic
+	return strings.HasPrefix(s, "wrapper for") || strings.HasPrefix(s, "bound method wrapper") || strings.HasPrefix(s, "thunk for")
+}
+
+// isNamedFunc reports whether fn is a declared function or method, not a function literal.
+func isNamedFunc(fn *ssa.Function) bool {
+	_, ok := fn.Object().(*types.Func)
+	return ok && fn.Parent() == nil
+}
+
+// child adds the result of a derived-context call that holds the child at result position k.
+func (w *walker) child(ci ssa.CallInstruction, k int) {
+	call, ok := ci.(*ssa.Call)
+	if !ok {
+		return
+	}
+	if _, isTuple := call.Type().(*types.Tuple); !isTuple {
+		if k == 0 {
+			w.add(call)
+		}
+		return
+	}
+	refs := call.Referrers()
+	if refs == nil {
+		return
+	}
+	for _, r := range *refs {
+		if ex, isExtract := r.(*ssa.Extract); isExtract && ex.Index == k {
+			w.add(ex)
+		}
+	}
 }

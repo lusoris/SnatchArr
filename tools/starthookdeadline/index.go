@@ -5,15 +5,20 @@
 package starthookdeadline
 
 import (
+	"cmp"
 	"go/ast"
 	"go/types"
+	"slices"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
 )
 
-// edge records that a context parameter is passed on as argument arg of a call to callees.
+// edge records that a context parameter is passed on as parameter arg of callee.
 type edge struct {
-	param   int
-	arg     int
-	callees []*types.Func
+	param  int
+	callee *ssa.Function
+	arg    int
 }
 
 // fnInfo is one function or method declaration: which of its context parameters reach a fixed
@@ -23,44 +28,123 @@ type fnInfo struct {
 	edges []edge
 }
 
-// index maps every function and method the module declares with a body to its fnInfo.
-type index map[*types.Func]*fnInfo
+// index maps every function and method the module declares with a body to its fnInfo. Parameter
+// numbers are positions in ssa.Function.Params, which counts a method's receiver first.
+type index map[*ssa.Function]*fnInfo
 
-// buildIndex records every function and method declaration of files.
-func buildIndex(prog *program, files []file) index {
-	idx := index{}
-	for i := range files {
-		for _, decl := range files[i].ast.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			fn, ok := prog.info.Defs[fd.Name].(*types.Func)
-			if !ok {
-				continue
-			}
-			sig, ok := fn.Type().(*types.Signature)
-			if !ok {
-				continue
-			}
-			idx[fn] = analyzeFunc(prog, sig, fd.Body)
+// index records the functions, methods, function literals and named types of the module.
+func (p *program) index(ssaPkgs []*ssa.Package) {
+	p.lits = map[ast.Node]*ssa.Function{}
+	p.idx = index{}
+	for i, sp := range ssaPkgs {
+		if sp == nil {
+			continue
+		}
+		p.named = append(p.named, namedTypes(p.pkgs[i])...)
+		for _, fn := range moduleFuncs(p.ssa, sp) {
+			p.idx[fn] = &fnInfo{reach: map[int]bool{}}
+			p.addLits(fn)
+		}
+		if init := sp.Func("init"); init != nil {
+			p.addLits(init)
 		}
 	}
-	return idx
 }
 
-// analyzeFunc finds, for each context parameter, a fixed deadline in body and the calls it is
-// passed on to.
-func analyzeFunc(prog *program, sig *types.Signature, body *ast.BlockStmt) *fnInfo {
-	info := &fnInfo{reach: map[int]bool{}}
-	for i, param := range contextParams(sig) {
-		res := follow(prog, body, param)
-		info.reach[i] = res.deadline
-		for _, p := range res.passings {
-			info.edges = append(info.edges, edge{param: i, arg: p.arg, callees: p.callees})
+// maxFunctions bounds the functions one walk visits (HISS-02).
+const maxFunctions = 1 << 22
+
+// addLits maps the function literals nested in fn to their SSA functions, breadth first.
+func (p *program) addLits(fn *ssa.Function) {
+	pending := []*ssa.Function{fn}
+	for step := 0; len(pending) > 0 && step < maxFunctions; step++ {
+		cur := pending[0]
+		pending = pending[1:]
+		for _, anon := range cur.AnonFuncs {
+			if syn := anon.Syntax(); syn != nil {
+				p.lits[syn] = anon
+			}
+			pending = append(pending, anon)
 		}
 	}
-	return info
+}
+
+// moduleFuncs lists the functions and methods sp declares with a body.
+func moduleFuncs(prog *ssa.Program, sp *ssa.Package) []*ssa.Function {
+	var out []*ssa.Function
+	for _, m := range sp.Members {
+		switch t := m.(type) {
+		case *ssa.Function:
+			if isSource(t) {
+				out = append(out, t)
+			}
+		case *ssa.Type:
+			out = append(out, methodsOf(prog, t.Type())...)
+		}
+	}
+	return out
+}
+
+// methodsOf lists the source methods declared on T and *T.
+func methodsOf(prog *ssa.Program, t types.Type) []*ssa.Function {
+	if types.IsInterface(t) {
+		return nil
+	}
+	named, ok := t.(*types.Named)
+	if !ok || named.TypeParams().Len() > 0 {
+		return nil
+	}
+	var out []*ssa.Function
+	for m := range named.Methods() {
+		if fn := prog.FuncValue(m); fn != nil && isSource(fn) {
+			out = append(out, fn)
+		}
+	}
+	return out
+}
+
+// isSource reports whether fn is a declared function or method with a body.
+func isSource(fn *ssa.Function) bool {
+	if fn.Synthetic != "" || len(fn.Blocks) == 0 {
+		return false
+	}
+	_, ok := fn.Syntax().(*ast.FuncDecl)
+	return ok
+}
+
+// namedTypes lists the non-generic, non-interface named types the package declares, at package
+// level or inside functions.
+func namedTypes(pkg *packages.Package) []*types.Named {
+	var out []*types.Named
+	for _, obj := range pkg.TypesInfo.Defs {
+		tn, ok := obj.(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		if named, isNamed := tn.Type().(*types.Named); isNamed && named.TypeParams().Len() == 0 && !types.IsInterface(named) {
+			out = append(out, named)
+		}
+	}
+	slices.SortFunc(out, func(a, b *types.Named) int { return cmp.Compare(a.String(), b.String()) })
+	return out
+}
+
+// analyze finds, for each context parameter of every indexed function, a fixed deadline and the
+// calls it is passed on to, then propagates reach through those calls.
+func (p *program) analyze() {
+	for fn, info := range p.idx {
+		for i, param := range fn.Params {
+			if !isContext(param.Type()) || param.Name() == "" || param.Name() == "_" {
+				continue
+			}
+			res := p.follow(param)
+			info.reach[i] = res.deadline
+			for _, ps := range res.passings {
+				info.edges = append(info.edges, edge{param: i, callee: ps.callee, arg: ps.arg})
+			}
+		}
+	}
+	p.idx.propagate()
 }
 
 // propagate marks a parameter as reaching a fixed deadline when it is passed to a callee
@@ -69,7 +153,7 @@ func analyzeFunc(prog *program, sig *types.Signature, body *ast.BlockStmt) *fnIn
 func (idx index) propagate() {
 	rounds := 1
 	for _, fn := range idx {
-		rounds += len(fn.reach)
+		rounds += len(fn.edges)
 	}
 	for range rounds {
 		if !idx.propagateOnce() {
@@ -83,7 +167,7 @@ func (idx index) propagateOnce() bool {
 	changed := false
 	for _, fn := range idx {
 		for _, e := range fn.edges {
-			if !fn.reach[e.param] && idx.reaching(e.callees, e.arg) != nil {
+			if !fn.reach[e.param] && idx.reaches(e.callee, e.arg) {
 				fn.reach[e.param] = true
 				changed = true
 			}
@@ -92,12 +176,8 @@ func (idx index) propagateOnce() bool {
 	return changed
 }
 
-// reaching returns the first of callees whose parameter arg reaches a fixed deadline, or nil.
-func (idx index) reaching(callees []*types.Func, arg int) *types.Func {
-	for _, fn := range callees {
-		if info := idx[fn]; info != nil && info.reach[arg] {
-			return fn
-		}
-	}
-	return nil
+// reaches reports whether parameter arg of callee reaches a fixed deadline.
+func (idx index) reaches(callee *ssa.Function, arg int) bool {
+	info := idx[callee]
+	return info != nil && info.reach[arg]
 }

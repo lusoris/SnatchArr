@@ -190,10 +190,13 @@ import (
 	"go.uber.org/fx"
 )
 type D context.Context
-var hook = fx.Hook{OnStart: func(ctx D) error {
+func viaD(ctx D) error {
 	child, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	return child.Err()
+}
+var hook = fx.Hook{OnStart: func(ctx context.Context) error {
+	return viaD(ctx)
 }}
 `,
 		"go.mod": "module example.com/m\n\ngo 1.27\n",

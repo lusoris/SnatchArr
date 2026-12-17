@@ -37,7 +37,7 @@ func TestScanFixtures(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.dir, func(t *testing.T) {
 			t.Parallel()
-			got, err := Scan(testContext(t), writeModule(t, fixtures[tc.dir]))
+			got, err := scanFixture(t, fixtures[tc.dir])
 			if err != nil {
 				t.Fatalf("Scan() err = %v", err)
 			}
@@ -65,7 +65,7 @@ func TestScanRefusesBadRoot(t *testing.T) {
 	writeFile(t, filepath.Join(broken, "go.mod"), "module example.com/b\n")
 	writeFile(t, filepath.Join(broken, "b.go"), "package b\nfunc {\n")
 	for name, root := range map[string]string{"no go.mod": empty, "no module line": noModule, "parse error": broken} {
-		if _, err := Scan(testContext(t), root); err == nil {
+		if _, err := scanTargets(testContext(t), root, fixtureTargets); err == nil {
 			t.Errorf("%s: Scan() err = nil, want an error", name)
 		}
 	}
@@ -74,7 +74,9 @@ func TestScanRefusesBadRoot(t *testing.T) {
 // TestRepository runs the check on this repository: no start hook may reach a fixed deadline.
 func TestRepository(t *testing.T) {
 	t.Parallel()
+	start := time.Now()
 	got, err := Scan(testContext(t), filepath.Join("..", ".."))
+	t.Logf("Scan(repository) took %s", time.Since(start))
 	if err != nil {
 		t.Fatalf("Scan(repository) err = %v", err)
 	}
@@ -83,7 +85,19 @@ func TestRepository(t *testing.T) {
 	}
 }
 
-// writeModule writes one fixture module into a fresh temp dir and returns its root.
+// fixtureTargets are the platforms the fixture modules load for: the repository's first target and
+// a second one, so that a file written for one platform only is seen.
+var fixtureTargets = []target{{goos: "linux", goarch: "amd64"}, {goos: "windows", goarch: "amd64"}}
+
+// scanFixture scans one fixture module for the fixture targets.
+func scanFixture(t *testing.T, files map[string]string) ([]Finding, error) {
+	t.Helper()
+	return scanTargets(testContext(t), writeModule(t, files), fixtureTargets)
+}
+
+// writeModule writes one fixture module into a fresh temp dir and returns its root. The module's
+// go.mod gets the requirements and go.sum of this repository, so that fx, errgroup and the other
+// packages a fixture imports resolve from the module cache.
 func writeModule(t *testing.T, files map[string]string) string {
 	t.Helper()
 	if len(files) == 0 {
@@ -91,13 +105,51 @@ func writeModule(t *testing.T, files map[string]string) string {
 	}
 	root := t.TempDir()
 	for name, body := range files {
+		if name == "go.mod" {
+			body = fixtureGoMod(t, body)
+		}
 		path := filepath.Join(root, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			t.Fatalf("mkdir %s: %v", path, err)
 		}
 		writeFile(t, path, body)
 	}
+	if _, ok := files["go.mod"]; ok {
+		sum, err := os.ReadFile(filepath.Join("..", "..", "go.sum"))
+		if err != nil {
+			t.Fatalf("read go.sum: %v", err)
+		}
+		writeFile(t, filepath.Join(root, "go.sum"), string(sum))
+	}
 	return root
+}
+
+// fixtureGoMod appends the requirements of this repository's go.mod to a fixture's, and raises
+// the fixture's go line to the repository's.
+func fixtureGoMod(t *testing.T, fixture string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "go.mod"))
+	if err != nil {
+		t.Fatalf("read go.mod: %v", err)
+	}
+	var goLine, rest strings.Builder
+	for line := range strings.Lines(string(data)) {
+		switch {
+		case strings.HasPrefix(line, "module "), strings.HasPrefix(line, "toolchain "):
+		case strings.HasPrefix(line, "go "):
+			goLine.WriteString(line)
+		default:
+			rest.WriteString(line)
+		}
+	}
+	var out strings.Builder
+	for line := range strings.Lines(fixture) {
+		if strings.HasPrefix(line, "go ") {
+			line = goLine.String()
+		}
+		out.WriteString(line)
+	}
+	return out.String() + "\n" + rest.String()
 }
 
 func writeFile(t *testing.T, path, body string) {
@@ -125,7 +177,7 @@ func TestScanResolution(t *testing.T) {
 	for _, tc := range resolveCases {
 		t.Run(tc.dir, func(t *testing.T) {
 			t.Parallel()
-			got, err := Scan(testContext(t), writeModule(t, resolveFixtures[tc.dir]))
+			got, err := scanFixture(t, resolveFixtures[tc.dir])
 			if err != nil {
 				t.Fatalf("Scan() err = %v", err)
 			}
@@ -147,7 +199,65 @@ func TestScanEndedContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	root := writeModule(t, fixtures["helper"])
-	if _, err := Scan(ctx, root); !errors.Is(err, context.Canceled) {
+	if _, err := scanTargets(ctx, root, fixtureTargets); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Scan(ended context) err = %v, want errors.Is(_, context.Canceled)", err)
+	}
+}
+
+// TestScanLoader replays the loader, flow and resolution cases: one fixture per accepted review
+// thread, each with the findings in line order.
+func TestScanLoader(t *testing.T) {
+	t.Parallel()
+	for _, tc := range loaderCases {
+		t.Run(tc.dir, func(t *testing.T) {
+			t.Parallel()
+			got, err := scanFixture(t, loaderFixtures[tc.dir])
+			if err != nil {
+				t.Fatalf("Scan() err = %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("Scan() = %v, want %d findings %q", got, len(tc.want), tc.want)
+			}
+			for i, w := range tc.want {
+				if !strings.Contains(got[i].String(), w) {
+					t.Fatalf("finding %d = %q, want it to contain %q", i, got[i], w)
+				}
+			}
+		})
+	}
+}
+
+// TestAwaitScanPrefersEndedContext covers a result and a cancellation that are ready together:
+// the cancellation wins on every attempt, so select's random choice cannot return the findings.
+func TestAwaitScanPrefersEndedContext(t *testing.T) {
+	t.Parallel()
+	for range 200 {
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan scanResult, 1)
+		done <- scanResult{findings: []Finding{{Pos: "a.go:1"}}}
+		cancel()
+		got, err := awaitScan(ctx, "root", done)
+		if !errors.Is(err, context.Canceled) || got != nil {
+			t.Fatalf("awaitScan() = %v, %v; want nil and context.Canceled", got, err)
+		}
+	}
+}
+
+// TestDedupe covers the key: a repeat of file, line, column and message is dropped, a second
+// column on the same line stays, and the result is sorted.
+func TestDedupe(t *testing.T) {
+	t.Parallel()
+	mk := func(file string, line, col int, msg string) Finding {
+		return Finding{Pos: file, Message: msg, file: file, line: line, col: col}
+	}
+	got := dedupe([]Finding{mk("b.go", 2, 1, "m"), mk("a.go", 3, 9, "m"), mk("a.go", 3, 2, "m"), mk("a.go", 3, 2, "m"), mk("a.go", 3, 2, "n")})
+	want := []Finding{mk("a.go", 3, 2, "m"), mk("a.go", 3, 2, "n"), mk("a.go", 3, 9, "m"), mk("b.go", 2, 1, "m")}
+	if len(got) != len(want) {
+		t.Fatalf("dedupe() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("dedupe()[%d] = %v, want %v", i, got[i], want[i])
+		}
 	}
 }

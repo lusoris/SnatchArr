@@ -9,40 +9,34 @@ import (
 	"go/token"
 	"go/types"
 	"strconv"
+
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
 )
 
 // hookCalls are the fx functions whose first argument is a start hook.
 var hookCalls = map[string]bool{"StartHook": true, "StartStopHook": true}
 
-// hookFindings reports the start hooks of f whose context reaches a fixed deadline.
-func (idx index) hookFindings(prog *program, fset *token.FileSet, root string, f *file) []Finding {
-	if importName(f, fxPath) == "" {
-		return nil
-	}
+// hookFindings reports the start hooks of pkg whose context reaches a fixed deadline.
+func (p *program) hookFindings(pkg *packages.Package) []Finding {
 	var out []Finding
-	ast.Inspect(f.ast, func(n ast.Node) bool {
-		if hook := startHook(n, prog.info); hook != nil {
-			if msg := idx.hookMessage(prog, hook); msg != "" {
-				out = append(out, newFinding(fset, root, hook.Pos(), msg))
+	for _, f := range pkg.Syntax {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if hook := startHook(n, pkg.TypesInfo); hook != nil {
+				if msg := p.hookMessage(pkg.TypesInfo, hook); msg != "" {
+					out = append(out, p.finding(hook.Pos(), msg))
+				}
 			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 	return out
 }
 
-// importName returns the local name of path in f, or "" when f does not import it.
-func importName(f *file, path string) string {
-	for name, p := range f.imports {
-		if p == path {
-			return name
-		}
-	}
-	return ""
-}
-
 // startHook returns the start function of an fx.Hook literal's OnStart field or of an
-// fx.StartHook or fx.StartStopHook call, or nil when n is neither.
+// fx.StartHook or fx.StartStopHook call, or nil when n is neither. Both are recognized by the
+// object they use, so a dot import, an alias and explicit type arguments all match, and a local
+// declaration of the same name does not.
 func startHook(n ast.Node, info *types.Info) ast.Expr {
 	switch t := n.(type) {
 	case *ast.CompositeLit:
@@ -55,12 +49,13 @@ func startHook(n ast.Node, info *types.Info) ast.Expr {
 
 // hookLiteralStart returns the OnStart value of an fx.Hook literal, or nil.
 func hookLiteralStart(lit *ast.CompositeLit, info *types.Info) ast.Expr {
-	if !isFxSelector(lit.Type, info, "Hook") {
+	named, ok := types.Unalias(info.TypeOf(lit)).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != fxPath || named.Obj().Name() != "Hook" {
 		return nil
 	}
 	for _, el := range lit.Elts {
-		kv, ok := el.(*ast.KeyValueExpr)
-		if !ok {
+		kv, isKV := el.(*ast.KeyValueExpr)
+		if !isKV {
 			continue
 		}
 		if key, isIdent := kv.Key.(*ast.Ident); isIdent && key.Name == "OnStart" {
@@ -72,63 +67,144 @@ func hookLiteralStart(lit *ast.CompositeLit, info *types.Info) ast.Expr {
 
 // hookCallStart returns the start function of an fx.StartHook or fx.StartStopHook call, or nil.
 func hookCallStart(call *ast.CallExpr, info *types.Info) ast.Expr {
-	sel, ok := call.Fun.(*ast.SelectorExpr)
-	if !ok || !hookCalls[sel.Sel.Name] || !isFxSelector(sel, info, sel.Sel.Name) || len(call.Args) == 0 {
+	fn, ok := calleeObject(call.Fun, info).(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != fxPath || !hookCalls[fn.Name()] || len(call.Args) == 0 {
 		return nil
 	}
 	return call.Args[0]
 }
 
-// isFxSelector reports whether expr selects name from the imported Fx package.
-func isFxSelector(expr ast.Expr, info *types.Info, name string) bool {
-	sel, ok := expr.(*ast.SelectorExpr)
-	if !ok || sel.Sel.Name != name {
-		return false
+// maxUnwrap bounds the parentheses and type-argument lists unwrap strips (HISS-02).
+const maxUnwrap = 16
+
+// unwrap strips parentheses and type-argument lists from a call target, in a bounded loop.
+func unwrap(expr ast.Expr) ast.Expr {
+	for range maxUnwrap {
+		switch t := expr.(type) {
+		case *ast.ParenExpr:
+			expr = t.X
+		case *ast.IndexExpr:
+			expr = t.X
+		case *ast.IndexListExpr:
+			expr = t.X
+		default:
+			return expr
+		}
 	}
-	x, ok := sel.X.(*ast.Ident)
-	if !ok {
-		return false
+	return expr
+}
+
+// calleeObject returns the object a call target names: an identifier (also a dot-imported one)
+// or the selected name of a qualified identifier or method.
+func calleeObject(target ast.Expr, info *types.Info) types.Object {
+	switch t := unwrap(target).(type) {
+	case *ast.Ident:
+		return info.Uses[t]
+	case *ast.SelectorExpr:
+		return info.Uses[t.Sel]
 	}
-	pkg, ok := info.Uses[x].(*types.PkgName)
-	return ok && pkg.Imported().Path() == fxPath
+	return nil
 }
 
 // hookMessage explains how the start hook's context reaches a fixed deadline, or returns "".
-func (idx index) hookMessage(prog *program, hook ast.Expr) string {
-	lit, ok := ast.Unparen(hook).(*ast.FuncLit)
-	if !ok {
-		if idx.reaching(prog.callees(hook), 0) != nil {
+func (p *program) hookMessage(info *types.Info, hook ast.Expr) string {
+	if lit, ok := ast.Unparen(hook).(*ast.FuncLit); ok {
+		return p.literalMessage(lit)
+	}
+	for _, fn := range p.hookTargets(info, hook) {
+		if p.paramReaches(fn, 0) != nil {
 			return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes"
 		}
+	}
+	return ""
+}
+
+// literalMessage is hookMessage for a hook written as a function literal.
+func (p *program) literalMessage(lit *ast.FuncLit) string {
+	fn := p.lits[lit]
+	if fn == nil || len(fn.Params) == 0 || !isContext(fn.Params[0].Type()) || fn.Params[0].Name() == "_" {
 		return ""
 	}
-	param := hookContext(prog, lit)
-	if param == nil {
-		return ""
-	}
-	res := follow(prog, lit.Body, param)
+	res := p.follow(fn.Params[0])
 	if res.deadline {
 		return "fx start hook wraps its start context in a fixed deadline; pass the context on as it comes"
 	}
-	for _, p := range res.passings {
-		if fn := idx.reaching(p.callees, p.arg); fn != nil {
-			return "fx start hook passes its start context to " + funcKey(fn) + " (argument " + strconv.Itoa(p.position) +
+	for _, ps := range res.passings {
+		if p.idx.reaches(ps.callee, ps.arg) {
+			return "fx start hook passes its start context to " + funcKey(ps.callee) + " (argument " + strconv.Itoa(ps.position) +
 				"), which wraps it in a fixed deadline; fx already bounds start, so pass the context on as it comes"
 		}
 	}
 	return ""
 }
 
-// hookContext returns the first parameter of a hook literal when it is a named context.Context.
-func hookContext(prog *program, lit *ast.FuncLit) types.Object {
-	if lit.Type.Params == nil || len(lit.Type.Params.List) == 0 || len(lit.Type.Params.List[0].Names) == 0 {
+// hookTargets names the functions a start hook that is not a literal may be: a function, a method
+// through its receiver (a promoted one as its wrapper), or for an interface method, that method
+// on every module type that implements the interface.
+func (p *program) hookTargets(info *types.Info, hook ast.Expr) []*ssa.Function {
+	switch t := unwrap(hook).(type) {
+	case *ast.Ident:
+		if fn, ok := info.Uses[t].(*types.Func); ok {
+			return nonNil(p.ssa.FuncValue(fn))
+		}
+	case *ast.SelectorExpr:
+		sel := info.Selections[t]
+		if sel == nil {
+			if fn, ok := info.Uses[t.Sel].(*types.Func); ok {
+				return nonNil(p.ssa.FuncValue(fn))
+			}
+			return nil
+		}
+		if sel.Kind() != types.MethodVal {
+			return nil
+		}
+		if iface, isIface := sel.Recv().Underlying().(*types.Interface); isIface {
+			if m, ok := sel.Obj().(*types.Func); ok {
+				return p.implementersOf(iface, m)
+			}
+			return nil
+		}
+		return nonNil(p.ssa.MethodValue(sel))
+	}
+	return nil
+}
+
+// nonNil wraps fn in a slice, empty when fn is nil.
+func nonNil(fn *ssa.Function) []*ssa.Function {
+	if fn == nil {
 		return nil
 	}
-	obj := prog.info.Defs[lit.Type.Params.List[0].Names[0]]
-	if obj == nil || obj.Name() == "_" || !isContext(obj.Type()) {
+	return []*ssa.Function{fn}
+}
+
+// paramReaches returns the function whose fixed deadline the source parameter n of fn reaches, or
+// nil. A declared function answers from the index; a wrapper is followed into the function it
+// stands for.
+func (p *program) paramReaches(fn *ssa.Function, n int) *ssa.Function {
+	if fn.Signature.Recv() != nil {
+		n++
+	}
+	if p.idx.reaches(fn, n) {
+		return fn
+	}
+	if !isWrapper(fn) || n >= len(fn.Params) {
 		return nil
 	}
-	return obj
+	res := p.follow(fn.Params[n])
+	if res.deadline {
+		return fn
+	}
+	for _, ps := range res.passings {
+		if p.idx.reaches(ps.callee, ps.arg) {
+			return ps.callee
+		}
+	}
+	return nil
+}
+
+// finding places msg at pos as a root-relative file:line.
+func (p *program) finding(pos token.Pos, msg string) Finding {
+	return newFinding(p.fset, p.root, pos, msg)
 }
 
 // maxSelectorDepth bounds the selector chain exprName renders (HISS-02).

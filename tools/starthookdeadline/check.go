@@ -8,35 +8,32 @@
 // while the start deadline still has time left (issue 1499). The Semgrep rule
 // fx-start-hook-fixed-timeout (.semgrep.yml) sees a deadline written inside the hook only.
 //
-// Each build-constrained variant is type-checked with go/types in dependency order, without the go
-// command: context and time are small checked stubs, every other package outside the module is
-// an empty package, so selectors on it resolve to nothing. Calls resolve by object identity:
-// functions, methods through their receiver's type and struct fields, and interface methods to
-// that method on every module type that implements the interface. The variables holding a start
-// context are followed in source order through assignments, nested blocks and closures, and
-// through the context results of WithCancel, WithCancelCause, WithValue, errgroup.WithContext
-// and signal.NotifyContext. Not followed: contexts stored in struct fields, maps or channels,
-// calls through function values, and methods of types declared outside the module.
+// The module is loaded with golang.org/x/tools/go/packages, once per GOOS/GOARCH target the
+// repository builds for (repositoryTargets) and once per custom build tag, on the first target;
+// the go command alone decides which files each load selects, from file names, //go:build lines
+// and go.mod. Every dependency is loaded with its types (from export data), so fx and context calls
+// resolve by object identity, whatever the import form. golang.org/x/tools/go/ssa gives the data flow:
+// its phi nodes join the branches and loops of the source. The variables holding a start context
+// are followed through assignments, closures, and the context results of WithCancel,
+// WithCancelCause, WithValue, errgroup.WithContext and signal.NotifyContext. A call resolves to
+// its function, its method through the receiver's type (a promoted one through the embedded
+// field), or for an interface method to that method on every module type that implements the
+// interface. Not followed: contexts stored in struct fields, maps or channels, calls through
+// function values other than literals, and functions outside the module.
+//
+// The load needs the go command and every module of the build graph in the module cache (or a
+// reachable proxy, as the caller's environment allows); a module it cannot get fails the scan.
 package starthookdeadline
 
 import (
 	"cmp"
 	"context"
 	"fmt"
-	"go/ast"
-	"go/build/constraint"
-	"go/parser"
 	"go/token"
-	"io/fs"
-	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 )
-
-// maxFiles bounds the files one scan reads (HISS-02).
-const maxFiles = 20000
 
 const (
 	contextPath  = "context"
@@ -44,14 +41,6 @@ const (
 	fxPath       = "go.uber.org/fx"
 	signalPath   = "os/signal"
 )
-
-// skippedDirs are never scanned: dependencies, fixtures, the SPA, and generated code.
-var skippedDirs = map[string]bool{
-	"node_modules": true,
-	"testdata":     true,
-	"vendor":       true,
-	"web":          true,
-}
 
 // Finding is one start hook whose context reaches a fixed deadline.
 type Finding struct {
@@ -64,14 +53,6 @@ type Finding struct {
 
 func (f Finding) String() string { return f.Pos + ": " + f.Message }
 
-// file is one parsed source file with its package path, imports, and build expression.
-type file struct {
-	pkg       string
-	ast       *ast.File
-	imports   map[string]string // local name -> import path
-	buildExpr constraint.Expr
-}
-
 // scanResult carries the outcome of the scan goroutine.
 type scanResult struct {
 	findings []Finding
@@ -80,174 +61,100 @@ type scanResult struct {
 
 // Scan reports every start hook under root (a module root holding go.mod) whose start context
 // reaches a fixed deadline, sorted by file, line and column. It returns ctx's error when ctx ends
-// first, also while a file read is pending.
+// first, also when the result is ready at the same time, and while a load is pending.
 func Scan(ctx context.Context, root string) ([]Finding, error) {
+	return scanTargets(ctx, root, repositoryTargets)
+}
+
+// scanTargets is Scan for an explicit list of targets; the custom-tag loads use the first one.
+func scanTargets(ctx context.Context, root string, targets []target) ([]Finding, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("scan %s: %w", root, err)
 	}
 	done := make(chan scanResult, 1)
 	go func() {
-		findings, err := scan(ctx, root)
+		findings, err := scan(ctx, root, targets)
 		done <- scanResult{findings: findings, err: err}
 	}()
+	return awaitScan(ctx, root, done)
+}
+
+// awaitScan waits for the scan result or the end of ctx. When both are ready the end of ctx wins:
+// a result produced after ctx ended is not trusted.
+func awaitScan(ctx context.Context, root string, done <-chan scanResult) ([]Finding, error) {
 	select {
 	case res := <-done:
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("scan %s: %w", root, err)
+		}
 		return res.findings, res.err
 	case <-ctx.Done():
 		return nil, fmt.Errorf("scan %s: %w", root, ctx.Err())
 	}
 }
 
-// scan parses and type-checks the module under root and collects the findings of every file.
-func scan(ctx context.Context, root string) ([]Finding, error) {
-	module, err := modulePath(root)
-	if err != nil {
-		return nil, err
-	}
-	fset := token.NewFileSet()
-	files, err := parseModule(ctx, fset, root, module)
-	if err != nil {
-		return nil, err
-	}
-	sets, err := variantSets(files)
-	if err != nil {
-		return nil, fmt.Errorf("build variants: %w", err)
+// scan loads the module once per target and once per custom build tag, and collects the findings.
+func scan(ctx context.Context, root string, targets []target) ([]Finding, error) {
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("scan %s: no targets", root)
 	}
 	var out []Finding
-	seen := map[string]bool{}
-	for _, variant := range sets {
+	loads := slices.Clone(targets)
+	for i := 0; i < len(loads) && i < len(targets)+maxTags; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("scan %s: %w", root, err)
 		}
-		found, err := scanVariant(fset, root, variant)
+		found, tags, err := scanTarget(ctx, root, loads[i])
 		if err != nil {
-			return nil, fmt.Errorf("scan variant: %w", err)
+			return nil, fmt.Errorf("scan %s for %s/%s %v: %w", root, loads[i].goos, loads[i].goarch, loads[i].tags, err)
 		}
-		for _, finding := range found {
-			if key := finding.String(); !seen[key] {
-				seen[key] = true
-				out = append(out, finding)
+		out = append(out, found...)
+		if i == 0 {
+			if len(tags) > maxTags {
+				return nil, fmt.Errorf("build constraints use %d custom tags; maximum is %d", len(tags), maxTags)
+			}
+			for _, tag := range tags {
+				loads = append(loads, target{goos: loads[0].goos, goarch: loads[0].goarch, tags: []string{tag}})
 			}
 		}
 	}
-	slices.SortFunc(out, func(a, b Finding) int {
-		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.col, b.col))
-	})
-	return out, nil
+	return dedupe(out), nil
 }
 
-// scanVariant checks one build-consistent file set and collects its hook findings.
-func scanVariant(fset *token.FileSet, root string, files []file) ([]Finding, error) {
-	prog, err := check(fset, files)
+// scanTarget loads the module for one target and collects its hook findings; it also returns the
+// custom build tags of the files that load left out.
+func scanTarget(ctx context.Context, root string, tgt target) ([]Finding, []string, error) {
+	prog, tags, err := loadProgram(ctx, root, tgt)
 	if err != nil {
-		return nil, fmt.Errorf("type-check variant: %w", err)
+		return nil, nil, err
 	}
-	idx := buildIndex(prog, files)
-	idx.propagate()
+	prog.analyze()
 	var out []Finding
-	for i := range files {
-		out = append(out, idx.hookFindings(prog, fset, root, &files[i])...)
+	for _, pkg := range prog.pkgs {
+		out = append(out, prog.hookFindings(pkg)...)
 	}
-	return out, nil
+	return out, tags, nil
 }
 
-// modulePath reads the module line of root/go.mod.
-func modulePath(root string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(root, "go.mod")) // #nosec G304 -- the module root the caller names
-	if err != nil {
-		return "", fmt.Errorf("read go.mod: %w", err)
-	}
-	for line := range strings.Lines(string(data)) {
-		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "module "); ok {
-			return strings.Trim(strings.TrimSpace(rest), `"`), nil
-		}
-	}
-	return "", fmt.Errorf("go.mod under %s has no module line", root)
-}
-
-// parseModule parses every non-test Go file of the module, checking ctx before each file.
-func parseModule(ctx context.Context, fset *token.FileSet, root, module string) ([]file, error) {
-	var files []file
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return skipDir(path, root, d.Name())
-		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
-			return nil
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr
-		}
-		if len(files) >= maxFiles {
-			return fmt.Errorf("more than %d Go files under %s", maxFiles, root)
-		}
-		f, err := parseFile(fset, root, module, path)
-		if err != nil {
-			return err
-		}
-		files = append(files, f)
-		return nil
+// dedupe sorts findings by file, line, column and message and drops repeats of all four, which
+// the same file produces under several targets.
+func dedupe(findings []Finding) []Finding {
+	slices.SortStableFunc(findings, func(a, b Finding) int {
+		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.col, b.col), cmp.Compare(a.Message, b.Message))
 	})
-	if err != nil {
-		return nil, fmt.Errorf("scan %s: %w", root, err)
-	}
-	return files, nil
-}
-
-// skipDir returns fs.SkipDir for directories the scan leaves out, nested modules included.
-func skipDir(path, root, name string) error {
-	if path == root {
-		return nil
-	}
-	if skippedDirs[name] || strings.HasPrefix(name, ".") {
-		return fs.SkipDir
-	}
-	if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
-		return fs.SkipDir
-	}
-	return nil
-}
-
-// parseFile parses one file and records its package path and import names.
-func parseFile(fset *token.FileSet, root, module, path string) (file, error) {
-	parsed, err := parser.ParseFile(fset, path, nil, parser.ParseComments|parser.SkipObjectResolution)
-	if err != nil {
-		return file{}, fmt.Errorf("parse %s: %w", path, err)
-	}
-	buildExpr, err := fileBuildExpr(parsed)
-	if err != nil {
-		return file{}, fmt.Errorf("build constraint in %s: %w", path, err)
-	}
-	rel, err := filepath.Rel(root, filepath.Dir(path))
-	if err != nil {
-		return file{}, fmt.Errorf("relative path of %s: %w", path, err)
-	}
-	pkg := module
-	if rel != "." {
-		pkg = module + "/" + filepath.ToSlash(rel)
-	}
-	imports := map[string]string{}
-	for _, spec := range parsed.Imports {
-		ipath, err := strconv.Unquote(spec.Path.Value)
-		if err != nil {
-			return file{}, fmt.Errorf("import path in %s: %w", path, err)
-		}
-		name := ipath[strings.LastIndex(ipath, "/")+1:]
-		if spec.Name != nil {
-			name = spec.Name.Name
-		}
-		imports[name] = ipath
-	}
-	return file{pkg: pkg, ast: parsed, imports: imports, buildExpr: buildExpr}, nil
+	return slices.CompactFunc(findings, func(a, b Finding) bool {
+		return a.file == b.file && a.line == b.line && a.col == b.col && a.Message == b.Message
+	})
 }
 
 // newFinding places msg at pos as a root-relative file:line.
 func newFinding(fset *token.FileSet, root string, pos token.Pos, msg string) Finding {
 	p := fset.Position(pos)
-	rel, err := filepath.Rel(root, p.Filename)
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		abs = root
+	}
+	rel, err := filepath.Rel(abs, p.Filename)
 	if err != nil {
 		rel = p.Filename
 	}
