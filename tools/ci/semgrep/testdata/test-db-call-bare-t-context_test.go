@@ -188,6 +188,15 @@ func testDBCallBareTContextDerived(t *testing.T, st store) {
 	_, _ = st.Pool().Exec(ctx, "SELECT 1")
 }
 
+// testDBCallWithoutCancel checks that removing a deadline is detected at a database call.
+func testDBCallWithoutCancel(t *testing.T, st store) {
+	// ruleid: test-db-call-bare-t-context
+	_, _ = st.Pool().Exec(context.WithoutCancel(testctx.Deadline(t, storetest.DBTimeout)), "SELECT 1")
+
+	// ok: test-db-call-bare-t-context
+	_, _ = st.Pool().Exec(context.WithValue(testctx.Deadline(t, storetest.DBTimeout), contextKey{}, "value"), "SELECT 1")
+}
+
 // testDBCallBareBContext covers the benchmark testing receiver.
 func testDBCallBareBContext(b *testing.B, st store) {
 	// ruleid: test-db-call-bare-t-context

@@ -346,6 +346,8 @@ rules:
       - pattern: '($T : *testing.T).Context()'
       - pattern: '($B : *testing.B).Context()'
       - pattern: '($TB : testing.TB).Context()'
+      # WithoutCancel removes the deadline even when its argument was sanitized.
+      - pattern: context.WithoutCancel(...)
     pattern-sanitizers:
       - pattern: context.WithTimeout(...)
       - pattern: context.WithDeadline(...)

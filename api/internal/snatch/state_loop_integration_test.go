@@ -6,11 +6,13 @@ package snatch
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jonboulle/clockwork"
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -269,16 +271,16 @@ func TestStateLoop_RefreshInstanceStamina_CreatesNoPolicyRow(t *testing.T) {
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
 
-	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); err == nil {
-		t.Fatal("GetPolicy before tick succeeded, want ErrNoRows")
+	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("GetPolicy before tick error = %v, want ErrNoRows", err)
 	}
 
 	if err := f.loop.Tick(t.Context()); err != nil {
 		t.Fatalf("Tick() = %v", err)
 	}
 
-	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); err == nil {
-		t.Fatal("GetPolicy after tick succeeded: metrics loop must be read-only and not create a policy row")
+	if _, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), instID); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("GetPolicy after tick error = %v, want ErrNoRows: metrics loop must be read-only", err)
 	}
 }
 

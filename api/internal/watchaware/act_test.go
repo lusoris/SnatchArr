@@ -550,7 +550,7 @@ func TestActPending_Negative_ReleasedSeriesNeverNarrowed(t *testing.T) {
 
 	// Plant an unmonitor decision with would_act=true and applied_at=nil for series 42
 	uID := uuid.New()
-	_ = env.st.Q().UpsertGateDecision(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateDecisionParams{
+	if err := env.st.Q().UpsertGateDecision(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateDecisionParams{
 		ID:           uID,
 		InstanceID:   instID,
 		SeriesID:     42,
@@ -559,7 +559,9 @@ func TestActPending_Negative_ReleasedSeriesNeverNarrowed(t *testing.T) {
 		WouldAct:     true,
 		Reason:       "planted unmonitor",
 		DecidedAt:    now,
-	})
+	}); err != nil {
+		t.Fatalf("plant unmonitor gate decision: %v", err)
+	}
 
 	// Reset writer calls
 	writer.mu.Lock()
