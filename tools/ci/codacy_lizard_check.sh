@@ -23,17 +23,29 @@ root="$(cd "$here/../.." && pwd)"
 requirements="$root/tools/lizard/requirements.txt"
 mkdir -p "$cache"
 cache="$(cd "$cache" && pwd)"
-venv_key="$(python3 -I -c 'import hashlib, sys; digest = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12]; print(digest + "-" + sys.implementation.name + "-" + str(sys.version_info.major) + "." + str(sys.version_info.minor))' "$requirements")"
-venv="$cache/lizard-$venv_key"
 build=""
 aside=""
-# Remove the private build directory and any displaced environment; also runs on INT and TERM.
+snapshot=""
+# Remove the private build directory, any displaced environment and the requirements snapshot;
+# also runs on INT and TERM.
 cleanup() {
   [ -z "$build" ] || rm -rf "$build"
   [ -z "$aside" ] || rm -rf "$aside"
+  [ -z "$snapshot" ] || rm -f "$snapshot"
   build=""
   aside=""
+  snapshot=""
 }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# One copy of the requirements file names the cache key and feeds pip, so a change of the file in
+# between cannot publish an install of other requirements under the old key. It sits outside the
+# cache, so a run that reuses an environment still writes nothing there.
+snapshot="$(mktemp "${TMPDIR:-/tmp}/lizard-req.XXXXXX")"
+cp "$requirements" "$snapshot"
+venv_key="$(python3 -I -c 'import hashlib, sys; digest = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12]; print(digest + "-" + sys.implementation.name + "-" + str(sys.version_info.major) + "." + str(sys.version_info.minor))' "$snapshot")"
+venv="$cache/lizard-$venv_key"
 # An environment is usable only when its own interpreter imports every module the check needs.
 usable() {
   "$1/bin/python" -I -c 'import lizard, pathspec, pygments, yaml' >/dev/null 2>&1
@@ -49,7 +61,7 @@ install_env() {
   python3 -m venv "$build"
   # A 15 s socket timeout and 2 retries bound each download, as in pyyaml_venv.sh.
   "$build/bin/python" -I -m pip install --quiet --disable-pip-version-check --timeout 15 --retries 2 \
-    --require-hashes -r "$requirements"
+    --require-hashes -r "$snapshot"
   if ! usable "$build"; then
     echo "codacy-lizard: the new environment cannot import its requirements" >&2
     return 1
@@ -97,9 +109,6 @@ replace() {
     return 1
   fi
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 if ! usable "$venv"; then
   install_env
   publish

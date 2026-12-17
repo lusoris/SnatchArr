@@ -60,6 +60,8 @@ if [ "$1 $2" = '-m venv' ]; then
   mkdir -p "$3/bin"
   cp "$FAKE_INTERPRETER" "$3/bin/python"
   chmod +x "$3/bin/python"
+  # FAKE_MUTATE_REQ: change the requirements file after the wrapper keyed the cache, before pip.
+  [ -z "${FAKE_MUTATE_REQ:-}" ] || echo '# changed after keying' >> "$FAKE_MUTATE_REQ"
   exit 0
 fi
 exec "$REAL_PYTHON3" "$@"
@@ -74,6 +76,11 @@ if [ "$2" = -c ]; then
 fi
 if [ "$2" = -m ]; then
   echo "$*" >> "$FAKE_LOG"
+  prev=
+  for arg in "$@"; do
+    [ "$prev" != -r ] || cp "$arg" "$FAKE_LOG.req"
+    prev=$arg
+  done
   : > "$FAKE_RV/$$"
   waited=0
   while [ "$(ls "$FAKE_RV" | wc -l)" -lt "${FAKE_PEERS:-1}" ] && [ "$waited" -lt 50 ]; do
@@ -138,6 +145,33 @@ case " $(cat "$fresh.log") " in
         echo 'ok   pip install runs through bin/python -I and names a socket timeout and a retry count' ;;
     *) fail "pip install without -I -m pip, --timeout 15 --retries 2 or --require-hashes: $(cat "$fresh.log")" ;;
 esac
+
+# The requirements file changes between keying and install: the planted `python3 -m venv` appends to it
+# after the wrapper named the cache key. The key and the install must come from one snapshot, so pip
+# must read the content that was hashed, and the environment is published under that key. The wrapper
+# runs from a copy of its tree, so the repository file stays untouched.
+mutroot=$work/mutroot
+mkdir -p "$mutroot/tools/ci" "$mutroot/tools/lizard"
+cp "$wrapper" "$HERE/file_lock.sh" "$mutroot/tools/ci/"
+cp "$requirements" "$mutroot/tools/lizard/requirements.txt"
+mutated=$work/mutated
+mkdir -p "$mutated.rv"
+status=0
+bounded 60 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+    FAKE_LOG="$mutated.log" FAKE_RV="$mutated.rv" FAKE_MUTATE_REQ="$mutroot/tools/lizard/requirements.txt" \
+    sh "$mutroot/tools/ci/codacy_lizard_check.sh" "$mutated" --self-test > "$work/out" 2>&1 || status=$?
+if [ "$status" -ne 0 ]; then
+    cat "$work/out"
+    fail "changed requirements: wrapper exited $status"
+fi
+file_hash() {
+    python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])' "$1"
+}
+[ "$(file_hash "$mutroot/tools/lizard/requirements.txt")" != "$requirements_hash" ] || fail 'changed requirements: the plant did not change the file'
+mutated_venv=$(only_env "$mutated" 'changed requirements')
+[ "${mutated_venv##*/lizard-}" = "$cache_key" ] || fail "changed requirements: published under ${mutated_venv##*/}, expected lizard-$cache_key"
+[ "$(file_hash "$mutated.log.req")" = "$requirements_hash" ] || fail 'changed requirements: pip installed other requirements than the ones the cache key names'
+echo 'ok   requirements changed between keying and install: the install matches the cache key'
 
 # A usable environment is reused without any write.
 touch "$work/stamp"

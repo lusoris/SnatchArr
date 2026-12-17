@@ -19,7 +19,6 @@ import re
 import subprocess  # nosec B404  # fixed git argv, no shell or network
 import sys
 import tempfile
-from collections import Counter
 from collections.abc import Iterable
 from contextlib import redirect_stderr
 from datetime import UTC, date, datetime, timedelta
@@ -195,23 +194,31 @@ def source_findings(name: str, source: str) -> list[dict[str, object]]:
 def parameter_findings(name: str, functions: Iterable) -> list[dict[str, object]]:
     """Report functions above the parameter limit with an identity unique per file.
 
-    A name shared by several findings of the file is replaced by Lizard's long name, which
-    carries the parameter list; findings that still collide keep the largest value.
+    The identity is Lizard's name, which keeps the container Lizard reports (C++ and Java
+    classes) and never the parameter list or a sibling's count. Functions sharing a name
+    (overloads, same-named methods of several classes, scopes Lizard does not report) are
+    ranked by value, largest first: the first keeps the bare name, the nth is `name#n`.
+    No violation is merged or dropped. A sibling that stays within the limit, or is
+    added or removed within it, changes no identity, and shrinking any function never
+    raises the value recorded under any identity, so the shrink-only check holds.
     """
     over = [f for f in functions if f.parameter_count > LIMITS[PARAM_PATTERN]]
-    shared = {n for n, count in Counter(f.name for f in over).items() if count > 1}
-    found: dict[str, dict[str, object]] = {}
+    by_name: dict[str, list] = {}
     for function in over:
-        label = function.long_name if function.name in shared else function.name
-        known = found.get(label)
-        if known is None or function.parameter_count > known["value"]:
-            found[label] = {
-                "patternId": PARAM_PATTERN,
-                "filePath": name,
-                "functionName": label,
-                "value": function.parameter_count,
-            }
-    return list(found.values())
+        by_name.setdefault(function.name, []).append(function)
+    found = []
+    for label, group in by_name.items():
+        group.sort(key=lambda f: (-f.parameter_count, f.long_name))
+        for rank, function in enumerate(group, 1):
+            found.append(
+                {
+                    "patternId": PARAM_PATTERN,
+                    "filePath": name,
+                    "functionName": label if rank == 1 else f"{label}#{rank}",
+                    "value": function.parameter_count,
+                }
+            )
+    return found
 
 
 def key(item: dict[str, object]) -> tuple[str, str, str]:
@@ -515,6 +522,127 @@ def self_test_thresholds() -> None:
         print(f"ok   {label}: {want} new finding")
 
 
+def cpp_source(classes: dict[str, list[tuple[int, str]]]) -> str:
+    """Return C++ classes whose methods are named f, one per (parameter count, type)."""
+    text = ""
+    for owner, methods in classes.items():
+        body = "".join(
+            f" void f({', '.join(f'{kind} p{i}' for i in range(count))}) {{}}\n"
+            for count, kind in methods
+        )
+        text += f"class {owner} {{\n{body}}};\n"
+    return text
+
+
+def python_source(counts: list[int]) -> str:
+    """Return one Python class per count, each with a method f of that many parameters."""
+    return "".join(
+        f"class C{n}:\n    def f(self, {', '.join(f'p{i}' for i in range(count))}):\n"
+        "        pass\n"
+        for n, count in enumerate(counts)
+    )
+
+
+def measure_source(name: str, source: str) -> dict:
+    """Return the findings of one source keyed by identity, refusing a duplicate."""
+    items = source_findings(name, source)
+    found = {key(item): item for item in items}
+    if len(found) != len(items):
+        raise CheckError(f"self-test {name}: duplicate identity")
+    return found
+
+
+def recorded_entries(found: dict) -> dict:
+    """Return findings as baseline entries with valid metadata, as parse_baseline reads."""
+    meta = {
+        "entered": "2026-11-15",
+        "expires": "2027-03-15",
+        "category": "D",
+        "issue": "1179",
+        "reason": "valid self-test baseline reason",
+    }
+    return {identity: {**item, **meta} for identity, item in found.items()}
+
+
+def shrinks_only(label: str, before: dict, after: dict) -> None:
+    """Refuse a scan of a shrunk source that reports a new or grown finding."""
+    grown = [p for p in compare_scan(after, before) if not p.startswith("stale ")]
+    if grown:
+        raise CheckError(f"self-test {label}: shrink refused as growth: {grown}")
+    print(f"ok   {label}: no new or grown finding")
+
+
+def self_test_overload_shrink() -> None:
+    """Replay overloads that shrink or gain under-limit siblings: no identity moves."""
+    both = [(13, "int"), (14, "long")]
+    before = measure_source("Planted.cpp", cpp_source({"A": both}))
+    for label, methods in (
+        ("smaller overload reduced below the limit", [(12, "int"), (14, "long")]),
+        ("larger overload reduced below the limit", [(13, "int"), (12, "long")]),
+        ("larger overload reduced to the smaller one", [(13, "int"), (13, "long")]),
+        ("under-limit sibling added", [*both, (2, "char")]),
+    ):
+        after = measure_source("Planted.cpp", cpp_source({"A": methods}))
+        shrinks_only(label, before, after)
+    with_sibling = measure_source(
+        "Planted.cpp", cpp_source({"A": [*both, (2, "char")]})
+    )
+    shrinks_only("under-limit sibling removed", with_sibling, before)
+    shrunk = measure_source(
+        "Planted.cpp", cpp_source({"A": [(12, "int"), (14, "long")]})
+    )
+    if compare_base(recorded_entries(shrunk), recorded_entries(before)):
+        raise CheckError("self-test shrunk baseline: refused by the base compare")
+    print("ok   shrunk baseline: accepted by the base-ref shrink check")
+    grown = measure_source("Planted.cpp", cpp_source({"A": [*both, (15, "char")]}))
+    if not any(p.startswith("new ") for p in compare_scan(grown, before)):
+        raise CheckError("self-test overload added above the limit: accepted")
+    print("ok   overload added above the limit: refused as new")
+    kept = {k: v for k, v in before.items() if v["value"] == 14}
+    if [p for p in compare_scan(kept, before) if not p.startswith("stale ")]:
+        raise CheckError("self-test removed overload: surviving identity moved")
+    print("ok   one overload removed: the survivor keeps its identity")
+
+
+def self_test_scopes() -> None:
+    """Replay same-signature methods of several classes: each keeps its own finding."""
+    for label, name, source, want in (
+        ("two Python classes, one signature", "planted.py", python_source([13, 13]), 2),
+        (
+            "three Python classes, one signature",
+            "planted.py",
+            python_source([13] * 3),
+            3,
+        ),
+        (
+            "two C++ classes, one signature",
+            "Planted.cpp",
+            cpp_source({"A": [(13, "int")], "B": [(13, "int")]}),
+            2,
+        ),
+    ):
+        found = measure_source(name, source)
+        if len(found) != want:
+            raise CheckError(f"self-test {label}: want {want} findings, got {found}")
+        print(f"ok   {label}: {want} findings, none merged")
+    params = ", ".join(f"int p{i}" for i in range(13))
+    nested = f"class A {{\n class C {{\n void f({params}) {{}}\n }};\n void f({params}) {{}}\n}};\n"
+    for label, source in (
+        ("C++ classes", cpp_source({"A": [(13, "int")], "B": [(13, "int")]})),
+        ("nested C++ classes", nested),
+    ):
+        names = sorted(
+            identity[2] for identity in measure_source("Planted.cpp", source)
+        )
+        want = ["A::f", "B::f"] if "B" in source else ["A::C::f", "A::f"]
+        if names != want:
+            raise CheckError(f"self-test {label}: want {want}, got {names}")
+        print(f"ok   {label}: identities keep the class")
+    two = measure_source("planted.py", python_source([13, 13]))
+    one = measure_source("planted.py", python_source([13, 12]))
+    shrinks_only("one of two Python classes reduced below the limit", two, one)
+
+
 def self_test_overloads() -> None:
     """Replay identities of overloaded functions above the parameter limit."""
 
@@ -529,20 +657,22 @@ def self_test_overloads() -> None:
     )
     found = source_findings("Planted.java", source)
     names = sorted(str(item["functionName"]) for item in found)
-    if len(found) != 3 or len(set(names)) != 3 or "A::g" not in names:
-        raise CheckError(
-            f"self-test overloads: want 2 long names and A::g, got {names}"
-        )
-    print("ok   two overloads above 12 parameters: two findings, single name kept")
+    if names != ["A::f", "A::f#2", "A::g"]:
+        raise CheckError(f"self-test overloads: want A::f, A::f#2, A::g, got {names}")
+    print("ok   two overloads above 12 parameters: ranked, largest keeps the name")
     twin = SimpleNamespace(name="f", long_name="f(int a)", parameter_count=13)
     larger = SimpleNamespace(name="f", long_name="f(int a)", parameter_count=15)
     other = SimpleNamespace(name="f", long_name="f(long a)", parameter_count=14)
-    merged = parameter_findings("planted.cpp", [twin, larger, other])
-    if sorted(item["value"] for item in merged) != [14, 15]:
-        raise CheckError(
-            f"self-test equal long names: want values 14, 15, got {merged}"
-        )
-    print("ok   equal long names: one finding with the largest value")
+    ranked = parameter_findings("planted.cpp", [twin, larger, other])
+    if [(i["functionName"], i["value"]) for i in ranked] != [
+        ("f", 15),
+        ("f#2", 14),
+        ("f#3", 13),
+    ]:
+        raise CheckError(f"self-test equal long names: want 15, 14, 13, got {ranked}")
+    print("ok   equal long names: every finding kept, ranked by value")
+    self_test_overload_shrink()
+    self_test_scopes()
 
 
 def self_test_names_and_files() -> None:

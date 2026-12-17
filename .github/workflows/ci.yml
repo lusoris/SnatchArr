@@ -226,10 +226,15 @@ jobs:
           sh tools/ci/codacy_lizard_check.sh "$RUNNER_TEMP/lizard" --self-test
           sh tools/ci/codacy_lizard_check.sh "$RUNNER_TEMP/lizard"
       - name: The scan script refuses its planted cases
+        # Run after a failed Lizard step so a Lizard finding cannot hide the security scans; the
+        # job still fails on it. Not after cancellation, and not on a draft that stop-draft failed.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         run: |
           sh tools/ci/semgrep_scan_test.sh
           python3 -I tools/ci/exe_lookup_test.py
       - name: Replay the rule fixtures, then scan the tracked Go files
+        # Same condition as the first step after the Lizard step.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         # No rule pack is fetched from the registry; the fixtures sit in tools/ci/semgrep/testdata.
         run: |
           set -euo pipefail
@@ -237,9 +242,13 @@ jobs:
           docker pull --quiet "$SEMGREP_IMAGE"
           python3 -I tools/ci/semgrep_scan.py --image "$SEMGREP_IMAGE"
       - name: Install the pinned Codacy analysis CLI
+        # Same condition as the first step after the Lizard step.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         working-directory: tools/ci/codacy_opengrep
         run: npm ci --ignore-scripts --no-audit
       - name: Mirror Codacy Opengrep over tracked Python files
+        # Same condition as the first step after the Lizard step.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
         # With the repository secret CODACY_PROJECT_TOKEN (a Codacy repository API token), the scan
         # also compares the config with the patterns Codacy enables live; without it, it says so.
         env:
