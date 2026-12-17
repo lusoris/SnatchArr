@@ -49,7 +49,7 @@ expect_run() {
     out=$("$@" 2>&1)
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
+    if [ "$status" -ne "$want" ] || ! grep -qF -- "$text" <<<"$out"; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -343,6 +343,10 @@ old_close_tokenizer=$(printf '%s\n' \
 expect_run 'unterminated comment handed over at close is no text (older tokenizer)' 1 "empty section: ## Description" "$md_python" -I -c "$old_close_tokenizer" "$check" --template "$template" --body-file "$work/html-unterminated-comment.md"
 with_first_item comment-in-marker '- [<!-- note -->x] '"$first_item"
 expect 'comment inside task-marker brackets (CodeRabbit 4759472836)' 1 "missing checklist item: $first_item" "$work/comment-in-marker.md"
+with_first_item comment-before-checked "- <!-- note -->[x] $first_item"
+expect 'comment before checked task marker (Copilot 6138051736)' 1 "missing checklist item: $first_item" "$work/comment-before-checked.md"
+with_first_item comment-before-unchecked "- <!-- note -->[ ] $first_item not applicable"
+expect 'comment before unchecked task marker with same-line reason (Copilot 6138051736)' 1 "missing checklist item: $first_item" "$work/comment-before-unchecked.md"
 with_first_item comment-after-item "- [x] $first_item"' <!-- note -->'
 expect 'checked item with trailing HTML comment (CodeRabbit 4759472836)' 0 "ok (" "$work/comment-after-item.md"
 # shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
@@ -400,11 +404,11 @@ direct="contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@')"
 if grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile" &&
     grep -qxF '    types: [opened, edited, reopened, synchronize, ready_for_review]' "$policy" &&
     grep -qxF "    if: \${{ !$direct }}" "$policy" &&
-    printf '%s\n' "$job" | grep -qxF '    name: Pull request description' &&
-    printf '%s\n' "$job" | grep -qxF "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}" &&
-    printf '%s\n' "$job" | grep -qxF '        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"' &&
-    printf '%s\n' "$job" | grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' &&
-    printf '%s\n' "$job" | grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' &&
+    grep -qxF '    name: Pull request description' <<<"$job" &&
+    grep -qxF "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}" <<<"$job" &&
+    grep -qxF '        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"' <<<"$job" &&
+    grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' <<<"$job" &&
+    grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' <<<"$job" &&
     [ "$(grep -cF '"$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' "$policy")" -eq 2 ] &&
     ! grep -qF 'python3 -I tools/ci/pr_body_check.py' "$policy"; then
     echo "ok   wired into hooks-verify and the Pull request description job of commit-policy.yml (own trigger, base template, pinned parser)"
