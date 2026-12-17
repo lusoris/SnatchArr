@@ -46,17 +46,36 @@ pull_retry_signal() {
     kill "-$1" "$2" 2>/dev/null
 }
 
+# pull_retry_deadline_watch SECONDS KILL_AFTER MARKER PID: signal a timed-out command.
+pull_retry_deadline_watch() {
+    nap=
+    # Under set -e a failed kill (the sleep has ended) would end the trap with status 1.
+    trap 'kill "$nap" 2>/dev/null || exit 0; exit 0' TERM
+    sleep "$1" & nap=$! && wait "$nap"
+    echo expired >"$3"
+    pull_retry_signal TERM "$4" || exit 0
+    sleep "$2" & nap=$! && wait "$nap"
+    pull_retry_signal KILL "$4" || exit 0
+}
+
 # pull_retry_deadline [--foreground] [--kill-after=N | -k N] SECONDS COMMAND...: the part of GNU
 # timeout these scripts use, for hosts without it. Sends TERM to COMMAND after SECONDS and KILL
 # N seconds later (default 0; SECONDS 0 sets no deadline); returns 124 when the deadline ended COMMAND, else its status.
 # --foreground is accepted and changes nothing: COMMAND runs as a child of this shell either way.
 pull_retry_deadline() {
-    local kill_after=0 seconds marker pid watchdog status=0 watch_status=0
-    while [ "$#" -gt 0 ]; do
+    local kill_after=0 seconds marker pid watchdog status=0 watch_status=0 option budget=$#
+    for ((option = 0; option < budget; option++)); do
+        [ "$#" -gt 0 ] || break
         case $1 in
         --foreground) shift ;;
         --kill-after=*) kill_after=${1#--kill-after=} && shift ;;
-        -k) kill_after=${2:-} && shift 2 ;;
+        -k | --kill-after)
+            if [ "$#" -lt 2 ]; then
+                echo "pull_retry_deadline: $1 requires a duration" >&2
+                return 125
+            fi
+            kill_after=$2 && shift 2 ;;
+        -k?*) kill_after=${1#-k} && shift ;;
         *) break ;;
         esac
     done
@@ -83,16 +102,7 @@ pull_retry_deadline() {
         "$@"
     ) &
     pid=$!
-    (
-        nap=
-        # Under set -e a failed kill (the sleep has ended) would end the trap with status 1.
-        trap 'kill "$nap" 2>/dev/null || exit 0; exit 0' TERM
-        sleep "$seconds" & nap=$! && wait "$nap"
-        echo expired >"$marker"
-        pull_retry_signal TERM "$pid" || exit 0
-        sleep "$kill_after" & nap=$! && wait "$nap"
-        pull_retry_signal KILL "$pid" || exit 0
-    ) &
+    pull_retry_deadline_watch "$seconds" "$kill_after" "$marker" "$pid" &
     watchdog=$!
     wait "$pid" 2>/dev/null || status=$?
     if kill -TERM "$watchdog" 2>/dev/null; then

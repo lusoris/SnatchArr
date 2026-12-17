@@ -4,6 +4,7 @@
 #
 # Unit tests for download_retry_check.py; fixtures never execute curl.
 # shellcheck disable=SC2016 # Fixture variables must remain literal shell source.
+# shellcheck disable=SC2329 # expect dispatches fixture functions by name.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -16,6 +17,7 @@ case $check in
 esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+failed=0
 
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
@@ -29,10 +31,13 @@ expect() {
     if [ "$name" = budget-pull-retry-sh-drift ]; then
         out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$repo/drift.sh" 2>&1) || status=$?
     else
-        out=$(cd "$repo" && python3 -I "$check" 2>&1) || status=$?
+        out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
     fi
-    check_case "$name" "$want" "$status" "$needle" "$out"
-    echo "ok   $name"
+    if (check_case "$name" "$want" "$status" "$needle" "$out"); then
+        echo "ok   $name"
+    else
+        failed=1
+    fi
 }
 
 # setup_missing: tracked HTTPS file download without retry, on physical line 2.
@@ -499,7 +504,7 @@ test_budget_action_finding_once() {
     finding='.github/actions/pull/action.yml:5: pull_retry without timeout N'
     new_repo "$repo"
     (cd "$repo" && setup_budget_action_finding_once)
-    out=$(cd "$repo" && python3 -I "$check" 2>&1) || status=$?
+    out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
     check_case budget-action-finding-once 1 "$status" "$finding" "$out"
     check_case budget-action-finding-once 1 "$status" 'download_retry_check: 2 retry finding(s)' "$out"
     count=$(printf '%s\n' "$out" | awk -v needle="$finding" '$0 == needle { count++ } END { print count+0 }')
@@ -801,8 +806,13 @@ write_script_word_fixture() {
 }
 # setup_script_path_echoed: a script path passed to echo runs nothing, so the job needs no budget.
 setup_script_path_echoed() { write_script_word_fixture 'echo tools/ci/pull.sh'; }
-# setup_script_path_runner: a script path passed to a repository runner script runs, so it needs a budget.
-setup_script_path_runner() { write_script_word_fixture 'bash tools/ci/runner.sh tools/ci/pull.sh'; }
+# setup_script_path_runner: the known planted.sh contract executes its second argument.
+setup_script_path_runner() {
+    write_script_word_fixture 'bash tools/e2e/planted.sh PLANT tools/ci/pull.sh bad:message'
+    mkdir -p tools/e2e
+    printf '%s\n' 'script=$2' 'shift 2' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
+    git add tools/e2e/planted.sh
+}
 # setup_script_path_timeout: a script run under timeout needs a budget.
 setup_script_path_timeout() { write_script_word_fixture 'timeout 600 ./tools/ci/pull.sh'; }
 # setup_budget_missing_source: omitting the discovered script from the budget comment is refused.
@@ -1169,3 +1179,297 @@ expect buildx-caller-raised-pull-ok 0 '1 budgeted jobs' setup_buildx_caller_rais
 expect buildx-caller-unknown-pull 1 'needs timeout-minutes >= a deadline its action declares readably' setup_buildx_caller_unknown_pull
 
 echo "download_retry_check: all cases passed"
+
+# setup_signal_budget OPTIONS: track a timeout whose options must establish a deadline.
+setup_signal_budget() {
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        "pull_retry timeout $1 120 docker pull x"
+}
+# setup_signal_bound OPTIONS: charge both the initial duration and the final kill window.
+setup_signal_bound() {
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 15 min = 35 min' 35 \
+        "pull_retry timeout $1 120 docker pull x"
+}
+# setup_conditional_prepull GUARD: a conditional pre-pull cannot protect an unconditional action.
+setup_conditional_prepull() {
+    mkdir -p .github/actions/x
+    printf '%s\n' 'runs:' '  using: composite' '  steps:' "    - if: $1" \
+        '      run: pull_retry timeout 120 docker pull x' \
+        '    - uses: docker/setup-buildx-action@v1' > .github/actions/x/action.yml
+    git add .github/actions/x/action.yml
+}
+# setup_conditional_workflow GUARD: the same path rule applies to workflow steps.
+setup_conditional_workflow() {
+    setup_budget_ok
+    printf '%s\n' "        if: $1" '      - uses: docker/setup-buildx-action@v1' >> .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_unconditional_before_skipped: a later skipped pull does not erase an earlier valid pull.
+setup_unconditional_before_skipped() {
+    setup_conditional_prepull '${{ false }}'
+    sed ' /  steps:/a\
+    - run: pull_retry timeout 120 docker pull x
+' .github/actions/x/action.yml > .github/actions/x/new.yml
+    mv .github/actions/x/new.yml .github/actions/x/action.yml
+    git add .github/actions/x/action.yml
+}
+# setup_quoted_keys QUOTE: quote every mapping key, keeping the original fixture semantics.
+setup_quoted_keys() {
+    local quote=$1
+    "$quoted_setup"
+    python3 - "$quote" <<'PY'
+import pathlib
+import re
+import sys
+for path in pathlib.Path('.github').rglob('*.yml'):
+    text = re.sub(r'^(\s*(?:-\s+)?)([\w-]+):',
+                  lambda m: m[1] + sys.argv[1] + m[2] + sys.argv[1] + ':',
+                  path.read_text(), flags=re.M)
+    path.write_text(text)
+PY
+    git add .github
+}
+# setup_assignment_variant MUTATION: a mutation after a literal makes the deadline unknown.
+setup_assignment_variant() {
+    local source
+    printf -v source '%s\n' 'T=120' "          $1" '          pull_retry timeout "$T" docker pull x'
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        "$source"
+}
+# setup_assignment_script MUTATION: shell-file constants obey the same invalidation rules.
+setup_assignment_script() {
+    local source
+    printf -v source '%s\n' 'T=120' "$1" 'pull_retry timeout "$T" docker pull x'
+    setup_command "$source"
+}
+# setup_late_github_env WRITE: a later write must not invalidate an earlier step's deadline.
+setup_late_github_env() {
+    write_step_scope_fixture 'T: 120' '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        '      - run: pull_retry timeout "$T" docker pull x' "      - run: $1"
+}
+# setup_same_step_github_env: exported environment changes only after the writing step finishes.
+setup_same_step_github_env() {
+    write_step_scope_fixture 'T: 120' '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min' 31 \
+        '      - run: |' '          echo "T=600" >> "$GITHUB_ENV"' \
+        '          pull_retry timeout "$T" docker pull x'
+}
+# setup_make_scope OPTIONS: a foreign file or directory cannot select the root default goal.
+setup_make_scope() {
+    mkdir -p child
+    printf 'first:\n\techo ready\n' > child/Makefile
+    printf 'pull:\n\tpull_retry timeout 120 docker pull x\n' > Makefile
+    setup_budget_job '' 31 "make $1"
+    git add Makefile
+}
+# setup_default_reset ASSIGNMENT: an empty default restarts selection at the following target.
+setup_default_reset() {
+    printf 'first:\n\techo ready\n%s\npull:\n\tpull_retry timeout 120 docker pull x\n' "$1" > Makefile
+    write_bare_make_job
+}
+# setup_report_argument COMMAND: an ordinary script prints its data argument and never executes it.
+setup_report_argument() {
+    write_script_word_fixture "$1"
+    printf '%s\n' 'printf "%s\n" "$1"' > tools/ci/report.sh
+    git add tools/ci/report.sh
+}
+# setup_planted_argument COMMAND: only planted.sh's second argument is an executed script.
+setup_planted_argument() {
+    setup_report_argument "$1"
+    mkdir -p tools/e2e
+    printf '%s\n' 'script=$2' 'shift 2' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
+    git add tools/e2e/planted.sh
+}
+# setup_inline_pull: inline run keys must reach the Docker policy check after YAML decoding.
+setup_inline_pull() { write_run_scalar_fixture '      - run: docker pull x'; }
+# setup_inline_run: inline run keys must reach the implicit image-pull policy check.
+setup_inline_run() { write_run_scalar_fixture '      - run: docker run x'; }
+# setup_inline_deadline: inline run keys must reach the retry deadline check.
+setup_inline_deadline() { write_run_scalar_fixture '      - run: pull_retry docker pull x'; }
+# setup_planted_budget: the runner's case run and clean run both consume retry budgets.
+setup_planted_budget() {
+    setup_planted_argument 'bash tools/e2e/planted.sh PLANT tools/ci/pull.sh bad:message'
+    setup_budget_job '    # pull budget: 20 min + pull_retry worst case 22 min = 42 min (tools/ci/pull.sh)' 42 \
+        "bash tools/e2e/planted.sh PLANT tools/ci/pull.sh bad:message ${1:-}"
+}
+# setup_default_clear_at_end: no subsequent rule means there is no default goal to expand.
+setup_default_clear_at_end() {
+    printf 'pull:\n\tpull_retry timeout 120 docker pull x\n.DEFAULT_GOAL :=\n' > Makefile
+    write_bare_make_job
+}
+# setup_escaped_key STYLE: encode structural YAML keys with supported hexadecimal escapes.
+setup_escaped_key() {
+    "$quoted_setup"
+    python3 - "$1" <<'PY'
+import pathlib
+import re
+import sys
+style = sys.argv[1]
+width = {'x': 2, 'u': 4, 'U': 8}[style]
+keys = 'jobs|steps|run|uses|env|timeout-minutes|if|name'
+for path in pathlib.Path('.github').rglob('*.yml'):
+    def replace(match):
+        """Encode a structural mapping key without changing the value."""
+        escaped = ''.join(chr(92) + style + format(ord(c), f'0{width}x') for c in match[2])
+        return match[1] + '"' + escaped + '" :'
+    path.write_text(re.sub(r'^(\s*(?:-\s+)?)(' + keys + '):', replace, path.read_text(), flags=re.M))
+PY
+    git add .github
+}
+
+for sig in CONT STOP TSTP TTIN TTOU CHLD CLD URG WINCH 0; do
+    expect "signal-$sig" 1 'pull_retry without timeout N' setup_signal_budget "--signal=$sig"
+    expect "signal-kill-bound-$sig" 0 '1 budgeted jobs' setup_signal_bound "--signal=$sig -k60"
+done
+for style in x u U; do
+    quoted_setup=setup_inline_pull
+    expect "escaped-inline-pull-$style" 1 'docker pull without pull_retry' setup_escaped_key "$style"
+    quoted_setup=setup_budget_missing
+    expect "escaped-jobs-budget-$style" 1 'pull budget needs exactly one comment' setup_escaped_key "$style"
+    quoted_setup=setup_buildx_no_prepull
+    expect "escaped-uses-buildx-$style" 1 'step without a pull_retry pre-pull' setup_escaped_key "$style"
+    quoted_setup=setup_step_workflow_env
+    expect "escaped-env-steps-$style" 0 '1 budgeted jobs' setup_escaped_key "$style"
+done
+# Signal numbers come from the host, never from an architecture-specific literal table.
+for sig in CONT STOP TSTP TTIN TTOU CHLD URG WINCH; do
+    expect "signal-number-$sig" 1 'pull_retry without timeout N' setup_signal_budget "-s $(kill -l "$sig")"
+done
+for opt in '--signal CONT' '-sCONT' '-vsCONT' '-ps CONT' '--signal=SIGCONT' '--signal=cont'; do
+    expect "signal-spelling-${opt// /_}" 1 'pull_retry without timeout N' setup_signal_budget "$opt"
+done
+for opt in '--signal=CONT --kill-after=60' '-sCONT -k60' '-vsCONT -vk60' '--signal CONT --kill-after 60'; do
+    expect "signal-bound-${opt// /_}" 0 '1 budgeted jobs' setup_signal_bound "$opt"
+done
+expect signal-zero-kill 1 'pull_retry without timeout N' setup_signal_budget '--signal=CONT -k0'
+expect signal-overridden-unsafe 1 'pull_retry without timeout N' setup_signal_budget '-sTERM -sCONT'
+expect signal-overridden-safe 0 '1 budgeted jobs' setup_signal_budget '-sCONT -sTERM'
+expect kill-after-last-value 0 '1 budgeted jobs' setup_signal_bound '-k120 -k60'
+expect kill-after-disabled 1 'pull_retry without timeout N' setup_signal_budget '-sCONT -k60 -k0'
+expect terminating-zero-kill 0 '1 budgeted jobs' setup_signal_budget '-sTERM -k0'
+expect signal-bound-underbudget 1 'pull budget expected 20 + 15 = 35' setup_signal_budget '-sCONT -k60'
+
+for guard in 'false' '${{ false }}' '${{ inputs.pull }}'; do
+    expect "conditional-action-${guard// /_}" 1 'step without a pull_retry pre-pull' setup_conditional_prepull "$guard"
+    expect "conditional-workflow-${guard// /_}" 1 'step without a pull_retry pre-pull' setup_conditional_workflow "$guard"
+done
+expect unconditional-before-skipped 0 'download_retry_check: ok' setup_unconditional_before_skipped
+expect unconditional-true 0 'download_retry_check: ok' setup_conditional_prepull '${{ true }}'
+
+for quote in "'" '"'; do
+    quoted_setup=setup_inline_pull
+    expect "quoted-inline-pull-$quote" 1 'docker pull without pull_retry' setup_quoted_keys "$quote"
+    quoted_setup=setup_inline_run
+    expect "quoted-inline-run-$quote" 1 'docker run without --pull never' setup_quoted_keys "$quote"
+    quoted_setup=setup_inline_deadline
+    expect "quoted-inline-deadline-$quote" 1 'pull_retry without timeout N' setup_quoted_keys "$quote"
+    quoted_setup=setup_pull_workflow
+    expect "quoted-run-pull-$quote" 1 'docker pull without pull_retry' setup_quoted_keys "$quote"
+    quoted_setup=setup_budget_no_timeout
+    expect "quoted-run-deadline-$quote" 1 'pull_retry without timeout N' setup_quoted_keys "$quote"
+    quoted_setup=setup_budget_missing
+    expect "quoted-jobs-budget-$quote" 1 'pull budget needs exactly one comment' setup_quoted_keys "$quote"
+    quoted_setup=setup_buildx_no_prepull
+    expect "quoted-uses-buildx-$quote" 1 'step without a pull_retry pre-pull' setup_quoted_keys "$quote"
+    quoted_setup=setup_qemu_action
+    expect "quoted-uses-qemu-$quote" 1 'docker/setup-qemu-action pulls its image again' setup_quoted_keys "$quote"
+    quoted_setup=setup_step_workflow_env
+    expect "quoted-env-timeout-steps-$quote" 0 '1 budgeted jobs' setup_quoted_keys "$quote"
+    quoted_setup=setup_budget_action_ok
+    expect "quoted-local-action-$quote" 0 '1 budgeted jobs' setup_quoted_keys "$quote"
+    quoted_setup=setup_buildx_caller_low_timeout
+    expect "quoted-caller-timeout-$quote" 1 'needs timeout-minutes >= 27' setup_quoted_keys "$quote"
+    quoted_setup=setup_run_folded_pull
+    expect "quoted-folded-run-$quote" 1 'docker pull without pull_retry' setup_quoted_keys "$quote"
+done
+
+for mutation in 'T+=0' 'export T+=0' 'declare T+=0' 'readonly T+=0' 'T[0]=600' 'T[0]+=0' '((T += 480))' '((T -= 10))' '((T *= 5))' '((T /= 2))' '((T %= 70))' '((T <<= 1))' '((T >>= 1))' '((T &= 60))' '((T |= 600))' '((T ^= 600))' '((T++))' '((++T))' '((T--))' '((--T))' 'let "T <<= 2"' 'read T' 'read -r T' 'unset T' 'printf -v T %s 600' 'echo "$((T += 480))"'; do
+    expect "assignment-step-${mutation// /_}" 1 'pull_retry without timeout N' setup_assignment_variant "$mutation"
+    expect "assignment-script-${mutation// /_}" 1 'pull_retry without timeout N' setup_assignment_script "$mutation"
+done
+for write in 'echo "T=600" >> "$GITHUB_ENV"' 'printf "%s\n" "T=600" >> "${GITHUB_ENV}"' 'cat values >> "$GITHUB_ENV"'; do
+    expect "env-after-step-${write// /_}" 0 '1 budgeted jobs' setup_late_github_env "$write"
+done
+expect env-after-own-step 0 '1 budgeted jobs' setup_same_step_github_env
+
+for opts in '-f child/Makefile' '-fchild/Makefile' '--file child/Makefile' '--file=child/Makefile' '--makefile child/Makefile' '--makefile=child/Makefile' '-C child' '-Cchild' '--directory child' '--directory=child' '-C ..' '-C..' '-f Makefile -f child/Makefile' '-sfchild/Makefile' '-sCchild' '-f' '--file' '-C' '--directory'; do
+    expect "foreign-make-${opts// /_}" 0 '(0 budgeted jobs)' setup_make_scope "$opts"
+done
+for opts in '-f ./Makefile' '-f./Makefile' '--file=./Makefile' '--makefile ./Makefile' '-C .' '-C./' '--directory=.' '--directory ./' '-sf./Makefile' '-sC./' '-C child -C ..' '--directory child --directory ..' '--'; do
+    expect "root-make-${opts// /_}" 1 'pull budget needs exactly one comment' setup_make_scope "$opts"
+done
+for opts in '--old-file ignored' '--assume-old ignored' '--new-file ignored' '--what-if ignored' '--assume-new ignored' '--include-dir include'; do
+    expect "make-option-operand-${opts// /_}" 1 'pull budget needs exactly one comment' setup_make_scope "$opts"
+done
+for assignment in '.DEFAULT_GOAL :=' '.DEFAULT_GOAL =' '.DEFAULT_GOAL ::=' '.DEFAULT_GOAL :::='; do
+    expect "default-reset-${assignment// /_}" 1 'pull budget needs exactly one comment' setup_default_reset "$assignment"
+done
+expect default-conditional-keeps-first 0 '(0 budgeted jobs)' setup_default_reset '.DEFAULT_GOAL ?= pull'
+expect default-append-empty-keeps-first 0 '(0 budgeted jobs)' setup_default_reset '.DEFAULT_GOAL +='
+expect default-clear-at-end 0 '(0 budgeted jobs)' setup_default_clear_at_end
+for command in 'bash tools/ci/report.sh tools/ci/pull.sh' 'sh tools/ci/report.sh tools/ci/pull.sh' './tools/ci/report.sh tools/ci/pull.sh' 'timeout 5 bash tools/ci/report.sh tools/ci/pull.sh'; do
+    expect "script-data-${command// /_}" 0 '(0 budgeted jobs)' setup_report_argument "$command"
+done
+expect planted-script-executed 1 'pull budget needs exactly one comment' setup_planted_argument 'bash tools/e2e/planted.sh PLANT tools/ci/pull.sh bad:message'
+expect planted-data-not-executed 0 '(0 budgeted jobs)' setup_planted_argument 'bash tools/e2e/planted.sh PLANT tools/ci/report.sh tools/ci/pull.sh'
+expect planted-no-cases 0 '(0 budgeted jobs)' setup_planted_argument 'bash tools/e2e/planted.sh PLANT tools/ci/pull.sh'
+expect planted-both-runs-budget 0 '1 budgeted jobs' setup_planted_budget
+expect planted-redirect-budget 0 '1 budgeted jobs' setup_planted_budget '> output.log'
+for opts in '-s' '-es' '-n' '--dump-strings' '--help'; do
+    expect "launcher-data-$opts" 0 '(0 budgeted jobs)' setup_report_argument "bash $opts tools/ci/pull.sh"
+done
+for opts in '--norc' '--noprofile' '--posix' '-o errexit' '--'; do
+    expect "launcher-script-${opts// /_}" 1 'pull budget needs exactly one comment' setup_report_argument "bash $opts tools/ci/pull.sh"
+done
+
+# Check retained constants directly: output-sized state, independent of unrelated assignments/no-ops.
+if python3 -I - "$check" <<'PY'
+import importlib.util
+import signal
+import sys
+spec = importlib.util.spec_from_file_location('checker', sys.argv[1])
+checker = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checker)
+failed = False
+signals = ['TERM', 'KILL', str(signal.SIGTERM)]
+if hasattr(signal, 'SIGRTMIN'):
+    signals += ['RTMIN', 'RTMAX', 'RTMIN+1', 'RTMAX-1', str(signal.SIGRTMIN + 1)]
+for name in signals:
+    result = checker.parse_timeout(['timeout', '--signal=' + name, '120', 'docker', 'pull', 'x'], {})
+    if result != (120, 3):
+        print(f'FAIL terminating-signal-{name}: {result}')
+        failed = True
+    else:
+        print(f'ok   terminating-signal-{name}')
+operands = [(1, ': "$UNUSED"'), (2, 'pull_retry timeout -- "$T" docker pull x'),
+            (3, 'pull_retry timeout -vk"$K" "$T" docker pull x'),
+            (4, 'out="$(pull_retry timeout --kill-after=${K} ${T} docker pull x)"')]
+resolved = checker.step_line_constants(operands, {'T': 120, 'K': 60, 'UNUSED': 999})
+expected = {2: {'T': 120}, 3: {'T': 120, 'K': 60}, 4: {'T': 120, 'K': 60}}
+if resolved != expected:
+    print(f'FAIL constants-operands: {resolved}')
+    failed = True
+else:
+    print('ok   constants-operands')
+original = checker.assigned_value
+calls = 0
+def counted(*args):
+    """Count constant resolution work independently of the retained-result assertion."""
+    global calls
+    calls += 1
+    return original(*args)
+checker.assigned_value = counted
+for size in (500, 1000):
+    calls = 0
+    runs = list(enumerate([f'V{i}=120' for i in range(size)] + [':'] * size +
+                          ['pull_retry timeout "$V0" docker pull x'], 1))
+    result = checker.step_line_constants(runs, {})
+    retained = sum(map(len, result.values()))
+    print(f'constants-sparse-{size}: retained={retained}, resolutions={calls}', flush=True)
+    if retained != 1 or calls != 1 or result[2 * size + 1] != {'V0': 120}:
+        failed = True
+if failed:
+    sys.exit(1)
+print('ok   constants-sparse')
+PY
+then :; else failed=1; fi
+exit "$failed"

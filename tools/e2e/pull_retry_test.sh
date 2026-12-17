@@ -7,8 +7,9 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
+helper=${PULL_RETRY_SOURCE:-$here/pull_retry.sh}
 # shellcheck source=tools/e2e/pull_retry.sh
-. "$here/pull_retry.sh"
+. "$helper"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
@@ -38,12 +39,13 @@ expect() {
     fi
 }
 
-# build_notimeout_dir DIR: populate DIR with symlinks from sleep's directory except timeout.
+# build_notimeout_dir DIR: link sleep's directory plus mktemp, excluding timeout and container tools.
 build_notimeout_dir() {
     local dir=$1 sleep_dir
     mkdir -p "$dir"
     sleep_dir=$(dirname "$(command -v sleep)")
     ln -sf "$sleep_dir"/* "$dir/"
+    ln -sf "$(command -v mktemp)" "$dir/mktemp"
     rm -f "$dir/timeout" "$dir/gtimeout" "$dir/docker" "$dir/podman"
 }
 
@@ -53,7 +55,7 @@ fallback_case() {
     local name=$1 want=$2 max=$3 status=0 start=$SECONDS
     shift 3
     # shellcheck disable=SC2016 # $1 and $@ expand in the inner bash, not here
-    env PATH="$work/notimeout" PULL_TRIES=1 "$BASH" -c '. "$1" && shift && "$@"' fallback "$here/pull_retry.sh" "$@" \
+    env PATH="$work/notimeout" PULL_TRIES=1 "$BASH" -c '. "$1" && shift && "$@"' fallback "$helper" "$@" \
         2>"$work/fallback-err" || status=$?
     if [ "$status" = "$want" ] && [ $((SECONDS - start)) -le "$max" ]; then
         echo "ok   $name"
@@ -73,6 +75,9 @@ check_fallback_deadline() {
     fallback_case "fallback: pull_retry timeout N runs the pull" 0 10 pull_retry timeout 5 true
     fallback_case "fallback: duration 0 sets no deadline" 0 10 timeout 0 true
     fallback_case "fallback refuses a duration that is not whole seconds" 125 10 timeout 1m true
+    fallback_case "fallback accepts a split -k operand" 0 10 timeout -k 1 5 true
+    fallback_case "fallback accepts an attached -k operand" 0 10 timeout -k1 5 true
+    fallback_case "fallback accepts a split --kill-after operand" 0 10 timeout --kill-after 1 5 true
 }
 
 # check_fallback_errexit: in a set -e shell a watchdog stopped after its first sleep has ended still exits
@@ -81,7 +86,7 @@ check_fallback_errexit() {
     local status=0 out script
     # shellcheck disable=SC2016 # $1 and $2 expand in the inner bash, not here
     script='. "$1"; pull_retry_signal() { kill "-$1" "$2" && sleep 1; }; timeout 1 sleep 30'
-    out=$(env PATH="$work/notimeout" "$BASH" -ec "$script" errexit-case "$here/pull_retry.sh" 2>&1) || status=$?
+    out=$(env PATH="$work/notimeout" "$BASH" -ec "$script" errexit-case "$helper" 2>&1) || status=$?
     if [ "$status" -eq 124 ] && [ -z "$out" ]; then
         echo "ok   fallback is silent in a set -e shell"
     else
@@ -98,7 +103,7 @@ check_gtimeout_preferred() {
     chmod +x "$work/gtimeout-bin/gtimeout"
     : >"$work/gtimeout-calls"
     # shellcheck disable=SC2016 # $1 expands in the inner bash, not here
-    env PATH="$work/gtimeout-bin:$work/notimeout" "$BASH" -c '. "$1" && timeout 5 true' gtimeout-case "$here/pull_retry.sh" || status=$?
+    env PATH="$work/gtimeout-bin:$work/notimeout" "$BASH" -c '. "$1" && timeout 5 true' gtimeout-case "$helper" || status=$?
     if [ "$status" -eq 0 ] && grep -qx gtimeout "$work/gtimeout-calls"; then
         echo "ok   gtimeout is used when timeout is absent"
     else
@@ -110,15 +115,16 @@ check_gtimeout_preferred() {
 # check_missing_timeout: require pull_retry timeout ... to return 127 immediately when timeout is absent.
 check_missing_timeout() {
     local status=0 want_msg='pull_retry: timeout is not on PATH; a pull needs a deadline (install GNU coreutils)'
+    local name=${1:-missing timeout fails without retrying}
     build_notimeout_dir "$work/notimeout"
     printf '#!/bin/sh\necho called >>"%s/calls"\n' "$work" >"$work/stub_cmd"
     chmod +x "$work/stub_cmd"
     : >"$work/calls"
-    (PATH="$work/notimeout" PULL_TRIES=4 pull_retry timeout 10 "$work/stub_cmd") 2>"$work/err" || status=$?
+    (unset -f timeout; PATH="$work/notimeout" PULL_TRIES=4 pull_retry timeout 10 "$work/stub_cmd") 2>"$work/err" || status=$?
     if [ "$status" -eq 127 ] && [ ! -s "$work/calls" ] && grep -Fq -- "$want_msg" "$work/err"; then
-        echo "ok   missing timeout fails without retrying"
+        echo "ok   $name"
     else
-        echo "FAIL missing timeout: status $status, calls $(wc -l <"$work/calls"), err: $(cat "$work/err")" >&2
+        echo "FAIL $name: status $status, calls $(wc -l <"$work/calls"), err: $(cat "$work/err")" >&2
         failed=1
     fi
 }
@@ -162,6 +168,73 @@ check_qemu_and_inspect_deadlines() {
     fi
 }
 
+# check_split_tool_dirs: model macOS's separate /bin/sleep and /usr/bin/mktemp on any host.
+check_split_tool_dirs() (
+    local tool status=0
+    mkdir -p "$work/split-bin"
+    for tool in sleep sh rm; do
+        ln -s "$(builtin command -v "$tool")" "$work/split-bin/$tool"
+    done
+    # shellcheck disable=SC2329 # build_notimeout_dir calls this command lookup override.
+    command() {
+        if [ "$*" = '-v sleep' ]; then
+            printf '%s\n' "$work/split-bin/sleep"
+        else
+            builtin command "$@"
+        fi
+    }
+    build_notimeout_dir "$work/split-path"
+    # shellcheck disable=SC2016 # Expanded by the fresh shell.
+    env PATH="$work/split-path" "$BASH" -c '. "$1"; timeout 5 true' split "$helper" || status=$?
+    if [ "$status" -eq 0 ]; then
+        echo 'ok   fallback with split sleep and mktemp directories'
+    else
+        echo "FAIL split sleep and mktemp directories: status $status" >&2
+        return 1
+    fi
+)
+
+# check_inherited_timeout: model the function installed when GNU timeout is initially absent.
+check_inherited_timeout() (
+    failed=0
+    # shellcheck disable=SC2329 # pull_retry discovers this inherited function by name.
+    timeout() { pull_retry_deadline "$@"; }
+    check_missing_timeout 'inherited timeout function removed'
+    [ "$failed" -eq 0 ]
+)
+
+# check_missing_operand: a subprocess deadline catches a non-progressing shift even under retry.
+check_missing_operand() {
+    python3 - "$helper" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+script = '. "$1"; PULL_TRIES=1 PULL_WAIT=0; if [ "$2" = retry ]; then pull_retry pull_retry_deadline "$3"; else pull_retry_deadline "$3"; fi'
+failed = False
+cases = [(mode, opt) for mode in ('retry', 'direct') for opt in ('-k', '--kill-after', '--kill-after=')]
+for mode, option in cases:
+    want = 1 if mode == 'retry' else 125
+    with subprocess.Popen(['bash', '-c', script, 'missing-operand', sys.argv[1], mode, option],
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          start_new_session=True) as child:
+        try:
+            _, err = child.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            os.killpg(child.pid, signal.SIGKILL)
+            child.communicate()
+            print(f'FAIL fallback missing operand {mode} {option}: hung', flush=True)
+            failed = True
+            continue
+        if child.returncode != want or b'pull_retry_deadline:' not in err:
+            print(f'FAIL fallback missing operand {mode} {option}: {child.returncode} {err!r}')
+            failed = True
+        else:
+            print(f'ok   fallback missing operand {mode} {option}')
+sys.exit(int(failed))
+PY
+}
+
 expect "first try succeeds" 0 1 4 1
 expect "last allowed try succeeds" 0 4 4 4
 expect "never succeeds: refused after the bound" 1 4 4 99
@@ -185,4 +258,7 @@ check_fallback_errexit
 check_gtimeout_preferred
 check_semgrep_timeout_skip
 check_qemu_and_inspect_deadlines
+check_split_tool_dirs || failed=1
+check_inherited_timeout || failed=1
+check_missing_operand || failed=1
 exit "$failed"

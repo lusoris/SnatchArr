@@ -32,8 +32,10 @@ Exit 0 = clean, 1 = policy findings, 2 = the check could not run.
 from __future__ import annotations
 
 import argparse
+import posixpath
 import re
 import shlex
+import signal
 import subprocess  # nosec B404  # runs only git with fixed arguments, never a shell
 import sys
 from collections.abc import Callable, Iterator
@@ -43,6 +45,16 @@ GIT_TIMEOUT_SECONDS = 60
 MAX_MAKE_TARGETS = 64
 IMAGE_INSPECT_TIMEOUT_SECONDS = 30
 SETUP_BUILDX_ACTION = "./.github/actions/setup-buildx"
+
+
+def yaml_key(name: str) -> str:
+    """Match a literal YAML key in plain or quoted form, including hexadecimal double-quote escapes."""
+    escaped = "".join(
+        rf"(?:{re.escape(char)}|\\x(?i:{ord(char):02x})|\\u(?i:{ord(char):04x})|\\U(?i:{ord(char):08x}))"
+        for char in name
+    )
+    return rf"(?:{re.escape(name)}|'{re.escape(name)}'|\"{escaped}\")\s*:"
+
 
 COMMAND_START = re.compile(r"\bcurl\b")
 COMMAND_PREFIXES = frozenset({"if", "elif", "else", "while", "until", "then", "do", "!", "{"})
@@ -54,18 +66,18 @@ CONST_ASSIGNMENT = re.compile(
 VAR_REF = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
 REDIRECT = re.compile(r"(?:[0-9]+|&)?>>?")
 STDOUT_REDIRECTS = frozenset({">", ">>", "1>", "1>>", "&>", "&>>"})
-YAML_MAPPING_KEY = re.compile(r"[A-Za-z0-9_-]+:(?:\s|$)")
-RUN_KEY = re.compile(r"^(\s*)(-\s+)?run:(?:\s*(.*))?$")
+YAML_MAPPING_KEY = re.compile(r"(?:[A-Za-z0-9_-]+|'[^']*'|\"(?:\\.|[^\"\\])*\")\s*:(?:\s|$)")
+RUN_KEY = re.compile(r"^(\s*)(-\s+)?" + yaml_key("run") + r"(?:\s*(.*))?$")
 BLOCK_SCALAR = re.compile(r"^[|>][0-9+-]*(?:\s+#.*)?$")
 # The uses value may be plain, single- or double-quoted; all three select the same action.
 ACTION_STEP = re.compile(
-    r"^\s*-?\s*uses:\s*(['\"]?)(?P<action>docker/setup-(?:buildx|qemu)-action)@[^\s#'\"]+\1"
+    r"^\s*-?\s*" + yaml_key("uses") + r"\s*(['\"]?)(?P<action>docker/setup-(?:buildx|qemu)-action)@[^\s#'\"]+\1"
 )
 LOCAL_ACTION_USES = re.compile(
-    r"^\s*-?\s*uses:\s*['\"]?\./\.github/actions/([A-Za-z0-9_-]+)['\"]?(?:\s+#.*)?\s*$"
+    r"^\s*-?\s*" + yaml_key("uses") + r"\s*['\"]?\./\.github/actions/([A-Za-z0-9_-]+)['\"]?(?:\s+#.*)?\s*$"
 )
 BUILDX_STEP_USES = re.compile(
-    r"uses:\s*['\"]?\./\.github/actions/setup-buildx['\"]?(?:\s+#.*)?"
+    yaml_key("uses") + r"\s*['\"]?\./\.github/actions/setup-buildx['\"]?(?:\s+#.*)?"
 )
 SCRIPT_PATH = re.compile(r"tools/[A-Za-z0-9_./-]+\.sh")
 MAKE_TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
@@ -77,7 +89,7 @@ BUDGET_COMMENT = re.compile(
 )
 # The key may be plain or quoted in YAML ("PULL_TRIES": 9) and is an assignment in shell (PULL_TRIES=9).
 PULL_ENV_OVERRIDE = re.compile(r"\bPULL_(?:TRIES|WAIT)(?:['\"]?\s*:|=)")
-JOBS_KEY = re.compile(r"jobs:\s*(?:#.*)?")
+JOBS_KEY = re.compile(yaml_key("jobs") + r"\s*(?:#.*)?")
 JOB_KEY = re.compile(r"  (['\"]?)([A-Za-z0-9_-]+)\1:\s*(?:#.*)?")
 
 # curl 8.23.0: value-taking short options derived from `curl --help all`.
@@ -166,7 +178,10 @@ SUDO_VALUE_OPTS = frozenset(
 )
 TIMEOUT_FLAGS = frozenset({"--foreground", "--preserve-status", "--verbose"})
 TIMEOUT_VALUE_OPTS = frozenset({"-k", "--kill-after", "-s", "--signal"})
-MAKE_SKIP_TWO = frozenset({"-I", "--include-dir", "-o", "-W"})
+MAKE_SKIP_TWO = frozenset({
+    "-I", "--include-dir", "-o", "--old-file", "--assume-old", "-W",
+    "--what-if", "--new-file", "--assume-new",
+})
 YAML_DOUBLE_ESCAPES = {
     '"': '"',
     "\\": "\\",
@@ -188,7 +203,7 @@ MakefileData = tuple[dict[str, tuple[list[str], list[str]]], dict[str, int]]
 # Key of the default goal: parse_makefile maps it to the goal a bare make runs. Target names never
 # start with a dot here (parse_makefile_rule drops them), so the key cannot name a real target.
 DEFAULT_GOAL = ".DEFAULT_GOAL"
-DEFAULT_GOAL_ASSIGNMENT = re.compile(r"\.DEFAULT_GOAL\s*(?::{1,3}|\?|\+)?=\s*([^\s#]*)\s*(?:#.*)?")
+DEFAULT_GOAL_ASSIGNMENT = re.compile(r"\.DEFAULT_GOAL\s*((?::{1,3}|\?|\+)?=)\s*([^\s#]*)\s*(?:#.*)?")
 
 
 def git_tracked_files(root: Path) -> list[str]:
@@ -488,8 +503,7 @@ def file_constants(content: str) -> dict[str, int]:
                 ambiguous.add(name)
             values[name] = raw_val
             continue
-        for assign in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_]*)=", stripped):
-            ambiguous.add(assign.group(1))
+        ambiguous.update(shell_mutations(stripped))
     return {name: val for name, val in values.items() if name not in ambiguous}
 
 
@@ -522,21 +536,60 @@ def step_timeout_option(word: str, idx: int) -> tuple[int | None, bool]:
     return idx, True
 
 
-def kill_after_value(words: list[str], idx: int) -> str | None:
-    """Return the --kill-after / -k value given at words[idx], or None when that word sets none."""
+def timeout_option_value(words: list[str], idx: int, short: str, long: str) -> str | None:
+    """Read a timeout value option, including attached operands and short flag clusters."""
     word = words[idx]
-    if word.startswith("--kill-after="):
-        return word.removeprefix("--kill-after=")
-    if word in ("-k", "--kill-after"):
+    if word.startswith(long + "="):
+        return word.removeprefix(long + "=")
+    if word in ("-" + short, long):
         return words[idx + 1] if idx + 1 < len(words) else ""
     if not word.startswith("-") or word.startswith("--"):
         return None
     for pos, ch in enumerate(word[1:], 1):
-        if ch == "k":
+        if ch == short:
             return word[pos + 1 :] or (words[idx + 1] if idx + 1 < len(words) else "")
         if ch not in "fpv":
             return None
     return None
+
+
+def terminating_timeout_signal(value: str) -> bool:
+    """Recognize signals with Term/Core defaults in Linux signal(7), resolving numbers on this host."""
+    if realtime_timeout_signal(value):
+        return True
+    if value.isdigit():
+        try:
+            value = signal.Signals(int(value)).name
+        except ValueError:
+            return False
+    name = value.upper().removeprefix("SIG")
+    return name in {
+        "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "IOT", "BUS", "EMT", "FPE",
+        "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT", "XCPU",
+        "XFSZ", "VTALRM", "PROF", "IO", "POLL", "PWR", "LOST", "SYS", "UNUSED",
+    }
+
+
+def realtime_timeout_signal(value: str) -> bool:
+    """Recognize the host's real-time signals, whose default action is termination."""
+    lower = getattr(signal, "SIGRTMIN", 1)
+    upper = getattr(signal, "SIGRTMAX", 0)
+    if value.isdigit():
+        return lower <= int(value) <= upper
+    match = re.fullmatch(r"RT(MIN|MAX)([+-][0-9]+)?", value.upper().removeprefix("SIG"))
+    if match is None:
+        return False
+    number = (lower if match.group(1) == "MIN" else upper) + int(match.group(2) or 0)
+    return lower <= number <= upper
+
+
+def timeout_deadline(seconds: int | None, kill: int | None, sig: str) -> int | None:
+    """Charge the final kill window and reject attempts with no terminating signal bound."""
+    if seconds is None or kill is None:
+        return None
+    if kill == 0 and not terminating_timeout_signal(sig):
+        return None
+    return seconds + kill
 
 
 def timeout_seconds(value: str, constants: dict[str, int]) -> int | None:
@@ -557,10 +610,12 @@ def parse_timeout(
     """
     idx = 1
     kill = 0
+    sig = "TERM"
     while idx < len(words):
-        if idx + 1 < len(words) and (value := kill_after_value(words, idx)) is not None:
-            kill_seconds = timeout_seconds(value, constants)
-            kill = None if kill is None or kill_seconds is None else kill + kill_seconds
+        if (value := timeout_option_value(words, idx, "k", "--kill-after")) is not None:
+            kill = 0 if value == "0" else timeout_seconds(value, constants)
+        if (value := timeout_option_value(words, idx, "s", "--signal")) is not None:
+            sig = value
         nxt, done = step_timeout_option(words[idx], idx)
         if nxt is None:
             return None
@@ -570,7 +625,7 @@ def parse_timeout(
     if idx + 1 >= len(words):
         return None
     seconds = timeout_seconds(words[idx], constants)
-    return (None if seconds is None or kill is None else seconds + kill), idx + 1
+    return timeout_deadline(seconds, kill, sig), idx + 1
 
 
 def curl_arguments(command: list[str]) -> list[str] | None:
@@ -945,6 +1000,42 @@ def has_protected_pull(line: str, constants: dict[str, int] | None = None) -> bo
     )
 
 
+def step_runs_unconditionally(lines: list[str], key_indent: int) -> bool:
+    """Count a pre-pull only when its step has no guard or a literal true guard."""
+    for pos, raw in enumerate(lines):
+        content = extract_step_key_line(raw, pos == 0, key_indent)
+        if content is None:
+            continue
+        match = re.fullmatch(yaml_key("if") + r"\s*(.*?)\s*(?:#.*)?", content)
+        if match:
+            guard = match.group(1).strip("'\"").strip()
+            return guard in {"true", "${{ true }}"}
+    return True
+
+
+def step_action_findings(
+    rel_path: str, first: int, step: list[str], key_indent: int, prepull: bool
+) -> list[str]:
+    """Report setup actions lacking an earlier unconditional pre-pull."""
+    findings: list[str] = []
+    for offset, raw in enumerate(step):
+        key = extract_step_key_line(raw, offset == 0, key_indent)
+        match = ACTION_STEP.match(key or "")
+        if match is None:
+            continue
+        action = match.group("action")
+        if action == "docker/setup-qemu-action":
+            findings.append(
+                f"{rel_path}:{first + offset}: {action} pulls its image again;"
+                " run binfmt with --pull never after a pull_retry pre-pull"
+            )
+        elif not prepull:
+            findings.append(
+                f"{rel_path}:{first + offset}: {action} step without a pull_retry pre-pull"
+            )
+    return findings
+
+
 def scan_action_scope(
     rel_path: str,
     content: str,
@@ -954,20 +1045,16 @@ def scan_action_scope(
     """Scan one composite action or one workflow job block for action-step ordering."""
     findings: list[str] = []
     prepull = False
-    for line_no, line in content_lines(rel_path, content):
-        here = constants if line_constants is None else line_constants.get(line_no, {})
-        uncommented = strip_comment(line)
-        match = ACTION_STEP.match(uncommented)
-        if match and match.group("action") == "docker/setup-qemu-action":
-            findings.append(
-                f"{rel_path}:{line_no}: docker/setup-qemu-action pulls its image again;"
-                " run binfmt with --pull never after a pull_retry pre-pull"
-            )
-        elif match and not prepull:
-            findings.append(
-                f"{rel_path}:{line_no}: {match.group('action')} step without a pull_retry pre-pull"
-            )
-        prepull |= has_protected_pull(line, here)
+    body = content.splitlines()
+    blocks = job_step_blocks(1, body)
+    for pos, (_, first, _, key_indent) in enumerate(blocks):
+        end = blocks[pos + 1][1] if pos + 1 < len(blocks) else len(body) + 1
+        step = body[first - 1 : end - 1]
+        findings.extend(step_action_findings(rel_path, first, step, key_indent, prepull))
+        if step_runs_unconditionally(step, key_indent):
+            for line_no, line in job_run_lines(first, step):
+                here = constants if line_constants is None else line_constants.get(line_no, {})
+                prepull |= has_protected_pull(line, here)
     return findings
 
 
@@ -1391,10 +1478,13 @@ def content_lines(rel_path: str, content: str) -> list[tuple[int, str]]:
 # Step-scoped shell constants for workflow and composite-action files. Every run: step is its own
 # shell, so a variable resolves from the step's env, then the job's, then the workflow's, and from
 # constant assignments earlier in the same step; anything else leaves the deadline unknown.
-ENV_HEADER = re.compile(r"env:\s*(?:#.*)?")
+ENV_HEADER = re.compile(yaml_key("env") + r"\s*(?:#.*)?")
 ENV_ENTRY = re.compile(r"(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1\s*:\s*(.*?)\s*(?:#.*)?")
 ENV_INT = re.compile(r"(['\"]?)([1-9][0-9]*)\1")
-SHELL_ASSIGNED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)=")
+SHELL_ASSIGNED = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)(?:\[[^]\n]*\])?\s*(?:<<|>>|[-+*/%&|^])?=(?!=)"
+)
+SHELL_INCREMENT = re.compile(r"(?:\+\+|--)\s*([A-Za-z_]\w*)|\b([A-Za-z_]\w*)\s*(?:\+\+|--)")
 # Layer key: this env mapping may set names this check cannot read (flow mapping, expression).
 ANY_NAME = "*"
 EnvLayer = dict[str, int | None]
@@ -1440,7 +1530,7 @@ def mapping_env(lines: list[str], first: int, end: int, key_indent: int) -> EnvL
     """Return the env: layer among lines[first:end] at key_indent, or an empty layer."""
     for idx in range(first, end):
         content = extract_step_key_line(lines[idx], idx == first, key_indent)
-        if content is not None and content.startswith("env:"):
+        if content is not None and re.match(yaml_key("env"), content):
             return env_layer(lines, idx, key_indent, content)
     return {}
 
@@ -1458,6 +1548,34 @@ def github_env_writes(runs: list[tuple[int, str]]) -> EnvLayer:
     return layer
 
 
+def add_shell_writes(names: set[str], text: str) -> None:
+    """Add assignment and arithmetic increment targets from shell text."""
+    names.update(SHELL_ASSIGNED.findall(text))
+    names.update(name for pair in SHELL_INCREMENT.findall(text) for name in pair if name)
+
+
+def shell_mutations(line: str) -> set[str]:
+    """Find assignment, arithmetic and builtin writes, excluding literal data passed to commands."""
+    names: set[str] = set()
+    for arithmetic in re.findall(r"\$?\(\((.*?)\)\)", line):
+        add_shell_writes(names, arithmetic)
+    for segment in command_segments(closed_shell_prefix(line)):
+        if not segment:
+            continue
+        words = without_substitutions(segment)
+        if not words:
+            continue
+        if words[:2] == ["printf", "-v"] and len(words) > 2:
+            names.add(words[2].split("[", 1)[0])
+        if words[0] in {"echo", "printf", "cat"}:
+            continue
+        text = " ".join(words)
+        add_shell_writes(names, text)
+        if words[0] in {"read", "unset", "readarray", "mapfile"}:
+            names.update(word for word in words[1:] if re.fullmatch(r"[A-Za-z_]\w*", word))
+    return names
+
+
 def step_assignments(runs: list[tuple[int, str]]) -> dict[str, list[tuple[int, int | None]]]:
     """Collect each name's (line_no, constant or None) shell assignments in one step's run lines."""
     assigned: dict[str, list[tuple[int, int | None]]] = {}
@@ -1467,7 +1585,7 @@ def step_assignments(runs: list[tuple[int, str]]) -> dict[str, list[tuple[int, i
         if const:
             assigned.setdefault(const.group(1), []).append((line_no, int(const.group(2))))
             continue
-        for name in SHELL_ASSIGNED.findall(stripped):
+        for name in shell_mutations(stripped):
             assigned.setdefault(name, []).append((line_no, None))
     return assigned
 
@@ -1488,33 +1606,73 @@ def assigned_value(
 def step_line_constants(runs: list[tuple[int, str]], env: EnvLayer) -> LineConstants:
     """Resolve each run line's constants from the step env and earlier assignments in the step."""
     assigned = step_assignments(runs)
+    last_line = max((at for at, _ in runs), default=0) + 1
+    indexed: dict[str, int | None] = {}
     result: LineConstants = {}
-    for line_no, _ in runs:
+    for line_no, line in runs:
         consts: dict[str, int] = {}
-        for name in set(env) | set(assigned):
+        for name in timeout_variable_names(line):
             if name in assigned:
-                value = assigned_value(assigned[name], line_no, env.get(name))
+                entries = assigned[name]
+                if name not in indexed:
+                    indexed[name] = assigned_value(entries, last_line, env.get(name))
+                value = indexed[name] if entries[-1][0] < line_no else None
             else:
                 value = env.get(name)
             if value is not None:
                 consts[name] = value
-        result[line_no] = consts
+        if consts:
+            result[line_no] = consts
     return result
+
+
+def timeout_operand_names(words: list[str], start: int) -> set[str]:
+    """Read timeout duration and kill-after variable names within the argument-count bound."""
+    names: set[str] = set()
+    idx = start + 1
+    for _ in range(len(words) - idx):
+        if idx >= len(words):
+            break
+        value = timeout_option_value(words, idx, "k", "--kill-after")
+        nxt, done = step_timeout_option(words[idx], idx)
+        if nxt is None or nxt >= len(words):
+            break
+        operand = words[nxt] if done else value
+        if match := VAR_REF.fullmatch(operand or ""):
+            names.add(match.group(1))
+        if done:
+            break
+        idx = nxt
+    return names
+
+
+def timeout_variable_names(line: str) -> set[str]:
+    """Collect only variable operands read by timeout, with one bounded nested-shell pass."""
+    names: set[str] = set()
+    if "timeout" not in line:
+        return names
+    for current in [line, *nested_shell_lines(line)]:
+        for segment in command_segments(closed_shell_prefix(current)):
+            words = without_substitutions(segment)
+            indices = [idx for idx, word in enumerate(words) if Path(word).name == "timeout"]
+            for start in indices:
+                names.update(timeout_operand_names(words, start))
+    return names
 
 
 def steps_line_constants(
     start: int, body: list[str], outer: list[EnvLayer]
 ) -> LineConstants:
     """Resolve run-line constants for every step of one job or composite action body."""
-    runs = job_run_lines(start, body)
     blocks = job_step_blocks(start, body)
-    shared = [*outer, github_env_writes(runs)]
+    shared = merge_env(outer)
     result: LineConstants = {}
     for pos, (_, line_no, _, key_indent) in enumerate(blocks):
         end = blocks[pos + 1][1] if pos + 1 < len(blocks) else start + len(body)
         step_env = mapping_env(body, line_no - start, end - start, key_indent)
-        step_runs = [(at, line) for at, line in runs if line_no <= at < end]
-        result.update(step_line_constants(step_runs, merge_env([*shared, step_env])))
+        step_runs = job_run_lines(line_no, body[line_no - start : end - start])
+        result.update(step_line_constants(step_runs, merge_env([shared, step_env])))
+        shared = merge_env([shared, github_env_writes(step_runs)])
     return result
 
 
@@ -1545,20 +1703,29 @@ def scoped_line_constants(rel_path: str, content: str) -> LineConstants | None:
 
 
 
-def check_make_scope_flag(args: list[str], idx: int) -> tuple[int, bool] | None:
-    """Handle -f/-C/--file/--makefile/--directory; return (next_idx, foreign) or None."""
-    arg = args[idx]
-    if arg in {"-f", "--file", "--makefile"}:
-        bad = idx + 1 >= len(args) or Path(args[idx + 1]).name != "Makefile"
-        return idx + 2, bad
-    if arg.startswith(("--file=", "--makefile=")):
-        return idx + 1, Path(arg.partition("=")[2]).name != "Makefile"
-    if arg in {"-C", "--directory"}:
-        bad = idx + 1 >= len(args) or args[idx + 1] not in {".", ".."}
-        return idx + 2, bad
-    if arg.startswith("--directory="):
-        return idx + 1, arg.partition("=")[2] not in {".", ".."}
+def make_scope_option(arg: str) -> tuple[str, str | None] | None:
+    """Split long or clustered short Make scope options into their kind and attached value."""
+    for option, kind in {"--file": "file", "--makefile": "file", "--directory": "dir"}.items():
+        if arg == option:
+            return kind, None
+        if arg.startswith(option + "="):
+            return kind, arg.partition("=")[2]
+    match = re.fullmatch(r"-[bBmdehiknpqrRsStvwL]*([fC])(.*)", arg)
+    if match:
+        return ("file" if match.group(1) == "f" else "dir"), match.group(2) or None
     return None
+
+
+def check_make_scope_flag(args: list[str], idx: int) -> tuple[int, str, str] | None:
+    """Read a Make scope option and operand, preserving directory changes for final resolution."""
+    arg = args[idx]
+    parsed = make_scope_option(arg)
+    if parsed is None:
+        return None
+    kind, value = parsed
+    if value is not None:
+        return idx + 1, kind, value
+    return idx + 2, kind, args[idx + 1] if idx + 1 < len(args) else ""
 
 
 def step_make_other_arg(args: list[str], idx: int) -> tuple[int, str | None]:
@@ -1580,39 +1747,56 @@ def parse_make_arguments(args: list[str]) -> list[str]:
     not a literal name (make $(T)) names no target this check can follow.
     """
     goals: list[str] = []
+    directory = "."
+    files: list[str] = []
     idx = 0
     while idx < len(args):
+        if args[idx] == "--":
+            goals.extend(args[idx + 1 :])
+            break
         scoped = check_make_scope_flag(args, idx)
         if scoped is not None:
-            nxt, foreign = scoped
-            if foreign:
+            idx, kind, value = scoped
+            if not value:
                 return []
-            idx = nxt
+            if kind == "dir":
+                directory = posixpath.normpath(posixpath.join(directory, value))
+            else:
+                files.append(posixpath.normpath(value))
             continue
         idx, goal = step_make_other_arg(args, idx)
         if goal is not None:
             goals.append(goal)
+    if directory != "." or any(path != "Makefile" for path in files):
+        return []
     if not goals:
         return [DEFAULT_GOAL]
-    return [goal for goal in goals if goal]
+    return [goal for goal in goals if MAKE_TARGET_NAME.fullmatch(goal)]
 
 
 SCRIPT_LAUNCHERS = frozenset({"bash", "sh", "dash", "source", "."})
-LAUNCHER_VALUE_OPTS = frozenset({"-o", "+o", "-O", "+O"})
+LAUNCHER_VALUE_OPTS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+LAUNCHER_FLAGS = frozenset({
+    "--norc", "--noprofile", "--posix", "--restricted", "--verbose", "--login",
+    "--noediting", "--debugger",
+})
 MAX_SCRIPT_WRAPPERS = 4
 
 
 def launcher_operand(words: list[str], idx: int) -> int | None:
-    """Return the index of the script a launcher runs, or None for -c (a command string) or no operand."""
+    """Find the script operand, excluding command-string, stdin, no-execution and help modes."""
     while idx < len(words):
         word = words[idx]
-        if word == "--":
+        if word in {"--", "-"}:
             return idx + 1 if idx + 1 < len(words) else None
         if word in LAUNCHER_VALUE_OPTS:
             idx += 2
             continue
+        if word in LAUNCHER_FLAGS:
+            idx += 1
+            continue
         if word[:1] in ("-", "+") and len(word) > 1:
-            if "c" in word[1:]:
+            if word.startswith("--") or (word.startswith("-") and set(word[1:]) & set("csnD")):
                 return None
             idx += 1
             continue
@@ -1644,17 +1828,33 @@ def invoked_script_index(words: list[str]) -> int | None:
 
 
 def invoked_scripts(words: list[str]) -> list[str]:
-    """Return the tools/...sh scripts one command segment runs.
-
-    A script path passed to an invoked repository script counts as run too: a runner such as
-    tools/e2e/planted.sh executes the script it is given. Arguments of any other command, echo
-    included, run nothing.
-    """
+    """Follow the executed script, plus operands of the repository's explicit runner contracts."""
     idx = invoked_script_index(words)
     if idx is None:
         return []
-    paths = (word.removeprefix("./") for word in words[idx:])
-    return [path for path in paths if SCRIPT_PATH.fullmatch(path)]
+    script = words[idx].removeprefix("./")
+    paths = [script]
+    # planted.sh VAR SCRIPT CASE... runs SCRIPT for each case, then once clean; no cases exits.
+    args = script_arguments(words[idx + 1 :])
+    if script == "tools/e2e/planted.sh" and len(args) > 2:
+        operand = args[1].removeprefix("./")
+        if SCRIPT_PATH.fullmatch(operand):
+            paths.extend([operand] * (len(args) - 1))
+    return paths
+
+
+def script_arguments(words: list[str]) -> list[str]:
+    """Remove output redirections and their destinations from runner positional arguments."""
+    args: list[str] = []
+    destination = False
+    for word in words:
+        if destination:
+            destination = False
+        elif REDIRECT.fullmatch(word):
+            destination = True
+        else:
+            args.append(word)
+    return args
 
 
 def line_invocations(line: str) -> list[tuple[str, str]]:
@@ -1709,6 +1909,15 @@ def parse_makefile_rule(text: str) -> tuple[list[str], list[str]] | None:
     return names, [p for p in rhs.split() if p != "|"]
 
 
+def assigned_default_goal(goal: str | None, operator: str, value: str) -> str | None:
+    """Apply a default-goal assignment, preserving conditional and append semantics."""
+    if operator == "?=" and goal is not None:
+        return goal
+    if operator == "+=":
+        return " ".join(part for part in (goal, value) if part) or None
+    return value or None
+
+
 def parse_makefile(root: Path) -> MakefileData:
     """Parse Makefile targets into (prerequisites, recipe_lines) and constants."""
     makefile = root / "Makefile"
@@ -1728,7 +1937,7 @@ def parse_makefile(root: Path) -> MakefileData:
         if not stripped or stripped.startswith("#"):
             continue
         if assigned := DEFAULT_GOAL_ASSIGNMENT.fullmatch(stripped):
-            goal = assigned.group(1)
+            goal = assigned_default_goal(goal, *assigned.groups())
             continue
         rule = parse_makefile_rule(text)
         active = []
@@ -1737,11 +1946,9 @@ def parse_makefile(root: Path) -> MakefileData:
             for name in names:
                 targets.setdefault(name, ([], []))[0].extend(prereqs)
             active = names
-    # make runs the last .DEFAULT_GOAL value, else the first target; an empty value means the first.
-    first = next(iter(targets), None)
-    chosen = goal or first
-    if chosen is not None:
-        targets[DEFAULT_GOAL] = ([chosen], [])
+            goal = goal or names[0]
+    if goal is not None:
+        targets[DEFAULT_GOAL] = ([goal], [])
     return targets, file_constants(content)
 
 
@@ -1927,7 +2134,7 @@ def is_step_dash(stripped: str) -> bool:
 def find_steps_header(body: list[str]) -> int | None:
     """Return the line index of a job's steps: header, or None."""
     for idx, line in enumerate(body):
-        if re.fullmatch(r"\s+steps:\s*(?:#.*)?", line):
+        if re.fullmatch(r"\s+" + yaml_key("steps") + r"\s*(?:#.*)?", line):
             return idx
     return None
 
@@ -1992,10 +2199,10 @@ def inspect_buildx_step(
             continue
         if BUILDX_STEP_USES.fullmatch(content):
             uses_buildx = True
-        elif name_m := re.fullmatch(r"name:\s*(.+?)(?:\s+#.*)?", content):
+        elif name_m := re.fullmatch(yaml_key("name") + r"\s*(.+?)(?:\s+#.*)?", content):
             step_name = name_m.group(1).strip().strip("'\"")
-        elif content.startswith("timeout-minutes:"):
-            tm_m = re.fullmatch(r"timeout-minutes:\s*([0-9]+)(?:\s+#.*)?", content)
+        elif re.match(yaml_key("timeout-minutes"), content):
+            tm_m = re.fullmatch(yaml_key("timeout-minutes") + r"\s*([0-9]+)(?:\s+#.*)?", content)
             if tm_m:
                 timeouts.append(int(tm_m.group(1)))
             else:
@@ -2118,7 +2325,7 @@ def validate_budget_declaration(
 def find_job_timeout(body: list[str]) -> tuple[int, int] | None:
     """Locate a job's top-level timeout-minutes line index and integer value."""
     for idx, line in enumerate(body):
-        match = re.fullmatch(r"    timeout-minutes: ([0-9]+)", line)
+        match = re.fullmatch(r"    " + yaml_key("timeout-minutes") + r" ([0-9]+)", line)
         if match:
             return idx, int(match.group(1))
     return None
