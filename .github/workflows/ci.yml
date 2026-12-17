@@ -314,7 +314,11 @@ jobs:
               - 'tools/ci/prettier_ignore_test.sh'
               - 'tools/ci/web_strings_scan.py'
               - 'tools/e2e/web_visual.sh'
+              - 'tools/e2e/web_visual_image.sh'
+              - 'tools/e2e/web_visual_pull.sh'
+              - 'tools/e2e/pull_retry.sh'
               - 'tools/e2e/planted.sh'
+              - 'Makefile'
               # web/e2e/features/878-dogfood-gate.test.ts runs the release gate.
               - 'tools/release/**'
               - '.github/workflows/ci.yml'
@@ -653,8 +657,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    # pull budget: 30 min + pull_retry worst case 75 min = 105 min (tools/e2e/postgres.sh, tools/e2e/compose_app_upgrade.sh)
-    timeout-minutes: 105
+    # Real sequential budget: 30 min + pull_retry worst case 32 min = 62 min.
+    # The conservative checker also counts the conditional binfmt pull
+    # (.github/actions/setup-buildx/action.yml:31; QEMU defaults false at line 9)
+    # and Postgres pull (tools/e2e/postgres.sh:15; SMOKE_DSN is set below).
+    # pull budget: 30 min + pull_retry worst case 54 min = 84 min (tools/e2e/postgres.sh, tools/e2e/compose_app_upgrade_pull.sh)
+    timeout-minutes: 84
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -882,7 +890,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-26.04
-    # pull budget: 20 min + pull_retry worst case 43 min = 63 min (tools/e2e/web_visual.sh)
+    # pull budget: 20 min + pull_retry worst case 43 min = 63 min (tools/e2e/web_visual_pull.sh)
     timeout-minutes: 63
     steps:
       - *stop-draft

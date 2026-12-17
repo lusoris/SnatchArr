@@ -6,31 +6,17 @@
 # "visual" inside the Playwright image pinned in web/e2e/visual-image.env, so the pixels never
 # depend on the host's fonts, browsers or GPU. The baseline lives in web/e2e/visual.
 #
-#   tools/e2e/web_visual.sh            compare the pages with the baseline
-#   tools/e2e/web_visual.sh --update   rewrite the baseline; review the image diff before committing
+#   make web-visual                   compare the pages with the baseline
+#   make web-visual-update            rewrite the baseline; review the image diff before committing
 #
 # SNATCHARR_VISUAL_PLANT=<case> plants a visual change (web/e2e/visual.test.ts); the run must
-# fail. make web-visual runs every planted case through tools/e2e/planted.sh, then the clean run.
+# fail. make web-visual pulls the image once, then runs every planted case through
+# tools/e2e/planted.sh and one clean run.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-# shellcheck source=web/e2e/visual-image.env
-. "$root/web/e2e/visual-image.env"
-
-case "$PLAYWRIGHT_IMAGE" in
-mcr.microsoft.com/playwright:v*-noble@sha256:*) ;;
-*)
-    echo "web-visual: PLAYWRIGHT_IMAGE \"$PLAYWRIGHT_IMAGE\" is not a noble image pinned by version and digest" >&2
-    exit 1
-    ;;
-esac
-image_version=${PLAYWRIGHT_IMAGE#*:v}
-image_version=${image_version%%-*}
-lock_version=$(sed -n "s|^  '@playwright/test@\([0-9.]*\)':.*|\1|p" "$root/web/pnpm-lock.yaml" | head -1)
-if [ "$image_version" != "$lock_version" ]; then
-    echo "web-visual: image Playwright $image_version differs from @playwright/test $lock_version in web/pnpm-lock.yaml" >&2
-    exit 1
-fi
+# shellcheck source=tools/e2e/web_visual_image.sh
+. "$(dirname "$0")/web_visual_image.sh"
 
 update=
 mode=ro
@@ -50,7 +36,10 @@ results=$root/web/test-results
 mkdir -p "$root/web/e2e/visual" "$results"
 # shellcheck source=tools/e2e/pull_retry.sh
 . "$(dirname "$0")/pull_retry.sh"
-timeout 30 docker image inspect "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1 || pull_retry timeout 600 docker pull --quiet "$PLAYWRIGHT_IMAGE"
+timeout 30 docker image inspect "$PLAYWRIGHT_IMAGE" >/dev/null 2>&1 || {
+    echo "web-visual: image is not pulled; run make web-visual" >&2
+    exit 1
+}
 # The web tree is copied inside the container without node_modules and build output, so the
 # host's install is never touched; only the baseline (read-only unless --update) and
 # web/test-results (Playwright replaces its visual directory) are mounted writable.

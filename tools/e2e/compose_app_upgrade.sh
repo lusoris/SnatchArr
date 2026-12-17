@@ -42,20 +42,9 @@ label="compose-app-upgrade"
 # shellcheck source=tools/e2e/schema_check.sh
 . "$(dirname "$0")/schema_check.sh"
 
+# resolve_images sets the previous and candidate API and worker image references.
 resolve_images() {
-    # A shallow CI checkout holds no tags and no history, so the version order decides, not ancestry.
-    if [ -z "$(git tag --list 'v[0-9]*')" ] && ! git fetch --quiet --tags --force; then
-        echo "$label: warning: could not fetch tags" >&2
-    fi
-    local prev_tag=""
-    prev_tag=$(git tag --list 'v[0-9]*' --sort=-version:refname |
-        awk -v own="$(git tag --points-at HEAD | tr '\n' ' ')" '
-            BEGIN { n = split(own, o, " "); for (i = 1; i <= n; i++) skip[o[i]] = 1 }
-            /^v[0-9]+\.[0-9]+\.[0-9]+$/ && !($0 in skip) && !found { found = 1; print }')
-    [ -n "$prev_tag" ] || fail "could not find the previous release tag"
-    prev_ver="${UPGRADE_FROM:-${prev_tag#v}}"
-    old_api_image="ghcr.io/lusoris/snatcharr-api:$prev_ver"
-    old_worker_image="ghcr.io/lusoris/snatcharr-worker:$prev_ver"
+    resolve_previous_release
 
     : "${SMOKE_API_IMAGE:?set SMOKE_API_IMAGE together with SMOKE_WORKER_IMAGE}"
     : "${SMOKE_WORKER_IMAGE:?set SMOKE_WORKER_IMAGE together with SMOKE_API_IMAGE}"
@@ -76,14 +65,19 @@ digest_of() {
     printf '%s\n' "$d"
 }
 
-# pull_old_images pulls the previous release images through pull_retry, each try capped at 120 s, and prints their digests.
+# pull_old_images requires the previous release images in the local daemon and prints their digests.
+# It pulls nothing: make e2e-compose-app-upgrade pulls them once through tools/e2e/compose_app_upgrade_pull.sh
+# before the planted runs, so one job holds one pull budget, not one per run.
 pull_old_images() {
-    pull_retry timeout 120 docker pull "$old_api_image" || fail "pulling $old_api_image failed"
-    pull_retry timeout 120 docker pull "$old_worker_image" || fail "pulling $old_worker_image failed"
+    local img
+    for img in "$old_api_image" "$old_worker_image"; do
+        timeout 30 docker image inspect "$img" >/dev/null 2>&1 ||
+            fail "$img is not pulled; run tools/e2e/compose_app_upgrade_pull.sh first"
+    done
     local api_dig worker_dig
     api_dig=$(digest_of "$old_api_image")
     worker_dig=$(digest_of "$old_worker_image")
-    echo "ok   pulled previous release $prev_ver"
+    echo "ok   previous release $prev_ver present"
     echo "     api digest: $api_dig"
     echo "     worker digest: $worker_dig"
 }

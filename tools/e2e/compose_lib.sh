@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Shared setup of the homelab compose tests (compose_smoke.sh, compose_pg_upgrade.sh), sourced,
-# not run. The caller sets `label` (the prefix of its messages) and may set `api_probe` (the API
-# health check command, a JSON list body) before calling compose_init. compose_init writes a
+# Shared setup of the homelab compose tests (compose_smoke.sh, compose_pg_upgrade.sh,
+# compose_app_upgrade.sh, compose_app_upgrade_pull.sh), sourced, not run. The caller sets `label`
+# (the prefix of its messages) and may set `api_probe` (the API health check command, a JSON list
+# body) before calling compose_init. compose_init writes a
 # generated .env into a fresh work directory and fills `files` with the compose files to pass:
 #
 # SMOKE_API_IMAGE / SMOKE_WORKER_IMAGE replace the pinned release images (CI passes the images
@@ -54,6 +55,26 @@ mirrored() {
     else
         printf '%s\n' "$1"
     fi
+}
+
+# resolve_previous_release sets prev_ver (UPGRADE_FROM or the latest v* git tag that is not on HEAD),
+# old_api_image and old_worker_image: the previous release images of the application upgrade test.
+resolve_previous_release() {
+    # A shallow CI checkout holds no tags and no history, so the version order decides, not ancestry.
+    if [ -z "$(git tag --list 'v[0-9]*')" ] && ! git fetch --quiet --tags --force; then
+        echo "$label: warning: could not fetch tags" >&2
+    fi
+    local prev_tag=""
+    prev_tag=$(git tag --list 'v[0-9]*' --sort=-version:refname |
+        awk -v own="$(git tag --points-at HEAD | tr '\n' ' ')" '
+            BEGIN { n = split(own, o, " "); for (i = 1; i <= n; i++) skip[o[i]] = 1 }
+            /^v[0-9]+\.[0-9]+\.[0-9]+$/ && !($0 in skip) && !found { found = 1; print }')
+    [ -n "$prev_tag" ] || fail "could not find the previous release tag"
+    prev_ver="${UPGRADE_FROM:-${prev_tag#v}}"
+    # shellcheck disable=SC2034 # consumed by scripts that source this library
+    old_api_image="ghcr.io/lusoris/snatcharr-api:$prev_ver"
+    # shellcheck disable=SC2034 # consumed by scripts that source this library
+    old_worker_image="ghcr.io/lusoris/snatcharr-worker:$prev_ver"
 }
 
 write_env() {

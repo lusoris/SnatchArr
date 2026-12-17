@@ -351,6 +351,7 @@ e2e-compose-app-upgrade: ## Homelab compose bundle: application upgrade from pre
 	fi
 	bash tools/e2e/schema_check_test.sh
 	bash tools/e2e/compose_app_upgrade.sh --selftest-modules
+	bash tools/e2e/compose_app_upgrade_pull.sh
 	SMOKE_API_IMAGE=$(E2E_API_IMAGE) SMOKE_WORKER_IMAGE=$(E2E_WORKER_IMAGE) \
 	  bash tools/e2e/planted.sh UPGRADE_PLANT tools/e2e/compose_app_upgrade.sh \
 	  "drop-row:api read-back differs" \
@@ -515,11 +516,13 @@ web-e2e-api: ## Postgres + api + fakearr + fakeworker + web e2e Playwright axe s
 # shift the layout, recolour the primary button and recolour the shell's current navigation
 # entry; the comparison must refuse all three. Not in verify-all (needs Docker).
 web-visual: ## Visual baseline of the public pages and the shell in the pinned Playwright image, after three planted diffs (needs Docker)
+	bash tools/e2e/web_visual_pull.sh
 	bash tools/e2e/planted.sh SNATCHARR_VISUAL_PLANT tools/e2e/web_visual.sh \
 	  "shift:of all image pixels) are different" "brand:of all image pixels) are different" \
 	  "nav:of all image pixels) are different"
 
 web-visual-update: ## Rewrite the visual baseline in the pinned Playwright image; review the image diff before committing (needs Docker)
+	bash tools/e2e/web_visual_pull.sh
 	bash tools/e2e/web_visual.sh --update
 
 # ── proto/ ────────────────────────────────────────────────────────────────────
