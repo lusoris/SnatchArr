@@ -12,8 +12,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jonboulle/clockwork"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"github.com/golusoris/golusoris/core/id"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	snatcharrv1 "github.com/lusoris/SnatchArr/api/internal/gen/snatcharr/v1"
@@ -62,20 +65,21 @@ func TestCompleteRunHolderCheck(t *testing.T) {
 	}
 }
 
-// TestCompleteWithProgressHoldsLease advances the clock past the lease of "worker" while persist runs
-// inside CompleteWithProgress and tries to lease the run to "worker-2" from outside the transaction. The
-// closing UPDATE holds the run's row lock, so that lease finds no run, the cursor commits with the run,
-// and the run stays out of reach after the commit.
+// TestCompleteWithProgressHoldsLease tries to lease the run to "worker-2" while persist runs inside
+// CompleteWithProgress, through a second Runs whose clock is already past the lease of "worker" (another
+// replica's view). The holder's clock stays put, so the transaction deadline, which follows that clock, does
+// not fire. The closing UPDATE holds the run's row lock, so that lease finds no run, the cursor commits with
+// the run, and the run stays out of reach after the commit.
 func TestCompleteWithProgressHoldsLease(t *testing.T) {
 	t.Parallel()
 	f := newPreviewFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	runID := leasedByWorker(ctx, t, f)
+	other := snatch.NewRuns(f.st, clockwork.NewFakeClockAt(f.clk.Now().Add(snatch.LeaseTTL+time.Second)), id.New())
 	var leaseErr error
 	run, err := f.srv.runs.CompleteWithProgress(ctx, completionBy(runID, "worker"), func(ctx context.Context, q *sqlcgen.Queries) error {
-		f.clk.Advance(snatch.LeaseTTL + time.Second)
-		_, leaseErr = f.srv.runs.Lease(ctx, "worker-2")
+		_, leaseErr = other.Lease(ctx, "worker-2")
 		return f.srv.policies.SaveCursorIn(ctx, q, f.instanceID, domain.SnatchMissing, "c-after")
 	})
 	if err != nil {
@@ -87,7 +91,7 @@ func TestCompleteWithProgressHoldsLease(t *testing.T) {
 	if run.Status != domain.RunDone || run.LeasedBy != "worker" {
 		t.Errorf("run = %s by %q, want done by worker", run.Status, run.LeasedBy)
 	}
-	if _, err = f.srv.runs.Lease(ctx, "worker-2"); !errors.Is(err, snatch.ErrNoRun) {
+	if _, err = other.Lease(ctx, "worker-2"); !errors.Is(err, snatch.ErrNoRun) {
 		t.Errorf("Lease(worker-2) after commit error = %v, want ErrNoRun", err)
 	}
 	assertCursor(ctx, t, f, "c-after")
