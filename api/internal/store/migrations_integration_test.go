@@ -2148,4 +2148,40 @@ func TestMigration000064QueueNotAnUpgradeBlocklist(t *testing.T) {
 		t.Errorf("decisions = %+v, want one not_an_upgrade removal with a blocklist entry", decisions)
 	}
 	assertBlocklistRoundTrip(ctx, t, st, m, ids[0], queue.RuleNotAnUpgrade)
+	assertNotAnUpgradeKeptAcrossOldSave(ctx, t, st, m, ids[0])
+}
+
+// assertNotAnUpgradeKeptAcrossOldSave steps down to 63, saves the policy the way version 63 does
+// (the whole rules document is replaced), steps up again and checks that the operator's
+// not_an_upgrade blocklist false survived and that the record column is gone.
+func assertNotAnUpgradeKeptAcrossOldSave(
+	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID,
+) {
+	t.Helper()
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) down to 63: %v", err)
+	}
+	const oldSave = `UPDATE queue_policies
+		SET rules = '{"not_an_upgrade": {"mode": "act", "threshold": 2, "blocklist": false}}'::jsonb, grace_s = 600
+		WHERE instance_id = $1`
+	if _, err := st.Pool().Exec(ctx, oldSave, instID); err != nil {
+		t.Fatalf("save policy on version 63: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("Steps(1) back up to 64: %v", err)
+	}
+	const read = `SELECT (rules->'not_an_upgrade'->'blocklist')::bool,
+		EXISTS (SELECT 1 FROM information_schema.columns
+			WHERE table_name = 'queue_policies' AND column_name = 'not_an_upgrade_blocklist_kept')
+		FROM queue_policies WHERE instance_id = $1`
+	var blocklist, column bool
+	if err := st.Pool().QueryRow(ctx, read, instID).Scan(&blocklist, &column); err != nil {
+		t.Fatalf("read after re-upgrade: %v", err)
+	}
+	if blocklist {
+		t.Error("not_an_upgrade blocklist false saved on version 63 became true after the re-upgrade")
+	}
+	if column {
+		t.Error("queue_policies.not_an_upgrade_blocklist_kept survived the re-upgrade")
+	}
 }

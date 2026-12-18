@@ -252,9 +252,9 @@ lists the downloads that hold a strike now; downloads the last sweep found clean
 The rules and their order are described in [ADR-0012](adr/0012-queue-management-replaces-cleanuparr-link.md).
 
 Every rule starts in `observe` mode: a strike is recorded and shown, and the queue is left
-alone. A rule in `act` mode removes the download once its strike count reaches the threshold;
-the Blocklist column says whether the release is blocklisted too, so the *arr does not grab it
-again. [Queue management](queue-management.md) describes each rule in full.
+alone. A rule in `act` mode acts once its strike count reaches the threshold. Most rules remove
+the download, and the Blocklist column says whether the release is blocklisted too, so the *arr
+does not grab it again. `id_matched` force-imports the download instead and never removes it. [Queue management](queue-management.md) describes each rule in full.
 Whisparr v2 and v3 queues are swept and force-imported like the others: a v2 candidate needs
 a mapped series and episodes, a v3 candidate a mapped movie.
 
@@ -273,7 +273,7 @@ a mapped series and episodes, a v3 candidate a mapped movie.
 | `import_blocked` | The *arr cannot import the finished download for a reason no other rule knows | 6 | yes |
 | `unwanted_score` | Custom format score below `min_custom_format_score` | 1 | yes |
 | `not_an_upgrade` | Custom format score not above the score of the file on disk (Sonarr, Radarr) | 1 | yes |
-| `duplicate` | Another download for the same episode, movie, album or book scores better | 1 | no |
+| `duplicate` | Another download for the same episode, movie, album or book ranks better: higher score, then higher quality rank, then the older grab, then the lower queue id | 1 | no |
 | `unwanted_unmonitored` | The episode, movie, album or book is no longer monitored | 1 | no |
 
 Queued, paused and delayed downloads, downloads being imported, and downloads younger than
