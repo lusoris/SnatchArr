@@ -564,6 +564,7 @@ def constant_scope(content: str) -> Callable[[int], dict[str, int]]:
             first.setdefault(match.group(1), line_no)
 
     def above(line_no: int) -> dict[str, int]:
+        """Return the constants whose first assignment lies above LINE_NO."""
         return {name: value for name, value in values.items() if first.get(name, line_no) < line_no}
 
     return above
