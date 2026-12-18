@@ -181,10 +181,10 @@ func runLoads(ctx context.Context, root string, loads []target) ([]Finding, erro
 	slots := make(chan struct{}, scanWorkers)
 	var wg sync.WaitGroup
 	for i, load := range loads {
+		slots <- struct{}{}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			slots <- struct{}{}
 			defer func() { <-slots }()
 			results[i].found, results[i].err = scanTarget(ctx, root, load)
 		}()
