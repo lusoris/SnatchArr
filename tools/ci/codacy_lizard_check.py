@@ -201,6 +201,8 @@ def parameter_findings(name: str, functions: Iterable) -> list[dict[str, object]
     No violation is merged or dropped. A sibling that stays within the limit, or is
     added or removed within it, changes no identity, and shrinking any function never
     raises the value recorded under any identity, so the shrink-only check holds.
+    Limit: a baseline of names and values cannot tell which function holds a rank, so
+    swapping the functions of one name group at equal values is not detected.
     """
     over = [f for f in functions if f.parameter_count > LIMITS[PARAM_PATTERN]]
     by_name: dict[str, list] = {}
@@ -639,7 +641,9 @@ def self_test_scopes() -> None:
             raise CheckError(f"self-test {label}: want {want}, got {names}")
         print(f"ok   {label}: identities keep the class")
     two = measure_source("planted.py", python_source([13, 13]))
-    one = measure_source("planted.py", python_source([13, 12]))
+    one = measure_source("planted.py", python_source([13, 11]))
+    if [(i[2], v["value"]) for i, v in one.items()] != [("f", 14)]:
+        raise CheckError(f"self-test reduced Python class: want only f = 14, got {one}")
     shrinks_only("one of two Python classes reduced below the limit", two, one)
 
 

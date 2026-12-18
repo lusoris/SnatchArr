@@ -220,6 +220,8 @@ jobs:
           sh tools/ci/codacy_opengrep_scan_test.sh
           python3 -I tools/ci/codacy_opengrep_scan.py --self-test
       - name: The Codacy Lizard limits refuse their planted cases and scan tracked source
+        # Own deadline, so a slow cold-runner install cannot use up the 20 minutes the scans below need.
+        timeout-minutes: 8
         run: |
           bash tools/ci/codacy_lizard_check_test.sh
           bash tools/ci/codacy_lizard_check_platform_test.sh
