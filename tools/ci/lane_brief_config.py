@@ -53,9 +53,9 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 128
+MAX_CASES = 160
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 30
+MAX_TIMING_CASES = 32
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
@@ -77,7 +77,7 @@ CATASTROPHIC_PATTERN = r"(?:a+)+b"
 REPLAY_CATASTROPHIC_PATTERN = r"(?:.*)+NEVER_MATCH_THIS"
 # The make-line pattern before its prefix words got one path each: exponential on repeated env words.
 OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)"
-MAKE_LINE_INDEX = 6
+MAKE_LINE_INDEX = 4
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
 # The separator make-line pattern before its assignment values and options had a length bound:
@@ -121,19 +121,19 @@ REFUSE_CASES = (
     ("make verify prose", "The brief names make -n workflows-verify.", 2),
     ("praetor audit", "praetorctl audit", 3),
     ("praetor gate", "praetorctl gate run", 3),
-    ("lefthook run", "lefthook run pre-push", 4),
-    ("pre-commit run", "pre-commit run --all-files", 5),
-    ("shell fenced make line", "```sh\nmake lint\n```", 6),
-    ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", 6),
-    ("indented make line", "    make lint", 6),
-    ("console prompted py-lint line", "```console\n$ make py-lint\n```", 6),
+    ("lefthook run", "lefthook run pre-push", 3),
+    ("pre-commit run", "pre-commit run --all-files", 3),
+    ("shell fenced make line", "```sh\nmake lint\n```", 4),
+    ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", 4),
+    ("indented make line", "    make lint", 4),
+    ("console prompted py-lint line", "```console\n$ make py-lint\n```", 4),
     (
         "launcher return file condition in list",
         (
             "- `git status --porcelain=v1 --untracked-files=all` lists the two edited paths only (.lane-"
             "evidence/ is ignored; .tmp/lane-return.md if the launcher wrote it)"
         ),
-        7,
+        5,
     ),
     (
         "launcher return file condition afterwards",
@@ -141,104 +141,129 @@ REFUSE_CASES = (
             "Afterwards it lists exactly those 4 paths, .lane-"
             "evidence/ entries and .tmp/lane-return.md if present."
         ),
-        7,
+        5,
     ),
     (
         "launcher return file condition lead",
         "If present, .tmp/lane-return.md counts as well.",
-        7,
+        5,
     ),
     (
         "launcher return file condition clause",
         "list .tmp/lane-return.md too when the launcher has written it",
-        7,
+        5,
     ),
     (
         "formatter check command",
         "- `ruff check tools/ci/shell_test_paths_check.py` and `ruff format --check tools/ci/shell_test_paths_check.py` only if a ruff binary is on PATH (say if not); never ruff format without --check.",
-        8,
+        6,
     ),
-    ("formatter cargo command", "- `cargo fmt --check` rc 0", 8),
-    ("formatter go command", "```sh\ngofmt -l api/\n```", 8),
-    ("formatter prettier command", "- `npx prettier --check web/src` rc 0", 10),
-    ("formatter imports command", "- `goimports -l .` prints nothing", 8),
+    ("formatter cargo command", "- `cargo fmt --check` rc 0", 6),
+    ("formatter go command", "```sh\ngofmt -l api/\n```", 6),
+    ("formatter prettier command", "- `npx prettier --check web/src` rc 0", 8),
+    ("formatter imports command", "- `goimports -l .` prints nothing", 6),
     (
         "formatter shfmt command",
         "- `go tool -modfile=tools/go/go.mod shfmt -d tools/ci` prints nothing",
-        8,
+        6,
     ),
-    ("python module ruff format", "`python -m ruff format tools`", 8),
-    ("make after cd and", "cd api && make lint", 9),
-    ("make after sudo", "sudo make check", 6),
-    ("fenced make after cd", "```sh\ncd api && make lint\n```", 9),
-    ("subshell make", "(cd api; make test)", 9),
+    ("python module ruff format", "`python -m ruff format tools`", 6),
+    ("make after cd and", "cd api && make lint", 7),
+    ("make after sudo", "sudo make check", 4),
+    ("fenced make after cd", "```sh\ncd api && make lint\n```", 7),
+    ("subshell make", "(cd api; make test)", 7),
     (
         "launcher return file whether",
         ".tmp/lane-return.md, whether it exists or not",
-        7,
+        5,
     ),
     (
         "launcher return file far condition",
         ".tmp/lane-return.md and the notes file, which the launcher writes at the end, only if it ran",
-        7,
+        5,
     ),
     ("prettier file then write span", "`prettier web/src --write`", None),
     ("prettier file then write line", "prettier web/src --write", None),
     ("python module black", "python3 -m black .", None),
-    ("black span", "`black .`", 10),
-    ("yapf span", "`yapf -i x.py`", 10),
-    ("isort span", "`isort .`", 10),
-    ("pnpm format alias", "`pnpm --dir web run format`", 11),
-    ("npm format alias", "npm run format", 11),
-    ("make build after cd and", "cd api && make build", 9),
-    ("make after echo semicolon", "echo x; make lint", 9),
-    ("make after go build and", "go build ./... && make lint", 9),
-    ("make after or", "false || make lint", 9),
-    ("env make line", "env make lint", 6),
-    ("env assignment make line", "env VAR=value make lint", 6),
-    ("timeout env make line", "timeout 5s env make lint", 6),
-    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 9),
-    ("sudo flag make after pipe", "a | sudo -E make lint", 9),
+    ("black span", "`black .`", 8),
+    ("yapf span", "`yapf -i x.py`", 8),
+    ("isort span", "`isort .`", 8),
+    ("pnpm format alias", "`pnpm --dir web run format`", 9),
+    ("npm format alias", "npm run format", 9),
+    ("make build after cd and", "cd api && make build", 7),
+    ("make after echo semicolon", "echo x; make lint", 7),
+    ("make after go build and", "go build ./... && make lint", 7),
+    ("make after or", "false || make lint", 7),
+    ("env make line", "env make lint", 4),
+    ("env assignment make line", "env VAR=value make lint", 4),
+    ("timeout env make line", "timeout 5s env make lint", 4),
+    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 7),
+    ("sudo flag make after pipe", "a | sudo -E make lint", 7),
     (
         "return file condition on next line",
         "Write .tmp/lane-return.md with the verdict\nwhen you are done.",
-        13,
+        11,
     ),
-    ("env unset make line", "env -u HOME make lint", 6),
-    ("env unset make after and", "cd api && env -u HOME make lint", 15),
-    ("env directory make line", "env -C api make lint", 6),
-    ("env directory make after semicolon", "cd x; env -C api make lint", 15),
-    ("sudo user make line", "sudo -u root make lint", 6),
-    ("sudo user make after or", "a || sudo -u root make lint", 15),
-    ("nohup make line", "nohup make lint", 6),
-    ("nohup make after and", "a && nohup make lint", 15),
-    ("command make line", "command make lint", 6),
-    ("command make after pipe", "a | command make lint", 15),
-    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 9),
-    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 9),
-    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 15),
-    ("nice flag make line", "nice -n 5 make lint", 6),
-    ("absolute make line", "/usr/bin/make lint", 6),
-    ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 6),
+    ("env unset make line", "env -u HOME make lint", 4),
+    ("env unset make after and", "cd api && env -u HOME make lint", 13),
+    ("env directory make line", "env -C api make lint", 4),
+    ("env directory make after semicolon", "cd x; env -C api make lint", 13),
+    ("sudo user make line", "sudo -u root make lint", 4),
+    ("sudo user make after or", "a || sudo -u root make lint", 13),
+    ("nohup make line", "nohup make lint", 4),
+    ("nohup make after and", "a && nohup make lint", 13),
+    ("command make line", "command make lint", 4),
+    ("command make after pipe", "a | command make lint", 13),
+    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 14),
+    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 14),
+    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 13),
+    ("nice flag make line", "nice -n 5 make lint", 4),
+    ("absolute make line", "/usr/bin/make lint", 4),
+    ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 4),
     (
         "return file then condition on next line",
         "Write .tmp/lane-return.md\nonly if you changed any code in this round.",
-        13,
+        11,
     ),
     (
         "condition then return file on next line",
         "If you changed code,\nwrite .tmp/lane-return.md",
+        12,
+    ),
+    ("python module black tools", "python3 -m black tools", 10),
+    ("prettier source file", "prettier src/app.js", 10),
+    ("prettier directory span", "`prettier web/src`", 10),
+    ("prettier dot", "prettier .", 10),
+    ("pnpm silent format", "pnpm --silent format", 9),
+    ("pnpm silent run format", "pnpm --silent run format", 9),
+    ("pnpm format script", "pnpm format", 9),
+    ("pnpm run silent format", "pnpm run --silent format", 9),
+    ("pnpm dir run format line", "pnpm --dir web run format", 9),
+    ("nohup env assignment make line", "nohup env X=1 make lint", 4),
+    ("nohup env assignment make after and", "cd x && nohup env X=1 make lint", 13),
+    ("env unset assignment make line", "env -u HOME X=1 make lint", 4),
+    ("env unset assignment make after and", "cd x && env -u HOME X=1 make lint", 13),
+    ("sudo user assignment make after pipe", "a | sudo -u root X=1 make lint", 13),
+    ("assignment make after and", "cd x && X=1 make lint", None),
+    ("long value 99 make line", "X=" + "a" * 99 + " make lint", 4),
+    ("long value 99 make after and", "cd x && X=" + "a" * 99 + " make lint", None),
+    ("long value 100 make line", "X=" + "a" * 100 + " make lint", 4),
+    ("long value 100 make after and", "cd x && X=" + "a" * 100 + " make lint", None),
+    ("long value 5000 make after and", "cd x && X=" + "a" * 5000 + " make lint", None),
+    ("long quoted value make line", 'X="' + "b;" * 150 + '" make lint', 4),
+    ("long quoted value make after and", 'cd x && X="' + "b;" * 150 + '" make lint', 14),
+    ("long substitution value make line", "X=$(" + "b" * 150 + ") make lint", 4),
+    (
+        "long substitution value make after and",
+        "cd x && X=$(" + "b" * 150 + ") make lint",
         14,
     ),
-    ("python module black tools", "python3 -m black tools", 12),
-    ("prettier source file", "prettier src/app.js", 12),
-    ("prettier directory span", "`prettier web/src`", 12),
-    ("prettier dot", "prettier .", 12),
-    ("pnpm silent format", "pnpm --silent format", 11),
-    ("pnpm silent run format", "pnpm --silent run format", 11),
-    ("pnpm format script", "pnpm format", 11),
-    ("pnpm run silent format", "pnpm run --silent format", 11),
-    ("pnpm dir run format line", "pnpm --dir web run format", 11),
+    (
+        "long value env unset make after and",
+        "cd x && env -u HOME X=" + "a" * 150 + " make lint",
+        13,
+    ),
+    ("long value nohup env make line", "nohup env X=" + "a" * 150 + " make lint", 4),
 )
 ACCEPT_CASES = (
     (
@@ -342,6 +367,11 @@ ACCEPT_CASES = (
     ("nohup prose after semicolon", "run it; nohup make sure it works"),
     ("command make sure after and", "a && command make sure of it"),
     ("pnpm silent lint script", "pnpm --silent run lint"),
+    ("assignment make sure after and", "cd x && X=1 make sure it works"),
+    ("long value echo after and", "cd x && X=" + "a" * 100 + " echo hi"),
+    ("long value make sure after and", "cd x && X=" + "a" * 100 + " make sure it works"),
+    ("env unset assignment echo after and", "cd x && env -u HOME X=1 echo hi"),
+    ("nohup env assignment make sure after and", "cd x && nohup env X=1 make sure of it"),
 )
 TIMING_UNITS = (
     "`",
@@ -374,6 +404,8 @@ TIMING_UNITS = (
     "lane-return.md a\n",
     ";X=",
     ";-X",
+    ';X="',
+    "(X=(",
 )
 TIMING_LENGTHS = (16384, 65536)
 
