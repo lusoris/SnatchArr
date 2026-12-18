@@ -1,0 +1,533 @@
+{
+  "version": 1,
+  "metadata": {
+    "source": "manual",
+    "languages": [
+      "Javascript",
+      "TypeScript"
+    ],
+    "toolUuid": "f8b29663-2cb2-498d-b923-a10c6a8c05cd",
+    "listingSha256": "0705036023d616279df8299671c6124ce25b8dc88b1ab5a65493918837ec1b38",
+    "listingCount": 150,
+    "listingCheckedAt": "2026-12-10T07:08:00+01:00",
+    "listingSource": "Codacy list_repository_tool_patterns (read-only)"
+  },
+  "tools": [
+    {
+      "toolId": "ESLint8",
+      "useLocalConfigurationFile": false,
+      "patterns": [
+        {
+          "patternId": "ESLint8_@typescript-eslint_await-thenable"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_ban-ts-comment",
+          "parameters": {
+            "minimumDescriptionLength": "3"
+          }
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_ban-tslint-comment"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_ban-types"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-array-constructor"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-array-delete"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-base-to-string"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-confusing-void-expression"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-duplicate-enum-values"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-dynamic-delete"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-empty-function"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-empty-interface"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-explicit-any"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-extraneous-class"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-floating-promises"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-for-in-array"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-implied-eval"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-invalid-void-type"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-loss-of-precision"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-meaningless-void-operator",
+          "parameters": {
+            "checkNever": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-misused-new"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-misused-promises"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-mixed-enums"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-namespace"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-non-null-asserted-nullish-coalescing"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-non-null-asserted-optional-chain"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-non-null-assertion"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-redundant-type-constituents"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-this-alias"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-unnecessary-boolean-literal-compare"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-unnecessary-condition"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-unused-vars"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_no-var-requires"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_only-throw-error"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-literal-enum-member"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-nullish-coalescing"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-optional-chain"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-promise-reject-errors"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-reduce-type-parameter"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_prefer-return-this-type"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_require-await"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_restrict-plus-operands"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_restrict-template-expressions"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_triple-slash-reference"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_unbound-method"
+        },
+        {
+          "patternId": "ESLint8_@typescript-eslint_use-unknown-in-catch-callback-variable"
+        },
+        {
+          "patternId": "ESLint8_awscdk_no-s3-public-write"
+        },
+        {
+          "patternId": "ESLint8_constructor-super"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_fixer-return"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-deprecated-context-methods"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-identical-tests"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-missing-message-ids"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-missing-placeholders"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-only-tests"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-unused-message-ids"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-unused-placeholders"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_no-useless-token-range"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_prefer-message-ids"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_prefer-object-rule"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_require-meta-fixable",
+          "parameters": {
+            "catchNoFixerButFixableProperty": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_require-meta-has-suggestions"
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_require-meta-schema",
+          "parameters": {
+            "requireSchemaPropertyWhenOptionless": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_eslint-plugin_require-meta-type"
+        },
+        {
+          "patternId": "ESLint8_for-direction"
+        },
+        {
+          "patternId": "ESLint8_getter-return",
+          "parameters": {
+            "allowImplicit": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-async-promise-executor"
+        },
+        {
+          "patternId": "ESLint8_no-case-declarations"
+        },
+        {
+          "patternId": "ESLint8_no-class-assign"
+        },
+        {
+          "patternId": "ESLint8_no-compare-neg-zero"
+        },
+        {
+          "patternId": "ESLint8_no-cond-assign",
+          "parameters": {
+            "unnamedParam": "except-parens"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-const-assign"
+        },
+        {
+          "patternId": "ESLint8_no-constant-condition",
+          "parameters": {
+            "checkLoops": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-control-regex"
+        },
+        {
+          "patternId": "ESLint8_no-debugger"
+        },
+        {
+          "patternId": "ESLint8_no-delete-var"
+        },
+        {
+          "patternId": "ESLint8_no-dupe-args"
+        },
+        {
+          "patternId": "ESLint8_no-dupe-class-members"
+        },
+        {
+          "patternId": "ESLint8_no-dupe-else-if"
+        },
+        {
+          "patternId": "ESLint8_no-dupe-keys"
+        },
+        {
+          "patternId": "ESLint8_no-duplicate-case"
+        },
+        {
+          "patternId": "ESLint8_no-empty-character-class"
+        },
+        {
+          "patternId": "ESLint8_no-empty-pattern",
+          "parameters": {
+            "allowObjectPatternsAsParameters": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-ex-assign"
+        },
+        {
+          "patternId": "ESLint8_no-fallthrough",
+          "parameters": {
+            "allowEmptyCase": "false",
+            "commentPattern": ""
+          }
+        },
+        {
+          "patternId": "ESLint8_no-func-assign"
+        },
+        {
+          "patternId": "ESLint8_no-global-assign"
+        },
+        {
+          "patternId": "ESLint8_no-import-assign"
+        },
+        {
+          "patternId": "ESLint8_no-inner-declarations",
+          "parameters": {
+            "unnamedParam": "functions"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-invalid-regexp"
+        },
+        {
+          "patternId": "ESLint8_no-irregular-whitespace",
+          "parameters": {
+            "skipTemplates": "false",
+            "skipRegExps": "false",
+            "skipComments": "false",
+            "skipJSXText": "false",
+            "skipStrings": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-loss-of-precision"
+        },
+        {
+          "patternId": "ESLint8_no-misleading-character-class"
+        },
+        {
+          "patternId": "ESLint8_no-new-symbol"
+        },
+        {
+          "patternId": "ESLint8_no-obj-calls"
+        },
+        {
+          "patternId": "ESLint8_no-octal"
+        },
+        {
+          "patternId": "ESLint8_no-prototype-builtins"
+        },
+        {
+          "patternId": "ESLint8_no-redeclare",
+          "parameters": {
+            "builtinGlobals": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-self-assign",
+          "parameters": {
+            "props": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-setter-return"
+        },
+        {
+          "patternId": "ESLint8_no-shadow-restricted-names"
+        },
+        {
+          "patternId": "ESLint8_no-sparse-arrays"
+        },
+        {
+          "patternId": "ESLint8_no-this-before-super"
+        },
+        {
+          "patternId": "ESLint8_no-undef",
+          "parameters": {
+            "typeof": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-unexpected-multiline"
+        },
+        {
+          "patternId": "ESLint8_no-unreachable"
+        },
+        {
+          "patternId": "ESLint8_no-unsafe-finally"
+        },
+        {
+          "patternId": "ESLint8_no-unsafe-negation",
+          "parameters": {
+            "enforceForOrderingRelations": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-unsafe-optional-chaining",
+          "parameters": {
+            "disallowArithmeticOperators": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_no-unsanitized_method"
+        },
+        {
+          "patternId": "ESLint8_no-unsanitized_property"
+        },
+        {
+          "patternId": "ESLint8_no-unused-vars"
+        },
+        {
+          "patternId": "ESLint8_no-useless-backreference"
+        },
+        {
+          "patternId": "ESLint8_no-with"
+        },
+        {
+          "patternId": "ESLint8_require-yield"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-absence-of-name-option-in-exrpress-session"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-child-process"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-dangerous-redirects"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-eval-with-expr"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-html-injection"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-improper-exception-handling"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-non-literal-require-calls"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-nosql-injection"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-option-multiplestatements-in-mysql"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-option-rejectunauthorized-in-nodejs-httpsrequest"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-option-unsafe-in-serialize-javascript-npm-package"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-possible-timing-attacks"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-security-missconfiguration-cookie"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-sql-injection"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-unhandled-async-errors"
+        },
+        {
+          "patternId": "ESLint8_security-node_detect-unhandled-event-errors"
+        },
+        {
+          "patternId": "ESLint8_security-node_disable-ssl-across-node-server"
+        },
+        {
+          "patternId": "ESLint8_security-node_non-literal-reg-expr"
+        },
+        {
+          "patternId": "ESLint8_security_detect-bidi-characters"
+        },
+        {
+          "patternId": "ESLint8_security_detect-buffer-noassert"
+        },
+        {
+          "patternId": "ESLint8_security_detect-child-process"
+        },
+        {
+          "patternId": "ESLint8_security_detect-disable-mustache-escape"
+        },
+        {
+          "patternId": "ESLint8_security_detect-eval-with-expression"
+        },
+        {
+          "patternId": "ESLint8_security_detect-new-buffer"
+        },
+        {
+          "patternId": "ESLint8_security_detect-no-csrf-before-method-override"
+        },
+        {
+          "patternId": "ESLint8_security_detect-non-literal-fs-filename"
+        },
+        {
+          "patternId": "ESLint8_security_detect-non-literal-regexp"
+        },
+        {
+          "patternId": "ESLint8_security_detect-non-literal-require"
+        },
+        {
+          "patternId": "ESLint8_security_detect-object-injection"
+        },
+        {
+          "patternId": "ESLint8_security_detect-possible-timing-attacks"
+        },
+        {
+          "patternId": "ESLint8_security_detect-pseudoRandomBytes"
+        },
+        {
+          "patternId": "ESLint8_security_detect-unsafe-regex"
+        },
+        {
+          "patternId": "ESLint8_use-isnan",
+          "parameters": {
+            "enforceForIndexOf": "false",
+            "enforceForSwitchCase": "true"
+          }
+        },
+        {
+          "patternId": "ESLint8_valid-typeof",
+          "parameters": {
+            "requireStringLiterals": "false"
+          }
+        },
+        {
+          "patternId": "ESLint8_xss_no-location-href-assign"
+        },
+        {
+          "patternId": "ESLint8_xss_no-mixed-html"
+        }
+      ]
+    }
+  ]
+}

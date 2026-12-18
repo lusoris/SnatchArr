@@ -1,0 +1,16 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+// SPDX-License-Identifier: EUPL-1.2
+//
+// Planted Codacy ESLint8 canary: a Uint8ClampedArray read through a numeric loop index, the
+// shape Codacy reported as ESLint8_security_detect-object-injection on pull request 1525
+// (web/e2e/features/1295-cmd-palette.test.ts, line 168). tools/ci/codacy_eslint_delta.py writes
+// this file into its HEAD scan copy and wants exactly that one finding on it, nothing else.
+
+export function redPixels(data: Uint8ClampedArray): number {
+	let count = 0;
+	for (let i = 0; i < data.length; i += 4) {
+		const [red, green, blue] = [data[i], data[i + 1], data[i + 2]];
+		if (red > green && red > blue) count += 1;
+	}
+	return count;
+}
