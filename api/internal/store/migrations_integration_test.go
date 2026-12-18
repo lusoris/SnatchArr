@@ -2149,6 +2149,44 @@ func TestMigration000064QueueNotAnUpgradeBlocklist(t *testing.T) {
 	}
 	assertBlocklistRoundTrip(ctx, t, st, m, ids[0], queue.RuleNotAnUpgrade)
 	assertNotAnUpgradeKeptAcrossOldSave(ctx, t, st, m, ids[0])
+	assertNotAnUpgradeFalseSavedOverTrue(ctx, t, st, m, ids[2])
+}
+
+// assertNotAnUpgradeFalseSavedOverTrue steps down with blocklist true, saves false on version 63
+// (an operator choice), saves a second policy without blocklist on version 63 (old default,
+// nothing recorded) and checks the re-upgrade keeps the first false and turns nothing else off.
+func assertNotAnUpgradeFalseSavedOverTrue(
+	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID,
+) {
+	t.Helper()
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) down to 63: %v", err)
+	}
+	const oldSave = `UPDATE queue_policies
+		SET rules = '{"not_an_upgrade": {"mode": "observe", "threshold": 2, "blocklist": false}}'::jsonb, grace_s = 700
+		WHERE instance_id = $1`
+	if _, err := st.Pool().Exec(ctx, oldSave, instID); err != nil {
+		t.Fatalf("save false over true on version 63: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("Steps(1) back up to 64: %v", err)
+	}
+	const read = `SELECT (rules->'not_an_upgrade'->'blocklist')::bool FROM queue_policies WHERE instance_id = $1`
+	var blocklist bool
+	if err := st.Pool().QueryRow(ctx, read, instID).Scan(&blocklist); err != nil {
+		t.Fatalf("read after re-upgrade: %v", err)
+	}
+	if blocklist {
+		t.Error("not_an_upgrade blocklist true saved as false on version 63 became true after the re-upgrade")
+	}
+	const trig = `SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'queue_policies_keep_blocklist_false')`
+	var left bool
+	if err := st.Pool().QueryRow(ctx, trig).Scan(&left); err != nil {
+		t.Fatalf("read trigger: %v", err)
+	}
+	if left {
+		t.Error("trigger queue_policies_keep_blocklist_false survived the re-upgrade")
+	}
 }
 
 // assertNotAnUpgradeKeptAcrossOldSave steps down to 63, saves the policy the way version 63 does
