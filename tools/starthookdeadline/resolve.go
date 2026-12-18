@@ -14,13 +14,38 @@ import (
 
 // implementers lists the method an interface call may reach on every module type (or pointer to
 // it) that implements the interface, sorted by name. A method promoted through an embedded field
-// comes as a wrapper, which the walk follows into the field's own method.
+// comes as a wrapper, which the walk follows into the field's own method. When the call's
+// receiver is a value converted to the interface in the same function, only that type's method
+// counts; a receiver that arrives through a parameter is not tracked.
 func (p *program) implementers(common *ssa.CallCommon) []*ssa.Function {
 	iface, ok := common.Value.Type().Underlying().(*types.Interface)
 	if !ok || common.Method == nil {
 		return nil
 	}
+	if conc := knownConcrete(common.Value); conc != nil {
+		if sel := types.NewMethodSet(conc).Lookup(common.Method.Pkg(), common.Method.Name()); sel != nil {
+			if fn := p.ssa.MethodValue(sel); fn != nil {
+				return []*ssa.Function{fn}
+			}
+		}
+	}
 	return p.implementersOf(iface, common.Method)
+}
+
+// knownConcrete returns the concrete type v was converted from, looking through interface to
+// interface conversions, or nil when v is no such conversion.
+func knownConcrete(v ssa.Value) types.Type {
+	for range maxUnwrap {
+		switch t := v.(type) {
+		case *ssa.ChangeInterface:
+			v = t.X
+		case *ssa.MakeInterface:
+			return t.X.Type()
+		default:
+			return nil
+		}
+	}
+	return nil
 }
 
 // implementersOf is implementers for an interface and one of its methods.
@@ -76,6 +101,32 @@ func objKey(fn *types.Func) string {
 	}
 	return prefix + fn.Name()
 }
+
+// carriesContext reports whether a parameter of type t can hold the start context: context.Context
+// itself, or an interface of exactly its four methods, as a defined type declared as
+// `type D context.Context` is. Hook recognition keeps the exact isContext.
+func carriesContext(t types.Type) bool {
+	if isContext(t) {
+		return true
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	if !ok {
+		return false
+	}
+	iface, isIface := named.Underlying().(*types.Interface)
+	if !isIface || iface.NumMethods() != len(contextMethods) {
+		return false
+	}
+	for i := range iface.NumMethods() {
+		if !contextMethods[iface.Method(i).Name()] {
+			return false
+		}
+	}
+	return true
+}
+
+// contextMethods names the methods of context.Context.
+var contextMethods = map[string]bool{"Deadline": true, "Done": true, "Err": true, "Value": true}
 
 // isContext reports whether t is context.Context.
 func isContext(t types.Type) bool {

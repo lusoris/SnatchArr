@@ -106,17 +106,108 @@ func calleeObject(target ast.Expr, info *types.Info) types.Object {
 	return nil
 }
 
-// hookMessage explains how the start hook's context reaches a fixed deadline, or returns "".
+// hookMessage explains how the start hook's context reaches a fixed deadline, or returns "". A
+// hook written as a variable stands for every value assigned to that variable.
 func (p *program) hookMessage(info *types.Info, hook ast.Expr) string {
-	if lit, ok := ast.Unparen(hook).(*ast.FuncLit); ok {
-		return p.literalMessage(lit)
-	}
-	for _, fn := range p.hookTargets(info, hook) {
-		if p.paramReaches(fn, 0) != nil {
-			return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes"
+	for _, b := range p.hookValues(bound{info: info, expr: hook}) {
+		if lit, ok := ast.Unparen(b.expr).(*ast.FuncLit); ok {
+			if msg := p.literalMessage(lit); msg != "" {
+				return msg
+			}
+			continue
+		}
+		for _, fn := range p.hookTargets(b.info, b.expr) {
+			if p.paramReaches(fn, 0) != nil {
+				return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes"
+			}
 		}
 	}
 	return ""
+}
+
+// bound is an expression with the type information of the package it is written in.
+type bound struct {
+	info *types.Info
+	expr ast.Expr
+}
+
+// hookValues lists the values a start hook can be: the expression itself, or for a function-valued
+// variable every value assigned to it, followed through variables assigned from variables. A
+// variable nothing is assigned to (a parameter, a field) stays as it is and resolves to nothing.
+func (p *program) hookValues(first bound) []bound {
+	var out []bound
+	pending := []bound{first}
+	seen := map[*types.Var]bool{}
+	for step := 0; len(pending) > 0 && step < maxWalkSteps; step++ {
+		cur := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		v := funcVar(cur.info, cur.expr)
+		if v == nil || len(p.vars[v]) == 0 {
+			out = append(out, cur)
+			continue
+		}
+		if !seen[v] {
+			seen[v] = true
+			pending = append(pending, p.vars[v]...)
+		}
+	}
+	return out
+}
+
+// funcVar returns the variable an identifier or qualified identifier names, or nil.
+func funcVar(info *types.Info, expr ast.Expr) *types.Var {
+	var obj types.Object
+	switch t := unwrap(ast.Unparen(expr)).(type) {
+	case *ast.Ident:
+		obj = info.Uses[t]
+	case *ast.SelectorExpr:
+		if info.Selections[t] == nil {
+			obj = info.Uses[t.Sel]
+		}
+	}
+	v, ok := obj.(*types.Var)
+	if !ok || v.IsField() {
+		return nil
+	}
+	return v
+}
+
+// recordAssignments notes the value of every assignment and variable declaration of pkg that
+// gives a variable of function type its value.
+func (p *program) recordAssignments(pkg *packages.Package) {
+	for _, f := range pkg.Syntax {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch t := n.(type) {
+			case *ast.AssignStmt:
+				p.recordPairs(pkg.TypesInfo, t.Lhs, t.Rhs)
+			case *ast.ValueSpec:
+				names := make([]ast.Expr, len(t.Names))
+				for i, id := range t.Names {
+					names[i] = id
+				}
+				p.recordPairs(pkg.TypesInfo, names, t.Values)
+			}
+			return true
+		})
+	}
+}
+
+// recordPairs notes each value assigned to a function-typed variable, when the two sides pair up.
+func (p *program) recordPairs(info *types.Info, lhs, rhs []ast.Expr) {
+	if len(lhs) != len(rhs) {
+		return
+	}
+	for i, l := range lhs {
+		id, ok := l.(*ast.Ident)
+		if !ok {
+			continue
+		}
+		if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
+			if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc {
+				p.vars[v] = append(p.vars[v], bound{info: info, expr: rhs[i]})
+			}
+		}
+	}
 }
 
 // literalMessage is hookMessage for a hook written as a function literal.

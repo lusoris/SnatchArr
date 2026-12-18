@@ -671,7 +671,7 @@ var resolveCases = []struct {
 	{"build-variants", []string{"fx start hook passes its start context to example.com/m.probe (argument 1)"}},
 	{"alias-hook-context", []string{"fx start hook wraps its start context in a fixed deadline"}},
 	{"alias-helper-context", []string{"fx start hook passes its start context to example.com/m.bounded (argument 1)"}},
-	{"defined-context", []string{}},
+	{"defined-context", []string{"fx start hook passes its start context to example.com/m.viaD (argument 1)"}},
 	{"package-level-hook", []string{"app.go:24: fx start hook passes its start context to example.com/m.svc.start (argument 1)"}},
 	{"sibling-block", []string{"app.go:31: fx start hook passes its start context to example.com/m.bounded.start (argument 1)"}},
 	{"local-closure", []string{}},

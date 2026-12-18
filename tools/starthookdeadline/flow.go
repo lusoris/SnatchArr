@@ -47,6 +47,7 @@ type passing struct {
 type flowResult struct {
 	deadline bool
 	passings []passing
+	returns  []int // result positions of the walked function that hold a start context
 }
 
 // walker follows the SSA values that hold a start context. SSA joins the branches and loops of
@@ -61,12 +62,47 @@ type walker struct {
 	queue   []ssa.Value
 	site    map[ssa.Value]token.Pos
 	argPos  map[ssa.Value]int
+	kills   map[*ssa.Store]bool // stores of a value that is not a start context into a member cell
 	res     flowResult
 }
 
-// follow walks from start, a parameter or captured variable holding the start context.
+// follow walks from start, a parameter or captured variable holding the start context. A first
+// walk treats every store into a local variable as a store of the start context; it finds the
+// stores of other values into the variables that held it, and a second walk lets those stores
+// overwrite the variable, so that a load sees the start context only when a store of it reaches
+// the load.
 func (p *program) follow(start ssa.Value) flowResult {
-	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}}
+	first := p.walk(start, nil)
+	kills := first.nonMemberStores()
+	if len(kills) == 0 {
+		return first.res
+	}
+	return p.walk(start, kills).res
+}
+
+// nonMemberStores lists the stores into member variables of a value that is no member.
+func (w *walker) nonMemberStores() map[*ssa.Store]bool {
+	kills := map[*ssa.Store]bool{}
+	for v := range w.members {
+		if !isCell(v) {
+			continue
+		}
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, ref := range *refs {
+			if st, ok := ref.(*ssa.Store); ok && st.Addr == v && !w.members[st.Val] {
+				kills[st] = true
+			}
+		}
+	}
+	return kills
+}
+
+// walk is one walk from start with the given overwriting stores.
+func (p *program) walk(start ssa.Value, kills map[*ssa.Store]bool) *walker {
+	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills}
 	w.add(start)
 	for step := 0; len(w.queue) > 0 && step < maxWalkSteps; step++ {
 		v := w.queue[0]
@@ -80,7 +116,9 @@ func (p *program) follow(start ssa.Value) flowResult {
 		}
 	}
 	slices.SortStableFunc(w.res.passings, func(a, b passing) int { return cmp.Compare(a.pos, b.pos) })
-	return w.res
+	slices.Sort(w.res.returns)
+	w.res.returns = slices.Compact(w.res.returns)
+	return w
 }
 
 // add puts v into the set once.
@@ -102,6 +140,12 @@ func (w *walker) visit(v ssa.Value, ref ssa.Instruction) {
 		w.capture(v, t)
 	case *ssa.Store, *ssa.UnOp:
 		w.cell(v, ref)
+	case *ssa.Return:
+		for i, r := range t.Results {
+			if r == v {
+				w.res.returns = append(w.res.returns, i)
+			}
+		}
 	case ssa.CallInstruction:
 		w.call(v, t)
 	}
@@ -116,7 +160,7 @@ func (w *walker) cell(v ssa.Value, ref ssa.Instruction) {
 			w.add(t.Addr)
 		}
 	case *ssa.UnOp:
-		if t.Op == token.MUL && t.X == v {
+		if t.Op == token.MUL && t.X == v && w.reachedByMember(v, t) {
 			w.add(t)
 		}
 	}
@@ -131,10 +175,12 @@ func isCell(addr ssa.Value) bool {
 	return false
 }
 
-// capture adds the free variable of a closure that a member is bound to.
+// capture adds the free variable of a closure that a member is bound to. A closure nothing uses
+// never runs, and a variable that no store of the start context reaches the closure or follows
+// it from holds something else when the closure runs.
 func (w *walker) capture(v ssa.Value, mc *ssa.MakeClosure) {
 	fn, ok := mc.Fn.(*ssa.Function)
-	if !ok {
+	if !ok || !closureUsed(mc) || !w.cellHolds(v, mc) {
 		return
 	}
 	for i, b := range mc.Bindings {
@@ -188,6 +234,14 @@ func (w *walker) passStatic(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Fun
 		position = j
 	}
 	w.passed(ci, v, j, position, callee)
+	w.viaSummary(ci, callee, j)
+}
+
+// viaSummary follows the results of callee that derive from its parameter j into the caller.
+func (w *walker) viaSummary(ci ssa.CallInstruction, callee *ssa.Function, j int) {
+	for _, k := range w.prog.rets[originOf(callee)][j] {
+		w.child(ci, k)
+	}
 }
 
 // passInvoke handles a member as argument j of an interface method call: every module type that
@@ -196,6 +250,7 @@ func (w *walker) passInvoke(ci ssa.CallInstruction, v ssa.Value, j int) {
 	for _, callee := range w.prog.implementers(ci.Common()) {
 		if !w.inline(ci, v, callee, j+1) {
 			w.passed(ci, v, j+1, j+1, callee)
+			w.viaSummary(ci, callee, j+1)
 		}
 	}
 }

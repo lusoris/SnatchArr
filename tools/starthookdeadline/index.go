@@ -6,6 +6,8 @@ package starthookdeadline
 
 import (
 	"cmp"
+	"context"
+	"fmt"
 	"go/ast"
 	"go/types"
 	"slices"
@@ -36,6 +38,10 @@ type index map[*ssa.Function]*fnInfo
 func (p *program) index(ssaPkgs []*ssa.Package) {
 	p.lits = map[ast.Node]*ssa.Function{}
 	p.idx = index{}
+	p.vars = map[*types.Var][]bound{}
+	for _, pkg := range p.pkgs {
+		p.recordAssignments(pkg)
+	}
 	for i, sp := range ssaPkgs {
 		if sp == nil {
 			continue
@@ -85,13 +91,14 @@ func moduleFuncs(prog *ssa.Program, sp *ssa.Package) []*ssa.Function {
 	return out
 }
 
-// methodsOf lists the source methods declared on T and *T.
+// methodsOf lists the source methods declared on T and *T; a generic type's methods are the
+// generic functions every instance calls into (originOf).
 func methodsOf(prog *ssa.Program, t types.Type) []*ssa.Function {
 	if types.IsInterface(t) {
 		return nil
 	}
 	named, ok := t.(*types.Named)
-	if !ok || named.TypeParams().Len() > 0 {
+	if !ok {
 		return nil
 	}
 	var out []*ssa.Function
@@ -113,7 +120,7 @@ func isSource(fn *ssa.Function) bool {
 }
 
 // namedTypes lists the non-generic, non-interface named types the package declares, at package
-// level or inside functions.
+// level or inside functions, and the instances of its generic types (Box[int]) that it names.
 func namedTypes(pkg *packages.Package) []*types.Named {
 	var out []*types.Named
 	for _, obj := range pkg.TypesInfo.Defs {
@@ -125,16 +132,82 @@ func namedTypes(pkg *packages.Package) []*types.Named {
 			out = append(out, named)
 		}
 	}
+	out = append(out, instanceTypes(pkg)...)
 	slices.SortFunc(out, func(a, b *types.Named) int { return cmp.Compare(a.String(), b.String()) })
+	return slices.CompactFunc(out, func(a, b *types.Named) bool { return types.Identical(a, b) })
+}
+
+// instanceTypes lists the concrete instances of generic types that pkg names. An instance that
+// still has a type parameter among its arguments, as Box[T] has inside a generic function, is no
+// type a value can have.
+func instanceTypes(pkg *packages.Package) []*types.Named {
+	var out []*types.Named
+	for _, inst := range pkg.TypesInfo.Instances {
+		named, ok := types.Unalias(inst.Type).(*types.Named)
+		if !ok || types.IsInterface(named) {
+			continue
+		}
+		args := named.TypeArgs()
+		concrete := true
+		for i := range args.Len() {
+			concrete = concrete && !containsTypeParam(args.At(i))
+		}
+		if concrete {
+			out = append(out, named)
+		}
+	}
 	return out
+}
+
+// containsTypeParam reports whether t is, or is built from, a type parameter, to a bounded depth.
+func containsTypeParam(t types.Type) bool {
+	pending := []types.Type{t}
+	for step := 0; len(pending) > 0 && step < maxConstraintNodes; step++ {
+		cur := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, ok := cur.(*types.TypeParam); ok {
+			return true
+		}
+		pending = append(pending, components(cur)...)
+	}
+	return false
+}
+
+// components lists the types a composite type is built from.
+func components(t types.Type) []types.Type {
+	switch u := t.(type) {
+	case *types.Pointer:
+		return []types.Type{u.Elem()}
+	case *types.Slice:
+		return []types.Type{u.Elem()}
+	case *types.Array:
+		return []types.Type{u.Elem()}
+	case *types.Chan:
+		return []types.Type{u.Elem()}
+	case *types.Map:
+		return []types.Type{u.Key(), u.Elem()}
+	case *types.Named:
+		var out []types.Type
+		for i := range u.TypeArgs().Len() {
+			out = append(out, u.TypeArgs().At(i))
+		}
+		return out
+	}
+	return nil
 }
 
 // analyze finds, for each context parameter of every indexed function, a fixed deadline and the
 // calls it is passed on to, then propagates reach through those calls.
-func (p *program) analyze() {
+func (p *program) analyze(ctx context.Context) error {
+	if err := p.summarize(ctx); err != nil {
+		return err
+	}
 	for fn, info := range p.idx {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("analyze: %w", err)
+		}
 		for i, param := range fn.Params {
-			if !isContext(param.Type()) || param.Name() == "" || param.Name() == "_" {
+			if !carriesContext(param.Type()) || param.Name() == "" || param.Name() == "_" {
 				continue
 			}
 			res := p.follow(param)
@@ -145,6 +218,7 @@ func (p *program) analyze() {
 		}
 	}
 	p.idx.propagate()
+	return nil
 }
 
 // propagate marks a parameter as reaching a fixed deadline when it is passed to a callee
@@ -178,6 +252,6 @@ func (idx index) propagateOnce() bool {
 
 // reaches reports whether parameter arg of callee reaches a fixed deadline.
 func (idx index) reaches(callee *ssa.Function, arg int) bool {
-	info := idx[callee]
+	info := idx[originOf(callee)]
 	return info != nil && info.reach[arg]
 }

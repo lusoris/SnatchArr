@@ -12,6 +12,7 @@ import (
 	"go/build/constraint"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +32,8 @@ var skippedDirs = map[string]bool{
 	"web":          true,
 }
 
-// maxFiles bounds the files one scan reads (HISS-02).
+// maxFiles bounds the files of the module packages one load covers and the Go files the tag
+// discovery walks; more is an error, never a partial scan (HISS-02).
 const maxFiles = 20000
 
 // maxTags bounds the custom build tags a module may use, each of which costs one load (HISS-02).
@@ -82,6 +84,8 @@ type program struct {
 	lits  map[ast.Node]*ssa.Function
 	idx   index
 	impls map[implKey][]*ssa.Function
+	rets  map[*ssa.Function]map[int][]int // function -> parameter -> results derived from it
+	vars  map[*types.Var][]bound          // function-valued variables -> values assigned to them
 }
 
 // implKey names an interface method for the implementer cache.
@@ -91,11 +95,12 @@ type implKey struct {
 }
 
 // loadProgram loads the module under root for tgt and builds its SSA form. A package of the
-// module or of its dependencies that does not load is an error: its types would be unreliable.
-func loadProgram(ctx context.Context, root string, tgt target) (*program, []string, error) {
+// module's scanned directories, or a dependency of one, that does not load is an error: its types
+// would be unreliable. A package in a directory the scan leaves out may fail to load unnoticed.
+func loadProgram(ctx context.Context, root string, tgt target) (*program, error) {
 	release, err := acquireLoad(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer release()
 	fset := token.NewFileSet()
@@ -109,29 +114,45 @@ func loadProgram(ctx context.Context, root string, tgt target) (*program, []stri
 	}
 	loaded, err := packages.Load(cfg, "./...")
 	if err != nil {
-		return nil, nil, fmt.Errorf("load packages for %s/%s: %w", tgt.goos, tgt.goarch, err)
+		return nil, fmt.Errorf("load packages for %s/%s: %w", tgt.goos, tgt.goarch, err)
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("load packages: %w", err)
+	if err = ctx.Err(); err != nil {
+		return nil, fmt.Errorf("load packages: %w", err)
 	}
-	if err := packageErrors(loaded); err != nil {
-		return nil, nil, err
+	if err = packageErrors(includedPackages(root, loaded)); err != nil {
+		return nil, err
 	}
-	roots := moduleRoots(root, loaded)
+	roots, err := moduleRoots(root, loaded, maxFiles)
+	if err != nil {
+		return nil, err
+	}
 	if len(roots) == 0 {
-		return nil, nil, fmt.Errorf("no Go packages under %s", root)
+		return nil, fmt.Errorf("no Go packages under %s", root)
 	}
 	prog, ssaPkgs := ssautil.Packages(roots, ssa.BuilderMode(0))
 	prog.Build()
 	p := &program{fset: fset, root: root, ssa: prog, pkgs: roots, impls: map[implKey][]*ssa.Function{}}
 	p.index(ssaPkgs)
-	tags := ignoredTags(ctx, roots)
-	return p, tags, nil
+	return p, nil
 }
 
 // targetEnv is the environment of one load: the caller's, for the target platform.
 func targetEnv(tgt target) []string {
 	return append(os.Environ(), "GOOS="+tgt.goos, "GOARCH="+tgt.goarch, "CGO_ENABLED=0", "GOFLAGS=-mod=readonly")
+}
+
+// satisfies reports whether the load builds files that need tag: its platform names, its custom
+// tags, the release tags and unix; cgo is off.
+func (t target) satisfies(tag string) bool {
+	switch {
+	case tag == t.goos || tag == t.goarch:
+		return true
+	case tag == "unix":
+		return t.goos != "windows" && t.goos != "plan9" && t.goos != "js" && t.goos != "wasip1"
+	case strings.HasPrefix(tag, "go1."):
+		return true
+	}
+	return slices.Contains(t.tags, tag)
 }
 
 // buildFlags passes the target's custom build tags to the go command.
@@ -160,27 +181,40 @@ func packageErrors(roots []*packages.Package) error {
 	return fmt.Errorf("load packages: %d errors: %w", count, errors.Join(errs...))
 }
 
-// moduleRoots keeps the packages that live under root (the module being scanned), without the
-// ones in directories the scan leaves out, and at most maxFiles files.
-func moduleRoots(root string, loaded []*packages.Package) []*packages.Package {
-	var out []*packages.Package
-	files := 0
+// includedPackages drops the packages that sit in a directory the scan leaves out; a package
+// without Go files stays, so that its load error is still seen.
+func includedPackages(root string, loaded []*packages.Package) []*packages.Package {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		absRoot = root
 	}
+	var out []*packages.Package
 	for _, pkg := range loaded {
-		if len(pkg.GoFiles) == 0 || skippedPackage(absRoot, pkg) {
+		if len(pkg.GoFiles) == 0 || !skippedPackage(absRoot, pkg) {
+			out = append(out, pkg)
+		}
+	}
+	return out
+}
+
+// moduleRoots keeps the packages that live under root (the module being scanned), without the
+// ones in directories the scan leaves out. More than limit files is an error: a clean result over
+// a prefix of the module would pass for a complete scan.
+func moduleRoots(root string, loaded []*packages.Package, limit int) ([]*packages.Package, error) {
+	var out []*packages.Package
+	files := 0
+	for _, pkg := range includedPackages(root, loaded) {
+		if len(pkg.GoFiles) == 0 {
 			continue
 		}
 		files += len(pkg.GoFiles)
-		if files > maxFiles {
-			break
+		if files > limit {
+			return nil, fmt.Errorf("module under %s has more than %d Go files; the scan would cover only part of it", root, limit)
 		}
 		out = append(out, pkg)
 	}
 	slices.SortFunc(out, func(a, b *packages.Package) int { return strings.Compare(a.PkgPath, b.PkgPath) })
-	return out
+	return out, nil
 }
 
 // skippedPackage reports whether pkg sits in a directory the scan leaves out.
@@ -198,44 +232,104 @@ func skippedPackage(absRoot string, pkg *packages.Package) bool {
 	return false
 }
 
-// ignoredTags lists the custom build tags named in the header of the files the load left out for
-// their constraints, platform names excluded. Each tag is tried on its own in a later load: the
-// go command, not this package, decides which files a tag set selects.
-func ignoredTags(ctx context.Context, roots []*packages.Package) []string {
+// discoverTags lists the custom build tags named in the //go:build line of any Go file under
+// root outside the skipped directories and nested modules, platform names excluded. It walks the
+// tree itself: a directory whose only files carry a tag is absent from a load without that tag,
+// so the loads cannot report it. Each tag is tried on its own, and all together, in a later load:
+// the go command, not this package, decides which files a tag set selects.
+func discoverTags(ctx context.Context, root string) (tagScan, error) {
 	platform := platformNames(ctx)
 	seen := map[string]bool{}
-	for _, pkg := range roots {
-		for _, name := range pkg.IgnoredFiles {
-			if strings.HasSuffix(name, "_test.go") {
-				continue
-			}
-			for _, tag := range headerTags(name) {
-				if !platform[tag] && !strings.HasPrefix(tag, "go1.") && tag != "unix" && tag != "cgo" {
-					seen[tag] = true
-				}
-			}
+	var constraints []fileConstraint
+	files := 0
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if d.IsDir() {
+			return visitDir(root, path, d.Name())
+		}
+		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if files++; files > maxFiles {
+			return fmt.Errorf("more than %d Go files under %s", maxFiles, root)
+		}
+		if expr := headerExpr(path); expr != nil {
+			addCustomTags(seen, platform, appendTags(nil, expr))
+			constraints = append(constraints, fileConstraint{path: path, expr: expr})
+		}
+		return nil
+	})
+	if err != nil {
+		return tagScan{}, fmt.Errorf("discover build tags: %w", err)
 	}
 	tags := make([]string, 0, len(seen))
 	for tag := range seen {
 		tags = append(tags, tag)
 	}
 	slices.Sort(tags)
-	return tags
+	return tagScan{tags: tags, files: constraints, platform: platform}, nil
 }
 
-// headerTags returns the tags of the //go:build line of one Go file, none when it has no line or
-// cannot be read: an unreadable file is left for the go command to report.
-func headerTags(path string) []string {
-	data, err := os.ReadFile(path) // #nosec G304 -- a file the go command listed
+// tagScan is what the walk under the root found: the custom tags, the //go:build line of every
+// file that has one, and the platform names.
+type tagScan struct {
+	tags     []string
+	files    []fileConstraint
+	platform map[string]bool
+}
+
+// fileConstraint is the //go:build expression of one file.
+type fileConstraint struct {
+	path string
+	expr constraint.Expr
+}
+
+// addCustomTags adds the tags that are neither platform names nor release or toolchain tags.
+func addCustomTags(seen, platform map[string]bool, tags []string) {
+	for _, tag := range tags {
+		if customTag(platform, tag) {
+			seen[tag] = true
+		}
+	}
+}
+
+// customTag reports whether tag is one the caller of the go command sets: not a platform name,
+// a release tag, unix or cgo (which the scan switches off).
+func customTag(platform map[string]bool, tag string) bool {
+	return !platform[tag] && !strings.HasPrefix(tag, "go1.") && tag != "unix" && tag != "cgo"
+}
+
+// visitDir decides whether the tag walk enters dir: not the skipped directories, the ones the go
+// command ignores (a leading dot or underscore), or a nested module.
+func visitDir(root, path, name string) error {
+	if path == root {
+		return nil
+	}
+	if skippedDirs[name] || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return filepath.SkipDir
+	}
+	if _, err := os.Stat(filepath.Join(path, "go.mod")); err == nil {
+		return filepath.SkipDir
+	}
+	return nil
+}
+
+// headerExpr returns the //go:build expression of one Go file, nil when it has no line, the line
+// does not parse, or the file cannot be read: the go command reports what it cannot use.
+func headerExpr(path string) constraint.Expr {
+	data, err := os.ReadFile(path) // #nosec G304 -- a file found by the walk under the scan root
 	if err != nil {
 		return nil
 	}
-	var tags []string
 	for line := range strings.Lines(string(data)) {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "package ") {
-			break
+			return nil
 		}
 		if !constraint.IsGoBuild(line) {
 			continue
@@ -244,9 +338,9 @@ func headerTags(path string) []string {
 		if err != nil {
 			return nil
 		}
-		tags = appendTags(tags, expr)
+		return expr
 	}
-	return tags
+	return nil
 }
 
 // maxConstraintNodes bounds the expression walk for one file (HISS-02).

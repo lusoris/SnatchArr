@@ -8,18 +8,23 @@
 // while the start deadline still has time left (issue 1499). The Semgrep rule
 // fx-start-hook-fixed-timeout (.semgrep.yml) sees a deadline written inside the hook only.
 //
-// The module is loaded with golang.org/x/tools/go/packages, once per GOOS/GOARCH target the
-// repository builds for (repositoryTargets) and once per custom build tag, on the first target;
-// the go command alone decides which files each load selects, from file names, //go:build lines
+// The module is loaded with golang.org/x/tools/go/packages, on every GOOS/GOARCH target the
+// repository builds for (repositoryTargets), once without custom build tags, once per custom tag
+// and once with all of them (a tag is found by reading the //go:build lines under the root, so
+// also in a directory no other load reaches); the go command alone decides which files each load selects, from file names, //go:build lines
 // and go.mod. Every dependency is loaded with its types (from export data), so fx and context calls
 // resolve by object identity, whatever the import form. golang.org/x/tools/go/ssa gives the data flow:
 // its phi nodes join the branches and loops of the source. The variables holding a start context
-// are followed through assignments, closures, and the context results of WithCancel,
-// WithCancelCause, WithValue, errgroup.WithContext and signal.NotifyContext. A call resolves to
-// its function, its method through the receiver's type (a promoted one through the embedded
-// field), or for an interface method to that method on every module type that implements the
-// interface. Not followed: contexts stored in struct fields, maps or channels, calls through
-// function values other than literals, and functions outside the module.
+// are followed through assignments, closures that something uses, local variables (a store of
+// another value overwrites them) and the context results of WithCancel, WithCancelCause,
+// WithValue, errgroup.WithContext, signal.NotifyContext and of module helpers that return a child
+// of their argument. A call resolves to its function, its method through the receiver's type (a
+// promoted one through the embedded field, a generic one through its declaration), or for an
+// interface method to that method on every module type, instances of generic types included, that
+// implements the interface, narrowed to one type when the receiver is converted in the same
+// function. A hook held in a variable is every function assigned to the variable. Not followed:
+// contexts stored in struct fields, maps or channels, calls through function values other than
+// literals, receivers that arrive through parameters, and functions outside the module.
 //
 // The load needs the go command and every module of the build graph in the module cache (or a
 // reachable proxy, as the caller's environment allows); a module it cannot get fails the scan.
@@ -29,10 +34,12 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"go/build/constraint"
 	"go/token"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
 )
 
 const (
@@ -66,7 +73,7 @@ func Scan(ctx context.Context, root string) ([]Finding, error) {
 	return scanTargets(ctx, root, repositoryTargets)
 }
 
-// scanTargets is Scan for an explicit list of targets; the custom-tag loads use the first one.
+// scanTargets is Scan for an explicit list of targets.
 func scanTargets(ctx context.Context, root string, targets []target) ([]Finding, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("scan %s: %w", root, err)
@@ -93,47 +100,140 @@ func awaitScan(ctx context.Context, root string, done <-chan scanResult) ([]Find
 	}
 }
 
-// scan loads the module once per target and once per custom build tag, and collects the findings.
+// scan loads the module once per target and build-tag set, and collects the findings. The tag
+// sets are the default one, each custom tag alone and all of them together, on every target: a
+// file behind `alpha && beta` needs the last, and a file behind `arm64 && alpha` needs the arm64
+// target. Tag sets in between (three tags of five) are not loaded; maxTags bounds the cost.
 func scan(ctx context.Context, root string, targets []target) ([]Finding, error) {
 	if len(targets) == 0 {
 		return nil, fmt.Errorf("scan %s: no targets", root)
 	}
+	found, err := discoverTags(ctx, root)
+	if err != nil {
+		return nil, fmt.Errorf("scan %s: %w", root, err)
+	}
+	if len(found.tags) > maxTags {
+		return nil, fmt.Errorf("scan %s: build constraints use %d custom tags; maximum is %d", root, len(found.tags), maxTags)
+	}
+	loads := loadsFor(targets, found.tags)
+	if err := coverageGap(root, found, targets, loads); err != nil {
+		return nil, err
+	}
+	return runLoads(ctx, root, loads)
+}
+
+// coverageGap returns an error for a file whose //go:build line a tag set on one of the targets
+// would select but no load selects: a clean result would not cover it, so the scan reports the
+// limit instead. A file only another platform selects is out of scope, as the targets say.
+func coverageGap(root string, found tagScan, targets, loads []target) error {
+	for _, fc := range found.files {
+		if slices.ContainsFunc(loads, func(l target) bool { return fc.expr.Eval(l.satisfies) }) {
+			continue
+		}
+		if selectable(fc.expr, found.platform, targets) {
+			return fmt.Errorf("scan %s: %s is selected by a build tag set the scan does not load (%d loads: the default set, each custom tag alone, all together, per target); simplify its constraint", root, fc.path, len(loads))
+		}
+	}
+	return nil
+}
+
+// maxExprTags bounds the tags of one constraint that selectable tries every combination of.
+const maxExprTags = 12
+
+// selectable reports whether some tag set selects a file with constraint expr on some target. A
+// constraint with more than maxExprTags tags counts as selectable: it is not worked out.
+func selectable(expr constraint.Expr, platform map[string]bool, targets []target) bool {
+	tags := slices.DeleteFunc(appendTags(nil, expr), func(tag string) bool { return !customTag(platform, tag) })
+	slices.Sort(tags)
+	tags = slices.Compact(tags)
+	if len(tags) > maxExprTags {
+		return true
+	}
+	for _, tgt := range targets {
+		for mask := range 1 << len(tags) {
+			var set []string
+			for i, tag := range tags {
+				if mask&(1<<i) != 0 {
+					set = append(set, tag)
+				}
+			}
+			if expr.Eval(target{goos: tgt.goos, goarch: tgt.goarch, tags: set}.satisfies) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// scanWorkers bounds the loads of one scan that run at once (HISS-06).
+const scanWorkers = 2
+
+// loadResult is the outcome of one load of a scan.
+type loadResult struct {
+	found []Finding
+	err   error
+}
+
+// runLoads scans every load, scanWorkers at a time, and returns the merged findings, or the error
+// of the first failed load in list order.
+func runLoads(ctx context.Context, root string, loads []target) ([]Finding, error) {
+	results := make([]loadResult, len(loads))
+	slots := make(chan struct{}, scanWorkers)
+	var wg sync.WaitGroup
+	for i, load := range loads {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			results[i].found, results[i].err = scanTarget(ctx, root, load)
+		}()
+	}
+	wg.Wait()
 	var out []Finding
-	loads := slices.Clone(targets)
-	for i := 0; i < len(loads) && i < len(targets)+maxTags; i++ {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("scan %s: %w", root, err)
+	for i, res := range results {
+		if res.err != nil {
+			return nil, fmt.Errorf("scan %s for %s/%s %v: %w", root, loads[i].goos, loads[i].goarch, loads[i].tags, res.err)
 		}
-		found, tags, err := scanTarget(ctx, root, loads[i])
-		if err != nil {
-			return nil, fmt.Errorf("scan %s for %s/%s %v: %w", root, loads[i].goos, loads[i].goarch, loads[i].tags, err)
-		}
-		out = append(out, found...)
-		if i == 0 {
-			if len(tags) > maxTags {
-				return nil, fmt.Errorf("build constraints use %d custom tags; maximum is %d", len(tags), maxTags)
-			}
-			for _, tag := range tags {
-				loads = append(loads, target{goos: loads[0].goos, goarch: loads[0].goarch, tags: []string{tag}})
-			}
-		}
+		out = append(out, res.found...)
 	}
 	return dedupe(out), nil
 }
 
-// scanTarget loads the module for one target and collects its hook findings; it also returns the
-// custom build tags of the files that load left out.
-func scanTarget(ctx context.Context, root string, tgt target) ([]Finding, []string, error) {
-	prog, tags, err := loadProgram(ctx, root, tgt)
-	if err != nil {
-		return nil, nil, err
+// loadsFor lists the loads of a scan: per target the default one, one per tag, and one with all
+// the tags when there are two or more.
+func loadsFor(targets []target, tags []string) []target {
+	var loads []target
+	for _, tgt := range targets {
+		loads = append(loads, target{goos: tgt.goos, goarch: tgt.goarch})
+		for _, tag := range tags {
+			loads = append(loads, target{goos: tgt.goos, goarch: tgt.goarch, tags: []string{tag}})
+		}
+		if len(tags) > 1 {
+			loads = append(loads, target{goos: tgt.goos, goarch: tgt.goarch, tags: slices.Clone(tags)})
+		}
 	}
-	prog.analyze()
+	return loads
+}
+
+// scanTarget loads the module for one target and collects its hook findings. It stops between
+// functions and packages when ctx ends.
+func scanTarget(ctx context.Context, root string, tgt target) ([]Finding, error) {
+	prog, err := loadProgram(ctx, root, tgt)
+	if err != nil {
+		return nil, err
+	}
+	if err := prog.analyze(ctx); err != nil {
+		return nil, err
+	}
 	var out []Finding
 	for _, pkg := range prog.pkgs {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("find hooks: %w", err)
+		}
 		out = append(out, prog.hookFindings(pkg)...)
 	}
-	return out, tags, nil
+	return out, nil
 }
 
 // dedupe sorts findings by file, line, column and message and drops repeats of all four, which

@@ -9,9 +9,13 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/tools/go/packages"
 )
 
 // TestScanFixtures replays one fixture module per case: the red ones each hold one start hook
@@ -224,6 +228,86 @@ func TestScanLoader(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestScanReview replays the review-round fixtures: findings on the lines marked "// want", an
+// error where a case names one.
+func TestScanReview(t *testing.T) {
+	t.Parallel()
+	for name, tc := range reviewFixtures {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			targets := tc.targets
+			if len(targets) == 0 {
+				targets = fixtureTargets
+			}
+			got, err := scanTargets(testContext(t), writeModule(t, tc.files), targets)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("Scan() err = %v, want one containing %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Scan() err = %v", err)
+			}
+			var have []string
+			for _, f := range got {
+				have = append(have, f.Pos)
+			}
+			if want := reviewWant(tc.files); !slices.Equal(have, want) {
+				t.Fatalf("Scan() = %v, want findings at %v", got, want)
+			}
+		})
+	}
+}
+
+// TestModuleRootsLimit covers the file cap: exactly the limit is valid, one more is an error and
+// never a prefix of the packages.
+func TestModuleRootsLimit(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	pkg := func(name string, files int) *packages.Package {
+		p := &packages.Package{PkgPath: "example.com/m/" + name}
+		for i := range files {
+			p.GoFiles = append(p.GoFiles, filepath.Join(root, name, "f"+strconv.Itoa(i)+".go"))
+		}
+		return p
+	}
+	cases := []struct {
+		name    string
+		loaded  []*packages.Package
+		wantErr bool
+	}{
+		{"under", []*packages.Package{pkg("a", 2), pkg("b", 2)}, false},
+		{"exactly", []*packages.Package{pkg("a", 3), pkg("b", 2)}, false},
+		{"one over", []*packages.Package{pkg("a", 3), pkg("b", 3)}, true},
+		{"excluded dir does not count", []*packages.Package{pkg("a", 3), pkg("web/x", 9), pkg("b", 2)}, false},
+	}
+	for _, tc := range cases {
+		got, err := moduleRoots(root, tc.loaded, 5)
+		if tc.wantErr != (err != nil) {
+			t.Errorf("%s: moduleRoots() = %d packages, err %v; want error %v", tc.name, len(got), err, tc.wantErr)
+		}
+		if err != nil && got != nil {
+			t.Errorf("%s: moduleRoots() returned %d packages with its error", tc.name, len(got))
+		}
+	}
+}
+
+// TestAnalyzeStopsOnEndedContext covers the cancellation of the analysis of a loaded program.
+func TestAnalyzeStopsOnEndedContext(t *testing.T) {
+	t.Parallel()
+	root := writeModule(t, fixtures["helper"])
+	prog, err := loadProgram(testContext(t), root, fixtureTargets[0])
+	if err != nil {
+		t.Fatalf("loadProgram() err = %v", err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := prog.analyze(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("analyze(ended context) err = %v, want errors.Is(_, context.Canceled)", err)
 	}
 }
 
