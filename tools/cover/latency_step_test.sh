@@ -195,6 +195,19 @@ expect_stub 2 long_dir_not_serial Linux no "$refusal" -- go --C api test ./pkg/
 expect_stub 2 long_dir_equals_not_serial Linux no "$refusal" -- go --C=api test ./pkg/
 expect_stub 2 after_args Linux no "$refusal" -- go test -args -parallel=1
 expect_stub 2 after_long_args Linux no "$refusal" -- go test --args -parallel=1
+expect_stub 2 after_args_test_parallel_equals Linux no "$refusal" -- \
+  go test -parallel 1 ./pkg/ -args -test.parallel=4
+expect_stub 0 after_args_test_parallel_split Linux yes -- \
+  go test -parallel 4 ./pkg/ -args -test.parallel 1
+expect_stub 2 after_args_long_test_parallel_equals Linux no "$refusal" -- \
+  go test -parallel 1 ./pkg/ -args --test.parallel=2
+expect_stub 0 after_args_last_serial Linux yes -- \
+  go test -parallel 4 ./pkg/ -args -test.parallel=2 --test.parallel=1
+expect_stub 2 after_args_last_nonserial Linux no "$refusal" -- \
+  go test -parallel 1 ./pkg/ -args --test.parallel 1 -test.parallel 4
+expect_stub 0 after_args_verbose Linux yes -- go test -parallel 1 ./pkg/ -args -v
+expect_stub 0 after_args_unprefixed_parallel Linux yes -- \
+  go test -parallel 1 ./pkg/ -args -parallel=4
 expect_stub 2 after_terminator Linux no "$refusal" -- go test -- -parallel=1
 expect_stub 0 after_package Linux yes -- go test ./pkg/ -parallel=1
 expect_stub 2 override_after_package Linux no "$refusal" -- go test -parallel=1 ./pkg/ -parallel=8

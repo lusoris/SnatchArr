@@ -83,15 +83,17 @@ classify_flag() {
   esac
 }
 
-# serial COMMAND...: require the last -parallel on either side of the package list to be exactly 1.
+# serial COMMAND...: require the last test parallel flag, including after -args, to be 1.
 serial() {
   shift "$test_arg"
   parallel=
+  after_args=0
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case "$arg" in
-    -args|--args|--) break ;;
+    -args|--args) after_args=1; break ;;
+    --) break ;;
     -?*) classify_flag "$arg" ;;
     *) continue ;;
     esac
@@ -109,6 +111,24 @@ serial() {
       parallel=$value
     fi
   done
+  if [ "$after_args" -eq 1 ]; then
+    while [ "$#" -gt 0 ]; do
+      arg=$1
+      shift
+      case "$arg" in
+      -test.parallel|--test.parallel|-test.parallel=*|--test.parallel=*) ;;
+      *) continue ;;
+      esac
+      case "$arg" in
+      *=*) parallel=${arg#*=} ;;
+      *)
+        [ "$#" -gt 0 ] || return 1
+        parallel=$1
+        shift
+        ;;
+      esac
+    done
+  fi
   [ "$parallel" = 1 ]
 }
 
