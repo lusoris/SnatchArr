@@ -50,20 +50,31 @@ pull_retry_signal() {
 pull_retry_deadline_watch() {
     nap=
     # Under set -e a failed kill (the sleep has ended) would end the trap with status 1.
-    trap 'kill "$nap" 2>/dev/null || exit 0; exit 0' TERM
+    # INT too: a Ctrl-C reaches the whole foreground group, the watchdog included, and its sleep must not outlive it.
+    trap 'kill "$nap" 2>/dev/null || exit 0; exit 0' TERM INT
     sleep "$1" & nap=$! && wait "$nap"
-    echo expired >"$3"
+    # A failed marker write (full tmpfs) must not stop the signals: the deadline still holds.
+    { echo expired >"$3"; } 2>/dev/null || echo "pull_retry_deadline: cannot write the deadline marker $3" >&2
     pull_retry_signal TERM "$4" || exit 0
     sleep "$2" & nap=$! && wait "$nap"
     pull_retry_signal KILL "$4" || exit 0
+}
+
+# pull_retry_deadline_interrupt WATCHDOG PID: the caller was interrupted; stop the watchdog, end COMMAND.
+pull_retry_deadline_interrupt() {
+    local gone=0
+    # Either may have ended already; only both gone is worth a note.
+    kill -TERM "$1" 2>/dev/null || gone=1
+    pull_retry_signal TERM "$2" || gone=$((gone + 2))
+    [ "$gone" -lt 3 ] || echo "pull_retry_deadline: watchdog and command had already ended" >&2
 }
 
 # pull_retry_deadline [--foreground] [--kill-after=N | -k N] SECONDS COMMAND...: the part of GNU
 # timeout these scripts use, for hosts without it. Sends TERM to COMMAND after SECONDS and KILL
 # N seconds later (default 0; SECONDS 0 sets no deadline); returns 124 when the deadline ended COMMAND, else its status.
 # --foreground is accepted and changes nothing: COMMAND runs as a child of this shell either way.
-pull_retry_deadline() {
-    local kill_after=0 seconds marker pid watchdog status=0 watch_status=0 option budget=$#
+pull_retry_deadline() (
+    local kill_after=0 seconds marker pid watchdog status=0 watch_status=0 option budget=$# interrupted=0
     for ((option = 0; option < budget; option++)); do
         [ "$#" -gt 0 ] || break
         case $1 in
@@ -80,8 +91,11 @@ pull_retry_deadline() {
         esac
     done
     seconds=${1:-}
-    case "$seconds:$kill_after" in
-    *[!0-9:]* | :* | *:) echo "pull_retry_deadline: durations must be whole seconds" >&2 && return 125 ;;
+    case "$seconds" in
+    '' | *[!0-9]*) echo "pull_retry_deadline: durations must be whole seconds" >&2 && return 125 ;;
+    esac
+    case "$kill_after" in
+    '' | *[!0-9]*) echo "pull_retry_deadline: durations must be whole seconds" >&2 && return 125 ;;
     esac
     shift
     if [ "$#" -eq 0 ]; then
@@ -100,11 +114,18 @@ pull_retry_deadline() {
             exec "$@"
         fi
         "$@"
-    ) &
+    ) 0<&0 & # explicit 0<&0: an asynchronous subshell would otherwise read /dev/null, not the caller's stdin
     pid=$!
     pull_retry_deadline_watch "$seconds" "$kill_after" "$marker" "$pid" &
     watchdog=$!
+    # The body is a subshell, so these traps never reach the caller. An INT or TERM must not leave the watchdog (and its marker) behind.
+    trap 'interrupted=130; pull_retry_deadline_interrupt "$watchdog" "$pid"' INT
+    trap 'interrupted=143; pull_retry_deadline_interrupt "$watchdog" "$pid"' TERM
     wait "$pid" 2>/dev/null || status=$?
+    if [ "$interrupted" -ne 0 ]; then
+        wait "$pid" 2>/dev/null || status=$?
+        status=$interrupted
+    fi
     if kill -TERM "$watchdog" 2>/dev/null; then
         wait "$watchdog" 2>/dev/null || watch_status=$?
         # 143: the TERM came before the watchdog had set its trap.
@@ -112,12 +133,12 @@ pull_retry_deadline() {
             echo "pull_retry_deadline: the watchdog ended with status $watch_status" >&2
         fi
     fi
-    if [ -s "$marker" ]; then
+    if [ "$interrupted" -eq 0 ] && [ -s "$marker" ]; then
         status=124
     fi
     rm -f "$marker"
     return "$status"
-}
+)
 
 if ! command -v timeout >/dev/null 2>&1; then
     if command -v gtimeout >/dev/null 2>&1; then

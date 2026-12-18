@@ -20,7 +20,8 @@ and .github/actions/*/action.{yml,yaml} (excluding tools/**/testdata/**):
   workflow caller of ./.github/actions/setup-buildx requires step
   timeout-minutes covering the deadlines that action declares: each pull_retry
   pull at its worst case under the retry policy plus each plain timeout N;
-- workflows and jobs may not set PULL_TRIES or PULL_WAIT;
+- workflows and jobs may not set PULL_TRIES or PULL_WAIT, and a script, Makefile or local action that
+  runs a pull_retry pull may set them only to a literal or file constant within the retry policy;
 - every job with inline, local-action, tools/...sh or Makefile (up to
   MAX_MAKE_TARGETS) pull_retry pulls requires an exact # pull budget: comment
   directly above timeout-minutes naming discovered sources and counting every
@@ -84,13 +85,16 @@ MAKE_TARGET_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 SOURCE_ITEM = r"(?:tools/[A-Za-z0-9_./-]+\.sh|make [A-Za-z0-9_][A-Za-z0-9_.-]*)"
 SOURCE_LIST = rf"{SOURCE_ITEM}(?:, {SOURCE_ITEM})*"
 BUDGET_COMMENT = re.compile(
-    rf"    # pull budget: ([0-9]+) min \+ pull_retry worst case ([0-9]+) min"
+    rf" +# pull budget: ([0-9]+) min \+ pull_retry worst case ([0-9]+) min"
     rf" = ([0-9]+) min(?: \(({SOURCE_LIST})\))?"
 )
 # The key may be plain or quoted in YAML ("PULL_TRIES": 9) and is an assignment in shell (PULL_TRIES=9).
 PULL_ENV_OVERRIDE = re.compile(r"\bPULL_(?:TRIES|WAIT)(?:['\"]?\s*:|=)")
+# PULL_TRIES=3, PULL_WAIT="$NAME" and the YAML form PULL_TRIES: 3, with the value that follows.
+PULL_ENV_ASSIGNMENT = re.compile(
+    r"\bPULL_(TRIES|WAIT)(?:['\"]?\s*:\s*|=)['\"]?([0-9]+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)"
+)
 JOBS_KEY = re.compile(yaml_key("jobs") + r"\s*(?:#.*)?")
-JOB_KEY = re.compile(r"  (['\"]?)([A-Za-z0-9_-]+)\1:\s*(?:#.*)?")
 
 # curl 8.23.0: value-taking short options derived from `curl --help all`.
 SHORT_VALUE_OPTIONS = frozenset("ACDEFHKPQTUXYbcdehmortuwxyz")
@@ -350,17 +354,56 @@ def shell_command_line(line: str) -> str:
     return raw
 
 
+SHELL_PUNCTUATION = ";&|()>"
+QUOTED_PUNCTUATION_BASE = 0xE000
+QUOTED_MARK = "\x00"
+
+
+def protect_quoted_punctuation(line: str) -> str:
+    """Replace each quoted or escaped shell operator character by a private-use stand-in.
+
+    The lexer returns the word ';' for both an operator and a quoted ';', so the operator characters
+    that are only data are hidden from it here and restored (marked) by restore_quoted_punctuation.
+    """
+    out: list[str] = []
+    quote = ""
+    escaped = False
+    for char in line:
+        was_escaped = escaped
+        before = quote
+        quote, escaped, handled = step_quote_state(char, quote, escaped)
+        if handled and char in SHELL_PUNCTUATION and (was_escaped or before):
+            out.append(chr(QUOTED_PUNCTUATION_BASE + ord(char)))
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def restore_quoted_punctuation(word: str) -> str:
+    """Undo protect_quoted_punctuation; a word of only operator characters gets QUOTED_MARK appended.
+
+    The marked word equals no operator, so quoted data never ends a command or opens a substitution.
+    """
+    if not any(ord(char) >= QUOTED_PUNCTUATION_BASE for char in word):
+        return word
+    restored = "".join(
+        chr(ord(char) - QUOTED_PUNCTUATION_BASE) if ord(char) >= QUOTED_PUNCTUATION_BASE else char
+        for char in word
+    )
+    return restored + QUOTED_MARK if all(char in SHELL_PUNCTUATION for char in restored) else restored
+
+
 def shell_words(line: str) -> Iterator[str]:
     """Preserve redirect operators and fragments after stripping shell comments."""
-    line = strip_comment(line)
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=";&|()>")
+    line = protect_quoted_punctuation(strip_comment(line))
+    lexer = shlex.shlex(line, posix=True, punctuation_chars=SHELL_PUNCTUATION)
     lexer.whitespace_split = True
     lexer.commenters = ""
     for word in lexer:
         position = lexer.instream.tell()
         if re.fullmatch(r"[0-9]+", word) and line[position - 1 : position] == ">":
             word += next(lexer)
-        yield word
+        yield restore_quoted_punctuation(word)
 
 
 def command_segments(line: str) -> Iterator[list[str]]:
@@ -505,6 +548,25 @@ def file_constants(content: str) -> dict[str, int]:
             continue
         ambiguous.update(shell_mutations(stripped))
     return {name: val for name, val in values.items() if name not in ambiguous}
+
+
+def constant_scope(content: str) -> Callable[[int], dict[str, int]]:
+    """Return a lookup from a line number to the file constants assigned above that line.
+
+    A later assignment never prices an earlier command: a name first assigned at or below the line
+    is unknown there.
+    """
+    values = file_constants(content)
+    first: dict[str, int] = {}
+    for line_no, line in logical_lines(content):
+        match = CONST_ASSIGNMENT.match(strip_comment(line).strip())
+        if match and match.group(1) in values:
+            first.setdefault(match.group(1), line_no)
+
+    def above(line_no: int) -> dict[str, int]:
+        return {name: value for name, value in values.items() if first.get(name, line_no) < line_no}
+
+    return above
 
 
 def skip_timeout_short(word: str, idx: int) -> int | None:
@@ -680,15 +742,24 @@ def without_substitutions(command: list[str]) -> list[str]:
 
 
 def find_dash_c_payload(command: list[str], shell_idx: int) -> str | None:
-    """Extract the script argument of bash/sh -c when present."""
-    for index in range(shell_idx + 1, len(command) - 1):
+    """Extract the command string of bash/sh -c, reading launcher options up to the first operand.
+
+    The first word that is no option is the script path; every word after it is an argument of that
+    script, so `bash report.sh -c 'docker pull x'` runs no command string.
+    """
+    index = shell_idx + 1
+    while index < len(command) - 1:
         option = command[index]
-        if (
-            option.startswith("-")
-            and not option.startswith("--")
-            and option.endswith("c")
-        ):
-            return command[index + 1]
+        if option in LAUNCHER_VALUE_OPTS:
+            index += 2
+        elif option in LAUNCHER_FLAGS or option.startswith("--"):
+            index += 1
+        elif option.startswith(("-", "+")) and len(option) > 1:
+            if option.startswith("-") and option.endswith("c"):
+                return command[index + 1]
+            index += 1
+        else:
+            return None
     return None
 
 
@@ -1236,13 +1307,13 @@ def pull_retry_lines(
     line_constants, when given (workflow and action files), holds each run line's step-scoped
     constants and replaces the file-wide table.
     """
-    consts = constants if constants is not None else file_constants(content)
+    scope = constant_scope(content) if constants is None else (lambda _line_no: constants)
     lines: list[int | None] = []
     findings: list[str] = []
     for line_no, line in content_lines(rel_path, content):
         if "pull_retry" not in line:
             continue
-        here = consts if line_constants is None else line_constants.get(line_no, {})
+        here = scope(line_no) if line_constants is None else line_constants.get(line_no, {})
         deadlines = pull_retry_deadlines(line, here)
         if not deadlines:
             continue
@@ -1250,6 +1321,33 @@ def pull_retry_lines(
         if any(seconds is None for seconds in deadlines):
             findings.append(f"{rel_path}:{line_no}: pull_retry without timeout N")
     return lines, findings
+
+
+def pull_env_override_findings(
+    rel_path: str, content: str, policy: tuple[int, int]
+) -> list[str]:
+    """Report PULL_TRIES / PULL_WAIT overrides in a source that runs pulls, unless they only shorten the policy.
+
+    The budget arithmetic prices every pull at the shared retry policy, so an override in the script,
+    recipe or local action that runs the pull must be a literal or file constant not above the policy.
+    A default expansion (${PULL_TRIES:-4}) only reads the variable and is no override.
+    """
+    constants = file_constants(content)
+    limits = {"TRIES": policy[0], "WAIT": policy[1]}
+    findings: list[str] = []
+    for line_no, line in content_lines(rel_path, content):
+        text = strip_comment(line)
+        for match in PULL_ENV_ASSIGNMENT.finditer(text):
+            if match.start() > 0 and text[match.start() - 1] == "{":
+                continue
+            raw = match.group(2)
+            value = int(raw) if raw.isdigit() else constants.get(raw.strip("${}"))
+            if value is None or value > limits[match.group(1)]:
+                findings.append(
+                    f"{rel_path}:{line_no}: PULL_{match.group(1)} override is not a value"
+                    f" within the pull_retry policy ({limits[match.group(1)]})"
+                )
+    return findings
 
 
 def retry_policy(path: Path) -> tuple[int, int]:
@@ -1289,13 +1387,25 @@ def job_blocks(content: str) -> Iterator[tuple[str, int, list[str]]]:
     jobs = next((idx for idx, line in enumerate(lines) if JOBS_KEY.fullmatch(line)), None)
     if jobs is None:
         return
+    indent = job_key_indent(lines[jobs:])
+    if indent is None or indent == 0:
+        return
+    job_key = re.compile(" " * indent + r"(['\"]?)([A-Za-z0-9_-]+)\1:\s*(?:#.*)?")
+    end_jobs = next(
+        (
+            idx
+            for idx in range(jobs + 1, len(lines))
+            if lines[idx].strip() and not lines[idx].lstrip().startswith("#") and not lines[idx].startswith(" ")
+        ),
+        len(lines),
+    )
     starts = [
         (idx, match.group(2))
-        for idx in range(jobs + 1, len(lines))
-        if (match := JOB_KEY.fullmatch(lines[idx]))
+        for idx in range(jobs + 1, end_jobs)
+        if (match := job_key.fullmatch(lines[idx]))
     ]
     for position, (start, name) in enumerate(starts):
-        end = starts[position + 1][0] if position + 1 < len(starts) else len(lines)
+        end = starts[position + 1][0] if position + 1 < len(starts) else end_jobs
         yield name, start + 1, lines[start:end]
 
 
@@ -1422,7 +1532,13 @@ def run_value_lines(lines: list[str], idx: int) -> tuple[list[tuple[int, str]], 
         return (fold_block(numbered) if raw.startswith(">") else numbered), end
     quote = raw[:1] if raw[:1] in ("'", '"') else ""
     closed = quote and (unquote_yaml_single if quote == "'" else unquote_yaml_double)(raw) is not None
-    if closed or (not quote and re.search(r"(?:^|\s)#", raw)):
+    if closed:
+        decoded = (unquote_yaml_single if quote == "'" else unquote_yaml_double)(raw)
+        if decoded is not None and "\n" in decoded:
+            # A double-quoted "\n" decodes to a line break: each decoded line is its own shell line.
+            return [(idx, line) for line in decoded.split("\n")], idx + 1
+        return [(idx, lines[idx])], idx + 1
+    if not quote and re.search(r"(?:^|\s)#", raw):
         return [(idx, lines[idx])], idx + 1
     key_indent = parent + len(match.group(2) or "")
     cont, end = flow_continuation(lines, idx + 1, key_indent, not quote)
@@ -1827,6 +1943,17 @@ def invoked_script_index(words: list[str]) -> int | None:
     return None
 
 
+def executed_command_index(words: list[str]) -> int | None:
+    """Return the index of the command a segment executes, looking through env, nice and timeout wrappers."""
+    idx = advance_command_prefix(words, 0)
+    for _ in range(MAX_SCRIPT_WRAPPERS):
+        if idx is None or idx >= len(words) or Path(words[idx]).name != "timeout":
+            return idx
+        parsed = parse_timeout(words[idx:], {})
+        idx = None if parsed is None else advance_command_prefix(words, idx + parsed[1])
+    return idx
+
+
 def invoked_scripts(words: list[str]) -> list[str]:
     """Follow the executed script, plus operands of the repository's explicit runner contracts."""
     idx = invoked_script_index(words)
@@ -1866,8 +1993,8 @@ def line_invocations(line: str) -> list[tuple[str, str]]:
         for segment in command_segments(closed_shell_prefix(current)):
             words = without_substitutions(segment)
             calls.extend(("script", script) for script in invoked_scripts(words))
-            cmd_idx = advance_command_prefix(words, 0)
-            if cmd_idx is not None and Path(words[cmd_idx]).name == "make":
+            cmd_idx = executed_command_index(words)
+            if cmd_idx is not None and cmd_idx < len(words) and Path(words[cmd_idx]).name == "make":
                 # One make process runs all its goals, so they travel together, space-separated
                 # (MAKE_TARGET_NAME has no spaces).
                 goals = parse_make_arguments(words[cmd_idx + 1 :])
@@ -2213,13 +2340,17 @@ def inspect_buildx_step(
 def plain_timeouts(line: str, constants: dict[str, int]) -> list[int | None]:
     """Return the deadlines of commands run under timeout N on line, outside pull_retry."""
     deadlines: list[int | None] = []
-    for segment in command_segments(closed_shell_prefix(shell_command_line(line))):
-        words = without_substitutions(segment)
-        idx = advance_command_prefix(words, 0)
-        if idx is None or Path(words[idx]).name != "timeout":
-            continue
-        parsed = parse_timeout(words[idx:], constants)
-        deadlines.append(None if parsed is None else parsed[0])
+    pending = [(shell_command_line(line), True)]
+    for current, include_nested in pending:
+        for segment in command_segments(closed_shell_prefix(current)):
+            words = without_substitutions(segment)
+            idx = advance_command_prefix(words, 0)
+            if idx is None or Path(words[idx]).name != "timeout":
+                continue
+            parsed = parse_timeout(words[idx:], constants)
+            deadlines.append(None if parsed is None else parsed[0])
+        if include_nested:
+            pending.extend((inner, False) for inner in nested_shell_lines(current))
     return deadlines
 
 
@@ -2323,9 +2454,10 @@ def validate_budget_declaration(
 
 
 def find_job_timeout(body: list[str]) -> tuple[int, int] | None:
-    """Locate a job's top-level timeout-minutes line index and integer value."""
+    """Locate a job's own timeout-minutes line index and integer value (at the indent of the job's keys)."""
+    indent = job_key_indent(body) or 4
     for idx, line in enumerate(body):
-        match = re.fullmatch(r"    " + yaml_key("timeout-minutes") + r" ([0-9]+)", line)
+        match = re.fullmatch(" " * indent + yaml_key("timeout-minutes") + r" ([0-9]+)", line)
         if match:
             return idx, int(match.group(1))
     return None
@@ -2353,10 +2485,11 @@ def check_job_budget(
     line_constants: LineConstants | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate one job's declared base, pull, total minutes, sources and caller steps."""
+    budget_prefix = " " * (job_key_indent(body) or 4) + "# pull budget:"
     comments = [
         (idx, line)
         for idx, line in enumerate(body)
-        if line.startswith("    # pull budget:")
+        if line.startswith(budget_prefix)
     ]
     timeouts, expected_sources, findings = job_pull_lines(
         root, rel_path, name, start, body, makefile_data, line_constants
@@ -2442,12 +2575,15 @@ def scan_repository(
             continue
         content = (root / path).read_text(encoding="utf-8")
         consts = file_constants(content)
+        scope = constant_scope(content)
         line_consts = scoped_line_constants(rel_path, content)
         findings.extend(action_step_findings(rel_path, content, consts, line_consts))
-        _, deadline_errors = pull_retry_lines(rel_path, content, consts, line_consts)
+        pull_deadlines, deadline_errors = pull_retry_lines(rel_path, content, None, line_consts)
         findings.extend(deadline_errors)
+        if pull_deadlines and not rel_path.startswith(".github/workflows/"):
+            findings.extend(pull_env_override_findings(rel_path, content, policy))
         for line_no, line in content_lines(rel_path, content):
-            here = consts if line_consts is None else line_consts.get(line_no, {})
+            here = scope(line_no) if line_consts is None else line_consts.get(line_no, {})
             count_downloads, count_pulls, count_runs, errors = scan_line(
                 rel_path, line_no, line, here
             )

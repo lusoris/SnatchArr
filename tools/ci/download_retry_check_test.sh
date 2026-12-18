@@ -18,6 +18,8 @@ esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
+# Every checker run ends after this many seconds; 124 is a test failure, not a policy finding.
+CHECK_SECONDS=120
 
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
@@ -29,9 +31,14 @@ expect() {
     new_repo "$repo"
     (cd "$repo" && "$setup" "${5-}")
     if [ "$name" = budget-pull-retry-sh-drift ]; then
-        out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$repo/drift.sh" 2>&1) || status=$?
+        out=$(cd "$repo" && run_bounded "$CHECK_SECONDS" python3 -I "$check" --pull-retry-source "$repo/drift.sh" 2>&1) || status=$?
     else
-        out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
+        out=$(cd "$repo" && run_bounded "$CHECK_SECONDS" python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
+    fi
+    if [ "$status" -eq 124 ]; then
+        echo "FAIL $name: the checker did not end within ${CHECK_SECONDS}s" >&2
+        failed=1
+        return
     fi
     if (check_case "$name" "$want" "$status" "$needle" "$out"); then
         echo "ok   $name"
@@ -504,7 +511,7 @@ test_budget_action_finding_once() {
     finding='.github/actions/pull/action.yml:5: pull_retry without timeout N'
     new_repo "$repo"
     (cd "$repo" && setup_budget_action_finding_once)
-    out=$(cd "$repo" && python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
+    out=$(cd "$repo" && run_bounded "$CHECK_SECONDS" python3 -I "$check" --pull-retry-source "$HERE/../e2e/pull_retry.sh" 2>&1) || status=$?
     check_case budget-action-finding-once 1 "$status" "$finding" "$out"
     check_case budget-action-finding-once 1 "$status" 'download_retry_check: 2 retry finding(s)' "$out"
     count=$(printf '%s\n' "$out" | awk -v needle="$finding" '$0 == needle { count++ } END { print count+0 }')
@@ -810,11 +817,11 @@ setup_script_path_echoed() { write_script_word_fixture 'echo tools/ci/pull.sh'; 
 setup_script_path_runner() {
     write_script_word_fixture 'bash tools/e2e/planted.sh PLANT tools/ci/pull.sh bad:message'
     mkdir -p tools/e2e
-    printf '%s\n' 'script=$2' 'shift 2' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
+    printf '%s\n' 'script=$2' 'shift 2' '[ "$#" -gt 0 ] || exit 1' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
     git add tools/e2e/planted.sh
 }
 # setup_script_path_timeout: a script run under timeout needs a budget.
-setup_script_path_timeout() { write_script_word_fixture 'timeout 600 ./tools/ci/pull.sh'; }
+setup_script_path_timeout() { write_script_word_fixture 'timeout 600 bash tools/ci/pull.sh'; }
 # setup_budget_missing_source: omitting the discovered script from the budget comment is refused.
 setup_budget_missing_source() {
     setup_budget_script_base '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min'
@@ -1053,9 +1060,9 @@ setup_run_defaults_mapping() {
     git add .github/workflows/x.yml
 }
 
-# write_buildx_caller_fixture STEP_TIMEOUT [PULL_B_TIMEOUT [PULL_MINUTES]]: track the setup-buildx action
+# write_buildx_caller_fixture STEP_TIMEOUT [PULL_B_TIMEOUT [PULL_MINUTES [PREFIX [SUFFIX]]]]: track the setup-buildx action
 # (pulls of 120 s and PULL_B_TIMEOUT s, default 120, then a 300 s binfmt install) and one caller job whose
-# budget declares PULL_MINUTES (default 22) of pulls.
+# budget declares PULL_MINUTES (default 22) of pulls; PREFIX and SUFFIX wrap the install command.
 write_buildx_caller_fixture() {
     mkdir -p .github/actions/setup-buildx .github/workflows
     printf '%s\n' 'runs:' '  using: composite' '  steps:' \
@@ -1063,7 +1070,7 @@ write_buildx_caller_fixture() {
         '        pull_retry timeout 120 docker pull a' \
         "        pull_retry timeout ${2:-120} docker pull b" \
         '    - shell: bash' \
-        '      run: timeout 300 docker run --rm --privileged --pull never b --install all' \
+        "      run: ${4:-}timeout 300 docker run --rm --privileged --pull never b --install all${5:-}" \
         '    - uses: docker/setup-buildx-action@v1' > .github/actions/setup-buildx/action.yml
     printf '%s\n' 'jobs:' '  build:' \
         "    # pull budget: 20 min + pull_retry worst case ${3:-22} min = $((20 + ${3:-22})) min" \
@@ -1084,6 +1091,10 @@ setup_buildx_caller_ok() { write_buildx_caller_fixture '27'; }
 setup_buildx_caller_raised_pull_low() { write_buildx_caller_fixture '27' 180 26; }
 # setup_buildx_caller_raised_pull_ok: the floor follows the action: 11 + 15 + 5 = 31 minutes.
 setup_buildx_caller_raised_pull_ok() { write_buildx_caller_fixture '31' 180 26; }
+# setup_buildx_caller_nested_low: the 300 s install inside bash -c still counts, so 26 minutes is too short.
+setup_buildx_caller_nested_low() { write_buildx_caller_fixture '26' '' '' "bash -c '" "'"; }
+# setup_buildx_caller_nested_ok: the same nested install at the 27 minute floor passes.
+setup_buildx_caller_nested_ok() { write_buildx_caller_fixture '27' '' '' "bash -c '" "'"; }
 # setup_buildx_caller_unknown_pull: a pull deadline the check cannot read leaves no floor to meet.
 setup_buildx_caller_unknown_pull() { write_buildx_caller_fixture '27' '"$X"'; }
 
@@ -1177,8 +1188,6 @@ expect buildx-caller-step-timeout-ok 0 '1 budgeted jobs' setup_buildx_caller_ok
 expect buildx-caller-raised-pull-low 1 'job build step 1 using ./.github/actions/setup-buildx needs timeout-minutes >= 31' setup_buildx_caller_raised_pull_low
 expect buildx-caller-raised-pull-ok 0 '1 budgeted jobs' setup_buildx_caller_raised_pull_ok
 expect buildx-caller-unknown-pull 1 'needs timeout-minutes >= a deadline its action declares readably' setup_buildx_caller_unknown_pull
-
-echo "download_retry_check: all cases passed"
 
 # setup_signal_budget OPTIONS: track a timeout whose options must establish a deadline.
 setup_signal_budget() {
@@ -1276,7 +1285,7 @@ setup_report_argument() {
 setup_planted_argument() {
     setup_report_argument "$1"
     mkdir -p tools/e2e
-    printf '%s\n' 'script=$2' 'shift 2' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
+    printf '%s\n' 'script=$2' 'shift 2' '[ "$#" -gt 0 ] || exit 1' 'for case in "$@"; do bash "$script"; done' 'bash "$script"' > tools/e2e/planted.sh
     git add tools/e2e/planted.sh
 }
 # setup_inline_pull: inline run keys must reach the Docker policy check after YAML decoding.
@@ -1421,8 +1430,119 @@ for opts in '--norc' '--noprofile' '--posix' '-o errexit' '--'; do
     expect "launcher-script-${opts// /_}" 1 'pull budget needs exactly one comment' setup_report_argument "bash $opts tools/ci/pull.sh"
 done
 
+# setup_shell_line LINE: track a shell script holding LINE.
+setup_shell_line() {
+    printf '%s\n' "$1" > run.sh
+    git add run.sh
+}
+# setup_quoted_separator: a quoted ; is data, so printf prints it and docker pull never runs.
+setup_quoted_separator() { setup_shell_line "printf '%s\\n' ';' docker pull x"; }
+# setup_real_separator: an unquoted ; ends the printf, so the docker pull runs unprotected.
+setup_real_separator() { setup_shell_line "printf '%s\\n' ready; docker pull x"; }
+# setup_escaped_separator: a backslash-escaped ; is data as well.
+setup_escaped_separator() { setup_shell_line "printf '%s\\n' \\; docker pull x"; }
+# setup_dash_c_script_operand COMMAND: track a pull job whose only step runs COMMAND, no budget comment.
+setup_dash_c_script_operand() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    timeout-minutes: 31' '    steps:' "      - run: $1" > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_yaml_newline_comment: the line break a double-quoted YAML escape decodes ends the shell comment.
+setup_yaml_newline_comment() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '  pull:' '    steps:' '      - run: "echo ready # note\n docker pull x"' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_yaml_newline_single: a single-quoted scalar decodes no line break, so its comment hides the rest.
+setup_yaml_newline_single() {
+    write_run_scalar_fixture "      - run: 'echo ready # note docker pull x'"
+}
+# setup_deep_jobs: job ids indented four spaces under jobs: are still jobs.
+setup_deep_jobs() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '    pull:' '        timeout-minutes: 31' '        steps:' \
+        '          - run: pull_retry timeout 120 docker pull x' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_deep_jobs_budget: the same job with its budget comment at the job's own indent passes.
+setup_deep_jobs_budget() {
+    mkdir -p .github/workflows
+    printf '%s\n' 'jobs:' '    pull:' \
+        '        # pull budget: 20 min + pull_retry worst case 11 min = 31 min' \
+        '        timeout-minutes: 31' '        steps:' \
+        '          - run: pull_retry timeout 120 docker pull x' > .github/workflows/x.yml
+    git add .github/workflows/x.yml
+}
+# setup_script_later_constant ORDER: pull.sh prices its pull with T; ORDER says whether T=120 comes before or after.
+setup_script_later_constant() {
+    mkdir -p tools/ci
+    if [ "$1" = after ]; then
+        printf '%s\n' 'pull_retry timeout "$T" docker pull x' 'T=120' > tools/ci/pull.sh
+    else
+        printf '%s\n' 'T=120' 'pull_retry timeout "$T" docker pull x' > tools/ci/pull.sh
+    fi
+    git add tools/ci/pull.sh
+}
+# setup_timeout_make: a make call under timeout still runs make, so its pull needs a budget.
+setup_timeout_make() {
+    printf 'pull:\n\tpull_retry timeout 120 docker pull x\n' > Makefile
+    write_make_job 'timeout 600 make pull' "$1" 31
+}
+# setup_source_override "KIND ASSIGNMENT": a pulling script, Makefile or local action with its own
+# PULL_TRIES / PULL_WAIT.
+setup_source_override() {
+    local assignment=${1#* }
+    case ${1%% *} in
+    script) mkdir -p tools/ci && printf '%s\n' "$assignment pull_retry timeout 120 docker pull x" > tools/ci/pull.sh && git add tools/ci/pull.sh ;;
+    make) printf 'pull:\n\t%s pull_retry timeout 120 docker pull x\n' "$assignment" > Makefile && git add Makefile ;;
+    action)
+        mkdir -p .github/actions/x
+        printf '%s\n' 'runs:' '  using: composite' '  steps:' '    - shell: bash' "      env: { $assignment }" \
+            '      run: pull_retry timeout 120 docker pull x' > .github/actions/x/action.yml
+        git add .github/actions/x/action.yml ;;
+    esac
+}
+# setup_source_default_expansion: reading ${PULL_TRIES:-4} is no override.
+setup_source_default_expansion() {
+    mkdir -p tools/ci
+    printf '%s\n' 'echo "${PULL_TRIES:-4}"' 'pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    git add tools/ci/pull.sh
+}
+# setup_source_constant_override: an override that names a file constant within the policy is allowed.
+setup_source_constant_override() {
+    mkdir -p tools/ci
+    printf '%s\n' 'readonly TRIES=3' 'PULL_TRIES="$TRIES" pull_retry timeout 120 docker pull x' > tools/ci/pull.sh
+    git add tools/ci/pull.sh
+}
+
+expect quoted-separator-data 0 'download_retry_check: ok (0 downloads, 0 pulls, 0 runs)' setup_quoted_separator
+expect real-separator-pull 1 'run.sh:1: docker pull without pull_retry' setup_real_separator
+expect escaped-separator-data 0 'download_retry_check: ok (0 downloads, 0 pulls, 0 runs)' setup_escaped_separator
+expect dash-c-script-operand-data 0 'download_retry_check: ok (0 downloads, 0 pulls, 0 runs)' setup_dash_c_script_operand "bash report.sh -c 'docker pull x'"
+expect dash-c-cluster-payload 1 'x.yml:5: docker pull without pull_retry' setup_dash_c_script_operand "bash -ec 'docker pull x'"
+expect dash-c-option-then-payload 1 'x.yml:5: docker pull without pull_retry' setup_dash_c_script_operand "bash -o pipefail -c 'docker pull x'"
+expect dash-c-long-flag-payload 1 'x.yml:5: docker pull without pull_retry' setup_dash_c_script_operand "bash --norc -c 'docker pull x'"
+expect yaml-newline-ends-comment 1 'x.yml:4: docker pull without pull_retry' setup_yaml_newline_comment
+expect yaml-single-quote-comment-hides 0 'download_retry_check: ok (0 downloads, 0 pulls, 0 runs)' setup_yaml_newline_single
+expect deep-jobs-missing-budget 1 'pull budget needs exactly one comment' setup_deep_jobs
+expect deep-jobs-budget-ok 0 '1 budgeted jobs' setup_deep_jobs_budget
+expect script-later-constant 1 'tools/ci/pull.sh:1: pull_retry without timeout N' setup_script_later_constant after
+expect script-earlier-constant 0 'download_retry_check: ok' setup_script_later_constant before
+expect timeout-make-needs-budget 1 'pull budget needs exactly one comment' setup_timeout_make ''
+expect timeout-make-budget-ok 0 '1 budgeted jobs' setup_timeout_make '    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (make pull)'
+expect script-override-tries 1 'tools/ci/pull.sh:1: PULL_TRIES override is not a value within the pull_retry policy (4)' setup_source_override 'script PULL_TRIES=9'
+expect script-override-wait 1 'tools/ci/pull.sh:1: PULL_WAIT override is not a value within the pull_retry policy (15)' setup_source_override 'script PULL_WAIT=600'
+expect script-override-unknown 1 'PULL_TRIES override is not a value within the pull_retry policy' setup_source_override 'script PULL_TRIES="$N"'
+expect script-override-shorter-ok 0 'download_retry_check: ok' setup_source_override 'script PULL_TRIES=3'
+expect make-recipe-override 1 'Makefile:2: PULL_TRIES override is not a value within the pull_retry policy' setup_source_override 'make PULL_TRIES=9'
+expect action-override-yaml 1 'action.yml:5: PULL_TRIES override is not a value within the pull_retry policy' setup_source_override 'action PULL_TRIES: 9'
+expect source-default-expansion-ok 0 'download_retry_check: ok' setup_source_default_expansion
+expect source-constant-override-ok 0 'download_retry_check: ok' setup_source_constant_override
+expect buildx-caller-nested-timeout-low 1 'needs timeout-minutes >= 27' setup_buildx_caller_nested_low
+expect buildx-caller-nested-timeout-ok 0 '1 budgeted jobs' setup_buildx_caller_nested_ok
+
 # Check retained constants directly: output-sized state, independent of unrelated assignments/no-ops.
-if python3 -I - "$check" <<'PY'
+if run_bounded "$CHECK_SECONDS" python3 -I - "$check" <<'PY'
 import importlib.util
 import signal
 import sys
@@ -1472,4 +1592,7 @@ if failed:
 print('ok   constants-sparse')
 PY
 then :; else failed=1; fi
+if [ "$failed" -eq 0 ]; then
+    echo "download_retry_check: all cases passed"
+fi
 exit "$failed"

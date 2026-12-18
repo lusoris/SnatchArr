@@ -75,6 +75,8 @@ check_fallback_deadline() {
     fallback_case "fallback: pull_retry timeout N runs the pull" 0 10 pull_retry timeout 5 true
     fallback_case "fallback: duration 0 sets no deadline" 0 10 timeout 0 true
     fallback_case "fallback refuses a duration that is not whole seconds" 125 10 timeout 1m true
+    fallback_case "fallback refuses a combined 5:1:2 duration pair" 125 10 timeout --kill-after=1:2 5 true
+    fallback_case "fallback refuses an empty kill-after" 125 10 timeout --kill-after= 5 true
     fallback_case "fallback accepts a split -k operand" 0 10 timeout -k 1 5 true
     fallback_case "fallback accepts an attached -k operand" 0 10 timeout -k1 5 true
     fallback_case "fallback accepts a split --kill-after operand" 0 10 timeout --kill-after 1 5 true
@@ -237,6 +239,87 @@ sys.exit(int(failed))
 PY
 }
 
+# check_fallback_stdin: a positive deadline keeps the caller's stdin for the command (an asynchronous
+# subshell would read /dev/null).
+check_fallback_stdin() {
+    local got rc=0
+    build_notimeout_dir "$work/notimeout"
+    ln -sf "$(command -v cat)" "$work/notimeout/cat"
+    printf 'caller-input\n' >"$work/stdin-in"
+    # shellcheck disable=SC2016 # $1 expands in the inner bash, not here
+    got=$(env PATH="$work/notimeout" "$BASH" -c '. "$1"; timeout 5 cat' stdin-case "$helper" <"$work/stdin-in" 2>&1) || rc=$?
+    if [ "$rc" -eq 0 ] && [ "$got" = caller-input ]; then
+        echo "ok   fallback keeps the caller's stdin"
+    else
+        echo "FAIL fallback stdin: rc $rc, got '$got'" >&2
+        failed=1
+    fi
+}
+
+# check_watchdog_marker_failure: a marker that cannot be written must not stop the watchdog from
+# signalling, even in a set -e shell.
+check_watchdog_marker_failure() {
+    local status=0 gone=no
+    # shellcheck disable=SC2016 # expands in the inner bash
+    env "$BASH" -ec '. "$1"; sleep 4217 & pid=$!; pull_retry_deadline_watch 1 0 /nonexistent-dir/marker "$pid" & wait "$!" || true; if kill -0 "$pid" 2>/dev/null; then kill -KILL "$pid"; exit 9; fi' marker-case "$helper" 2>/dev/null || status=$?
+    [ "$status" -eq 0 ] && gone=yes
+    if [ "$gone" = yes ]; then
+        echo "ok   watchdog signals when the marker write fails"
+    else
+        echo "FAIL watchdog marker write failure: status $status" >&2
+        failed=1
+    fi
+}
+
+# check_fallback_traps_kept: the caller's INT and TERM traps are the same after a deadline call, and no eval runs.
+check_fallback_traps_kept() {
+    local got
+    build_notimeout_dir "$work/notimeout"
+    # shellcheck disable=SC2016 # expands in the inner bash
+    got=$(env PATH="$work/notimeout" "$BASH" -c 'trap "echo mine" INT; . "$1"; timeout 5 true; trap -p INT; trap -p TERM' traps-case "$helper" 2>&1)
+    if [ "$got" = "trap -- 'echo mine' SIGINT" ] && ! grep -Eq '^[[:space:]]*(eval|exec "\$@")?[[:space:]]*eval[[:space:]]' "$helper"; then
+        echo "ok   fallback keeps the caller's traps and uses no eval"
+    else
+        echo "FAIL fallback traps: $got" >&2
+        failed=1
+    fi
+}
+
+# check_fallback_interrupt: SIGINT to the caller leaves no watchdog and no marker behind.
+check_fallback_interrupt() {
+    build_notimeout_dir "$work/notimeout"
+    mkdir -p "$work/intr-tmp"
+    python3 -I - "$helper" "$work/notimeout" "$work/intr-tmp" <<'PY' || failed=1
+import os, signal, subprocess, sys, time
+helper, path, tmp = sys.argv[1:4]
+env = dict(os.environ, PATH=path, TMPDIR=tmp)
+child = subprocess.Popen(['bash', '-c', '. "$1"; timeout 4219 sleep 4218', 'intr', helper], env=env, start_new_session=True)
+time.sleep(1.5)
+os.killpg(child.pid, signal.SIGINT)  # the terminal's Ctrl-C reaches the whole foreground group
+try:
+    child.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    os.killpg(child.pid, signal.SIGKILL)
+    print('FAIL fallback interrupt: caller did not exit')
+    sys.exit(1)
+time.sleep(0.5)
+left = []
+for pid in filter(str.isdigit, os.listdir('/proc')):
+    try:
+        cmd = open(f'/proc/{pid}/cmdline', 'rb').read().split(b'\0')
+    except OSError:
+        continue
+    if cmd[:2] in ([b'sleep', b'4218'], [b'sleep', b'4219']):
+        left.append(int(pid))
+for pid in left:
+    os.kill(pid, signal.SIGKILL)
+if left or os.listdir(tmp):
+    print(f'FAIL fallback interrupt: leftover processes {left}, files {os.listdir(tmp)}')
+    sys.exit(1)
+print('ok   fallback interrupt leaves no watchdog or marker')
+PY
+}
+
 expect "first try succeeds" 0 1 4 1
 expect "last allowed try succeeds" 0 4 4 4
 expect "never succeeds: refused after the bound" 1 4 4 99
@@ -257,6 +340,10 @@ fi
 check_missing_timeout
 check_fallback_deadline
 check_fallback_errexit
+check_fallback_stdin
+check_watchdog_marker_failure
+check_fallback_traps_kept
+check_fallback_interrupt
 check_gtimeout_preferred
 check_semgrep_timeout_skip
 check_qemu_and_inspect_deadlines
