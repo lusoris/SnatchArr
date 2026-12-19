@@ -53,6 +53,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+import importlib.util
 import io
 import json
 import os
@@ -82,6 +83,7 @@ BASELINE = "tools/ci/codacy_opengrep/baseline.json"
 CONFIG = "tools/ci/codacy_opengrep/opengrep-python.config.json"
 FIXTURES = "tools/ci/codacy_opengrep/testdata"
 PACKAGE = "tools/ci/codacy_opengrep"
+NPM_DIR = ".cache/codacy_opengrep"  # issue 1325: keep npm's mutable tree outside ./tools/.
 TOOL_VERSIONS = "tools/ci/tool-versions.env"
 CLI_PACKAGE = "@codacy/analysis-cli"
 REGISTRY_PROGRAM = """
@@ -150,10 +152,26 @@ LISTING_PAGE_SIZE = 100  # the API maximum
 MAX_LISTING_PAGES = 32
 LISTING_DEADLINE_SECONDS = 120
 ROOT = Path(__file__).resolve().parents[2]
+LOCK_SCRIPT = Path(__file__).with_name("codacy_opengrep_lock.py")
 
 
 class ScanError(Exception):
     """Signal a report, baseline, or scanner result that cannot be trusted."""
+
+
+@contextmanager
+def shared_cache_lock(root: Path) -> Iterator[None]:
+    """Yield while holding the installer cache's shared lock for the live CLI read."""
+    spec = importlib.util.spec_from_file_location("codacy_opengrep_lock", LOCK_SCRIPT)
+    if spec is None or spec.loader is None:
+        raise ScanError(f"cannot load cache lock module {LOCK_SCRIPT}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    try:
+        with module.locked(root, False):
+            yield
+    except module.LockError as err:
+        raise ScanError(str(err)) from err
 
 
 def load_json(path: Path) -> object:
@@ -611,16 +629,17 @@ def codacy_home(versions: dict[str, str]) -> Iterator[Path]:
 
 
 def cli_path(root: Path) -> Path:
-    """Return the installed CLI after checking it is the exact version package.json pins."""
+    """Return the cached CLI after checking it is the exact version tracked package.json pins."""
     package = root / PACKAGE
+    npm_dir = root / NPM_DIR
     wanted = load_json(package / "package.json")
     pin = wanted.get("dependencies", {}).get(CLI_PACKAGE) if isinstance(wanted, dict) else None
     if not isinstance(pin, str) or not VERSION_RE.fullmatch(pin):
         raise ScanError(f"{PACKAGE}/package.json: {CLI_PACKAGE} needs an exact x.y.z pin")
-    installed_file = package / "node_modules" / CLI_PACKAGE / "package.json"
-    cli = package / "node_modules/.bin/codacy-analysis"
+    installed_file = npm_dir / "node_modules" / CLI_PACKAGE / "package.json"
+    cli = npm_dir / "node_modules/.bin/codacy-analysis"
     if not installed_file.is_file() or not cli.is_file():
-        raise ScanError(f"{CLI_PACKAGE} not installed: run npm ci --ignore-scripts in {PACKAGE}")
+        raise ScanError(f"{CLI_PACKAGE} not installed: run sh tools/ci/codacy_opengrep_install.sh")
     installed = load_json(installed_file)
     if not isinstance(installed, dict) or installed.get("version") != pin:
         raise ScanError(f"{CLI_PACKAGE} {installed.get('version') if isinstance(installed, dict) else '?'} installed, the pin is {pin}")
@@ -715,7 +734,7 @@ def check_cli_opengrep(root: Path, pinned: str) -> None:
     with tempfile.TemporaryDirectory(
         prefix="snatcharr-opengrep-registry-"
     ) as temporary:
-        wanted = registry_version(root / PACKAGE, cli_env(os.environ, Path(temporary)))
+        wanted = registry_version(root / NPM_DIR, cli_env(os.environ, Path(temporary)))
     problem = pin_problem(wanted, pinned)
     if problem is not None:
         raise ScanError(problem)
@@ -795,13 +814,14 @@ def scan(root: Path, today: date, report_out: Path | None) -> list[str]:
     """Verify the CLI Opengrep pin, run the canary, then scan every tracked Python file."""
     versions = tool_versions(root)
     version = versions["OPENGREP_VERSION"]
-    check_cli_opengrep(root, version)
-    baseline = baseline_counts(load_baseline(root, today))
-    targets = tracked_files(root)
-    with codacy_home(versions) as home:
-        problems = canary_check(root, home, baseline, version, report_out)
-        report = copy_report(root, home, read_sources(root, targets))
-        save_report(report_out, "tree-report.json", report)
+    with shared_cache_lock(root):
+        check_cli_opengrep(root, version)
+        baseline = baseline_counts(load_baseline(root, today))
+        targets = tracked_files(root)
+        with codacy_home(versions) as home:
+            problems = canary_check(root, home, baseline, version, report_out)
+            report = copy_report(root, home, read_sources(root, targets))
+            save_report(report_out, "tree-report.json", report)
     problems += report_problems(report, targets, baseline, version)
     if not problems:
         print(f"codacy-opengrep: canary: the 58af3cb4 defect and the intrafile taint each one new finding; {len(targets)} files, 0 new, 0 stale")
