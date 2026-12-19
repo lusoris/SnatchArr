@@ -389,12 +389,13 @@ func ResolveRule(s Settings, r Rule) RuleSettings {
 	return rs
 }
 
-// isBlocklistRule reports the blocklist default: a release that is no
-// upgrade, a duplicate or belongs to an unmonitored item is not defective,
-// so those rules remove it without a blocklist entry; id_matched imports
-// and never removes.
+// isBlocklistRule reports the blocklist default. A duplicate or the download
+// of an unmonitored item may be wanted later, so those rules remove it without
+// a blocklist entry; id_matched imports and never removes. A release that does
+// not beat the file on disk is blocklisted: without the entry the next RSS sync
+// or search can grab the same release again (ADR-0012, #1581).
 func isBlocklistRule(r Rule) bool {
-	return r != RuleNotAnUpgrade && r != RuleDuplicate && r != RuleUnwantedUnmonitored && r != RuleIDMatched
+	return r != RuleDuplicate && r != RuleUnwantedUnmonitored && r != RuleIDMatched
 }
 
 func isNeverTouched(item Item, grace time.Duration, now time.Time) bool {

@@ -1511,7 +1511,7 @@ func TestMigration000048RequestsSettings(t *testing.T) {
 	assertTableExists(t, st, "requests_settings", true)
 }
 
-func seedMigration000055Policy(
+func seedMigrationQueuePolicy(
 	ctx context.Context, t *testing.T, st *store.Store, id uuid.UUID, name, rules string, now time.Time,
 ) {
 	t.Helper()
@@ -1581,36 +1581,36 @@ func assertMigration000055Sweep(
 	}
 }
 
-// assertMigration000055RoundTrip sets an operator's explicit blocklist false after the upgrade,
-// steps down to 54 and up to 55 again, and requires the false to survive without the marker.
-func assertMigration000055RoundTrip(
-	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID,
+// assertBlocklistRoundTrip sets an operator's explicit blocklist false for rule after the upgrade,
+// steps one migration down and up again, and requires the false to survive without the marker.
+func assertBlocklistRoundTrip(
+	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID, rule queue.Rule,
 ) {
 	t.Helper()
 	const setFalse = `UPDATE queue_policies
-		SET rules = jsonb_set(rules, '{import_fixable,blocklist}', 'false'::jsonb)
+		SET rules = jsonb_set(rules, ARRAY[$2::text, 'blocklist'], 'false'::jsonb)
 		WHERE instance_id = $1`
-	if _, err := st.Pool().Exec(ctx, setFalse, instID); err != nil {
+	if _, err := st.Pool().Exec(ctx, setFalse, instID, string(rule)); err != nil {
 		t.Fatalf("set explicit blocklist false: %v", err)
 	}
 	if err := m.Steps(-1); err != nil {
-		t.Fatalf("Steps(-1) down to 54: %v", err)
+		t.Fatalf("Steps(-1) down: %v", err)
 	}
 	if err := m.Steps(1); err != nil {
-		t.Fatalf("Steps(1) back up to 55: %v", err)
+		t.Fatalf("Steps(1) back up: %v", err)
 	}
-	const read = `SELECT (rules->'import_fixable'->'blocklist')::bool,
-		rules->'import_fixable' ? 'blocklist_kept'
+	const read = `SELECT (rules->$2::text->'blocklist')::bool,
+		rules->$2::text ? 'blocklist_kept'
 		FROM queue_policies WHERE instance_id = $1`
 	var blocklist, marker bool
-	if err := st.Pool().QueryRow(ctx, read, instID).Scan(&blocklist, &marker); err != nil {
+	if err := st.Pool().QueryRow(ctx, read, instID, string(rule)).Scan(&blocklist, &marker); err != nil {
 		t.Fatalf("read blocklist after re-upgrade: %v", err)
 	}
 	if blocklist {
-		t.Errorf("explicit blocklist false became true after down 54 and up 55")
+		t.Errorf("explicit %s blocklist false became true after down and up", rule)
 	}
 	if marker {
-		t.Errorf("blocklist_kept marker survived the re-upgrade")
+		t.Errorf("%s blocklist_kept marker survived the re-upgrade", rule)
 	}
 }
 
@@ -1679,7 +1679,7 @@ func TestMigration000055QueueFixableBlocklist(t *testing.T) {
 	ids := make([]uuid.UUID, len(cases))
 	for i, tc := range cases {
 		ids[i] = uuid.New()
-		seedMigration000055Policy(ctx, t, st, ids[i], tc.name, tc.rules, now)
+		seedMigrationQueuePolicy(ctx, t, st, ids[i], tc.name, tc.rules, now)
 	}
 
 	if err := m.Steps(1); err != nil {
@@ -1700,7 +1700,7 @@ func TestMigration000055QueueFixableBlocklist(t *testing.T) {
 	}
 
 	assertMigration000055Sweep(ctx, t, st, ids[0], now)
-	assertMigration000055RoundTrip(ctx, t, st, m, ids[0])
+	assertBlocklistRoundTrip(ctx, t, st, m, ids[0], queue.RuleImportFixable)
 }
 
 // TestMigration000057SonarrDynamicMode verifies migration 000057 widens both Sonarr mode CHECK
@@ -2086,4 +2086,140 @@ func TestMigration000059QueueOutputCursor(t *testing.T) {
 		t.Fatalf("Steps(1) back up to 59: %v", err)
 	}
 	assertTableExists(t, st, "queue_output_cursors", true)
+}
+
+// TestMigration000064QueueNotAnUpgradeBlocklist verifies migration 000064 sets a stored
+// not_an_upgrade blocklist false to true, leaves every other value alone, that a migrated
+// policy read through the store blocklists the release, and that a false set after the
+// upgrade survives a step down and up.
+//
+//nolint:tparallel // sequential subtests share migrator state
+func TestMigration000064QueueNotAnUpgradeBlocklist(t *testing.T) {
+	t.Parallel()
+	st := storetest.New(t)
+	m := storetest.Migrator(t, st)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	stepDownToVersion(t, m, 63)
+
+	cases := []struct{ name, before, after string }{
+		{"positive/stored false to true", `{"not_an_upgrade": {"mode": "act", "threshold": 1, "blocklist": false}}`, `{"not_an_upgrade": {"mode": "act", "threshold": 1, "blocklist": true}}`},
+		{"negative/other rules keep false", `{"import_not_wanted": {"mode": "act", "threshold": 1, "blocklist": false}, "duplicate": {"mode": "act", "threshold": 1, "blocklist": false}}`, `{"import_not_wanted": {"mode": "act", "threshold": 1, "blocklist": false}, "duplicate": {"mode": "act", "threshold": 1, "blocklist": false}}`},
+		{"boundary/true stays true", `{"not_an_upgrade": {"mode": "observe", "threshold": 2, "blocklist": true}}`, `{"not_an_upgrade": {"mode": "observe", "threshold": 2, "blocklist": true}}`},
+		{"boundary/no blocklist key stays absent", `{"not_an_upgrade": {"mode": "act", "threshold": 1}}`, `{"not_an_upgrade": {"mode": "act", "threshold": 1}}`},
+	}
+	ids := make([]uuid.UUID, len(cases))
+	for i, tc := range cases {
+		ids[i] = uuid.New()
+		seedMigrationQueuePolicy(ctx, t, st, ids[i], tc.name, tc.before, now)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("Steps(1) up to 64: %v", err)
+	}
+
+	//nolint:paralleltest // sequential subtests share migrator state
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const check = `SELECT rules = $2::jsonb, rules::text FROM queue_policies WHERE instance_id = $1`
+			var same bool
+			var got string
+			if err := st.Pool().QueryRow(ctx, check, ids[i], tc.after).Scan(&same, &got); err != nil {
+				t.Fatalf("query rules: %v", err)
+			}
+			if !same {
+				t.Errorf("rules = %s, want %s", got, tc.after)
+			}
+		})
+	}
+
+	settings, err := queue.NewStore(st, clock.NewFake()).Settings(ctx, ids[0])
+	if err != nil {
+		t.Fatalf("Settings() error = %v", err)
+	}
+	fileScore := int32(100)
+	item := queue.Item{
+		ID: 1, DownloadID: "dl-worse", Added: now.Add(-time.Hour), Status: "completed", TrackedDownloadState: "downloading",
+		Monitored: true, CustomFormatScore: 100, ExistingScore: &fileScore,
+	}
+	decisions := queue.Sweep(settings, []queue.Item{item}, nil, now)
+	if len(decisions) != 1 || decisions[0].Rule != queue.RuleNotAnUpgrade || !decisions[0].Remove || !decisions[0].Blocklist {
+		t.Errorf("decisions = %+v, want one not_an_upgrade removal with a blocklist entry", decisions)
+	}
+	assertBlocklistRoundTrip(ctx, t, st, m, ids[0], queue.RuleNotAnUpgrade)
+	assertNotAnUpgradeKeptAcrossOldSave(ctx, t, st, m, ids[0])
+	assertNotAnUpgradeFalseSavedOverTrue(ctx, t, st, m, ids[2])
+}
+
+// assertNotAnUpgradeFalseSavedOverTrue steps down with blocklist true, saves false on version 63
+// (an operator choice), saves a second policy without blocklist on version 63 (old default,
+// nothing recorded) and checks the re-upgrade keeps the first false and turns nothing else off.
+func assertNotAnUpgradeFalseSavedOverTrue(
+	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID,
+) {
+	t.Helper()
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) down to 63: %v", err)
+	}
+	const oldSave = `UPDATE queue_policies
+		SET rules = '{"not_an_upgrade": {"mode": "observe", "threshold": 2, "blocklist": false}}'::jsonb, grace_s = 700
+		WHERE instance_id = $1`
+	if _, err := st.Pool().Exec(ctx, oldSave, instID); err != nil {
+		t.Fatalf("save false over true on version 63: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("Steps(1) back up to 64: %v", err)
+	}
+	const read = `SELECT (rules->'not_an_upgrade'->'blocklist')::bool FROM queue_policies WHERE instance_id = $1`
+	var blocklist bool
+	if err := st.Pool().QueryRow(ctx, read, instID).Scan(&blocklist); err != nil {
+		t.Fatalf("read after re-upgrade: %v", err)
+	}
+	if blocklist {
+		t.Error("not_an_upgrade blocklist true saved as false on version 63 became true after the re-upgrade")
+	}
+	const trig = `SELECT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'queue_policies_keep_blocklist_false')`
+	var left bool
+	if err := st.Pool().QueryRow(ctx, trig).Scan(&left); err != nil {
+		t.Fatalf("read trigger: %v", err)
+	}
+	if left {
+		t.Error("trigger queue_policies_keep_blocklist_false survived the re-upgrade")
+	}
+}
+
+// assertNotAnUpgradeKeptAcrossOldSave steps down to 63, saves the policy the way version 63 does
+// (the whole rules document is replaced), steps up again and checks that the operator's
+// not_an_upgrade blocklist false survived and that the record column is gone.
+func assertNotAnUpgradeKeptAcrossOldSave(
+	ctx context.Context, t *testing.T, st *store.Store, m *dbmigrate.Migrator, instID uuid.UUID,
+) {
+	t.Helper()
+	if err := m.Steps(-1); err != nil {
+		t.Fatalf("Steps(-1) down to 63: %v", err)
+	}
+	const oldSave = `UPDATE queue_policies
+		SET rules = '{"not_an_upgrade": {"mode": "act", "threshold": 2, "blocklist": false}}'::jsonb, grace_s = 600
+		WHERE instance_id = $1`
+	if _, err := st.Pool().Exec(ctx, oldSave, instID); err != nil {
+		t.Fatalf("save policy on version 63: %v", err)
+	}
+	if err := m.Steps(1); err != nil {
+		t.Fatalf("Steps(1) back up to 64: %v", err)
+	}
+	const read = `SELECT (rules->'not_an_upgrade'->'blocklist')::bool,
+		EXISTS (SELECT 1 FROM information_schema.columns
+			WHERE table_name = 'queue_policies' AND column_name = 'not_an_upgrade_blocklist_kept')
+		FROM queue_policies WHERE instance_id = $1`
+	var blocklist, column bool
+	if err := st.Pool().QueryRow(ctx, read, instID).Scan(&blocklist, &column); err != nil {
+		t.Fatalf("read after re-upgrade: %v", err)
+	}
+	if blocklist {
+		t.Error("not_an_upgrade blocklist false saved on version 63 became true after the re-upgrade")
+	}
+	if column {
+		t.Error("queue_policies.not_an_upgrade_blocklist_kept survived the re-upgrade")
+	}
 }

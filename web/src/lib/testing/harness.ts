@@ -211,7 +211,7 @@ export const sampleQueuePolicy: QueuePolicy = {
 		import_broken: { mode: 'observe', threshold: 2, blocklist: true },
 		import_not_wanted: { mode: 'observe', threshold: 1, blocklist: true },
 		unwanted_score: { mode: 'observe', threshold: 3, blocklist: true },
-		not_an_upgrade: { mode: 'observe', threshold: 1, blocklist: false },
+		not_an_upgrade: { mode: 'observe', threshold: 1, blocklist: true },
 		duplicate: { mode: 'observe', threshold: 1, blocklist: false },
 		unwanted_unmonitored: { mode: 'observe', threshold: 3, blocklist: false }
 	},
