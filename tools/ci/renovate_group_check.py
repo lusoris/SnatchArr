@@ -205,10 +205,26 @@ def parse_custom_managers(config: dict[str, object]) -> tuple[CustomManager, ...
                 CustomManager(
                     datasource_template=datasource,
                     dep_name_template=dep_name,
-                    package_name_template=package_name or dep_name,
+                    package_name_template=package_name_of(
+                        entry, package_name, dep_name
+                    ),
                 )
             )
     return tuple(managers)
+
+
+def package_name_of(
+    entry: dict[str, object], template: str | None, dep_name: str | None
+) -> str | None:
+    """Return the packageName Renovate gives ENTRY's dependencies; None when a capture decides it."""
+    if template is not None:
+        return template
+    strings = entry.get("matchStrings")
+    if isinstance(strings, list) and any(
+        not isinstance(item, str) or "<packageName>" in item for item in strings
+    ):
+        return None
+    return dep_name
 
 
 def parse_matcher_list(raw: object, where: str) -> tuple[str, ...]:
@@ -309,15 +325,17 @@ def exclusions_spare(extra: frozenset[str], positive_i: frozenset[str]) -> bool:
     """Report whether `!` keys EXTRA decidedly leave every value of literal keys POSITIVE_I."""
     if not extra:
         return True
-    if not positive_i or not all(
-        key.isascii() and is_literal(key) for key in positive_i
-    ):
+    if not positive_i or not all(plain_literal(key) for key in positive_i):
         return False
     literals = [key[1:] for key in extra]
     return all(
-        literal.isascii() and is_literal(literal) and literal not in positive_i
-        for literal in literals
+        plain_literal(literal) and literal not in positive_i for literal in literals
     )
+
+
+def plain_literal(key: str) -> bool:
+    """Report whether KEY is an ASCII literal minimatch compares as written (no `//`)."""
+    return key.isascii() and is_literal(key) and "//" not in key
 
 
 def ascii_fold(text: str) -> str:

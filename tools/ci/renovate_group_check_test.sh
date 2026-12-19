@@ -772,6 +772,33 @@ run_fixture_case "custom-regex-package-name-other-accepted" 0 "ok:" \
   ]
 }'
 
+# 11i2. A captured packageName decides the package name, so the depName fallback is not used -> exit 0.
+run_fixture_case "custom-regex-captured-package-name-accepted" 0 "ok:" \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\" # (?<packageName>\\S+)"],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    { "matchPackageNames": ["rust"], "groupName": "rust" },
+    { "matchManagers": ["custom.regex"], "groupName": "upstream specs" }
+  ]
+}'
+
+# 11i3. An exclusion literal with a repeated slash stays undecided: minimatch collapses it -> exit 0.
+run_fixture_case "repeated-slash-negation-accepted" 0 "ok:" \
+  '{
+  "packageRules": [
+    { "matchFileNames": ["src/Cargo.toml"], "groupName": "src" },
+    { "matchFileNames": ["*", "!src//Cargo.toml"], "groupName": "everything" }
+  ]
+}'
+
 # run_patched_case NAME NEEDLE PATCH: run main() with PATCH applied to module m (os imported);
 # want exit 1, NEEDLE on stderr and no traceback, all under a deadline.
 run_patched_case() {
