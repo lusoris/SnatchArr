@@ -10,6 +10,8 @@ dependencies mapped from customManagers datasourceTemplate and depNameTemplate v
 List coverage follows Renovate's regex-or-glob list match and decides only equal patterns (compared
 without case unless a regex), `*` and `!` patterns, so a glob or regex of the later list that
 matches a different literal or glob of the earlier list is not decided and goes unreported.
+The check reads the local file only: preset (`extends`) group rules are out of scope, because
+local rules replace them by design.
 
 Exit 0 = ok, 1 = input error, 3 = refused.
 """
@@ -22,6 +24,7 @@ import os
 import re
 import stat
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -31,6 +34,7 @@ MAX_CUSTOM_MANAGERS = 256
 MAX_RULES = 512
 MAX_RULE_KEYS = 64
 MAX_MATCHER_ITEMS = 256
+READ_DEADLINE_SECONDS = 10.0
 
 REGEX_PATTERN = re.compile(r"!?/.*/i?", re.DOTALL)
 OPEN_FLAGS = (
@@ -61,6 +65,7 @@ class CustomManager:
 
     datasource_template: str | None
     dep_name_template: str | None
+    package_name_template: str | None
 
 
 @dataclass(frozen=True)
@@ -84,7 +89,15 @@ def no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return result
 
 
-def read_regular_file(path: Path) -> bytes:
+def close_descriptor(path: Path, descriptor: int) -> None:
+    """Close DESCRIPTOR of PATH, wrapping a failure as an input error."""
+    try:
+        os.close(descriptor)
+    except OSError as error:
+        raise InputError(f"cannot close {path}: {error}") from error
+
+
+def read_open_file(path: Path) -> bytes:
     """Return at most MAX_BYTES + 1 bytes of regular file PATH without blocking on a FIFO."""
     try:
         descriptor = os.open(path, OPEN_FLAGS)
@@ -94,11 +107,43 @@ def read_regular_file(path: Path) -> bytes:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise InputError(f"{path}: expected a regular file")
         with os.fdopen(descriptor, "rb", closefd=False) as handle:
-            return handle.read(MAX_BYTES + 1)
+            data = handle.read(MAX_BYTES + 1)
     except OSError as error:
-        raise InputError(f"cannot read {path}: {error}") from error
-    finally:
-        os.close(descriptor)
+        read_error = InputError(f"cannot read {path}: {error}")
+        try:
+            close_descriptor(path, descriptor)
+        except InputError as close_error:
+            raise close_error from read_error
+        raise read_error from error
+    except InputError:
+        close_descriptor(path, descriptor)
+        raise
+    close_descriptor(path, descriptor)
+    return data
+
+
+def read_regular_file(path: Path) -> bytes:
+    """Run read_open_file for PATH in a daemon thread bounded by READ_DEADLINE_SECONDS."""
+    outcome: list[bytes | InputError] = []
+
+    def work() -> None:
+        """Store the bytes of PATH, or the input error reading it raised, in OUTCOME."""
+        try:
+            outcome.append(read_open_file(path))
+        except InputError as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=work, daemon=True)
+    worker.start()
+    worker.join(READ_DEADLINE_SECONDS)
+    if worker.is_alive() or not outcome:
+        raise InputError(
+            f"{path}: read did not finish within {READ_DEADLINE_SECONDS} s"
+        )
+    result = outcome[0]
+    if isinstance(result, InputError):
+        raise result
+    return result
 
 
 def read_config(path: Path) -> dict[str, object]:
@@ -154,11 +199,13 @@ def parse_custom_managers(config: dict[str, object]) -> tuple[CustomManager, ...
         custom_type = optional_nonempty_str(entry, "customType", where) or "regex"
         datasource = optional_nonempty_str(entry, "datasourceTemplate", where)
         dep_name = optional_nonempty_str(entry, "depNameTemplate", where)
+        package_name = optional_nonempty_str(entry, "packageNameTemplate", where)
         if custom_type == "regex":
             managers.append(
                 CustomManager(
                     datasource_template=datasource,
                     dep_name_template=dep_name,
+                    package_name_template=package_name or dep_name,
                 )
             )
     return tuple(managers)
@@ -251,11 +298,26 @@ def covers_list(
     """Report whether list ITEMS_J matches everything list ITEMS_I matches, as far as decided."""
     positive_i, negative_i = split_patterns(items_i)
     positive_j, negative_j = split_patterns(items_j)
-    if not negative_j <= negative_i:
+    if not exclusions_spare(negative_j - negative_i, positive_i):
         return False
     if not positive_j or "*" in positive_j:
         return True
     return bool(positive_i) and positive_i <= positive_j
+
+
+def exclusions_spare(extra: frozenset[str], positive_i: frozenset[str]) -> bool:
+    """Report whether `!` keys EXTRA decidedly leave every value of literal keys POSITIVE_I."""
+    if not extra:
+        return True
+    if not positive_i or not all(
+        key.isascii() and is_literal(key) for key in positive_i
+    ):
+        return False
+    literals = [key[1:] for key in extra]
+    return all(
+        literal.isascii() and is_literal(literal) and literal not in positive_i
+        for literal in literals
+    )
 
 
 def ascii_fold(text: str) -> str:
@@ -297,9 +359,7 @@ def names_value(items: tuple[str, ...] | None, value: str | None) -> bool:
     if value is None:
         return False
     literals = {
-        ascii_fold(item)
-        for item in items
-        if item.isascii() and is_literal(item)
+        ascii_fold(item) for item in items if item.isascii() and is_literal(item)
     }
     return ascii_fold(value) in literals
 
@@ -310,11 +370,13 @@ def names_custom_manager(
     """Report whether RULE_I's datasource/depName matchers name a regex customManager."""
     datasources = rule_i.matchers.get("matchDatasources")
     dep_names = rule_i.matchers.get("matchDepNames")
-    if not restricts(datasources) and not restricts(dep_names):
+    package_names = rule_i.matchers.get("matchPackageNames")
+    if not any(restricts(items) for items in (datasources, dep_names, package_names)):
         return False
     return any(
         names_value(datasources, manager.datasource_template)
         and names_value(dep_names, manager.dep_name_template)
+        and names_value(package_names, manager.package_name_template)
         for manager in custom_managers
     )
 

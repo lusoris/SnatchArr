@@ -695,6 +695,117 @@ else
   printf 'skip fifo-input-error: mkfifo is missing\n'
 fi
 
+# 11e. A later `!` literal that equals no literal of the earlier list still covers it -> exit 3.
+run_fixture_case "star-with-other-negation-refused" 3 \
+  'refused: packageRules[1] (groupName "everything") covers packageRules[0] (groupName "tonic")' \
+  '{
+  "packageRules": [
+    { "matchDepNames": ["tonic"], "groupName": "tonic" },
+    { "matchDepNames": ["*", "!prost"], "groupName": "everything" }
+  ]
+}'
+
+# 11f. A later `!` glob stays undecided against an earlier literal -> exit 0.
+run_fixture_case "star-with-glob-negation-accepted" 0 "ok:" \
+  '{
+  "packageRules": [
+    { "matchDepNames": ["tonic"], "groupName": "tonic" },
+    { "matchDepNames": ["*", "!ton*"], "groupName": "everything" }
+  ]
+}'
+
+# 11g. matchPackageNames naming a custom manager through packageNameTemplate -> exit 3.
+run_fixture_case "custom-regex-package-name-template-refused" 3 \
+  'refused: packageRules[1] (groupName "upstream specs") covers packageRules[0] (groupName "rust")' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "msrv",
+      "packageNameTemplate": "rust-lang/rust",
+      "datasourceTemplate": "github-releases"
+    }
+  ],
+  "packageRules": [
+    { "matchPackageNames": ["rust-lang/rust"], "groupName": "rust" },
+    { "matchManagers": ["custom.regex"], "groupName": "upstream specs" }
+  ]
+}'
+
+# 11h. Without packageNameTemplate the package name is the depName -> exit 3.
+run_fixture_case "custom-regex-package-name-from-depname-refused" 3 \
+  'refused: packageRules[1] (groupName "upstream specs") covers packageRules[0] (groupName "rust")' \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    { "matchPackageNames": ["rust"], "groupName": "rust" },
+    { "matchManagers": ["custom.regex"], "groupName": "upstream specs" }
+  ]
+}'
+
+# 11i. matchPackageNames naming no template of any custom manager -> exit 0.
+run_fixture_case "custom-regex-package-name-other-accepted" 0 "ok:" \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust",
+      "packageNameTemplate": "rust-lang/rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    { "matchPackageNames": ["tonic"], "groupName": "tonic" },
+    { "matchManagers": ["custom.regex"], "groupName": "upstream specs" }
+  ]
+}'
+
+# run_patched_case NAME NEEDLE PATCH: run main() with PATCH applied to module m (os imported);
+# want exit 1, NEEDLE on stderr and no traceback, all under a deadline.
+run_patched_case() {
+  local name="$1" needle="$2" patch="$3" rc=0 out
+  printf '{ "packageRules": [] }\n' > "$work/$name.json"
+  out="$(python3 -I "$HERE/run_bounded.py" 20 python3 -I -c "
+import os, sys, time
+sys.path.insert(0, sys.argv[1])
+import renovate_group_check as m
+$patch
+sys.argv = ['renovate_group_check.py', sys.argv[2]]
+sys.exit(m.main())
+" "$HERE" "$work/$name.json" 2>&1)" || rc=$?
+  case "$out" in
+    *Traceback*) check_case "$name" 1 99 "$needle" "$out" ;;
+    *) check_case "$name" 1 "$rc" "$needle" "$out" ;;
+  esac
+}
+
+# 11j. A failing close is an input error, not a traceback.
+run_patched_case "close-error-input-error" "cannot close" '
+def failing_close(fd):
+    raise OSError(5, "planted close failure")
+os.close = failing_close'
+
+# 11k. A read that outlasts the deadline is an input error instead of a hang.
+run_patched_case "read-deadline-input-error" "did not finish within" '
+m.READ_DEADLINE_SECONDS = 0.05
+real_fstat = os.fstat
+def slow_fstat(fd):
+    time.sleep(1)
+    return real_fstat(fd)
+os.fstat = slow_fstat'
+
 # 12. Live repository renovate.json -> exit 0.
 run_path_case "live-renovate-json" 0 "ok:" "$ROOT/renovate.json"
 
