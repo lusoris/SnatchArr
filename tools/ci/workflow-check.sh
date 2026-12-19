@@ -8,7 +8,9 @@
 # github.com/plurano/goenvoy).
 #
 # Platform (HISS-21): runs on Linux in CI and on macOS/Linux hosts with bash 4.4 or newer (mapfile -d,
-# ${var,,}); exits 2 naming bash 4.4 or newer on older bash such as macOS stock bash 3.2.
+# ${var,,}); exits 2 naming bash 4.4 or newer on older bash such as macOS stock bash 3.2. The image
+# inspect and pull deadlines use GNU timeout, Homebrew's gtimeout, or the bash deadline of
+# tools/e2e/pull_retry.sh, whichever the host has first.
 #
 #   tools/ci/workflow-check.sh [ROOT]      (default: this repository)
 #
@@ -173,7 +175,10 @@ fi
 # current owner/name (shared with .github/workflows/workflow-refs.yml).
 GH_TOKEN="$TOKEN" bash "$HERE/workflow_refs.sh" "$ROOT"
 
-"$DOCKER" run --rm -v "$ROOT:/repo:ro" -w /repo \
+# shellcheck source=tools/e2e/pull_retry.sh
+. "$REPO_ROOT/tools/e2e/pull_retry.sh"
+timeout 30 "$DOCKER" image inspect "$ACTIONLINT_IMAGE" >/dev/null 2>&1 || pull_retry timeout 120 "$DOCKER" pull --quiet "$ACTIONLINT_IMAGE"
+"$DOCKER" run --pull never --rm -v "$ROOT:/repo:ro" -w /repo \
   -v "$REPO_ROOT/.github/actionlint.yaml:/actionlint.yaml:ro" \
   "$ACTIONLINT_IMAGE" -no-color -config-file /actionlint.yaml "${FILES[@]}"
 echo "actionlint: ${#FILES[@]} workflow files passed"

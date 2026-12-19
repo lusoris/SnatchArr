@@ -229,7 +229,7 @@ test_both_refused() {
     fail_case "both-refused" "rc=$RUN_RC (want 1) stdout=[$RUN_OUT]"
   fi
   local needle
-  for needle in "$MIRROR_REF" "Quota exceeded for quota metric" "$GHCR_REF" "ghcr.io"; do
+  for needle in "$MIRROR_REF" "Quota exceeded for quota metric" "$GHCR_REF" "ghcr.io" "failed after 3 tries"; do
     case "$RUN_ERR" in
       *"$needle"*) ;;
       *) fail_case "both-refused" "stderr missing '$needle': $RUN_ERR" ;;

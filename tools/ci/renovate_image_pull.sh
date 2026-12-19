@@ -43,6 +43,9 @@ readonly PULL_BASE_WAIT_SECONDS=6
 readonly COSIGN_TIMEOUT_SECONDS=300
 readonly PINNED_PREFIX_RE='[a-z0-9][a-z0-9.-]*(:[0-9]{1,5})?(/[a-z0-9]+([._-][a-z0-9]+)*)+(:[A-Za-z0-9._-]+)?'
 
+# shellcheck source=tools/e2e/pull_retry.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../e2e/pull_retry.sh"
+
 LAST_FAILURE=""
 
 # usage_error MESSAGE: print a usage diagnostic to stderr and exit 2.
@@ -105,23 +108,14 @@ pull_source() {
     printf 'renovate_image_pull: %s\n' "$LAST_FAILURE" >&2
     return 2
   fi
-  local wait="$PULL_BASE_WAIT_SECONDS" attempt rc out pause
-  for ((attempt = 1; attempt <= PULL_MAX_ATTEMPTS; attempt++)); do
-    rc=0
-    out="$(timeout "$PULL_TIMEOUT_SECONDS" docker pull --quiet "$target" 2>&1)" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-      return 0
-    fi
-    LAST_FAILURE="$label ($target) attempt $attempt/$PULL_MAX_ATTEMPTS exited $rc: ${out:-no output}"
-    if [ "$attempt" -lt "$PULL_MAX_ATTEMPTS" ]; then
-      pause=$((wait + RANDOM % (wait / 2 + 1)))
-      printf 'renovate_image_pull: %s; retrying in %ss\n' "$LAST_FAILURE" "$pause" >&2
-      sleep "$pause"
-      wait=$((wait * 2))
-    else
-      printf 'renovate_image_pull: %s\n' "$LAST_FAILURE" >&2
-    fi
-  done
+  local rc=0
+  PULL_TRIES="$PULL_MAX_ATTEMPTS" PULL_WAIT="$PULL_BASE_WAIT_SECONDS" \
+    pull_retry timeout "$PULL_TIMEOUT_SECONDS" docker pull --quiet "$target" >&2 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  LAST_FAILURE="$label ($target) failed after $PULL_MAX_ATTEMPTS tries (exit $rc)"
+  printf 'renovate_image_pull: %s\n' "$LAST_FAILURE" >&2
   return 1
 }
 

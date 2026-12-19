@@ -38,7 +38,8 @@ jobs:
     # run the image and cosign to verify it. tools/ci/workflow-check.sh needs bash 4.4 or newer.
     runs-on: ubuntu-26.04
     # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
-    timeout-minutes: 66
+    # pull budget: 66 min + pull_retry worst case 20 min = 86 min (tools/ci/workflow-check.sh, tools/ci/renovate_image_pull.sh)
+    timeout-minutes: 86
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -187,7 +188,8 @@ jobs:
     runs-on: ubuntu-26.04
     # The Opengrep mirror adds at most 180 s of download and two CLI runs of at most 240 s each
     # (tools/ci/codacy_opengrep_scan.py); a full local run measured 34 s on 2026-11-12.
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min
+    timeout-minutes: 31
     steps:
       - *stop-draft
       - &checkout
@@ -210,7 +212,8 @@ jobs:
         run: |
           set -euo pipefail
           . tools/ci/tool-versions.env
-          docker pull --quiet "$SEMGREP_IMAGE"
+          . tools/e2e/pull_retry.sh
+          pull_retry timeout 120 docker pull --quiet "$SEMGREP_IMAGE"
           python3 -I tools/ci/semgrep_scan.py --image "$SEMGREP_IMAGE"
       - name: Install the pinned Codacy analysis CLI
         working-directory: tools/ci/codacy_opengrep
@@ -225,7 +228,8 @@ jobs:
   trivy:
     name: Trivy (lockfiles, secrets, Dockerfiles, Helm chart)
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/ci/pull_image.sh)
+    timeout-minutes: 31
     steps:
       - *stop-draft
       - *checkout
@@ -235,7 +239,7 @@ jobs:
           TRIVY_IMAGE: mirror.gcr.io/aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa
         run: |
           set -euo pipefail
-          docker pull --quiet "$TRIVY_IMAGE"
+          bash tools/ci/pull_image.sh "$TRIVY_IMAGE"
           python3 -I tools/ci/trivy_scan.py --trivy "$TRIVY_IMAGE"
 
   # Every component job needs this one, so its draft step holds all of them back on a draft:
@@ -310,7 +314,11 @@ jobs:
               - 'tools/ci/prettier_ignore_test.sh'
               - 'tools/ci/web_strings_scan.py'
               - 'tools/e2e/web_visual.sh'
+              - 'tools/e2e/web_visual_image.sh'
+              - 'tools/e2e/web_visual_pull.sh'
+              - 'tools/e2e/pull_retry.sh'
               - 'tools/e2e/planted.sh'
+              - 'Makefile'
               # web/e2e/features/878-dogfood-gate.test.ts runs the release gate.
               - 'tools/release/**'
               - '.github/workflows/ci.yml'
@@ -615,7 +623,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/e2e/postgres.sh)
+    timeout-minutes: 31
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: &postgres
@@ -648,7 +657,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    # Real sequential budget: 30 min + pull_retry worst case 32 min = 62 min.
+    # The conservative checker also counts the conditional binfmt pull
+    # (.github/actions/setup-buildx/action.yml:31; QEMU defaults false at line 9)
+    # and Postgres pull (tools/e2e/postgres.sh:15; SMOKE_DSN is set below).
+    # pull budget: 30 min + pull_retry worst case 54 min = 84 min (tools/e2e/postgres.sh, tools/e2e/compose_app_upgrade_pull.sh)
+    timeout-minutes: 84
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -656,7 +670,9 @@ jobs:
       - *stop-draft
       - *checkout
       - uses: ./.github/actions/setup-go
+      # setup-buildx-action re-pulls the BuildKit image on boot with no deadline; this step timeout bounds it.
       - uses: ./.github/actions/setup-buildx
+        timeout-minutes: 27
       - name: Build api image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -829,7 +845,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.api == 'true' || needs.changes.outputs.web == 'true' || startsWith(github.head_ref, 'release-please--')
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 11 min = 31 min (tools/e2e/postgres.sh)
+    timeout-minutes: 31
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: *postgres
@@ -873,7 +890,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    # pull budget: 20 min + pull_retry worst case 43 min = 63 min (tools/e2e/web_visual_pull.sh)
+    timeout-minutes: 63
     steps:
       - *stop-draft
       - *checkout
@@ -913,7 +931,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.deploy == 'true'
     runs-on: ubuntu-26.04
-    timeout-minutes: 50
+    # pull budget: 50 min + pull_retry worst case 32 min = 82 min (tools/deploy/kubeconform.sh)
+    timeout-minutes: 82
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
@@ -995,7 +1014,9 @@ jobs:
       # The upgrade test runs the chart on the images of this checkout: on a release pull request
       # the chart already pins the new appVersion, whose images are not published yet. Read-only
       # use of the image-smoke build cache.
+      # setup-buildx-action re-pulls the BuildKit image on boot with no deadline; this step timeout bounds it.
       - uses: ./.github/actions/setup-buildx
+        timeout-minutes: 27
       - uses: ./.github/actions/build-e2e-images
       - name: Load the images into kind
         run: kind load docker-image snatcharr-api:e2e snatcharr-worker:e2e --name chart-check

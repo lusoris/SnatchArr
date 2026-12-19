@@ -10,7 +10,10 @@ set -euo pipefail
 : "${E2E_POSTGRES:=mirror.gcr.io/library/postgres:18-alpine@sha256:160c9d77c84f677c94b26bd4756374f9e5a482a2d225b727776e4d8ad864bf58}"
 
 if [ -z "${SMOKE_DSN:-}" ]; then
-    cid=$(docker run -d --rm -e POSTGRES_PASSWORD=smoke -p 127.0.0.1::5432 "$E2E_POSTGRES")
+    # shellcheck source=tools/e2e/pull_retry.sh
+    . "$(dirname "$0")/pull_retry.sh"
+    timeout 30 docker image inspect "$E2E_POSTGRES" >/dev/null 2>&1 || pull_retry timeout 120 docker pull --quiet "$E2E_POSTGRES"
+    cid=$(docker run --pull never -d --rm -e POSTGRES_PASSWORD=smoke -p 127.0.0.1::5432 "$E2E_POSTGRES")
     cleanup() {
         if ! docker rm -f "$cid" >/dev/null 2>&1; then
             echo "e2e-smoke: could not remove postgres container $cid" >&2
