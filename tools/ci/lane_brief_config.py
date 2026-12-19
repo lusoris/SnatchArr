@@ -1,0 +1,1080 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""Validate lane-brief refusal patterns and replay their planted cases.
+
+The parent process only parses arguments, starts child processes and adds up their status codes. Every
+search with a configured or synthetic pattern (replay of the planted cases, replay mutations, timing
+cases and the witnesses) runs in a child process through run_child, which joins the child at a
+deadline and kills it when it outlives the deadline, so a catastrophic pattern fails the check instead
+of stalling it. A child that dies without a result counts as a failure. The self-test also proves
+the deadline for both the replay and the timing phase, and that the timing bound or the deadline
+catches two patterns that were once too slow.
+"""
+# Platform (HISS-21): Linux, macOS and Windows; requires python3 with PyYAML. The CI job runs it on Linux
+# only, where the host lane runner that applies these patterns runs (.github/workflows/ci.yml).
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import multiprocessing
+import re
+import sys
+import tempfile
+from collections.abc import Callable
+from multiprocessing.sharedctypes import Synchronized
+from pathlib import Path
+from time import perf_counter
+
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from codacy_config import load_unique
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = ROOT / ".config" / "lane-brief.yaml"
+ALLOWED_TOP_LEVEL = {
+    "required",
+    "required_by_stage",
+    "forbidden_by_stage",
+    "credential_stub_tests",
+    "hot_paths",
+    "judge_checks",
+    "session_judge_file",
+    "hook_deadline_s",
+}
+STAGES = ("audit", "fix", "impl", "research", "review")
+REQUIRED_STAGES = STAGES
+MAX_TOP_LEVEL_KEYS = 8
+MAX_STAGES = 8
+MAX_PATTERNS = 16
+CASE_MAX_STAGES = 9
+CASE_MAX_PATTERNS = 17
+MAX_CASES = 128
+MAX_PATTERN_LENGTH = 200
+MAX_TIMING_CASES = 30
+MAX_TIMING_LENGTHS = 2
+# Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
+TIMING_REPEATS = 5
+# Every printable character of the patterns also becomes a single-character run input, at most this many.
+MAX_RUN_CHARACTERS = 96
+# Each child process is killed at its deadline, so a backtracking pattern fails the check instead of
+# stalling it; the witnesses prove the kill with a short deadline.
+TIMING_DEADLINE_S = 300
+REPLAY_DEADLINE_S = 60
+WITNESS_DEADLINE_S = 10
+# Child status codes: the task passed, failed, found an invalid configuration, was killed at the deadline,
+# or measured a violation of the timing bound (a result, unlike CHILD_FAILED, where the child gave none).
+CHILD_OK = 0
+CHILD_FAILED = 1
+CHILD_CONFIG = 2
+CHILD_KILLED = 3
+CHILD_VIOLATION = 4
+CATASTROPHIC_PATTERN = r"(?:a+)+b"
+REPLAY_CATASTROPHIC_PATTERN = r"(?:.*)+NEVER_MATCH_THIS"
+# The make-line pattern before its prefix words got one path each: exponential on repeated env words.
+OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)"
+MAKE_LINE_INDEX = 6
+SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
+F6_TIMING_UNIT = " /gmake"
+# The separator make-line pattern before its assignment values and options had a length bound:
+# every ";" restarted a scan of the rest of the brief.
+OLD_SEPARATOR_PATTERN = r"(?m)(?:&&|\|\|?|;|\()[ \t]*+(?:(?:\w++=\S*+|env|sudo|exec|time|timeout|nice|-\S++|\d++\w?+)[ \t]++){0,9}+(?:[\w./-]*/)?g?make(?![ \t]+(?:sure|the|an?|it|each|every|this|that|all)\b)(?=[ \t)]|$)"
+
+
+class ConfigError(ValueError):
+    """Report a lane-brief configuration rule violation."""
+
+
+REFUSE_CASES = (
+    (
+        "fixture engine line",
+        "- audit.txt: `timeout 900 sh .config/lefthook/engine.sh audit --offline` (record rc; want rc 0 and no line naming codacy_opengrep_lock.py). If it cannot run in the sandbox, record its rc and its first five lines; never substitute another command.",
+        0,
+    ),
+    (
+        "fixture make span",
+        "- C3 `make -n check-release-version` and `make -n workflows-verify` (want rc 0 each; the second prints the `$(MAKE) check-release-version` line and the image-tags lines from main)",
+        None,
+    ),
+    ("fixture make target", "- C4 `make check-release-version` (want rc 0)", None),
+    (
+        "fixture make prose",
+        "- Do not run main's new image-tags check, the Semgrep scan, `make tools-opengrep`, tools/ci/codacy_opengrep_scan.py, the full workflows-verify target or the engine audit: Opengrep is downloaded at run time and the sandbox has no network. The host judge runs them.",
+        None,
+    ),
+    (
+        "fixture engine prose",
+        "- Never run a formatter in any mode. Do not run the engine audit (`.config/lefthook/engine.sh`), make targets or any repository gate: the host judge runs them.",
+        None,
+    ),
+    ("bare make span", "`make`", 1),
+    ("make directory flag and lint target", "`cd api && make -C api lint`", None),
+    ("make after assignment", "`FOO=1 make test`", 1),
+    ("make after timeout", "`timeout 60 make test`", 1),
+    ("gmake span", "`gmake`", 1),
+    ("absolute make path", "`/usr/bin/make check`", 1),
+    ("engine script in prose", "The path .config/lefthook/engine.sh is forbidden.", 0),
+    ("make verify prose", "The brief names make -n workflows-verify.", 2),
+    ("praetor audit", "praetorctl audit", 3),
+    ("praetor gate", "praetorctl gate run", 3),
+    ("lefthook run", "lefthook run pre-push", 4),
+    ("pre-commit run", "pre-commit run --all-files", 5),
+    ("shell fenced make line", "```sh\nmake lint\n```", 6),
+    ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", 6),
+    ("indented make line", "    make lint", 6),
+    ("console prompted py-lint line", "```console\n$ make py-lint\n```", 6),
+    (
+        "launcher return file condition in list",
+        (
+            "- `git status --porcelain=v1 --untracked-files=all` lists the two edited paths only (.lane-"
+            "evidence/ is ignored; .tmp/lane-return.md if the launcher wrote it)"
+        ),
+        7,
+    ),
+    (
+        "launcher return file condition afterwards",
+        (
+            "Afterwards it lists exactly those 4 paths, .lane-"
+            "evidence/ entries and .tmp/lane-return.md if present."
+        ),
+        7,
+    ),
+    (
+        "launcher return file condition lead",
+        "If present, .tmp/lane-return.md counts as well.",
+        7,
+    ),
+    (
+        "launcher return file condition clause",
+        "list .tmp/lane-return.md too when the launcher has written it",
+        7,
+    ),
+    (
+        "formatter check command",
+        "- `ruff check tools/ci/shell_test_paths_check.py` and `ruff format --check tools/ci/shell_test_paths_check.py` only if a ruff binary is on PATH (say if not); never ruff format without --check.",
+        8,
+    ),
+    ("formatter cargo command", "- `cargo fmt --check` rc 0", 8),
+    ("formatter go command", "```sh\ngofmt -l api/\n```", 8),
+    ("formatter prettier command", "- `npx prettier --check web/src` rc 0", 10),
+    ("formatter imports command", "- `goimports -l .` prints nothing", 8),
+    (
+        "formatter shfmt command",
+        "- `go tool -modfile=tools/go/go.mod shfmt -d tools/ci` prints nothing",
+        8,
+    ),
+    ("python module ruff format", "`python -m ruff format tools`", 8),
+    ("make after cd and", "cd api && make lint", 9),
+    ("make after sudo", "sudo make check", 6),
+    ("fenced make after cd", "```sh\ncd api && make lint\n```", 9),
+    ("subshell make", "(cd api; make test)", 9),
+    (
+        "launcher return file whether",
+        ".tmp/lane-return.md, whether it exists or not",
+        7,
+    ),
+    (
+        "launcher return file far condition",
+        ".tmp/lane-return.md and the notes file, which the launcher writes at the end, only if it ran",
+        7,
+    ),
+    ("prettier file then write span", "`prettier web/src --write`", None),
+    ("prettier file then write line", "prettier web/src --write", None),
+    ("python module black", "python3 -m black .", None),
+    ("black span", "`black .`", 10),
+    ("yapf span", "`yapf -i x.py`", 10),
+    ("isort span", "`isort .`", 10),
+    ("pnpm format alias", "`pnpm --dir web run format`", 11),
+    ("npm format alias", "npm run format", 11),
+    ("make build after cd and", "cd api && make build", 9),
+    ("make after echo semicolon", "echo x; make lint", 9),
+    ("make after go build and", "go build ./... && make lint", 9),
+    ("make after or", "false || make lint", 9),
+    ("env make line", "env make lint", 6),
+    ("env assignment make line", "env VAR=value make lint", 6),
+    ("timeout env make line", "timeout 5s env make lint", 6),
+    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 9),
+    ("sudo flag make after pipe", "a | sudo -E make lint", 9),
+    (
+        "return file condition on next line",
+        "Write .tmp/lane-return.md with the verdict\nwhen you are done.",
+        13,
+    ),
+    ("env unset make line", "env -u HOME make lint", 6),
+    ("env unset make after and", "cd api && env -u HOME make lint", 15),
+    ("env directory make line", "env -C api make lint", 6),
+    ("env directory make after semicolon", "cd x; env -C api make lint", 15),
+    ("sudo user make line", "sudo -u root make lint", 6),
+    ("sudo user make after or", "a || sudo -u root make lint", 15),
+    ("nohup make line", "nohup make lint", 6),
+    ("nohup make after and", "a && nohup make lint", 15),
+    ("command make line", "command make lint", 6),
+    ("command make after pipe", "a | command make lint", 15),
+    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 9),
+    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 9),
+    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 15),
+    ("nice flag make line", "nice -n 5 make lint", 6),
+    ("absolute make line", "/usr/bin/make lint", 6),
+    ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 6),
+    (
+        "return file then condition on next line",
+        "Write .tmp/lane-return.md\nonly if you changed any code in this round.",
+        13,
+    ),
+    (
+        "condition then return file on next line",
+        "If you changed code,\nwrite .tmp/lane-return.md",
+        14,
+    ),
+    ("python module black tools", "python3 -m black tools", 12),
+    ("prettier source file", "prettier src/app.js", 12),
+    ("prettier directory span", "`prettier web/src`", 12),
+    ("prettier dot", "prettier .", 12),
+    ("pnpm silent format", "pnpm --silent format", 11),
+    ("pnpm silent run format", "pnpm --silent run format", 11),
+    ("pnpm format script", "pnpm format", 11),
+    ("pnpm run silent format", "pnpm run --silent format", 11),
+    ("pnpm dir run format line", "pnpm --dir web run format", 11),
+)
+ACCEPT_CASES = (
+    (
+        "negated prose",
+        "- Do not run the engine audit, make targets or any repository gate: the host judge runs them.",
+    ),
+    (
+        "admitted test script",
+        "praetorctl admit --local --label x -- bash tools/ci/func_headers_check_test.sh",
+    ),
+    (
+        "make prose without command",
+        "Make sure the self-test fails first; make the planted case fail.",
+    ),
+    ("remake span", "`python3 -I tools/ci/remake_check.py --self-test`"),
+    ("cmake span", "```sh\ncmake -B build\n```"),
+    ("MAKE substitution", "`$(MAKE) check-release-version` and Makefile:723"),
+    ("go tool span", "`go tool -modfile=tools/go/go.mod shfmt --to-json`"),
+    ("git diff span", "`git diff --check`"),
+    ("make between spans", "`foo` and then make sure `bar`"),
+    (
+        "target named in words",
+        "The check-release-version target is named in words without backticks.",
+    ),
+    ("make sure list item", "- make sure all boundaries are covered."),
+    ("capitalized make sure", "Make sure all boundaries are covered."),
+    ("python remaking script", "```sh\npython3 tools/ci/remake_check.py\n```"),
+    ("makefile word", "makefile documents the expected target."),
+    (
+        "launcher return file named without condition",
+        "Also write: .tmp/lane-return.md (the self-review rows the launcher asks for).",
+    ),
+    (
+        "status return file named without condition",
+        (
+            "- status.txt: `git status --porcelain=v1 --untracked-files=all` lists the 4 carried paths, .lane-"
+            "evidence/ and .tmp/lane-return.md only."
+        ),
+    ),
+    (
+        "return paths named without condition",
+        "lists the four step-0 paths only, not counting .tmp/lane-return.md",
+    ),
+    (
+        "return file in return list",
+        (
+            "return: .lane-"
+            "evidence/1447-dp-r2/notes.md (Step 0 and Step 1 output, changed paths, each check with its rc) and .tmp/lane-return.md; no commit, no push."
+        ),
+    ),
+    (
+        "apply failure prose",
+        "If the apply fails, stop and return blocked with its output.",
+    ),
+    (
+        "ruff check command",
+        "- `ruff check --no-cache tools/ci/lane_brief_config.py` rc 0",
+    ),
+    ("formatter ban prose", "- Never run a formatter in any mode."),
+    ("prettier layout prose", "a prettier layout of the table"),
+    (
+        "patch apply command",
+        "`git apply .cache/lane-input/1404-r3-ruff-format.patch`",
+    ),
+    ("clippy command", "- `cargo clippy -D warnings` rc 0"),
+    ("formatted carry prose", "the formatted carry patch keeps the layout"),
+    ("shfmt json command", "`go tool -modfile=tools/go/go.mod shfmt --to-json`"),
+    ("prettier ignore command", "- `sh ../tools/ci/prettier_ignore_test.sh` rc 0"),
+    ("black box prose", "the black box test"),
+    ("make sure after semicolon", "Make sure; make sure it works"),
+    (
+        "return file then a conditional list item",
+        "Also write .tmp/lane-return.md.\n- If the apply fails, stop and return blocked.",
+    ),
+    ("pnpm lint script", "`pnpm --dir web run lint`"),
+    ("format word prose", "pnpm output keeps its format"),
+    (
+        "return file then period",
+        "Write .tmp/lane-return.md with the verdict.",
+    ),
+    (
+        "return file period then condition",
+        "Write .tmp/lane-return.md.\nIf the apply fails, stop.",
+    ),
+    (
+        "condition period then return file",
+        "If the apply fails, stop.\nWrite .tmp/lane-return.md",
+    ),
+    (
+        "condition list item then return file item",
+        "- If the apply fails, stop\n- write .tmp/lane-return.md",
+    ),
+    (
+        "make verbs in prose",
+        "Make sure; make the case fail; make each case red.",
+    ),
+    ("prettier comparison prose", "a prettier layout, prettier than before."),
+    ("env word prose", "env names the variable that make reads"),
+    ("env unset without make after and", "cd api && env -u HOME echo hi"),
+    ("redirect before make word", "the log of cmd 2>&1 make is empty"),
+    ("nohup prose after semicolon", "run it; nohup make sure it works"),
+    ("command make sure after and", "a && command make sure of it"),
+    ("pnpm silent lint script", "pnpm --silent run lint"),
+)
+TIMING_UNITS = (
+    "`",
+    "`make ",
+    "`a` ",
+    "`a make",
+    F6_TIMING_UNIT,
+    "make --flag ",
+    "make ",
+    "if ",
+    ".tmp/lane-return.md ",
+    "ruff ",
+    "praetorctl ",
+    "lefthook ",
+    "letters",
+    "`a\n",
+    "`a` `make ",
+    "`a``",
+    "cd a && ",
+    "sudo ",
+    "prettier ",
+    "pnpm --a ",
+    "black ",
+    "lane-return.md if ",
+    "env ",
+    "&& env ",
+    "; make ",
+    "a/",
+    "if a\n",
+    "lane-return.md a\n",
+    ";X=",
+    ";-X",
+)
+TIMING_LENGTHS = (16384, 65536)
+
+
+def config_path(argument: str | None) -> Path:
+    """Resolve a configuration argument relative to the repository root."""
+    if argument is None:
+        return DEFAULT_CONFIG
+    candidate = Path(argument)
+    return candidate if candidate.is_absolute() else ROOT / candidate
+
+
+def yaml_config(stages: tuple[str, ...], patterns: list[str]) -> str:
+    """Build a small synthetic lane-brief YAML document."""
+    if len(stages) > CASE_MAX_STAGES or len(patterns) > CASE_MAX_PATTERNS:
+        raise ValueError("synthetic config exceeds case bounds")
+    lines = ["forbidden_by_stage:"]
+    for stage in stages:
+        lines.append(f"  {stage}:")
+        for pattern in patterns:
+            lines.append(f"    - '{pattern}'")
+    return "\n".join(lines) + "\n"
+
+
+def validate_top_level(raw: object, path: Path) -> dict[object, object]:
+    """Check document shape and top-level keys within fixed bounds."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: top-level document must be a mapping")
+    if len(raw) > MAX_TOP_LEVEL_KEYS:
+        raise ConfigError(f"{path}: more than {MAX_TOP_LEVEL_KEYS} top-level keys")
+    for key in raw:
+        if key not in ALLOWED_TOP_LEVEL:
+            raise ConfigError(f"{path}: unknown top-level key {key!r}")
+    return raw
+
+
+def validate_stage_names(
+    section: dict[object, object], path: Path, require_all: bool
+) -> dict[object, object]:
+    """Check stage count, names and required default stages."""
+    if len(section) > MAX_STAGES:
+        raise ConfigError(f"{path}: more than {MAX_STAGES} stages")
+    for stage in section:
+        if stage not in STAGES:
+            raise ConfigError(f"{path}: unknown stage {stage!r}")
+    if require_all:
+        for stage in REQUIRED_STAGES:
+            if stage not in section:
+                raise ConfigError(f"{path}: missing required stage {stage!r}")
+    return section
+
+
+def stage_mapping(raw: object, path: Path, require_all: bool) -> dict[object, object]:
+    """Validate document and stage mappings in host refusal order."""
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{path}: top-level document must be a mapping")
+    document = raw
+    section = document.get("forbidden_by_stage")
+    if not isinstance(section, dict):
+        raise ConfigError(f"{path}: forbidden_by_stage must be a mapping")
+    section = validate_stage_names(section, path, require_all)
+    validate_top_level(document, path)
+    return section
+
+
+def compile_stage(stage: object, patterns: object, path: Path) -> list[re.Pattern[str]]:
+    """Validate and compile one stage's bounded pattern list."""
+    if not isinstance(patterns, list):
+        raise ConfigError(f"{path}: stage {stage!r} pattern list is not a list")
+    if len(patterns) > MAX_PATTERNS:
+        raise ConfigError(
+            f"{path}: stage {stage!r} has more than {MAX_PATTERNS} patterns"
+        )
+    regexes: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        if not isinstance(pattern, str) or not pattern:
+            raise ConfigError(
+                f"{path}: stage {stage!r} has an empty or non-string pattern"
+            )
+        if len(pattern) > MAX_PATTERN_LENGTH:
+            raise ConfigError(
+                f"{path}: stage {stage!r} has a pattern over {MAX_PATTERN_LENGTH} characters"
+            )
+        if pattern.isspace():
+            raise ConfigError(f"{path}: stage {stage!r} has a whitespace-only pattern")
+        try:
+            regexes.append(re.compile(pattern))
+        except (re.error, OverflowError) as err:
+            raise ConfigError(
+                f"{path}: stage {stage!r} has an invalid regex: {err}"
+            ) from err
+    return regexes
+
+
+def validate_raw(
+    raw: object, path: Path, require_all: bool
+) -> dict[str, list[re.Pattern[str]]]:
+    """Validate a parsed configuration and compile each declared pattern list."""
+    section = stage_mapping(raw, path, require_all)
+    compiled: dict[str, list[re.Pattern[str]]] = {}
+    for stage in section:
+        compiled[str(stage)] = compile_stage(stage, section[stage], path)
+    return compiled
+
+
+def load_validated(path: Path, require_all: bool) -> dict[str, list[re.Pattern[str]]]:
+    """Read and validate one lane-brief configuration file."""
+    try:
+        raw = load_unique(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as err:
+        detail = "duplicate key" if "duplicate key" in str(err) else "invalid YAML"
+        raise ConfigError(f"{path}: {detail}: {err}") from err
+    except OSError as err:
+        raise ConfigError(f"{path}: cannot read configuration: {err}") from err
+    return validate_raw(raw, path, require_all)
+
+
+def match_indexes(patterns: list[re.Pattern[str]], text: str) -> list[int]:
+    """Return every matching index in a bounded pattern list."""
+    if len(patterns) > CASE_MAX_PATTERNS:
+        raise ValueError("compiled pattern list exceeds bound")
+    matches: list[int] = []
+    for index, pattern in enumerate(patterns):
+        if pattern.search(text):
+            matches.append(index)
+    return matches
+
+
+def replay_reason(
+    compiled: dict[str, list[re.Pattern[str]]],
+    text: str,
+    should_refuse: bool,
+    unique: int | None,
+) -> str | None:
+    """Return the first mismatch against stage-wide host semantics."""
+    if len(compiled) > MAX_STAGES:
+        return "compiled stage mapping exceeds bound"
+    for stage, stage_patterns in compiled.items():
+        matches = match_indexes(stage_patterns, text)
+        if should_refuse and not matches:
+            return f"{stage} has no matching pattern"
+        if not should_refuse and matches:
+            return f"{stage} matched pattern {matches[0]}"
+        if unique is not None and matches != [unique]:
+            return f"{stage} matched {matches}, wanted only pattern {unique}"
+    return None
+
+
+def replay_case_table(
+    compiled: dict[str, list[re.Pattern[str]]],
+    cases: tuple[tuple[str, str, int | None], ...],
+    should_refuse: bool,
+    emit: bool,
+) -> list[str]:
+    """Run one bounded case table and return printed failure messages."""
+    if len(cases) > MAX_CASES:
+        raise ValueError("case table exceeds bound")
+    failures: list[str] = []
+    for name, text, unique in cases:
+        reason = replay_reason(compiled, text, should_refuse, unique)
+        if reason is None:
+            if emit:
+                print(f"ok   {name}")
+        else:
+            failure = f"FAIL {name}: {reason}"
+            if emit:
+                print(failure)
+            failures.append(failure)
+    return failures
+
+
+def witness_failures(
+    compiled: dict[str, list[re.Pattern[str]]],
+    emit: bool,
+) -> list[str]:
+    """Require a single-pattern refusal witness for each stage pattern."""
+    failures: list[str] = []
+    if len(compiled) > MAX_STAGES:
+        return ["FAIL pattern witness coverage: stage mapping exceeds bound"]
+    if len(REFUSE_CASES) > MAX_CASES:
+        return ["FAIL pattern witness coverage: case table exceeds bound"]
+    for stage, patterns in compiled.items():
+        if len(patterns) > CASE_MAX_PATTERNS:
+            failures.append(
+                f"FAIL pattern witness coverage {stage}: pattern list exceeds bound"
+            )
+            continue
+        witnessed = {unique for _, _, unique in REFUSE_CASES if unique is not None}
+        missing = [index for index in range(len(patterns)) if index not in witnessed]
+        if missing:
+            failure = f"FAIL pattern witness coverage {stage}: missing {missing}"
+            if emit:
+                print(failure)
+            failures.append(failure)
+        else:
+            if emit:
+                print(f"ok   pattern witness coverage {stage}")
+    return failures
+
+
+def replay_cases(
+    compiled: dict[str, list[re.Pattern[str]]], emit: bool = True
+) -> list[str]:
+    """Replay refusal and acceptance cases and return all failure reasons."""
+    if len(REFUSE_CASES) + len(ACCEPT_CASES) > MAX_CASES:
+        raise ValueError("replay case tables exceed bound")
+    failures = replay_case_table(compiled, REFUSE_CASES, True, emit)
+    accept_table = tuple((name, text, None) for name, text in ACCEPT_CASES)
+    failures.extend(replay_case_table(compiled, accept_table, False, emit))
+    failures.extend(witness_failures(compiled, emit))
+    return failures
+
+
+def stage_validator_cases() -> list[tuple[str, str, bool, str | None]]:
+    """Build bounded stage and document shape refusal cases."""
+    valid = yaml_config(("audit",), ["a"])
+    unknown_eight = yaml_config(STAGES + ("ci_debugging", "plan", "verify"), ["a"])
+    nine = yaml_config(STAGES + ("one", "two", "three", "four"), ["a"])
+    return [
+        ("valid one-stage config", valid, True, None),
+        (
+            "unknown top-level key",
+            "mystery: {}\n" + valid,
+            False,
+            "unknown top-level key",
+        ),
+        ("unknown stage", yaml_config(("unknown",), ["a"]), False, "unknown stage"),
+        (
+            "ci_debugging stage key",
+            yaml_config(("ci_debugging",), ["a"]),
+            False,
+            "unknown stage",
+        ),
+        ("plan stage key", yaml_config(("plan",), ["a"]), False, "unknown stage"),
+        ("verify stage key", yaml_config(("verify",), ["a"]), False, "unknown stage"),
+        ("eight keys refused as unknown", unknown_eight, False, "unknown stage"),
+        ("nine keys refused for count", nine, False, "more than 8 stages"),
+        ("five stages accepted", yaml_config(STAGES, ["a"]), True, None),
+    ]
+
+
+def pattern_validator_cases() -> list[tuple[str, str, bool, str | None]]:
+    """Build bounded pattern shape, count and compilation cases."""
+    return [
+        (
+            "stage list is not a list",
+            "forbidden_by_stage:\n  audit: nope\n",
+            False,
+            "pattern list is not a list",
+        ),
+        (
+            "17 patterns refused",
+            yaml_config(("audit",), ["a"] * 17),
+            False,
+            "more than 16 patterns",
+        ),
+        (
+            "non-string pattern",
+            "forbidden_by_stage:\n  audit:\n    - 1\n",
+            False,
+            "non-string pattern",
+        ),
+        (
+            "empty pattern",
+            "forbidden_by_stage:\n  audit:\n    - ''\n",
+            False,
+            "empty or non-string pattern",
+        ),
+        (
+            "single tab is whitespace only",
+            yaml_config(("audit",), ["\t"]),
+            False,
+            "whitespace-only pattern",
+        ),
+        (
+            "201 characters refused",
+            yaml_config(("audit",), ["a" * 201]),
+            False,
+            "over 200 characters",
+        ),
+        ("invalid regex", yaml_config(("audit",), ["["]), False, "invalid regex"),
+        (
+            "overflow regex",
+            yaml_config(("audit",), ["a{4294967296}"]),
+            False,
+            "invalid regex",
+        ),
+        ("16 patterns accepted", yaml_config(("audit",), ["a"] * 16), True, None),
+        (
+            "200 characters accepted",
+            yaml_config(("audit",), ["a" * 200]),
+            True,
+            None,
+        ),
+    ]
+
+
+def entry_validator_cases() -> list[tuple[str, str, bool, str | None]]:
+    """Build bounded duplicate-key and lexical entry cases."""
+    return [
+        (
+            "duplicate key",
+            "forbidden_by_stage: {}\nforbidden_by_stage: {}\n",
+            False,
+            "duplicate key",
+        ),
+    ]
+
+
+def validator_cases() -> list[tuple[str, str, bool, str | None]]:
+    """Return all bounded validator cases with exact refusal witnesses."""
+    cases = stage_validator_cases()
+    cases.extend(pattern_validator_cases())
+    cases.extend(entry_validator_cases())
+    if len(cases) > MAX_CASES:
+        raise ValueError("validator case table exceeds bound")
+    return cases
+
+
+def run_validator_cases() -> int:
+    """Write synthetic configs and assert acceptance or refusal reason."""
+    cases = validator_cases()
+    if len(cases) > MAX_CASES:
+        raise ValueError("validator case table exceeds bound")
+    failed = 0
+    with tempfile.TemporaryDirectory() as directory:
+        base = Path(directory)
+        for index, (name, text, should_accept, expected) in enumerate(cases):
+            path = base / f"case-{index}.yaml"
+            path.write_text(text, encoding="utf-8")
+            try:
+                load_validated(path, require_all=False)
+                actual = None
+            except ConfigError as err:
+                actual = str(err)
+            valid = (
+                actual is None
+                if should_accept
+                else actual is not None and expected in actual
+            )
+            if valid:
+                print(f"ok   {name}")
+            else:
+                print(
+                    f"FAIL {name}: wanted {'acceptance' if should_accept else expected}, got {actual}"
+                )
+                failed += 1
+    return failed
+
+
+def repository_patterns() -> list[str]:
+    """Read the default pattern list for synthetic replay mutations."""
+    raw = load_unique(DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    section = raw.get("forbidden_by_stage")
+    if not isinstance(section, dict) or not section:
+        raise ConfigError(f"{DEFAULT_CONFIG}: no patterns for replay self-checks")
+    patterns = section[STAGES[0]]
+    if not isinstance(patterns, list) or len(patterns) > MAX_PATTERNS:
+        raise ConfigError(
+            f"{DEFAULT_CONFIG}: invalid pattern list for replay self-checks"
+        )
+    return patterns
+
+
+def compiled_patterns(patterns: list[str]) -> dict[str, list[re.Pattern[str]]]:
+    """Compile one synthetic pattern list for every required stage."""
+    if len(patterns) > CASE_MAX_PATTERNS:
+        raise ValueError("synthetic patterns exceed bound")
+    compiled: dict[str, list[re.Pattern[str]]] = {}
+    for stage in STAGES:
+        compiled[stage] = [re.compile(pattern) for pattern in patterns]
+    return compiled
+
+
+def replay_mutation_checks(patterns: list[str]) -> int:
+    """Assert pattern removal, broadening, overlap and unwitnessed mutants fail."""
+    if len(patterns) > CASE_MAX_PATTERNS or len(patterns) <= MAKE_LINE_INDEX:
+        raise ValueError("replay mutation patterns exceed bounds")
+    mutations = (
+        (
+            "removed make line pattern",
+            patterns[:MAKE_LINE_INDEX],
+            "no matching pattern",
+        ),
+        (
+            "broadened make pattern",
+            [*patterns[:1], r"\bmake\b", *patterns[2:]],
+            "matched",
+        ),
+        (
+            "duplicate witnessed pattern",
+            [*patterns, patterns[0]],
+            "wanted only pattern",
+        ),
+        (
+            "unwitnessed appended pattern",
+            [*patterns, r"(?!)"],
+            "pattern witness coverage",
+        ),
+    )
+    if len(mutations) > MAX_CASES:
+        raise ValueError("replay mutation table exceeds bound")
+    failed = 0
+    for name, altered, expected in mutations:
+        compiled = compiled_patterns(altered)
+        reasons = replay_cases(compiled, emit=False)
+        if any(expected in reason for reason in reasons):
+            print(f"ok   replay mutation {name}: {expected}")
+        else:
+            print(f"FAIL replay mutation {name}: missing {expected}")
+            failed += 1
+    return failed
+
+
+def adversarial_text(unit: str, length: int) -> str:
+    """Build a fixed-length adversarial input by bounded repetition."""
+    if len(unit) > 32 or length > 65536:
+        raise ValueError("timing input exceeds bound")
+    repeats = length // len(unit) + 1
+    if unit == F6_TIMING_UNIT:
+        return "`" + (unit * repeats)[: length - 1]
+    return (unit * repeats)[:length]
+
+
+def timing_exceeded(timings: list[float]) -> bool:
+    """Apply the large-input latency bound: over 50 ms at the larger size and over 8x growth.
+
+    The larger size equals the host runner's brief cap (65536 characters; it refuses longer briefs before any
+    pattern runs), so the bound covers every input the runner evaluates. Growth below 50 ms at that size is
+    accepted on purpose: it cannot reach a larger input.
+    """
+    if len(timings) != MAX_TIMING_LENGTHS:
+        raise ValueError("timing result count mismatch")
+    ratio = timings[1] / max(timings[0], 0.000001)
+    return timings[1] > 0.05 and ratio > 8
+
+
+def fastest_search(patterns: list[re.Pattern[str]], text: str) -> float:
+    """Return the fastest of TIMING_REPEATS searches of text with every pattern."""
+    best = float("inf")
+    for _ in range(TIMING_REPEATS):
+        started = perf_counter()
+        for pattern in patterns:
+            pattern.search(text)
+        best = min(best, perf_counter() - started)
+    return best
+
+
+def timing_units(patterns: list[re.Pattern[str]]) -> list[str]:
+    """Return the fixed timing units plus one run unit per printable pattern character."""
+    if len(TIMING_UNITS) != MAX_TIMING_CASES:
+        raise ValueError("timing case table size mismatch")
+    characters = sorted(
+        {ch for pattern in patterns for ch in pattern.pattern if ch.isprintable()}
+    )
+    if len(characters) > MAX_RUN_CHARACTERS:
+        raise ValueError("timing run characters exceed bound")
+    return [*TIMING_UNITS, *characters]
+
+
+def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
+    """Measure each distinct stage pattern list over bounded adversarial input sizes."""
+    failed = 0
+    if len(TIMING_LENGTHS) != MAX_TIMING_LENGTHS:
+        raise ValueError("timing case table size mismatch")
+    if len(compiled) > MAX_STAGES:
+        raise ValueError("timing stage mapping exceeds bound")
+    measured: set[tuple[str, ...]] = set()
+    for stage, patterns in compiled.items():
+        if len(patterns) > MAX_PATTERNS:
+            raise ValueError("timing pattern list exceeds bound")
+        key = tuple(pattern.pattern for pattern in patterns)
+        if key in measured:
+            print(f"ok   timing {stage}: same pattern list as a measured stage")
+            continue
+        measured.add(key)
+        for case_number, unit in enumerate(timing_units(patterns)):
+            timings = [
+                fastest_search(patterns, adversarial_text(unit, length))
+                for length in TIMING_LENGTHS
+            ]
+            ratio = timings[1] / max(timings[0], 0.000001)
+            over_limit = timing_exceeded(timings)
+            label = f"timing {stage} {case_number + 1} {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s ratio={ratio:.2f}"
+            print(f"{'FAIL' if over_limit else 'ok   '} {label}")
+            failed += int(over_limit)
+    return failed
+
+
+def replay_task(config: str) -> int:
+    """Child task: replay the planted cases against the patterns of config and print every case."""
+    try:
+        compiled = load_validated(Path(config), require_all=True)
+    except ConfigError as err:
+        print(f"FAIL configuration: {err}")
+        return CHILD_CONFIG
+    return CHILD_FAILED if replay_cases(compiled) else CHILD_OK
+
+
+def repository_replay_task() -> int:
+    """Child task: replay the current repository patterns against all planted cases."""
+    baseline = load_validated(DEFAULT_CONFIG, require_all=True)
+    baseline_failures = replay_cases(baseline, emit=False)
+    if baseline_failures:
+        print(f"FAIL repository replay: {baseline_failures[0]}")
+        return CHILD_FAILED
+    print("ok   repository replay")
+    return CHILD_OK
+
+
+def mutation_task() -> int:
+    """Child task: run planted pattern mutations against the current repository config."""
+    return CHILD_FAILED if replay_mutation_checks(repository_patterns()) else CHILD_OK
+
+
+def timing_task(config: str) -> int:
+    """Child task: run the timing cases for the patterns of config."""
+    try:
+        compiled = load_validated(Path(config), require_all=True)
+    except ConfigError as err:
+        print(f"FAIL configuration: {err}")
+        return CHILD_CONFIG
+    return CHILD_FAILED if timing_cases(compiled) else CHILD_OK
+
+
+def regression_task(pattern: str, unit: str) -> int:
+    """Child task: time one pattern on one unit; CHILD_VIOLATION when the growth exceeds the bound."""
+    compiled = re.compile(pattern)
+    timings = [
+        fastest_search([compiled], adversarial_text(unit, length))
+        for length in TIMING_LENGTHS
+    ]
+    print(f"     measured {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s")
+    return CHILD_VIOLATION if timing_exceeded(timings) else CHILD_OK
+
+
+# Task name -> child entry. Only names and string arguments cross the process boundary.
+CHILD_TASKS: dict[str, Callable[..., int]] = {
+    "replay": replay_task,
+    "repository replay": repository_replay_task,
+    "replay mutation": mutation_task,
+    "timing": timing_task,
+    "regression": regression_task,
+}
+
+
+def line_buffered() -> None:
+    """Flush every printed line, so output printed before a kill or an outer timeout reaches the log."""
+    stream = sys.stdout
+    if isinstance(stream, io.TextIOWrapper):
+        stream.reconfigure(line_buffering=True)
+
+
+def child_main(task: str, args: tuple[str, ...], result: Synchronized) -> None:
+    """Child-process entry of run_child: run the named task and store its status code in result."""
+    line_buffered()
+    result.value = guarded_section(task, lambda: CHILD_TASKS[task](*args))
+
+
+def run_child(task: str, args: tuple[str, ...], deadline: float, label: str) -> int:
+    """Run one task of CHILD_TASKS in a child process joined at deadline and return its status code.
+
+    Every search with a configured or synthetic pattern goes through here: a catastrophic pattern holds
+    the regex engine, and only killing the process stops it. The status is CHILD_OK, CHILD_FAILED,
+    CHILD_CONFIG (the configuration is invalid), CHILD_VIOLATION (the child measured a timing violation)
+    or CHILD_KILLED (the child outlived the deadline and was killed); a child that dies without storing
+    a result counts as CHILD_FAILED.
+    """
+    sys.stdout.flush()
+    # -1 until the child stores its status; a child that dies first leaves it there.
+    result = multiprocessing.Value("i", -1)
+    child = multiprocessing.Process(target=child_main, args=(task, args, result))
+    child.start()
+    child.join(deadline)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        print(f"FAIL {label}: did not finish within the {deadline:g} s deadline")
+        return CHILD_KILLED
+    if child.exitcode != 0 or result.value < 0:
+        print(f"FAIL {label}: child ended without a result (exit code {child.exitcode})")
+        return CHILD_FAILED
+    return int(result.value)
+
+
+def exit_status(codes: list[int]) -> int:
+    """Add up child status codes: 2 for an invalid configuration, 1 for any other failure, else 0."""
+    if CHILD_CONFIG in codes:
+        return 2
+    return 1 if any(code != CHILD_OK for code in codes) else 0
+
+
+def failure_count(code: int) -> int:
+    """Count one child status code as a failed section."""
+    return 0 if code == CHILD_OK else 1
+
+
+def timing_regression_witness(name: str, pattern: str, unit: str) -> int:
+    """Prove the timing bound or the deadline catches a pattern that was once too slow on unit."""
+    label = f"timing regression witness {name}"
+    status = run_child("regression", (pattern, unit), WITNESS_DEADLINE_S, label)
+    outcome = {
+        CHILD_VIOLATION: "growth over the bound",
+        CHILD_KILLED: "stopped at the deadline (the kill line above is expected)",
+    }
+    caught = status in outcome
+    print(f"{'ok   ' if caught else 'FAIL '} {label}: {outcome.get(status, 'not caught')}")
+    return 0 if caught else 1
+
+
+def unexpected_failure_check() -> int:
+    """Prove a child that dies without a measurement is no caught regression: the witness must fail."""
+    with contextlib.redirect_stdout(io.StringIO()):
+        verdict = timing_regression_witness("broken child", "a", "x" * 33)
+    print(
+        f"{'ok   ' if verdict else 'FAIL '} unexpected child failure is not a caught regression"
+    )
+    return 0 if verdict else 1
+
+
+def deadline_witness(task: str, pattern: str) -> int:
+    """Prove the deadline stops a catastrophic pattern in the task, for a config that holds only it."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "lane-brief.yaml"
+        path.write_text(yaml_config(STAGES, [pattern]), encoding="utf-8")
+        status = run_child(task, (str(path),), WITNESS_DEADLINE_S, f"{task} witness")
+    caught = status == CHILD_KILLED
+    print(
+        f"{'ok   ' if caught else 'FAIL '} {task} deadline witness: {pattern} stopped (the kill line above is expected)"
+    )
+    return 0 if caught else 1
+
+
+def repository_replay_check() -> int:
+    """Replay the current repository patterns in a child process, under the replay deadline."""
+    return failure_count(
+        run_child("repository replay", (), REPLAY_DEADLINE_S, "repository replay")
+    )
+
+
+def repository_mutation_check() -> int:
+    """Run the planted pattern mutations in a child process, under the replay deadline."""
+    return failure_count(
+        run_child("replay mutation", (), REPLAY_DEADLINE_S, "replay mutation")
+    )
+
+
+def configured_timing_check() -> int:
+    """Measure all configured patterns against the timing cases, under the deadline."""
+    return failure_count(
+        run_child("timing", (str(DEFAULT_CONFIG),), TIMING_DEADLINE_S, "timing")
+    )
+
+
+def guarded_section(section: str, operation: Callable[[], int]) -> int:
+    """Convert one bound failure into a section diagnostic and continue."""
+    try:
+        return operation()
+    except ValueError as err:
+        print(f"FAIL {section}: {err}")
+        return 1
+
+
+def self_test() -> int:
+    """Run validator, replay, mutation and timing self-checks; every pattern search is in a child."""
+    failed = guarded_section("validator", run_validator_cases)
+    failed += repository_replay_check()
+    failed += repository_mutation_check()
+    failed += timing_regression_witness(
+        "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
+    )
+    failed += timing_regression_witness("env words", OLD_ENV_PATTERN, "env ")
+    for unit in (";X=", ";-X"):
+        failed += timing_regression_witness(
+            f"separator {unit}", OLD_SEPARATOR_PATTERN, unit
+        )
+    failed += unexpected_failure_check()
+    failed += deadline_witness("timing", CATASTROPHIC_PATTERN)
+    failed += deadline_witness("replay", REPLAY_CATASTROPHIC_PATTERN)
+    failed += configured_timing_check()
+    return 1 if failed else 0
+
+
+def main() -> int:
+    """Run self-tests or replay the configured refusal cases; the parent only starts children."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config")
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--timing-only", action="store_true")
+    args = parser.parse_args()
+    line_buffered()
+    if args.self_test:
+        return self_test()
+    path = str(config_path(args.config))
+    codes: list[int] = []
+    if not args.timing_only:
+        codes.append(run_child("replay", (path,), REPLAY_DEADLINE_S, "replay"))
+    if CHILD_CONFIG not in codes:
+        codes.append(run_child("timing", (path,), TIMING_DEADLINE_S, "timing"))
+    return exit_status(codes)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
