@@ -164,7 +164,7 @@ func (q *Queries) DeleteAllAdultImageSets(ctx context.Context) (int64, error) {
 }
 
 const getAdultExternalRef = `-- name: GetAdultExternalRef :one
-SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at FROM adult_external_refs
+SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at, stashbox_instance_id, whisparr_instance_id FROM adult_external_refs
 WHERE source_kind = $1
   AND source_instance_id IS NOT DISTINCT FROM $2
   AND entity_type = $3
@@ -201,6 +201,8 @@ func (q *Queries) GetAdultExternalRef(ctx context.Context, arg GetAdultExternalR
 		&i.MatchMethod,
 		&i.FetchedAt,
 		&i.LastSeenAt,
+		&i.StashboxInstanceID,
+		&i.WhisparrInstanceID,
 	)
 	return i, err
 }
@@ -407,7 +409,7 @@ func (q *Queries) GetAdultStudioByExternalRef(ctx context.Context, arg GetAdultS
 }
 
 const listAdultExternalRefsByEntity = `-- name: ListAdultExternalRefsByEntity :many
-SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at FROM adult_external_refs
+SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at, stashbox_instance_id, whisparr_instance_id FROM adult_external_refs
 WHERE entity_type = $1 AND entity_id = $2
 ORDER BY source_kind ASC, source_instance_id ASC, foreign_id ASC
 `
@@ -441,6 +443,8 @@ func (q *Queries) ListAdultExternalRefsByEntity(ctx context.Context, arg ListAdu
 			&i.MatchMethod,
 			&i.FetchedAt,
 			&i.LastSeenAt,
+			&i.StashboxInstanceID,
+			&i.WhisparrInstanceID,
 		); err != nil {
 			return nil, err
 		}
@@ -453,7 +457,7 @@ func (q *Queries) ListAdultExternalRefsByEntity(ctx context.Context, arg ListAdu
 }
 
 const listAdultExternalRefsByEntityType = `-- name: ListAdultExternalRefsByEntityType :many
-SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at FROM adult_external_refs
+SELECT id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at, stashbox_instance_id, whisparr_instance_id FROM adult_external_refs
 WHERE entity_type = $1
 ORDER BY source_kind ASC, source_instance_id ASC, foreign_id ASC
 `
@@ -482,6 +486,8 @@ func (q *Queries) ListAdultExternalRefsByEntityType(ctx context.Context, entityT
 			&i.MatchMethod,
 			&i.FetchedAt,
 			&i.LastSeenAt,
+			&i.StashboxInstanceID,
+			&i.WhisparrInstanceID,
 		); err != nil {
 			return nil, err
 		}
@@ -1127,7 +1133,7 @@ ON CONFLICT (source_kind, source_instance_id, entity_type, foreign_id) DO UPDATE
     match_method = COALESCE(EXCLUDED.match_method, adult_external_refs.match_method),
     fetched_at = EXCLUDED.fetched_at,
     last_seen_at = EXCLUDED.last_seen_at
-RETURNING id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at
+RETURNING id, entity_type, entity_id, source_kind, source_instance_id, foreign_id, secondary_id, canonical_url, extra_urls, is_favorite, confidence_score, match_method, fetched_at, last_seen_at, stashbox_instance_id, whisparr_instance_id
 `
 
 type UpsertAdultExternalRefParams struct {
@@ -1180,6 +1186,8 @@ func (q *Queries) UpsertAdultExternalRef(ctx context.Context, arg UpsertAdultExt
 		&i.MatchMethod,
 		&i.FetchedAt,
 		&i.LastSeenAt,
+		&i.StashboxInstanceID,
+		&i.WhisparrInstanceID,
 	)
 	return i, err
 }
