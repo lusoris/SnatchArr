@@ -37,17 +37,25 @@ func Default(info buildinfo.Info) string {
 	return buildinfo.Name + "/" + version + " (+https://github.com/lusoris/SnatchArr)"
 }
 
-// Effective uses a trimmed override, falling back to the build identity.
+// Effective uses a trimmed, valid override, falling back to the build identity.
 func Effective(setting string, info buildinfo.Info) string {
 	return effective(setting, Default(info))
 }
 
+// effective guards the lease against invalid values already present in storage.
 func effective(setting, fallback string) string {
+	if !domain.ValidUserAgent(setting) {
+		return fallback
+	}
 	if value := strings.TrimSpace(setting); value != "" {
 		return value
 	}
 	return fallback
 }
+
+// ValidFieldValue reports whether value holds only HTTP field-value bytes. It delegates to
+// domain.ValidHeaderValue, the one implementation, for the settings save in internal/settings.
+func ValidFieldValue(value string) bool { return domain.ValidHeaderValue(value) }
 
 // Reader is the settings read needed by Source; it avoids a settings import cycle.
 type Reader interface {
