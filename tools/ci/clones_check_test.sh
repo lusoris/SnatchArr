@@ -17,20 +17,13 @@ repo_root="$(CDPATH='' cd -- "$script_dir/../.." && pwd)"
 checker="$script_dir/clones_check.py"
 testdata="$script_dir/testdata/clones"
 clone_free="$script_dir/clone-free.txt"
-python_bin=""
-if resolved_python="$(command -v python3 2>/dev/null)"; then
-  python_bin="$resolved_python"
+# shellcheck source=tools/ci/test_lib.sh
+. "$script_dir/test_lib.sh"
+python_bin="$(abs_command python3)" || python_bin=""
+if [ -z "$python_bin" ]; then
+  echo "FAIL python3 not on PATH" >&2
+  exit 2
 fi
-case "$python_bin" in
-  /*) ;;
-  "")
-    echo "FAIL python3 not on PATH" >&2
-    exit 2
-    ;;
-  *)
-    python_bin="$(CDPATH='' cd -- "$(dirname -- "$python_bin")" && pwd)/$(basename -- "$python_bin")"
-    ;;
-esac
 
 failed=0
 

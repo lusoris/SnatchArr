@@ -20,6 +20,8 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=tools/ci/test_lib.sh
+. "$HERE/test_lib.sh"
 lib=${FILE_LOCK_LIB:-$HERE/file_lock.sh}
 tmp=$(mktemp -d)
 holder=""
@@ -121,7 +123,8 @@ verdict unlock "$why"
 stop unlock
 
 mkdir -p "$tmp/nofcntl"
-real_python=$(sh -c 'command -v python3')
+# abs_command: an absolute path, whatever PATH entry found python3 (the stand-in runs from another directory).
+real_python=$(abs_command python3) || { echo "FAIL no-fcntl: no absolute path to python3" >&2; exit 1; }
 cat >"$tmp/nofcntl/python3" <<EOF
 #!/bin/sh
 # python3 stand-in: runs the -I -c program of file_lock with the fcntl module hidden.
