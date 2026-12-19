@@ -33,7 +33,7 @@ export async function enableMcp(page: Page, csrf: string): Promise<void> {
  * Bind a server to 127.0.0.1:0, resolve its assigned port on listening, or reject on error or when
  * `timeout` milliseconds pass first (default 10000).
  */
-export function listenLocal(server: net.Server | http.Server, timeout = 10_000): Promise<number> {
+export function listenLocal(server: net.Server, timeout = 10_000): Promise<number> {
 	return new Promise<number>((resolve, reject) => {
 		// Handle successful server bind by clearing the deadline and resolving the assigned port.
 		const onListening = () => {
@@ -81,9 +81,9 @@ export async function listenStub(server: http.Server, path = ''): Promise<StubHa
 	// Close the server and resolve once all connections terminate.
 	const close = () =>
 		new Promise<void>((resolve, reject) => {
-			server.close((err) => {
+			server.close((err?: Error) => {
 				if (err) {
-					reject(err);
+					reject(err instanceof Error ? err : new Error(String(err)));
 				} else {
 					resolve();
 				}

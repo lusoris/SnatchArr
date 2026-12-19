@@ -60,8 +60,9 @@ test('negative: replaced listen emitting error event causes listenLocal rejectio
 test('negative: listen throwing a string causes listenLocal to reject with an Error', async () => {
 	const server = http.createServer();
 	const throwingListen = function () {
-		// Planted non-Error throw.
-		throw 'planted string';
+		// Planted non-Error throw; typed unknown so only the value, not the type, is a string.
+		const planted: unknown = 'planted string';
+		throw planted;
 	} as typeof server.listen;
 	server.listen = throwingListen;
 

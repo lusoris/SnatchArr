@@ -67,31 +67,29 @@ const PAGES = [
 const SCHEMES = ['light', 'dark'] as const;
 
 // One event stream per worker that stays open until the worker ends.
-let stream: http.Server | undefined;
+const stream = http.createServer((_req, res) => {
+	res.writeHead(200, {
+		'Content-Type': 'text/event-stream',
+		'Cache-Control': 'no-cache',
+		Connection: 'keep-alive'
+	});
+	res.write(': connected\n\n');
+});
 let streamPort = 0;
 
 test.beforeAll(async () => {
-	stream = http.createServer((_req, res) => {
-		res.writeHead(200, {
-			'Content-Type': 'text/event-stream',
-			'Cache-Control': 'no-cache',
-			Connection: 'keep-alive'
-		});
-		res.write(': connected\n\n');
-	});
 	streamPort = await listenLocal(stream);
 });
 
 test.afterAll(async () => {
-	const server = stream;
-	if (!server) {
+	if (!stream.listening) {
 		return;
 	}
 	await new Promise<void>((resolve) => {
-		server.close(() => {
+		stream.close(() => {
 			resolve();
 		});
-		server.closeAllConnections();
+		stream.closeAllConnections();
 	});
 });
 

@@ -7,11 +7,13 @@
 // reserved .example.invalid domain, the only user name is admin, no adult module is enabled, the
 // installation brand mark is the neutral hand and the page clock stands still at DEMO_NOW, so a
 // capture never depends on the day it runs.
-import type { Page, Route } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import type { components } from '../src/lib/api/schema.js';
 import { json, mockSettingsApi, sampleSettingsData } from './mocks.js';
 
 type Schemas = components['schemas'];
+/** Route handler that rejects an API request no demo mock answers. */
+type RouteRejector = Parameters<Page['route']>[1];
 
 export const DEMO_NOW = '2026-06-15T12:00:00Z';
 const CHECKED = '2026-06-15T11:58:00Z';
@@ -262,7 +264,7 @@ const DEMO_GET_PATHS = new Set([
 export async function mockReadmeDemoApi(
 	page: Page,
 	streamPort: number,
-	rejectApiRequest: (route: Route) => Promise<void>
+	rejectApiRequest: RouteRejector
 ): Promise<void> {
 	await page.clock.setFixedTime(DEMO_NOW);
 	await mockSettingsApi(page, { settings: SETTINGS });
@@ -279,12 +281,11 @@ export async function mockReadmeDemoApi(
 	// Register last so shared prefix mocks cannot answer requests outside the demo.
 	await page.route(
 		(url) => url.pathname.startsWith('/api/'),
-		(route) => {
-			const request = route.request();
+		(route, request) => {
 			if (request.method() === 'GET' && DEMO_GET_PATHS.has(new URL(request.url()).pathname)) {
 				return route.fallback();
 			}
-			return rejectApiRequest(route);
+			return rejectApiRequest(route, request);
 		}
 	);
 }
