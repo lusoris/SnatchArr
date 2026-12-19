@@ -17,9 +17,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/testdiag"
 )
 
@@ -620,7 +623,7 @@ func createRequesterUser(t *testing.T, f *routerFixture) (string, string) {
 		t.Fatalf("hash password: %v", err)
 	}
 	requesterID := uuid.New()
-	_, err = f.st.Q().CreateUser(t.Context(), sqlcgen.CreateUserParams{
+	_, err = f.st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID:           requesterID,
 		Username:     username,
 		PasswordHash: hash,
