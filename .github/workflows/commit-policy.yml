@@ -1,7 +1,17 @@
 name: Commit policy
 
+# Two entry points share this file. ci.yml calls it on every pull request push and runs the
+# commits job, whose result CI success needs. A pull request event of its own runs the Pull
+# request description job, a status of its own, so a description edit without a push reruns the
+# check and cannot keep an earlier green result. A called workflow sees the github context of its
+# caller (GitHub docs, "Reusing workflow configurations", github context), so github.workflow_ref
+# names this file only on the direct entry point. The description step stays in the commits job
+# until .github/rulesets/main.json requires the Pull request description status.
 on:
   workflow_call:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions:
   contents: read
@@ -9,6 +19,7 @@ permissions:
 jobs:
   commits:
     name: Commit messages (Conventional Commits + DCO)
+    if: ${{ !contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -30,6 +41,21 @@ jobs:
           persist-credentials: false
       - name: Check the policy against its cases
         run: sh .config/hooks/commit-msg_test.sh
+      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
+      # through a file, never the shell line. The template comes from the base commit, so a pull
+      # request that edits it is still judged by the one it would change.
+      - name: markdown-it-py for the description parser (pinned by hash)
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
@@ -45,3 +71,28 @@ jobs:
             fi
           done
           exit "$status"
+
+  description:
+    name: Pull request description
+    # A draft waits for ready_for_review and a bot pull request carries no template; a job skipped
+    # by its condition reports success to a required status.
+    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The same check as the commits job step above, with the body in a file and the template
+      # from the base commit.
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the pull request description against the template
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
