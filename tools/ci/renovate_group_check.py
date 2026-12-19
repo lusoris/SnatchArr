@@ -43,6 +43,7 @@ OPEN_FLAGS = (
     | getattr(os, "O_CLOEXEC", 0)
     | getattr(os, "O_BINARY", 0)
 )
+PLAIN_SEGMENT = re.compile(r"[A-Za-z0-9_.@+-]+")
 GLOB_CHARS = frozenset("*?[]{}()\\")
 ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 LIST_MATCHERS = (
@@ -334,8 +335,17 @@ def exclusions_spare(extra: frozenset[str], positive_i: frozenset[str]) -> bool:
 
 
 def plain_literal(key: str) -> bool:
-    """Report whether KEY is an ASCII literal minimatch compares as written (no `//`)."""
-    return key.isascii() and is_literal(key) and "//" not in key
+    """Report whether KEY is a literal minimatch compares as written: allow-listed segments only.
+
+    Every `/` segment must be non-empty, neither `.` nor `..`, and drawn from PLAIN_SEGMENT;
+    anything else (repeated or edge slashes, parent references, other characters) is undecided.
+    """
+    if not is_literal(key):
+        return False
+    return all(
+        PLAIN_SEGMENT.fullmatch(segment) and segment not in (".", "..")
+        for segment in key.split("/")
+    )
 
 
 def ascii_fold(text: str) -> str:
@@ -357,7 +367,7 @@ def excluded_or_unknown(items: tuple[str, ...], value: str | None) -> bool:
         if not item.startswith("!"):
             continue
         literal = item[1:]
-        if value is None or not literal.isascii() or not is_literal(literal):
+        if value is None or not plain_literal(literal):
             return True
         if ascii_fold(literal) == ascii_fold(value):
             return True

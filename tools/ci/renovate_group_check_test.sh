@@ -799,6 +799,43 @@ run_fixture_case "repeated-slash-negation-accepted" 0 "ok:" \
   ]
 }'
 
+# 11i4. An exclusion literal with a parent reference stays undecided: minimatch reduces it -> exit 0.
+run_fixture_case "parent-reference-negation-accepted" 0 "ok:" \
+  '{
+  "packageRules": [
+    { "matchFileNames": ["src/Cargo.toml"], "groupName": "src" },
+    { "matchFileNames": ["*", "!src/tmp/../Cargo.toml"], "groupName": "everything" }
+  ]
+}'
+
+# 11i5. A sibling path exclusion is still decided disjoint -> exit 3.
+run_fixture_case "sibling-path-negation-refused" 3 \
+  'refused: packageRules[1] (groupName "everything") covers packageRules[0] (groupName "src")' \
+  '{
+  "packageRules": [
+    { "matchFileNames": ["src/Cargo.toml"], "groupName": "src" },
+    { "matchFileNames": ["*", "!src/other/Cargo.toml"], "groupName": "everything" }
+  ]
+}'
+
+# 11i6. A repeated-slash exclusion does not decide a custom manager name -> exit 0.
+run_fixture_case "custom-regex-repeated-slash-exclusion-accepted" 0 "ok:" \
+  '{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": ["/^Cargo\\.toml$/"],
+      "matchStrings": ["rust-version = \"(?<currentValue>[0-9.]+)\""],
+      "depNameTemplate": "rust-lang/rust",
+      "datasourceTemplate": "rust-version"
+    }
+  ],
+  "packageRules": [
+    { "matchDatasources": ["rust-version"], "matchDepNames": ["*", "!rust-lang//rust"], "groupName": "rust" },
+    { "matchManagers": ["custom.regex"], "groupName": "upstream specs" }
+  ]
+}'
+
 # run_patched_case NAME NEEDLE PATCH: run main() with PATCH applied to module m (os imported);
 # want exit 1, NEEDLE on stderr and no traceback, all under a deadline.
 run_patched_case() {
