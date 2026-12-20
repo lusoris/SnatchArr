@@ -107,6 +107,63 @@ var viaPair = fx.Hook{OnStart: func(ctx context.Context) error { // want
 	return bounded(c)
 }}
 `, "go.mod": reviewMod}},
+	// A return inside a literal that the walk follows into is a result of the call to the
+	// literal, never of the walked function; a promoted method behind an interface and a literal
+	// called in place hand their result back to the caller. The literal called twice gives back
+	// the result of the call that passed the start context only.
+	"inlined-returns": {files: map[string]string{"app.go": reviewHeader + `
+type key struct{}
+
+func viaLiteral(ctx context.Context) context.Context {
+	g := func(c context.Context) context.Context { return c }
+	_ = g(ctx)
+	return context.Background()
+}
+
+type base struct{}
+
+func (base) Derive(ctx context.Context) context.Context { return context.WithValue(ctx, key{}, 1) }
+
+type outer struct{ base }
+
+type deriver interface {
+	Derive(ctx context.Context) context.Context
+}
+
+func limit(c context.Context) error {
+	t, cancel := context.WithTimeout(c, time.Second)
+	defer cancel()
+	return t.Err()
+}
+
+var literalReturnIsNotRoot = fx.Hook{OnStart: func(ctx context.Context) error {
+	return limit(viaLiteral(ctx))
+}}
+
+var promotedMethod = fx.Hook{OnStart: func(ctx context.Context) error { // want
+	var d deriver = outer{}
+	return limit(d.Derive(ctx))
+}}
+
+var literalInPlace = fx.Hook{OnStart: func(ctx context.Context) error { // want
+	c := func(c context.Context) context.Context { return context.WithValue(c, key{}, 1) }(ctx)
+	return limit(c)
+}}
+
+var twiceFirst = fx.Hook{OnStart: func(ctx context.Context) error { // want
+	g := func(c context.Context) context.Context { return c }
+	a := g(ctx)
+	_ = g(context.Background())
+	return limit(a)
+}}
+
+var twiceOther = fx.Hook{OnStart: func(ctx context.Context) error {
+	g := func(c context.Context) context.Context { return c }
+	_ = g(ctx)
+	b := g(context.Background())
+	return limit(b)
+}}
+`, "go.mod": reviewMod}},
 	// A start hook held in a variable is the function assigned to it.
 	"hook-variable": {files: map[string]string{"app.go": reviewHeader + boundedHelper + `
 var start = bounded

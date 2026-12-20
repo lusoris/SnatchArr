@@ -64,9 +64,11 @@ type walker struct {
 	queue   []ssa.Value
 	site    map[ssa.Value]token.Pos
 	argPos  map[ssa.Value]int
-	kills   map[*ssa.Store]bool   // stores of a value that is not a start context into a member cell
-	root    *ssa.Function         // the function the walk started in
-	tags    map[ssa.Value]recvTag // wrapper parameters reached from a tagged interface call
+	kills   map[*ssa.Store]bool                     // stores of a value that is not a start context into a member cell
+	root    *ssa.Function                           // the function the walk started in
+	tags    map[ssa.Value]recvTag                   // wrapper parameters reached from a tagged interface call
+	calls   map[*ssa.Function][]ssa.CallInstruction // calls this walk followed into an inlined function
+	inRets  map[*ssa.Function][]int                 // result positions of an inlined function that hold a member
 	res     flowResult
 }
 
@@ -106,7 +108,7 @@ func (w *walker) nonMemberStores() map[*ssa.Store]bool {
 
 // walk is one walk from start with the given overwriting stores.
 func (p *program) walk(start ssa.Value, kills map[*ssa.Store]bool) *walker {
-	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills, root: rootOf(start), tags: map[ssa.Value]recvTag{}}
+	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills, root: rootOf(start), tags: map[ssa.Value]recvTag{}, calls: map[*ssa.Function][]ssa.CallInstruction{}, inRets: map[*ssa.Function][]int{}}
 	w.add(start)
 	for step := 0; len(w.queue) > 0 && step < maxWalkSteps; step++ {
 		v := w.queue[0]
@@ -145,13 +147,33 @@ func (w *walker) visit(v ssa.Value, ref ssa.Instruction) {
 	case *ssa.Store, *ssa.UnOp:
 		w.cell(v, ref)
 	case *ssa.Return:
-		for i, r := range t.Results {
-			if r == v {
-				w.res.returns = append(w.res.returns, i)
-			}
-		}
+		w.returned(v, t)
 	case ssa.CallInstruction:
 		w.call(v, t)
+	}
+}
+
+// returned records the result positions of ret that hold member v. A return of the walked function
+// is a result of the walk. A return of a literal or wrapper that the walk followed into is a
+// result of every call that was followed into it, whichever of the two (return, call) the walk
+// reaches first; any other return belongs to a function the walk does not run.
+func (w *walker) returned(v ssa.Value, ret *ssa.Return) {
+	fn := ret.Parent()
+	for i, r := range ret.Results {
+		if r != v {
+			continue
+		}
+		if fn == w.root {
+			w.res.returns = append(w.res.returns, i)
+			continue
+		}
+		if fn == nil || slices.Contains(w.inRets[fn], i) {
+			continue
+		}
+		w.inRets[fn] = append(w.inRets[fn], i)
+		for _, ci := range w.calls[fn] {
+			w.child(ci, i)
+		}
 	}
 }
 
@@ -289,6 +311,12 @@ func (w *walker) passed(ci ssa.CallInstruction, v ssa.Value, arg, position int, 
 func (w *walker) inline(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Function, j int, tag recvTag) bool {
 	if !isWrapper(callee) && isNamedFunc(callee) {
 		return false
+	}
+	if !slices.Contains(w.calls[callee], ci) {
+		w.calls[callee] = append(w.calls[callee], ci)
+		for _, i := range w.inRets[callee] {
+			w.child(ci, i)
+		}
 	}
 	if j < len(callee.Params) {
 		param := callee.Params[j]
