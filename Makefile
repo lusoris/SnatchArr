@@ -788,6 +788,7 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/image_release_age_check.py
 	python3 -I tools/ci/image_release_age_check.py --index
 	bash tools/ci/renovate_presets_test.sh
+	bash tools/ci/renovate_group_check_test.sh
 	bash tools/ci/workflow_refs_test.sh
 	bash tools/ci/guard_definition_check_test.sh
 	bash tools/ci/release_body_check_test.sh
