@@ -14,7 +14,7 @@ func plain(ctx context.Context) {
 	// ruleid: io-call-ignores-context
 	_ = exec.Command("git", "status")
 	// ruleid: io-call-ignores-context
-	_, _ = http.NewRequest(http.MethodGet, "http://example.invalid", nil)
+	_, _ = http.NewRequest(http.MethodGet, "https://example.invalid", nil)
 	// ruleid: io-call-ignores-context
 	_, _ = net.Dial("tcp", "example.invalid:80")
 	// ruleid: io-call-ignores-context
@@ -68,7 +68,7 @@ func variants(ctx context.Context) {
 	// ok: io-call-ignores-context
 	_ = exec.CommandContext(ctx, "git", "status")
 	// ok: io-call-ignores-context
-	_, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.invalid", nil)
+	_, _ = http.NewRequestWithContext(ctx, http.MethodGet, "https://example.invalid", nil)
 	// ok: io-call-ignores-context
 	_, _ = d.DialContext(ctx, "tcp", "example.invalid:80")
 	// ok: io-call-ignores-context
