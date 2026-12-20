@@ -34,6 +34,14 @@
 //
 // The load needs the go command and every module of the build graph in the module cache (or a
 // reachable proxy, as the caller's environment allows); a module it cannot get fails the scan.
+//
+// Scan returns when its context ends, and every read that can take a deadline takes the
+// context: the go command under go/packages and go tool dist list run with it. The tag walk
+// reads regular files only (a named pipe would block with no writer), with os.ReadFile, os.Stat
+// and filepath.WalkDir, which take no context: on most systems an ordinary file supports no
+// deadline (go doc os.File.SetDeadline). A read that stalls in the kernel, as on a hard-mounted
+// network filesystem, therefore keeps the scan's worker goroutine until the read returns, after
+// Scan itself has returned; the go command reading the same files stalls the same way.
 package starthookdeadline
 
 import (
