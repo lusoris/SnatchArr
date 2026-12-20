@@ -76,18 +76,23 @@ func TestScanRefusesBadRoot(t *testing.T) {
 }
 
 // TestRepository runs the check on this repository: no start hook may reach a fixed deadline. The
-// race detector slows the whole-repository scan past testDeadline on a 4-core runner (measured
-// 2026-12-20: over 90 s in CI), so under -race it is skipped and the Makefile target tools-test
-// runs it in its own step without -race. Scan's concurrency stays under the race detector in the
-// fixture tests: TestScanFixtures, TestScanLoader and TestScanReview run scans in parallel
-// subtests, and every scan runs its loads through runLoads' worker goroutines.
+// scan type-checks every package of the module for every target from export data, which the go
+// command compiles first; with an empty build cache that took 112 s at GOMAXPROCS=4 and 180 s at
+// GOMAXPROCS=2 (measured 2026-12-20, CI run 50647549981 timed out at 90 s without -race), so the
+// test has its own deadline, repositoryDeadline. The race detector slows it further, so under
+// -race it is skipped and the Makefile target tools-test runs it in its own step without -race.
+// Scan's concurrency stays under the race detector in the fixture tests: TestScanFixtures,
+// TestScanLoader and TestScanReview run scans in parallel subtests, and every scan runs its loads
+// through runLoads' worker goroutines.
 func TestRepository(t *testing.T) {
 	t.Parallel()
 	if raceEnabled {
 		t.Skip("whole-repository scan exceeds its deadline under -race; make tools-test runs TestRepository in the step without -race (race coverage of Scan: TestScanFixtures, TestScanLoader, TestScanReview)")
 	}
 	start := time.Now()
-	got, err := Scan(testContext(t), filepath.Join("..", ".."))
+	ctx, cancel := context.WithTimeout(t.Context(), repositoryDeadline)
+	defer cancel()
+	got, err := Scan(ctx, filepath.Join("..", ".."))
 	t.Logf("Scan(repository) took %s", time.Since(start))
 	if err != nil {
 		t.Fatalf("Scan(repository) err = %v", err)
@@ -173,6 +178,10 @@ func writeFile(t *testing.T, path, body string) {
 
 // testDeadline bounds every scan a test runs.
 const testDeadline = 90 * time.Second
+
+// repositoryDeadline bounds the whole-repository scan, about 2.7 times its measured cold-cache
+// cost on two cores (see TestRepository).
+const repositoryDeadline = 8 * time.Minute
 
 // testContext returns a context that ends with the test or after testDeadline.
 func testContext(t *testing.T) context.Context {

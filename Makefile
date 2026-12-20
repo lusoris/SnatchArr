@@ -229,13 +229,14 @@ tools-lint: ## golangci-lint over tools/; a finding needs a dated entry in the g
 	  --output.json.path "$$work/report.json" $(TOOLS_PKG)
 	sh tools/ci/lint_exceptions.sh .golangci.yml "$$work/report.json" $(TOOLS_ISSUE)
 
-# TestRepository (the whole-repository start-hook scan) skips under -race: the detector slows it past
-# its 90 s deadline on a 4-core runner. The last step runs it at full strength without -race.
+# TestRepository (the whole-repository start-hook scan) skips under -race, which slows it past its
+# deadline; the last step runs it at full strength without -race. A cold build cache costs it
+# minutes (TestRepository's comment), hence the step's own timeout.
 tools-test: ## go vet + go test -race over tools/, then the repository start-hook scan without -race
 	go vet $(TOOLS_PKG)
 	go vet -tags $(TOOLS_TAG) $(TOOLS_PKG)
 	go test -race -count=1 -timeout=120s $(TOOLS_PKG)
-	go test -count=1 -timeout=150s -run '^TestRepository$$' ./tools/starthookdeadline/
+	go test -count=1 -timeout=600s -run '^TestRepository$$' ./tools/starthookdeadline/
 
 # api-gosec scans tools/ without the tag (it runs over ./...); this is the scan with it.
 tools-gosec: ## gosec over tools/ built with the apicompatgate tag
