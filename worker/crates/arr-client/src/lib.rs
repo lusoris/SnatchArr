@@ -153,6 +153,9 @@ pub enum Error {
     /// Endpoint is not supported by this *arr application kind.
     #[error("arr: season_totals unsupported for kind {}", .0.app_label())]
     UnsupportedKind(Kind),
+    /// User-Agent is not a valid HTTP field value.
+    #[error("arr: user agent: {0}")]
+    UserAgent(#[from] reqwest::header::InvalidHeaderValue),
 }
 
 impl Error {
@@ -177,6 +180,7 @@ impl Error {
             }
             Self::Decode { .. } => "decode",
             Self::BaseUrl(_) | Self::UnsupportedKind(_) => "connect",
+            Self::UserAgent(_) => "connect",
         }
     }
 }
@@ -633,9 +637,10 @@ impl ArrClient {
     /// Builds a client for one instance.
     pub fn new(kind: Kind, base_url: &str, api_key: &str, opts: Options) -> Result<Self, Error> {
         let base = Url::parse(base_url.trim_end_matches('/'))?;
+        let user_agent = reqwest::header::HeaderValue::from_bytes(opts.user_agent.as_bytes())?;
         let mut builder = reqwest::Client::builder()
             .timeout(opts.timeout)
-            .user_agent(opts.user_agent.clone());
+            .user_agent(user_agent);
         for cert in bundled_roots() {
             builder = builder.add_root_certificate(cert.clone());
         }
@@ -1275,6 +1280,25 @@ mod tests {
         assert!(matches!(
             ArrClient::new(Kind::Sonarr, "not a url", "k", opts()),
             Err(Error::BaseUrl(_))
+        ));
+    }
+
+    #[test]
+    fn user_agent_accepts_obs_text_and_ascii_default() {
+        let mut custom = opts();
+        custom.user_agent = "Foo/1 café".to_owned();
+        assert!(ArrClient::new(Kind::Sonarr, "http://localhost", "k", custom).is_ok());
+
+        assert!(ArrClient::new(Kind::Sonarr, "http://localhost", "k", Options::default()).is_ok());
+    }
+
+    #[test]
+    fn user_agent_rejects_line_feed() {
+        let mut invalid = opts();
+        invalid.user_agent = "Foo/1\n".to_owned();
+        assert!(matches!(
+            ArrClient::new(Kind::Sonarr, "http://localhost", "k", invalid),
+            Err(Error::UserAgent(_))
         ));
     }
 

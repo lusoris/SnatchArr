@@ -211,6 +211,8 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 // tryLease asks for the oldest queued run. done reports that the call has its answer; then
 // the call has left the line, so that the next one asks while this one builds its response.
 func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
+	// Read identity before the claim so a slow settings read never holds an assigned run.
+	ua := s.userAgent(ctx)
 	run, err := s.runs.Lease(ctx, workerID)
 	if errors.Is(err, snatch.ErrNoRun) {
 		return nil, false, nil
@@ -220,7 +222,7 @@ func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn)
 		return nil, true, toStatus(err)
 	}
 	s.recordLeased(run)
-	resp, err = s.leaseResponse(ctx, run)
+	resp, err = s.leaseResponse(ctx, run, ua)
 	return resp, true, err
 }
 
@@ -234,7 +236,7 @@ func (s *Server) recordLeased(run domain.Run) {
 	}
 }
 
-func (s *Server) leaseResponse(ctx context.Context, run domain.Run) (*snatcharrv1.LeaseRunResponse, error) {
+func (s *Server) leaseResponse(ctx context.Context, run domain.Run, ua string) (*snatcharrv1.LeaseRunResponse, error) {
 	inst, err := s.instances.Get(ctx, run.InstanceID)
 	if err != nil {
 		return nil, toStatus(err)
@@ -262,7 +264,7 @@ func (s *Server) leaseResponse(ctx context.Context, run domain.Run) (*snatcharrv
 		ApiKey:           creds.APIKey,
 		Policy:           pol,
 		LeaseExpiresUnix: expires,
-		UserAgent:        s.userAgent(ctx),
+		UserAgent:        ua,
 		FocusEntityId:    deref64(run.FocusEntityID),
 		FocusGroupId:     deref64(run.FocusGroupID),
 		DryRun:           run.DryRun,

@@ -11093,7 +11093,8 @@ type Settings struct {
 	// field-value bytes (RFC 9110 section 5.5: HTAB, SP, VCHAR, obs-text); this check happens before
 	// trimming, so a trailing newline is refused too. It then trims surrounding white space and limits
 	// an override to 200 UTF-8 bytes. Other replicas can serve the previous value for up to 30 seconds
-	// after an update.
+	// after an update, plus the time a settings read already in flight takes to finish (at most 5
+	// seconds).
 	UserAgent string `json:"user_agent"`
 	// Shared stamina across every instance for setups where several *arr apps hit the same indexers (0 =
 	// off).
