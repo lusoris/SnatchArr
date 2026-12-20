@@ -49,6 +49,56 @@ is_go_test() {
   [ "$1" = test ]
 }
 
+# classify_test_flag ARG: set flag_name and flag_kind for flags accepted by a test binary.
+classify_test_flag() {
+  flag_name=${1%%=*}
+  flag_name=${flag_name#-}
+  flag_name=${flag_name#-}
+  test_flag=0
+  case "$flag_name" in
+  test.*) test_flag=1; flag_name=${flag_name#test.} ;;
+  esac
+  case "$flag_name" in
+  artifacts|benchmem|failfast|fullpath|fuzzworker|paniconexit0|short|v)
+    flag_kind=bool
+    ;;
+  bench|benchtime|blockprofile|blockprofilerate|count|coverprofile|cpu|cpuprofile|gocoverdir|\
+  fuzz|fuzzcachedir|fuzzminimizetime|fuzztime|list|memprofile|memprofilerate|mutexprofile|\
+  mutexprofilefraction|outputdir|parallel|run|shuffle|skip|testlogfile|timeout|trace)
+    flag_kind=value
+    ;;
+  *)
+    printf 'latency step: test binary flag %s is not known to this check\n' "$1" >&2
+    exit 2
+    ;;
+  esac
+}
+
+# scan_test_args: mirror flag.FlagSet parsing for the test-binary arguments after -args.
+scan_test_args() {
+  while [ "$#" -gt 0 ]; do
+    arg=$1
+    shift
+    case "$arg" in
+    --|-) break ;;
+    -?*) classify_test_flag "$arg" ;;
+    *) break ;;
+    esac
+    [ "$flag_kind" = bool ] && continue
+    case "$arg" in
+    *=*) value=${arg#*=} ;;
+    *)
+      [ "$#" -gt 0 ] || return 1
+      value=$1
+      shift
+      ;;
+    esac
+    if [ "$flag_name" = parallel ] && [ "$test_flag" -eq 1 ]; then
+      parallel=$value
+    fi
+  done
+}
+
 # classify_flag ARG: set flag_name and flag_kind, refusing flags of unknown arity.
 classify_flag() {
   # Go 1.27.5, src/cmd/go/internal: test/testflag.go:32-81, work/build.go:312-374,
@@ -112,22 +162,7 @@ serial() {
     fi
   done
   if [ "$after_args" -eq 1 ]; then
-    while [ "$#" -gt 0 ]; do
-      arg=$1
-      shift
-      case "$arg" in
-      -test.parallel|--test.parallel|-test.parallel=*|--test.parallel=*) ;;
-      *) continue ;;
-      esac
-      case "$arg" in
-      *=*) parallel=${arg#*=} ;;
-      *)
-        [ "$#" -gt 0 ] || return 1
-        parallel=$1
-        shift
-        ;;
-      esac
-    done
+    scan_test_args "$@" || return 1
   fi
   [ "$parallel" = 1 ]
 }

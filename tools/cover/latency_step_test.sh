@@ -199,6 +199,17 @@ expect_stub 2 after_args_test_parallel_equals Linux no "$refusal" -- \
   go test -parallel 1 ./pkg/ -args -test.parallel=4
 expect_stub 0 after_args_test_parallel_split Linux yes -- \
   go test -parallel 4 ./pkg/ -args -test.parallel 1
+expect_stub 2 after_args_skip_consumes_parallel Linux no "$refusal" -- \
+  go test -parallel=4 ./pkg/ -args -test.skip -test.parallel=1
+expect_stub 0 after_args_run_consumes_parallel Linux yes -- \
+  go test -parallel 1 ./pkg/ -args -test.run X -test.parallel 1
+expect_stub 2 after_args_verbose_then_parallel Linux no "$refusal" -- \
+  go test -parallel 1 ./pkg/ -args -test.v -test.parallel=3
+expect_stub 0 after_args_nonflag_ends_scan Linux yes -- \
+  go test -parallel 1 ./pkg/ -args foo -test.parallel=4
+expect_stub 2 after_args_unknown_flag Linux no \
+  "latency step: test binary flag -test.bogus is not known to this check" -- \
+  go test -parallel 1 ./pkg/ -args -test.bogus
 expect_stub 2 after_args_long_test_parallel_equals Linux no "$refusal" -- \
   go test -parallel 1 ./pkg/ -args --test.parallel=2
 expect_stub 0 after_args_last_serial Linux yes -- \
