@@ -665,6 +665,74 @@ rules:
             - pattern: '"/usr/bin/pwsh"'
             - pattern: '"/usr/local/bin/pwsh"'
 
+  # ── HISS-02 · a function holding a context calls the context variant ───────
+  # A function, method or func literal with a context.Context parameter that
+  # calls the plain form of an API with a context-taking sibling (exec.Command,
+  # http.NewRequest, net.Dial and DialTimeout, net.Listen and ListenPacket, the
+  # net.Lookup* helpers, Dialer.Dial) cannot be cancelled or given a deadline by that
+  # context; a ctx.Err() check before the call does not bound the call. Call
+  # exec.CommandContext, http.NewRequestWithContext, (&net.Dialer{}).DialContext,
+  # (&net.ListenConfig{}).Listen or ListenPacket, or net.DefaultResolver.Lookup*.
+  # A literal nested in such a function counts: the context is a captured
+  # variable there, so a plain call in it ignores a context in scope. An
+  # http.NewRequest whose result the same block passes through WithContext with
+  # the context is not reported. Import aliases resolve; dot imports are not
+  # matched (revive dot-imports bans them).
+  # Not decided: a function without a context parameter, a context held in a
+  # field or a closure variable of an enclosing function without one, and
+  # signal.Notify.
+  - id: io-call-ignores-context
+    languages: [go]
+    severity: ERROR
+    message: >-
+      This function holds a context.Context but calls an API that cannot take
+      it. Call the context variant: exec.CommandContext, http.NewRequestWithContext,
+      (&net.Dialer{}).DialContext, (&net.ListenConfig{}).Listen or ListenPacket,
+      or net.DefaultResolver.Lookup* with the context.
+    paths:
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              func $F(..., $CTX context.Context, ...) {
+                ...
+              }
+          - pattern-inside: |
+              func ($RECV $T) $F(..., $CTX context.Context, ...) {
+                ...
+              }
+          - pattern-inside: |
+              func(..., $CTX context.Context, ...) {
+                ...
+              }
+      - pattern-either:
+          - pattern: exec.Command(...)
+          - patterns:
+              - pattern: http.NewRequest(...)
+              # A request bound to a name that the same block later gives the
+              # context through WithContext is cancellable: not reported.
+              - pattern-not-inside: |
+                  $REQ, $ERR := http.NewRequest(...)
+                  ...
+                  $REQ = $REQ.WithContext($CTX)
+          - pattern: net.Dial(...)
+          - pattern: net.DialTimeout(...)
+          - pattern: '($D : net.Dialer).Dial(...)'
+          - pattern: '($D : *net.Dialer).Dial(...)'
+          - pattern: (&net.Dialer{...}).Dial(...)
+          - pattern: net.Listen(...)
+          - pattern: net.ListenPacket(...)
+          - pattern: net.LookupHost(...)
+          - pattern: net.LookupIP(...)
+          - pattern: net.LookupPort(...)
+          - pattern: net.LookupAddr(...)
+          - pattern: net.LookupCNAME(...)
+          - pattern: net.LookupMX(...)
+          - pattern: net.LookupTXT(...)
+          - pattern: net.LookupSRV(...)
+          - pattern: net.LookupNS(...)
+
   # ── HISS-06 · no goroutine per input element ───────────────────────────────
   # A spawn inside a loop over the input starts one goroutine per element, so
   # the caller's data sets the goroutine count. A `go` statement passes when a
