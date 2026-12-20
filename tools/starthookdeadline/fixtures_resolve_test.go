@@ -333,6 +333,35 @@ func register(lc fx.Lifecycle) {
 `,
 		"go.mod": "module example.com/m\n\ngo 1.27\n",
 	},
+	"nested-block-overwrite": {
+		"app.go": `// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package app
+
+import (
+	"context"
+	"time"
+
+	"go.uber.org/fx"
+)
+
+func check(ctx context.Context) error {
+	{
+		ctx = context.Background()
+	}
+	own, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return own.Err()
+}
+
+func register(lc fx.Lifecycle) {
+	lc.Append(fx.Hook{OnStart: func(ctx context.Context) error { return check(ctx) }})
+}
+`,
+		"go.mod": "module example.com/m\n\ngo 1.27\n",
+	},
 	"alias-before-overwrite": {
 		"app.go": `// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 //
@@ -676,6 +705,7 @@ var resolveCases = []struct {
 	{"sibling-block", []string{"app.go:31: fx start hook passes its start context to example.com/m.bounded.start (argument 1)"}},
 	{"local-closure", []string{}},
 	{"overwritten-context", []string{}},
+	{"nested-block-overwrite", []string{}},
 	{"alias-before-overwrite", []string{"app.go:27: fx start hook passes its start context to example.com/m.check (argument 1)"}},
 	{"nested-shadow", []string{"app.go:23: fx start hook passes its start context to example.com/m.check (argument 1)"}},
 	{"withcancel-child", []string{"app.go:23: fx start hook passes its start context to example.com/m.check (argument 1)"}},
