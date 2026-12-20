@@ -425,6 +425,11 @@ type Bounded struct{}
 
 func (Bounded) Start(ctx context.Context) error { return bounded(ctx) }
 
+// Unsafe has Safe's layout but its own Start, which bounds the context.
+type Unsafe Safe
+
+func (Unsafe) Start(ctx context.Context) error { return bounded(ctx) }
+
 func hookFor(a Starter) fx.Hook { return fx.Hook{OnStart: a.Start} } // want
 
 func reassigned(a Starter) fx.Hook {
@@ -455,6 +460,10 @@ func register(lc fx.Lifecycle, all []Starter) {
 	var y Starter
 	y = Safe{}
 	lc.Append(fx.Hook{OnStart: y.Start})
+	var v Starter = Unsafe(Safe{})
+	lc.Append(fx.Hook{OnStart: v.Start}) // want
+	z := Starter(Unsafe(Safe{}))
+	lc.Append(fx.Hook{OnStart: z.Start}) // want
 }
 
 func pickTwo() (Starter, error) { return Safe{}, nil }

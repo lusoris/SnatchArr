@@ -231,12 +231,13 @@ func (p *program) heldTypes(recv ast.Expr, info *types.Info) []*types.Named {
 }
 
 // concreteNamed returns the named type of the value expr has, looking through conversions to an
-// interface; nil when its static type is an interface or no named type.
+// interface only: a conversion to a concrete type (Unsafe(safe)) gives that type, not its operand's.
+// nil when the static type is an interface or no named type.
 func concreteNamed(info *types.Info, expr ast.Expr) *types.Named {
 	for range maxUnwrap {
 		expr = ast.Unparen(expr)
 		call, ok := expr.(*ast.CallExpr)
-		if !ok || len(call.Args) != 1 || !info.Types[call.Fun].IsType() {
+		if !ok || len(call.Args) != 1 || !info.Types[call.Fun].IsType() || !types.IsInterface(info.TypeOf(call)) {
 			break
 		}
 		expr = call.Args[0]
