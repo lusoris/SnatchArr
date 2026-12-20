@@ -5,6 +5,7 @@
 package starthookdeadline
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -18,24 +19,36 @@ import (
 var hookCalls = map[string]bool{"StartHook": true, "StartStopHook": true}
 
 // hookFindings reports the start hooks of pkg whose context reaches a fixed deadline.
-func (p *program) hookFindings(pkg *packages.Package) []Finding {
+// It fails when the value walk of a hook runs out of steps, so an incomplete analysis is never
+// reported as clean.
+func (p *program) hookFindings(pkg *packages.Package) ([]Finding, error) {
 	var out []Finding
+	var failed error
 	for _, f := range pkg.Syntax {
 		ast.Inspect(f, func(n ast.Node) bool {
-			if hook := startHook(n, pkg.TypesInfo); hook != nil {
-				if msg := p.hookMessage(pkg.TypesInfo, hook); msg != "" {
-					out = append(out, p.finding(hook.Pos(), msg))
-				}
+			if failed != nil {
+				return false
+			}
+			hook := startHook(n, pkg.TypesInfo)
+			if hook == nil {
+				return true
+			}
+			msg, err := p.hookMessage(pkg.TypesInfo, hook)
+			if err != nil {
+				failed = err
+			} else if msg != "" {
+				out = append(out, p.finding(hook.Pos(), msg))
 			}
 			return true
 		})
 	}
-	return out
+	return out, failed
 }
 
-// startHook returns the start function of an fx.Hook literal's OnStart field or of an
-// fx.StartHook or fx.StartStopHook call, or nil when n is neither. Both are recognized by the
-// object they use, so a dot import, an alias and explicit type arguments all match, and a local
+// startHook returns the start function of an fx.Hook literal's OnStart field, of an assignment to
+// the OnStart field of an fx.Hook value, or of an fx.StartHook or fx.StartStopHook call, or nil
+// when n is none of them. Each is recognized by the
+// object it uses, so a dot import, an alias and explicit type arguments all match, and a local
 // declaration of the same name does not.
 func startHook(n ast.Node, info *types.Info) ast.Expr {
 	switch t := n.(type) {
@@ -43,8 +56,38 @@ func startHook(n ast.Node, info *types.Info) ast.Expr {
 		return hookLiteralStart(t, info)
 	case *ast.CallExpr:
 		return hookCallStart(t, info)
+	case *ast.AssignStmt:
+		return hookAssignStart(t, info)
 	}
 	return nil
+}
+
+// hookAssignStart returns the value an assignment gives the OnStart field of an fx.Hook value
+// (`h.OnStart = f`, also through a pointer), or nil. Only the paired form counts: a call with
+// several results cannot be followed to a function here.
+func hookAssignStart(as *ast.AssignStmt, info *types.Info) ast.Expr {
+	if len(as.Lhs) != len(as.Rhs) {
+		return nil
+	}
+	for i, l := range as.Lhs {
+		sel, ok := ast.Unparen(l).(*ast.SelectorExpr)
+		if !ok || sel.Sel.Name != "OnStart" {
+			continue
+		}
+		if s := info.Selections[sel]; s != nil && s.Kind() == types.FieldVal && isFxHook(s.Recv()) {
+			return as.Rhs[i]
+		}
+	}
+	return nil
+}
+
+// isFxHook reports whether t is fx.Hook or a pointer to it.
+func isFxHook(t types.Type) bool {
+	if ptr, ok := types.Unalias(t).(*types.Pointer); ok {
+		t = ptr.Elem()
+	}
+	named, ok := types.Unalias(t).(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == fxPath && named.Obj().Name() == "Hook"
 }
 
 // hookLiteralStart returns the OnStart value of an fx.Hook literal, or nil.
@@ -108,21 +151,31 @@ func calleeObject(target ast.Expr, info *types.Info) types.Object {
 
 // hookMessage explains how the start hook's context reaches a fixed deadline, or returns "". A
 // hook written as a variable stands for every value assigned to that variable.
-func (p *program) hookMessage(info *types.Info, hook ast.Expr) string {
-	for _, b := range p.hookValues(bound{info: info, expr: hook}) {
+//
+// A variable that a range clause or a call with several results gives its value cannot be followed
+// to a function; such a hook is reported as it stands, because a clean answer would be a guess.
+func (p *program) hookMessage(info *types.Info, hook ast.Expr) (string, error) {
+	vals, err := p.hookValues(bound{info: info, expr: hook}, maxWalkSteps)
+	if err != nil {
+		return "", err
+	}
+	for _, b := range vals {
+		if b.expr == nil {
+			return "fx start hook " + exprName(hook) + " is assigned by a range clause or a call with several results, so the scan cannot follow it to a function; assign it from a function or a literal", nil
+		}
 		if lit, ok := ast.Unparen(b.expr).(*ast.FuncLit); ok {
 			if msg := p.literalMessage(lit); msg != "" {
-				return msg
+				return msg, nil
 			}
 			continue
 		}
 		for _, fn := range p.hookTargets(b.info, b.expr) {
 			if p.paramReaches(fn, 0) != nil {
-				return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes"
+				return "fx start hook " + exprName(hook) + " wraps its start context in a fixed deadline; pass the context on as it comes", nil
 			}
 		}
 	}
-	return ""
+	return "", nil
 }
 
 // bound is an expression with the type information of the package it is written in.
@@ -134,15 +187,20 @@ type bound struct {
 // hookValues lists the values a start hook can be: the expression itself, or for a function-valued
 // variable every value assigned to it, followed through variables assigned from variables. A
 // variable nothing is assigned to (a parameter, a field) stays as it is and resolves to nothing.
-func (p *program) hookValues(first bound) []bound {
+// A value with a nil expr stands for an assignment the record cannot follow (unknownValue). A walk
+// that has steps left over after limit steps is an error, never a shorter list.
+func (p *program) hookValues(first bound, limit int) ([]bound, error) {
 	var out []bound
 	pending := []bound{first}
 	seen := map[*types.Var]bool{}
-	for step := 0; len(pending) > 0 && step < maxWalkSteps; step++ {
+	for step := 0; len(pending) > 0; step++ {
+		if step >= limit {
+			return nil, fmt.Errorf("follow hook value %s: more than %d steps", exprName(first.expr), limit)
+		}
 		cur := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
 		v := funcVar(cur.info, cur.expr)
-		if v == nil || len(p.vars[v]) == 0 {
+		if cur.expr == nil || v == nil || len(p.vars[v]) == 0 {
 			out = append(out, cur)
 			continue
 		}
@@ -151,11 +209,14 @@ func (p *program) hookValues(first bound) []bound {
 			pending = append(pending, p.vars[v]...)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // funcVar returns the variable an identifier or qualified identifier names, or nil.
 func funcVar(info *types.Info, expr ast.Expr) *types.Var {
+	if expr == nil {
+		return nil
+	}
 	var obj types.Object
 	switch t := unwrap(ast.Unparen(expr)).(type) {
 	case *ast.Ident:
@@ -191,6 +252,8 @@ func (p *program) recordAssignments(pkg *packages.Package) {
 			case *ast.RangeStmt:
 				p.taint(info, t.Key)
 				p.taint(info, t.Value)
+				p.recordUnknown(info, t.Key)
+				p.recordUnknown(info, t.Value)
 			case *ast.UnaryExpr:
 				if t.Op == token.AND {
 					p.taint(info, t.X)
@@ -215,6 +278,7 @@ func (p *program) recordPairs(info *types.Info, lhs, rhs []ast.Expr) {
 	if len(lhs) != len(rhs) {
 		for _, l := range lhs {
 			p.taint(info, l)
+			p.recordUnknown(info, l)
 		}
 		return
 	}
@@ -231,6 +295,24 @@ func (p *program) recordPairs(info *types.Info, lhs, rhs []ast.Expr) {
 			p.vars[v] = append(p.vars[v], bound{info: info, expr: rhs[i]})
 		}
 		p.recordLocal(info, l, rhs[i])
+	}
+}
+
+// unknownValue is the value recorded for a function-typed variable that a range clause or a call
+// with several results assigns: it has no expression, so nothing can resolve it.
+var unknownValue = bound{}
+
+// recordUnknown notes that the function-typed variable lhs names gets a value the record cannot
+// follow.
+func (p *program) recordUnknown(info *types.Info, lhs ast.Expr) {
+	id, ok := lhs.(*ast.Ident)
+	if !ok {
+		return
+	}
+	if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
+		if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc {
+			p.vars[v] = append(p.vars[v], unknownValue)
+		}
 	}
 }
 

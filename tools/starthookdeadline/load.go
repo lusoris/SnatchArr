@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/build/constraint"
 	"go/token"
 	"go/types"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
@@ -87,6 +89,7 @@ type program struct {
 	rets  map[*ssa.Function]map[int][]int // function -> parameter -> results derived from it
 	vars  map[*types.Var][]bound          // function-valued variables -> values assigned to them
 	local map[*types.Var]*localVar        // interface-valued local variables -> their assignments
+	caps  caps                            // analysis limits and the first one that was hit
 }
 
 // implKey names an interface method for the implementer cache.
@@ -131,10 +134,42 @@ func loadProgram(ctx context.Context, root string, tgt target) (*program, error)
 		return nil, fmt.Errorf("no Go packages under %s", root)
 	}
 	prog, ssaPkgs := ssautil.Packages(roots, ssa.BuilderMode(0))
-	prog.Build()
+	if err = buildSSA(ctx, prog); err != nil {
+		return nil, err
+	}
 	p := &program{fset: fset, root: root, ssa: prog, pkgs: roots, impls: map[implKey][]implementer{}}
 	p.index(ssaPkgs)
 	return p, nil
+}
+
+// buildWorkers bounds the packages whose SSA form is built at once (HISS-06).
+const buildWorkers = 4
+
+// buildSSA builds the SSA form of every package of prog, buildWorkers at a time, and stops taking
+// packages when ctx ends: ssa.Program.Build does not look at a context, so a scan cancelled during
+// it would keep its load slot until every package was built. The packages already under way
+// finish, at most buildWorkers of them, then the error of ctx is returned and the caller gives the
+// load slot back. The loop is bounded by the number of packages of prog (HISS-02).
+func buildSSA(ctx context.Context, prog *ssa.Program) error {
+	slots := make(chan struct{}, buildWorkers)
+	var wg sync.WaitGroup
+	for _, pkg := range prog.AllPackages() {
+		if ctx.Err() != nil {
+			break
+		}
+		slots <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-slots }()
+			pkg.Build()
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("build SSA: %w", err)
+	}
+	return nil
 }
 
 // targetEnv is the environment of one load: the caller's, for the target platform.
@@ -143,7 +178,7 @@ func targetEnv(tgt target) []string {
 }
 
 // satisfies reports whether the load builds files that need tag: its platform names, its custom
-// tags, the release tags and unix; cgo is off.
+// tags, the release tags of the toolchain and unix; cgo is off.
 func (t target) satisfies(tag string) bool {
 	switch {
 	case tag == t.goos || tag == t.goarch:
@@ -151,7 +186,7 @@ func (t target) satisfies(tag string) bool {
 	case tag == "unix":
 		return t.goos != "windows" && t.goos != "plan9" && t.goos != "js" && t.goos != "wasip1"
 	case strings.HasPrefix(tag, "go1."):
-		return true
+		return slices.Contains(build.Default.ReleaseTags, tag)
 	}
 	return slices.Contains(t.tags, tag)
 }
@@ -328,28 +363,46 @@ func visitDir(root, path, name string) error {
 	return nil
 }
 
-// headerExpr returns the //go:build expression of one Go file, nil when it has no line, the line
-// does not parse, or the file cannot be read: the go command reports what it cannot use.
+// headerExpr returns the build constraint of one Go file, nil when it has none, it does not parse,
+// or the file cannot be read: the go command reports what it cannot use. A //go:build line wins;
+// without one, the legacy // +build lines of the header apply, all of which must hold.
 func headerExpr(path string) constraint.Expr {
 	data, err := os.ReadFile(path) // #nosec G304 -- a file found by the walk under the scan root
 	if err != nil {
 		return nil
 	}
+	var legacy []constraint.Expr
 	for line := range strings.Lines(string(data)) {
 		line = strings.TrimSpace(line)
 		if strings.HasPrefix(line, "package ") {
-			return nil
+			break
 		}
-		if !constraint.IsGoBuild(line) {
-			continue
+		switch {
+		case constraint.IsGoBuild(line):
+			expr, err := constraint.Parse(line)
+			if err != nil {
+				return nil
+			}
+			return expr
+		case constraint.IsPlusBuild(line):
+			if expr, err := constraint.Parse(line); err == nil {
+				legacy = append(legacy, expr)
+			}
 		}
-		expr, err := constraint.Parse(line)
-		if err != nil {
-			return nil
-		}
-		return expr
 	}
-	return nil
+	return andAll(legacy)
+}
+
+// andAll joins exprs with and; no expression gives nil.
+func andAll(exprs []constraint.Expr) constraint.Expr {
+	if len(exprs) == 0 {
+		return nil
+	}
+	out := exprs[0]
+	for _, e := range exprs[1:] {
+		out = &constraint.AndExpr{X: out, Y: e}
+	}
+	return out
 }
 
 // maxConstraintNodes bounds the expression walk for one file (HISS-02).

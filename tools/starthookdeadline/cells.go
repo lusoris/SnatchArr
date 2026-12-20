@@ -13,21 +13,23 @@ import (
 
 // closureUse is what the instructions of a function do with a closure value.
 type closureUse struct {
-	calls []*ssa.Call // direct calls of the closure value, in the function that made it
-	other bool        // another use that can run it: go, defer, a call through a copy, an escape
+	calls  []*ssa.Call  // direct calls of the closure value, in the function that made it
+	defers []*ssa.Defer // direct defers of the closure value: it runs when the function exits
+	other  bool         // another use that can run it: go, a call through a copy, a defer with arguments, an escape
 }
 
 // runs reports whether the closure can run: a closure that nothing calls, or lets escape, never
 // does, so the context it captures never reaches its body.
-func (u *closureUse) runs() bool { return len(u.calls) > 0 || u.other }
+func (u *closureUse) runs() bool { return len(u.calls) > 0 || len(u.defers) > 0 || u.other }
 
 // maxClosureValues bounds the values closureUses follows from one closure (HISS-02).
 const maxClosureValues = 64
 
 // closureUses classifies the referrers of mc. A comparison (run == nil) and a debug reference do
 // not run it; a phi or a type change passes it on, so its referrers count too; a call of the
-// value itself is direct, every other use (a call through a copy, go, defer, an argument, a
-// store, a return, a conversion to an interface) lets it run somewhere else.
+// value itself is direct, as is a defer of it, which runs at the exit of the function; every other
+// use (a call through a copy, go, a defer with arguments, an argument, a store, a return, a
+// conversion to an interface) lets it run somewhere else.
 func closureUses(mc *ssa.MakeClosure) closureUse {
 	var use closureUse
 	pending := []ssa.Value{mc}
@@ -69,37 +71,78 @@ func (u *closureUse) note(mc *ssa.MakeClosure, v ssa.Value, ref ssa.Instruction)
 	case *ssa.BinOp, *ssa.DebugRef, *ssa.Phi, *ssa.ChangeType:
 		return
 	case ssa.CallInstruction:
-		common := t.Common()
-		call, isCall := t.(*ssa.Call)
-		if isCall && v == ssa.Value(mc) && !common.IsInvoke() && common.Value == v && !slices.Contains(common.Args, v) {
-			u.calls = append(u.calls, call)
+		if u.noteCall(mc, v, t) {
 			return
 		}
 	}
 	u.other = true
 }
 
+// noteCall records ci as a direct call or defer of the closure mc and reports whether it is one:
+// a call of the value itself that passes it nowhere.
+func (u *closureUse) noteCall(mc *ssa.MakeClosure, v ssa.Value, ci ssa.CallInstruction) bool {
+	common := ci.Common()
+	if v != ssa.Value(mc) || common.IsInvoke() || common.Value != v || slices.Contains(common.Args, v) {
+		return false
+	}
+	switch t := ci.(type) {
+	case *ssa.Call:
+		u.calls = append(u.calls, t)
+		return true
+	case *ssa.Defer:
+		u.defers = append(u.defers, t)
+		return true
+	}
+	return false
+}
+
 // reachedByMember reports whether a store of the start context into cell reaches the load at,
-// with no overwriting store between. Without overwriting stores in the walk every load counts.
+// with no overwriting store between. A variable of this function holds nothing before its first
+// store, so a load needs a store that reaches it, also when no store overwrites; a captured
+// variable with no overwriting store in the walk always counts.
 func (w *walker) reachedByMember(cell ssa.Value, at ssa.Instruction) bool {
-	if len(w.kills) == 0 {
+	if _, captured := cell.(*ssa.FreeVar); captured && len(w.kills) == 0 {
 		return true
 	}
 	return w.storeBefore(cell, at)
 }
 
 // cellHolds reports whether v, bound into the closure mc, can hold the start context when the
-// closure runs. v is no variable, or: when the closure is only called directly, a store of the
-// start context reaches one of those calls; otherwise (go, defer, an escape) a store of it
-// reaches mc or follows it.
+// closure runs. v is no variable, or a captured one with no overwriting store in the walk, or:
+// when the closure is only called or deferred directly, a store of the start context reaches one
+// of those calls, or the exit of the function for a defer; otherwise (go, an escape) a store of
+// it reaches mc or follows it.
 func (w *walker) cellHolds(v ssa.Value, mc *ssa.MakeClosure, use closureUse) bool {
-	if len(w.kills) == 0 || !isCell(v) {
+	if !isCell(v) {
 		return true
 	}
-	if !use.other && len(use.calls) > 0 {
-		return slices.ContainsFunc(use.calls, func(c *ssa.Call) bool { return w.storeBefore(v, c) })
+	if _, captured := v.(*ssa.FreeVar); captured && len(w.kills) == 0 {
+		return true
+	}
+	if !use.other {
+		return slices.ContainsFunc(use.calls, func(c *ssa.Call) bool { return w.storeBefore(v, c) }) || w.holdsAtExit(v, use)
 	}
 	return w.storeBefore(v, mc) || w.storeAfter(v, mc)
+}
+
+// holdsAtExit reports whether a store of the start context into cell reaches an exit of the
+// function where a deferred closure of use runs: a deferred closure sees the variable as it is
+// then, so a store between the defer and the exit wins.
+func (w *walker) holdsAtExit(cell ssa.Value, use closureUse) bool {
+	for _, d := range use.defers {
+		blk := d.Block()
+		if blk == nil {
+			return true
+		}
+		for _, b := range blk.Parent().Blocks {
+			for _, in := range b.Instrs {
+				if rd, ok := in.(*ssa.RunDefers); ok && w.storeBefore(cell, rd) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // storeBefore walks the control flow backwards from at, one pass per block, to the nearest stores
@@ -215,7 +258,8 @@ func (p *program) summarize(ctx context.Context) error {
 			cands = append(cands, fn)
 		}
 	}
-	for range maxSummaryRounds {
+	rounds := p.roundCap()
+	for range rounds + 1 {
 		changed := false
 		for _, fn := range cands {
 			if err := ctx.Err(); err != nil {
@@ -227,6 +271,7 @@ func (p *program) summarize(ctx context.Context) error {
 			return nil
 		}
 	}
+	p.exceeded("the result summaries", rounds)
 	return nil
 }
 

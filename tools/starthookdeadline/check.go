@@ -246,12 +246,22 @@ func scanTarget(ctx context.Context, root string, tgt target) ([]Finding, error)
 	if err := prog.analyze(ctx); err != nil {
 		return nil, err
 	}
+	if err := prog.caps.hit; err != nil {
+		return nil, err
+	}
 	var out []Finding
 	for _, pkg := range prog.pkgs {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("find hooks: %w", err)
 		}
-		out = append(out, prog.hookFindings(pkg)...)
+		found, err := prog.hookFindings(pkg)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, found...)
+	}
+	if err := prog.caps.hit; err != nil {
+		return nil, err
 	}
 	return out, nil
 }

@@ -6,6 +6,7 @@ package starthookdeadline
 
 import (
 	"cmp"
+	"fmt"
 	"go/token"
 	"go/types"
 	"slices"
@@ -32,6 +33,39 @@ var derived = map[string]map[string]int{
 
 // maxWalkSteps bounds the values one walk visits (HISS-02).
 const maxWalkSteps = 1 << 22
+
+// caps holds the analysis limits of one program and the first one that an analysis ran into. A
+// zero limit is the default (maxWalkSteps, maxSummaryRounds); tests lower them. An analysis that
+// stops at a limit has not seen everything, so the scan reports hit as an error and never as a
+// clean result.
+type caps struct {
+	steps  int
+	rounds int
+	hit    error
+}
+
+// stepCap is the number of values one walk may visit.
+func (p *program) stepCap() int {
+	if p.caps.steps > 0 {
+		return p.caps.steps
+	}
+	return maxWalkSteps
+}
+
+// roundCap is the number of rounds the result summaries may take.
+func (p *program) roundCap() int {
+	if p.caps.rounds > 0 {
+		return p.caps.rounds
+	}
+	return maxSummaryRounds
+}
+
+// exceeded records that an analysis stopped at its limit; the first record is kept.
+func (p *program) exceeded(what string, limit int) {
+	if p.caps.hit == nil {
+		p.caps.hit = fmt.Errorf("start hook analysis incomplete: %s exceeds its limit of %d", what, limit)
+	}
+}
 
 // passing is one call that receives a start context: parameter arg of callee, written as argument
 // position at pos.
@@ -110,7 +144,9 @@ func (w *walker) nonMemberStores() map[*ssa.Store]bool {
 func (p *program) walk(start ssa.Value, kills map[*ssa.Store]bool) *walker {
 	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills, root: rootOf(start), tags: map[ssa.Value]recvTag{}, calls: map[*ssa.Function][]ssa.CallInstruction{}, inRets: map[*ssa.Function][]int{}}
 	w.add(start)
-	for step := 0; len(w.queue) > 0 && step < maxWalkSteps; step++ {
+	limit := p.stepCap()
+	step := 0
+	for ; len(w.queue) > 0 && step < limit; step++ {
 		v := w.queue[0]
 		w.queue = w.queue[1:]
 		refs := v.Referrers()
@@ -120,6 +156,9 @@ func (p *program) walk(start ssa.Value, kills map[*ssa.Store]bool) *walker {
 		for _, ref := range *refs {
 			w.visit(v, ref)
 		}
+	}
+	if len(w.queue) > 0 {
+		p.exceeded("a flow walk", limit)
 	}
 	slices.SortStableFunc(w.res.passings, func(a, b passing) int { return cmp.Compare(a.pos, b.pos) })
 	slices.Sort(w.res.returns)
@@ -142,6 +181,8 @@ func (w *walker) visit(v ssa.Value, ref ssa.Instruction) {
 		if val, ok := t.(ssa.Value); ok {
 			w.add(val)
 		}
+	case *ssa.TypeAssert:
+		w.asserted(t)
 	case *ssa.MakeClosure:
 		w.capture(v, t)
 	case *ssa.Store, *ssa.UnOp:
@@ -150,6 +191,27 @@ func (w *walker) visit(v ssa.Value, ref ssa.Instruction) {
 		w.returned(v, t)
 	case ssa.CallInstruction:
 		w.call(v, t)
+	}
+}
+
+// asserted follows a type assertion of a member to a type that holds a context: the asserted
+// value is a member; a comma-ok assertion gives it as the first element of a tuple.
+func (w *walker) asserted(ta *ssa.TypeAssert) {
+	if !carriesContext(ta.AssertedType) {
+		return
+	}
+	if !ta.CommaOk {
+		w.add(ta)
+		return
+	}
+	refs := ta.Referrers()
+	if refs == nil {
+		return
+	}
+	for _, r := range *refs {
+		if ex, ok := r.(*ssa.Extract); ok && ex.Index == 0 {
+			w.add(ex)
+		}
 	}
 }
 

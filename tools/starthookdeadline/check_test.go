@@ -75,9 +75,17 @@ func TestScanRefusesBadRoot(t *testing.T) {
 	}
 }
 
-// TestRepository runs the check on this repository: no start hook may reach a fixed deadline.
+// TestRepository runs the check on this repository: no start hook may reach a fixed deadline. The
+// race detector slows the whole-repository scan past testDeadline on a 4-core runner (measured
+// 2026-12-20: over 90 s in CI), so under -race it is skipped and the Makefile target tools-test
+// runs it in its own step without -race. Scan's concurrency stays under the race detector in the
+// fixture tests: TestScanFixtures, TestScanLoader and TestScanReview run scans in parallel
+// subtests, and every scan runs its loads through runLoads' worker goroutines.
 func TestRepository(t *testing.T) {
 	t.Parallel()
+	if raceEnabled {
+		t.Skip("whole-repository scan exceeds its deadline under -race; make tools-test runs TestRepository in the step without -race (race coverage of Scan: TestScanFixtures, TestScanLoader, TestScanReview)")
+	}
 	start := time.Now()
 	got, err := Scan(testContext(t), filepath.Join("..", ".."))
 	t.Logf("Scan(repository) took %s", time.Since(start))
