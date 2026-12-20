@@ -11,11 +11,72 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
-// closureUsed reports whether anything uses the closure value: a closure no instruction refers to
-// is never called, so the context it captures never reaches its body.
-func closureUsed(mc *ssa.MakeClosure) bool {
-	refs := mc.Referrers()
-	return refs != nil && len(*refs) > 0
+// closureUse is what the instructions of a function do with a closure value.
+type closureUse struct {
+	calls []*ssa.Call // direct calls of the closure value, in the function that made it
+	other bool        // another use that can run it: go, defer, a call through a copy, an escape
+}
+
+// runs reports whether the closure can run: a closure that nothing calls, or lets escape, never
+// does, so the context it captures never reaches its body.
+func (u *closureUse) runs() bool { return len(u.calls) > 0 || u.other }
+
+// maxClosureValues bounds the values closureUses follows from one closure (HISS-02).
+const maxClosureValues = 64
+
+// closureUses classifies the referrers of mc. A comparison (run == nil) and a debug reference do
+// not run it; a phi or a type change passes it on, so its referrers count too; a call of the
+// value itself is direct, every other use (a call through a copy, go, defer, an argument, a
+// store, a return, a conversion to an interface) lets it run somewhere else.
+func closureUses(mc *ssa.MakeClosure) closureUse {
+	var use closureUse
+	pending := []ssa.Value{mc}
+	seen := map[ssa.Value]bool{mc: true}
+	for step := 0; len(pending) > 0; step++ {
+		if step >= maxClosureValues {
+			use.other = true
+			break
+		}
+		v := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		refs := v.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, ref := range *refs {
+			use.note(mc, v, ref)
+			if alias, ok := ref.(ssa.Value); ok && isAlias(ref) && !seen[alias] {
+				seen[alias] = true
+				pending = append(pending, alias)
+			}
+		}
+	}
+	return use
+}
+
+// isAlias reports whether ref gives its operand on under another name: a phi or a type change.
+func isAlias(ref ssa.Instruction) bool {
+	switch ref.(type) {
+	case *ssa.Phi, *ssa.ChangeType:
+		return true
+	}
+	return false
+}
+
+// note records the effect of ref, an instruction that uses v, on the use of the closure mc.
+func (u *closureUse) note(mc *ssa.MakeClosure, v ssa.Value, ref ssa.Instruction) {
+	switch t := ref.(type) {
+	case *ssa.BinOp, *ssa.DebugRef, *ssa.Phi, *ssa.ChangeType:
+		return
+	case ssa.CallInstruction:
+		common := t.Common()
+		call, isCall := t.(*ssa.Call)
+		if isCall && v == ssa.Value(mc) && !common.IsInvoke() && common.Value == v && !slices.Contains(common.Args, v) {
+			u.calls = append(u.calls, call)
+			return
+		}
+	}
+	u.other = true
 }
 
 // reachedByMember reports whether a store of the start context into cell reaches the load at,
@@ -28,10 +89,15 @@ func (w *walker) reachedByMember(cell ssa.Value, at ssa.Instruction) bool {
 }
 
 // cellHolds reports whether v, bound into the closure mc, can hold the start context when the
-// closure runs: v is no variable, or a store of the start context reaches mc, or one follows it.
-func (w *walker) cellHolds(v ssa.Value, mc *ssa.MakeClosure) bool {
+// closure runs. v is no variable, or: when the closure is only called directly, a store of the
+// start context reaches one of those calls; otherwise (go, defer, an escape) a store of it
+// reaches mc or follows it.
+func (w *walker) cellHolds(v ssa.Value, mc *ssa.MakeClosure, use closureUse) bool {
 	if len(w.kills) == 0 || !isCell(v) {
 		return true
+	}
+	if !use.other && len(use.calls) > 0 {
+		return slices.ContainsFunc(use.calls, func(c *ssa.Call) bool { return w.storeBefore(v, c) })
 	}
 	return w.storeBefore(v, mc) || w.storeAfter(v, mc)
 }

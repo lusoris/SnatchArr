@@ -21,13 +21,16 @@ type edge struct {
 	param  int
 	callee *ssa.Function
 	arg    int
+	recv   recvTag              // the receiver of the interface call this edge stands for
+	known  map[int]*types.Named // callee parameters whose value is known at the call
 }
 
 // fnInfo is one function or method declaration: which of its context parameters reach a fixed
 // deadline, and where each of them is passed on.
 type fnInfo struct {
-	reach map[int]bool
-	edges []edge
+	reach  map[int]bool
+	direct map[int]bool // the parameter reaches a fixed deadline inside the function itself
+	edges  []edge
 }
 
 // index maps every function and method the module declares with a body to its fnInfo. Parameter
@@ -39,6 +42,7 @@ func (p *program) index(ssaPkgs []*ssa.Package) {
 	p.lits = map[ast.Node]*ssa.Function{}
 	p.idx = index{}
 	p.vars = map[*types.Var][]bound{}
+	p.local = map[*types.Var]*localVar{}
 	for _, pkg := range p.pkgs {
 		p.recordAssignments(pkg)
 	}
@@ -48,7 +52,7 @@ func (p *program) index(ssaPkgs []*ssa.Package) {
 		}
 		p.named = append(p.named, namedTypes(p.pkgs[i])...)
 		for _, fn := range moduleFuncs(p.ssa, sp) {
-			p.idx[fn] = &fnInfo{reach: map[int]bool{}}
+			p.idx[fn] = &fnInfo{reach: map[int]bool{}, direct: map[int]bool{}}
 			p.addLits(fn)
 		}
 		if init := sp.Func("init"); init != nil {
@@ -212,8 +216,9 @@ func (p *program) analyze(ctx context.Context) error {
 			}
 			res := p.follow(param)
 			info.reach[i] = res.deadline
+			info.direct[i] = res.deadline
 			for _, ps := range res.passings {
-				info.edges = append(info.edges, edge{param: i, callee: ps.callee, arg: ps.arg})
+				info.edges = append(info.edges, edge{param: i, callee: ps.callee, arg: ps.arg, recv: ps.recv, known: ps.known})
 			}
 		}
 	}
@@ -241,7 +246,7 @@ func (idx index) propagateOnce() bool {
 	changed := false
 	for _, fn := range idx {
 		for _, e := range fn.edges {
-			if !fn.reach[e.param] && idx.reaches(e.callee, e.arg) {
+			if !fn.reach[e.param] && idx.reachesAt(e.callee, e.arg, e.known) {
 				fn.reach[e.param] = true
 				changed = true
 			}
@@ -254,4 +259,24 @@ func (idx index) propagateOnce() bool {
 func (idx index) reaches(callee *ssa.Function, arg int) bool {
 	info := idx[originOf(callee)]
 	return info != nil && info.reach[arg]
+}
+
+// reachesAt is reaches for a call that knows the type of some of its arguments. Where the callee
+// calls an interface method on one of its parameters, each of its edges for that call stands for
+// one implementing type; an edge whose type differs from the known argument is dropped, and any
+// other edge counts as reach says. Deeper callees are answered by reach, the conservative way.
+func (idx index) reachesAt(callee *ssa.Function, arg int, known map[int]*types.Named) bool {
+	info := idx[originOf(callee)]
+	if info == nil || !info.reach[arg] {
+		return false
+	}
+	if len(known) == 0 || info.direct[arg] {
+		return true
+	}
+	for _, e := range info.edges {
+		if e.param == arg && e.recv.matches(known) && idx.reaches(e.callee, e.arg) {
+			return true
+		}
+	}
+	return false
 }

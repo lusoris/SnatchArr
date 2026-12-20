@@ -15,16 +15,22 @@
 // and go.mod. Every dependency is loaded with its types (from export data), so fx and context calls
 // resolve by object identity, whatever the import form. golang.org/x/tools/go/ssa gives the data flow:
 // its phi nodes join the branches and loops of the source. The variables holding a start context
-// are followed through assignments, closures that something uses, local variables (a store of
-// another value overwrites them) and the context results of WithCancel, WithCancelCause,
+// are followed through assignments, closures that something calls or lets escape, local variables
+// (a store of another value overwrites them; a closure that is only called directly sees the
+// variable as it is at those calls) and the context results of WithCancel, WithCancelCause,
 // WithValue, errgroup.WithContext, signal.NotifyContext and of module helpers that return a child
 // of their argument. A call resolves to its function, its method through the receiver's type (a
 // promoted one through the embedded field, a generic one through its declaration), or for an
 // interface method to that method on every module type, instances of generic types included, that
 // implements the interface, narrowed to one type when the receiver is converted in the same
-// function. A hook held in a variable is every function assigned to the variable. Not followed:
-// contexts stored in struct fields, maps or channels, calls through function values other than
-// literals, receivers that arrive through parameters, and functions outside the module.
+// function, or when the receiver is a parameter of the function and the call site that passes the
+// context passes a value converted to the interface there (run(Safe{}, ctx)); a hook that is an
+// interface method value of a local variable is narrowed to the types assigned to the variable,
+// when every assignment is seen. A hook held in a variable is every function assigned to the
+// variable. Not followed: contexts stored in struct fields, maps or channels, calls through
+// function values other than literals, receivers that arrive through two or more parameters (or
+// a parameter, field or result of unknown type) and keep every implementer, interface method
+// values of variables whose assignments are not all seen, and functions outside the module.
 //
 // The load needs the go command and every module of the build graph in the module cache (or a
 // reachable proxy, as the caller's environment allows); a module it cannot get fails the scan.
@@ -122,44 +128,50 @@ func scan(ctx context.Context, root string, targets []target) ([]Finding, error)
 	return runLoads(ctx, root, loads)
 }
 
-// coverageGap returns an error for a file whose //go:build line a tag set on one of the targets
-// would select but no load selects: a clean result would not cover it, so the scan reports the
-// limit instead. A file only another platform selects is out of scope, as the targets say.
+// coverageGap returns an error for a file that some tag set would select on a target, though no
+// load for that target (same GOOS and GOARCH) selects it: a clean result would not cover it, so the
+// scan reports the limit instead. A load for another target does not make up for it, and a file
+// only another platform selects is out of scope, as the targets say.
 func coverageGap(root string, found tagScan, targets, loads []target) error {
 	for _, fc := range found.files {
-		if slices.ContainsFunc(loads, func(l target) bool { return fc.expr.Eval(l.satisfies) }) {
-			continue
-		}
-		if selectable(fc.expr, found.platform, targets) {
-			return fmt.Errorf("scan %s: %s is selected by a build tag set the scan does not load (%d loads: the default set, each custom tag alone, all together, per target); simplify its constraint", root, fc.path, len(loads))
+		for _, tgt := range targets {
+			if !selectableOn(fc.expr, found.platform, tgt) || loadedOn(fc.expr, tgt, loads) {
+				continue
+			}
+			return fmt.Errorf("scan %s: %s is selected on %s/%s by a build tag set the scan does not load (%d loads: the default set, each custom tag alone, all together, per target); simplify its constraint", root, fc.path, tgt.goos, tgt.goarch, len(loads))
 		}
 	}
 	return nil
 }
 
-// maxExprTags bounds the tags of one constraint that selectable tries every combination of.
+// loadedOn reports whether some load for the platform of tgt selects a file with constraint expr.
+func loadedOn(expr constraint.Expr, tgt target, loads []target) bool {
+	return slices.ContainsFunc(loads, func(l target) bool {
+		return l.goos == tgt.goos && l.goarch == tgt.goarch && expr.Eval(l.satisfies)
+	})
+}
+
+// maxExprTags bounds the tags of one constraint that selectableOn tries every combination of.
 const maxExprTags = 12
 
-// selectable reports whether some tag set selects a file with constraint expr on some target. A
+// selectableOn reports whether some tag set selects a file with constraint expr on target tgt. A
 // constraint with more than maxExprTags tags counts as selectable: it is not worked out.
-func selectable(expr constraint.Expr, platform map[string]bool, targets []target) bool {
+func selectableOn(expr constraint.Expr, platform map[string]bool, tgt target) bool {
 	tags := slices.DeleteFunc(appendTags(nil, expr), func(tag string) bool { return !customTag(platform, tag) })
 	slices.Sort(tags)
 	tags = slices.Compact(tags)
 	if len(tags) > maxExprTags {
 		return true
 	}
-	for _, tgt := range targets {
-		for mask := range 1 << len(tags) {
-			var set []string
-			for i, tag := range tags {
-				if mask&(1<<i) != 0 {
-					set = append(set, tag)
-				}
+	for mask := range 1 << len(tags) {
+		var set []string
+		for i, tag := range tags {
+			if mask&(1<<i) != 0 {
+				set = append(set, tag)
 			}
-			if expr.Eval(target{goos: tgt.goos, goarch: tgt.goarch, tags: set}.satisfies) {
-				return true
-			}
+		}
+		if expr.Eval(target{goos: tgt.goos, goarch: tgt.goarch, tags: set}.satisfies) {
+			return true
 		}
 	}
 	return false

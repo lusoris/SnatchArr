@@ -40,6 +40,8 @@ type passing struct {
 	arg      int
 	position int
 	callee   *ssa.Function
+	recv     recvTag              // the receiver of the interface call this passing stands for
+	known    map[int]*types.Named // callee parameters whose value is known at the call
 }
 
 // flowResult is what one walk found: a fixed deadline on a start context, and the calls that
@@ -62,7 +64,9 @@ type walker struct {
 	queue   []ssa.Value
 	site    map[ssa.Value]token.Pos
 	argPos  map[ssa.Value]int
-	kills   map[*ssa.Store]bool // stores of a value that is not a start context into a member cell
+	kills   map[*ssa.Store]bool   // stores of a value that is not a start context into a member cell
+	root    *ssa.Function         // the function the walk started in
+	tags    map[ssa.Value]recvTag // wrapper parameters reached from a tagged interface call
 	res     flowResult
 }
 
@@ -102,7 +106,7 @@ func (w *walker) nonMemberStores() map[*ssa.Store]bool {
 
 // walk is one walk from start with the given overwriting stores.
 func (p *program) walk(start ssa.Value, kills map[*ssa.Store]bool) *walker {
-	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills}
+	w := &walker{prog: p, members: map[ssa.Value]bool{}, site: map[ssa.Value]token.Pos{}, argPos: map[ssa.Value]int{}, kills: kills, root: rootOf(start), tags: map[ssa.Value]recvTag{}}
 	w.add(start)
 	for step := 0; len(w.queue) > 0 && step < maxWalkSteps; step++ {
 		v := w.queue[0]
@@ -175,12 +179,16 @@ func isCell(addr ssa.Value) bool {
 	return false
 }
 
-// capture adds the free variable of a closure that a member is bound to. A closure nothing uses
-// never runs, and a variable that no store of the start context reaches the closure or follows
-// it from holds something else when the closure runs.
+// capture adds the free variable of a closure that a member is bound to. A closure nothing calls
+// or lets escape never runs, and a variable that no store of the start context reaches when the
+// closure runs holds something else then (cellHolds).
 func (w *walker) capture(v ssa.Value, mc *ssa.MakeClosure) {
 	fn, ok := mc.Fn.(*ssa.Function)
-	if !ok || !closureUsed(mc) || !w.cellHolds(v, mc) {
+	if !ok {
+		return
+	}
+	use := closureUses(mc)
+	if !use.runs() || !w.cellHolds(v, mc, use) {
 		return
 	}
 	for i, b := range mc.Bindings {
@@ -226,14 +234,14 @@ func (w *walker) passStatic(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Fun
 			return
 		}
 	}
-	if w.inline(ci, v, callee, j) {
+	if w.inline(ci, v, callee, j, w.tags[v]) {
 		return
 	}
 	position := j + 1
 	if callee.Signature.Recv() != nil {
 		position = j
 	}
-	w.passed(ci, v, j, position, callee)
+	w.passed(ci, v, j, position, callee, w.tags[v])
 	w.viaSummary(ci, callee, j)
 }
 
@@ -245,18 +253,26 @@ func (w *walker) viaSummary(ci ssa.CallInstruction, callee *ssa.Function, j int)
 }
 
 // passInvoke handles a member as argument j of an interface method call: every module type that
-// implements the interface receives it as parameter j+1 of its method.
+// implements the interface receives it as parameter j+1 of its method. When the receiver is a
+// parameter of the walked function, each of those passings carries the receiver's position and
+// types, so that a caller that knows the receiver can drop the others.
 func (w *walker) passInvoke(ci ssa.CallInstruction, v ssa.Value, j int) {
-	for _, callee := range w.prog.implementers(ci.Common()) {
-		if !w.inline(ci, v, callee, j+1) {
-			w.passed(ci, v, j+1, j+1, callee)
-			w.viaSummary(ci, callee, j+1)
+	param, isParam := w.recvParam(ci.Common())
+	for _, im := range w.prog.implementers(ci.Common()) {
+		tag := recvTag{}
+		if isParam {
+			tag = recvTag{param: param, types: im.recvs}
 		}
+		if w.inline(ci, v, im.fn, j+1, tag) {
+			continue
+		}
+		w.passed(ci, v, j+1, j+1, im.fn, tag)
+		w.viaSummary(ci, im.fn, j+1)
 	}
 }
 
 // passed records one passing at the call's position, or at the call a wrapper was reached from.
-func (w *walker) passed(ci ssa.CallInstruction, v ssa.Value, arg, position int, callee *ssa.Function) {
+func (w *walker) passed(ci ssa.CallInstruction, v ssa.Value, arg, position int, callee *ssa.Function, tag recvTag) {
 	pos := ci.Pos()
 	if !pos.IsValid() {
 		pos = w.site[v]
@@ -264,13 +280,13 @@ func (w *walker) passed(ci ssa.CallInstruction, v ssa.Value, arg, position int, 
 	if written, ok := w.argPos[v]; ok {
 		position = written
 	}
-	w.res.passings = append(w.res.passings, passing{pos: pos, arg: arg, position: position, callee: callee})
+	w.res.passings = append(w.res.passings, passing{pos: pos, arg: arg, position: position, callee: callee, recv: tag, known: knownArgs(ci.Common())})
 }
 
 // inline follows parameter j of a function literal or wrapper callee in this walk, since neither
 // is an entry of the index: a literal is part of the function that holds it, a wrapper forwards
 // its parameters to the method it stands for. It reports whether callee was followed.
-func (w *walker) inline(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Function, j int) bool {
+func (w *walker) inline(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Function, j int, tag recvTag) bool {
 	if !isWrapper(callee) && isNamedFunc(callee) {
 		return false
 	}
@@ -286,6 +302,7 @@ func (w *walker) inline(ci ssa.CallInstruction, v ssa.Value, callee *ssa.Functio
 				w.site[param] = w.site[v]
 			}
 		}
+		w.tags[param] = tag
 		w.add(param)
 	}
 	return true

@@ -12,12 +12,20 @@ import (
 	"golang.org/x/tools/go/ssa"
 )
 
+// implementer is a method an interface call may reach, with the module types it is the method of
+// (several when the same function serves more than one).
+type implementer struct {
+	fn    *ssa.Function
+	recvs []*types.Named
+}
+
 // implementers lists the method an interface call may reach on every module type (or pointer to
 // it) that implements the interface, sorted by name. A method promoted through an embedded field
 // comes as a wrapper, which the walk follows into the field's own method. When the call's
 // receiver is a value converted to the interface in the same function, only that type's method
-// counts; a receiver that arrives through a parameter is not tracked.
-func (p *program) implementers(common *ssa.CallCommon) []*ssa.Function {
+// counts; a receiver that arrives through a parameter is narrowed later, at the call site that
+// passes a known value for it (recvTag).
+func (p *program) implementers(common *ssa.CallCommon) []implementer {
 	iface, ok := common.Value.Type().Underlying().(*types.Interface)
 	if !ok || common.Method == nil {
 		return nil
@@ -25,7 +33,7 @@ func (p *program) implementers(common *ssa.CallCommon) []*ssa.Function {
 	if conc := knownConcrete(common.Value); conc != nil {
 		if sel := types.NewMethodSet(conc).Lookup(common.Method.Pkg(), common.Method.Name()); sel != nil {
 			if fn := p.ssa.MethodValue(sel); fn != nil {
-				return []*ssa.Function{fn}
+				return []implementer{{fn: fn, recvs: nonNilNamed(derefNamed(conc))}}
 			}
 		}
 	}
@@ -49,12 +57,12 @@ func knownConcrete(v ssa.Value) types.Type {
 }
 
 // implementersOf is implementers for an interface and one of its methods.
-func (p *program) implementersOf(iface *types.Interface, method *types.Func) []*ssa.Function {
+func (p *program) implementersOf(iface *types.Interface, method *types.Func) []implementer {
 	key := implKey{iface: iface, name: method.Id()}
 	if cached, hit := p.impls[key]; hit {
 		return cached
 	}
-	var out []*ssa.Function
+	var out []implementer
 	for _, named := range p.named {
 		ptr := types.NewPointer(named)
 		if !types.Implements(ptr, iface) {
@@ -64,11 +72,17 @@ func (p *program) implementersOf(iface *types.Interface, method *types.Func) []*
 		if sel == nil {
 			continue
 		}
-		if fn := p.ssa.MethodValue(sel); fn != nil && !slices.Contains(out, fn) {
-			out = append(out, fn)
+		fn := p.ssa.MethodValue(sel)
+		if fn == nil {
+			continue
+		}
+		if i := slices.IndexFunc(out, func(im implementer) bool { return im.fn == fn }); i >= 0 {
+			out[i].recvs = append(out[i].recvs, named)
+		} else {
+			out = append(out, implementer{fn: fn, recvs: []*types.Named{named}})
 		}
 	}
-	slices.SortStableFunc(out, func(a, b *ssa.Function) int { return strings.Compare(funcKey(a), funcKey(b)) })
+	slices.SortStableFunc(out, func(a, b implementer) int { return strings.Compare(funcKey(a.fn), funcKey(b.fn)) })
 	p.impls[key] = out
 	return out
 }
@@ -103,18 +117,20 @@ func objKey(fn *types.Func) string {
 }
 
 // carriesContext reports whether a parameter of type t can hold the start context: context.Context
-// itself, or an interface of exactly its four methods, as a defined type declared as
-// `type D context.Context` is. Hook recognition keeps the exact isContext.
+// itself, or an interface of exactly its four methods, named (`type D context.Context`) or not
+// (`interface{ context.Context }`). Hook recognition keeps the exact isContext.
 func carriesContext(t types.Type) bool {
 	if isContext(t) {
 		return true
 	}
-	named, ok := types.Unalias(t).(*types.Named)
-	if !ok {
-		return false
+	var iface *types.Interface
+	switch u := types.Unalias(t).(type) {
+	case *types.Named:
+		iface, _ = u.Underlying().(*types.Interface)
+	case *types.Interface:
+		iface = u
 	}
-	iface, isIface := named.Underlying().(*types.Interface)
-	if !isIface || iface.NumMethods() != len(contextMethods) {
+	if iface == nil || iface.NumMethods() != len(contextMethods) {
 		return false
 	}
 	for i := range iface.NumMethods() {

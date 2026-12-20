@@ -173,28 +173,49 @@ func funcVar(info *types.Info, expr ast.Expr) *types.Var {
 }
 
 // recordAssignments notes the value of every assignment and variable declaration of pkg that
-// gives a variable of function type its value.
+// gives a variable of function type its value, and the facts about interface-valued local
+// variables that narrowReceiver needs.
 func (p *program) recordAssignments(pkg *packages.Package) {
+	info := pkg.TypesInfo
 	for _, f := range pkg.Syntax {
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch t := n.(type) {
 			case *ast.AssignStmt:
-				p.recordPairs(pkg.TypesInfo, t.Lhs, t.Rhs)
+				p.recordPairs(info, t.Lhs, t.Rhs)
 			case *ast.ValueSpec:
 				names := make([]ast.Expr, len(t.Names))
 				for i, id := range t.Names {
 					names[i] = id
 				}
-				p.recordPairs(pkg.TypesInfo, names, t.Values)
+				p.recordPairs(info, names, t.Values)
+			case *ast.RangeStmt:
+				p.taint(info, t.Key)
+				p.taint(info, t.Value)
+			case *ast.UnaryExpr:
+				if t.Op == token.AND {
+					p.taint(info, t.X)
+				}
 			}
 			return true
 		})
 	}
 }
 
-// recordPairs notes each value assigned to a function-typed variable, when the two sides pair up.
+// recordPairs notes each value assigned to a function-typed variable, when the two sides pair up,
+// and the same for an interface-valued variable. A declaration without values only declares; an
+// assignment whose sides do not pair up (a call with several results, a type assertion with ok)
+// leaves its variables unknown.
 func (p *program) recordPairs(info *types.Info, lhs, rhs []ast.Expr) {
+	if len(rhs) == 0 {
+		for _, l := range lhs {
+			p.recordLocal(info, l, nil)
+		}
+		return
+	}
 	if len(lhs) != len(rhs) {
+		for _, l := range lhs {
+			p.taint(info, l)
+		}
 		return
 	}
 	for i, l := range lhs {
@@ -202,11 +223,14 @@ func (p *program) recordPairs(info *types.Info, lhs, rhs []ast.Expr) {
 		if !ok {
 			continue
 		}
-		if v, isVar := info.ObjectOf(id).(*types.Var); isVar {
-			if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc {
-				p.vars[v] = append(p.vars[v], bound{info: info, expr: rhs[i]})
-			}
+		v, isVar := info.ObjectOf(id).(*types.Var)
+		if !isVar {
+			continue
 		}
+		if _, isFunc := v.Type().Underlying().(*types.Signature); isFunc {
+			p.vars[v] = append(p.vars[v], bound{info: info, expr: rhs[i]})
+		}
+		p.recordLocal(info, l, rhs[i])
 	}
 }
 
@@ -221,7 +245,7 @@ func (p *program) literalMessage(lit *ast.FuncLit) string {
 		return "fx start hook wraps its start context in a fixed deadline; pass the context on as it comes"
 	}
 	for _, ps := range res.passings {
-		if p.idx.reaches(ps.callee, ps.arg) {
+		if p.idx.reachesAt(ps.callee, ps.arg, ps.known) {
 			return "fx start hook passes its start context to " + funcKey(ps.callee) + " (argument " + strconv.Itoa(ps.position) +
 				"), which wraps it in a fixed deadline; fx already bounds start, so pass the context on as it comes"
 		}
@@ -231,7 +255,8 @@ func (p *program) literalMessage(lit *ast.FuncLit) string {
 
 // hookTargets names the functions a start hook that is not a literal may be: a function, a method
 // through its receiver (a promoted one as its wrapper), or for an interface method, that method
-// on every module type that implements the interface.
+// on every module type that implements the interface, narrowed when the receiver is a local
+// variable with known values (narrowReceiver).
 func (p *program) hookTargets(info *types.Info, hook ast.Expr) []*ssa.Function {
 	switch t := unwrap(hook).(type) {
 	case *ast.Ident:
@@ -251,7 +276,7 @@ func (p *program) hookTargets(info *types.Info, hook ast.Expr) []*ssa.Function {
 		}
 		if iface, isIface := sel.Recv().Underlying().(*types.Interface); isIface {
 			if m, ok := sel.Obj().(*types.Func); ok {
-				return p.implementersOf(iface, m)
+				return implementerFuncs(p.narrowReceiver(info, t.X, p.implementersOf(iface, m)))
 			}
 			return nil
 		}
@@ -286,7 +311,7 @@ func (p *program) paramReaches(fn *ssa.Function, n int) *ssa.Function {
 		return fn
 	}
 	for _, ps := range res.passings {
-		if p.idx.reaches(ps.callee, ps.arg) {
+		if p.idx.reachesAt(ps.callee, ps.arg, ps.known) {
 			return ps.callee
 		}
 	}

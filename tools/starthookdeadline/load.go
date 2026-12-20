@@ -83,9 +83,10 @@ type program struct {
 	named []*types.Named      // named non-interface types the module declares
 	lits  map[ast.Node]*ssa.Function
 	idx   index
-	impls map[implKey][]*ssa.Function
+	impls map[implKey][]implementer
 	rets  map[*ssa.Function]map[int][]int // function -> parameter -> results derived from it
 	vars  map[*types.Var][]bound          // function-valued variables -> values assigned to them
+	local map[*types.Var]*localVar        // interface-valued local variables -> their assignments
 }
 
 // implKey names an interface method for the implementer cache.
@@ -131,7 +132,7 @@ func loadProgram(ctx context.Context, root string, tgt target) (*program, error)
 	}
 	prog, ssaPkgs := ssautil.Packages(roots, ssa.BuilderMode(0))
 	prog.Build()
-	p := &program{fset: fset, root: root, ssa: prog, pkgs: roots, impls: map[implKey][]*ssa.Function{}}
+	p := &program{fset: fset, root: root, ssa: prog, pkgs: roots, impls: map[implKey][]implementer{}}
 	p.index(ssaPkgs)
 	return p, nil
 }
@@ -238,11 +239,14 @@ func skippedPackage(absRoot string, pkg *packages.Package) bool {
 // so the loads cannot report it. Each tag is tried on its own, and all together, in a later load:
 // the go command, not this package, decides which files a tag set selects.
 func discoverTags(ctx context.Context, root string) (tagScan, error) {
-	platform := platformNames(ctx)
+	platform, err := platformNames(ctx)
+	if err != nil {
+		return tagScan{}, fmt.Errorf("discover build tags: %w", err)
+	}
 	seen := map[string]bool{}
 	var constraints []fileConstraint
 	files := 0
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -252,7 +256,7 @@ func discoverTags(ctx context.Context, root string) (tagScan, error) {
 		if d.IsDir() {
 			return visitDir(root, path, d.Name())
 		}
-		if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+		if !isScannedFile(path, d) {
 			return nil
 		}
 		if files++; files > maxFiles {
@@ -273,6 +277,11 @@ func discoverTags(ctx context.Context, root string) (tagScan, error) {
 	}
 	slices.Sort(tags)
 	return tagScan{tags: tags, files: constraints, platform: platform}, nil
+}
+
+// isScannedFile reports whether the tag walk reads the entry: a regular non-test Go file.
+func isScannedFile(path string, d fs.DirEntry) bool {
+	return strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, "_test.go") && regularFile(path, d)
 }
 
 // tagScan is what the walk under the root found: the custom tags, the //go:build line of every
@@ -366,12 +375,33 @@ func appendTags(tags []string, expr constraint.Expr) []string {
 	return tags
 }
 
-// platformNames lists every GOOS and GOARCH value the toolchain knows, from go tool dist list. On
-// failure it returns an empty set: a platform name then costs one redundant load, nothing more.
-func platformNames(ctx context.Context) map[string]bool {
+// regularFile reports whether the walk entry is a regular file, or a symlink to one: reading a
+// named pipe, a socket or a device named x.go would block with no writer, and a check of ctx
+// before the read is no deadline on it. An entry that cannot be examined is left out.
+func regularFile(path string, d fs.DirEntry) bool {
+	if d.Type().IsRegular() {
+		return true
+	}
+	if d.Type()&fs.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// platformNames lists every GOOS and GOARCH value the toolchain knows, from go tool dist list. A
+// failure is an error: without the names a platform tag in a //go:build line would count as a
+// custom tag, and a load would set linux and windows together.
+func platformNames(ctx context.Context) (map[string]bool, error) {
 	out, err := exec.CommandContext(ctx, "go", "tool", "dist", "list").Output() // #nosec G204 -- fixed arguments
+	return parsePlatforms(out, err)
+}
+
+// parsePlatforms reads the output of go tool dist list; err is the error of the command. An error
+// or an output without a GOOS/GOARCH line is an error.
+func parsePlatforms(out []byte, err error) (map[string]bool, error) {
 	if err != nil {
-		return map[string]bool{}
+		return nil, fmt.Errorf("go tool dist list: %w", err)
 	}
 	names := map[string]bool{}
 	for line := range strings.Lines(string(out)) {
@@ -381,5 +411,8 @@ func platformNames(ctx context.Context) map[string]bool {
 			names[goarch] = true
 		}
 	}
-	return names
+	if len(names) == 0 {
+		return nil, errors.New("go tool dist list: no platforms listed")
+	}
+	return names, nil
 }
