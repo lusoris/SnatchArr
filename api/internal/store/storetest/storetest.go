@@ -30,6 +30,7 @@ import (
 
 	dbmigrate "github.com/golusoris/golusoris/db/migrate"
 	"github.com/golusoris/golusoris/testutil/pg"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/store"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
@@ -46,6 +47,9 @@ const (
 	// PreviousMajor is the server major version of PreviousMajorImage.
 	PreviousMajor = 17
 	templateName  = "snatcharr_template"
+	// DBTimeout bounds one database call a test makes, so a stuck query fails the test
+	// instead of hanging until the go test timeout.
+	DBTimeout = 30 * time.Second
 )
 
 // Main runs the package's tests around one shared Postgres. Call it from TestMain:
@@ -167,7 +171,7 @@ func New(t *testing.T) *store.Store {
 func Instance(t *testing.T, st *store.Store, now time.Time) uuid.UUID {
 	t.Helper()
 	instanceID := uuid.New()
-	_, err := st.Q().CreateInstance(t.Context(), sqlcgen.CreateInstanceParams{
+	_, err := st.Q().CreateInstance(testctx.Deadline(t, DBTimeout), sqlcgen.CreateInstanceParams{
 		ID: instanceID, Kind: "sonarr", Name: "storetest-" + instanceID.String(), BaseUrl: "http://arr.invalid",
 		ApiKeyEnc: []byte("placeholder"), Enabled: true, Source: "manual", CreatedAt: now,
 	})

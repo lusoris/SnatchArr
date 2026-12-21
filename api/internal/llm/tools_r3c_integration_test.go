@@ -19,6 +19,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/dlclients"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -27,6 +29,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/prowlarr"
 	"github.com/lusoris/SnatchArr/api/internal/seerr"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 type r3cDestructiveIDs struct {
@@ -822,7 +825,7 @@ func seedResolvedSeerrRequest(t *testing.T, f *mcpFixture, linkID, instID uuid.U
 	t.Helper()
 	now := f.clk.Now()
 	entID := int64(100)
-	err := f.st.Q().UpsertSeerrRequest(t.Context(), sqlcgen.UpsertSeerrRequestParams{
+	err := f.st.Q().UpsertSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertSeerrRequestParams{
 		LinkID:        linkID,
 		RequestID:     int32(reqID),
 		MediaType:     string(domain.SeerrMovie),
