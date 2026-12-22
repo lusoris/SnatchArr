@@ -9,7 +9,8 @@ that contains at least one `test(` call. A `fix(deps)` commit or a fix touching 
 tools/release/, tools/ci/, docs/ or an allowed lockfile counts as covered by the
 suite only when the Playwright JSON report of the full web e2e suite shows every
 configured project passed on the release head commit.
-Exact commit-and-PR exceptions in tools/ci/release_e2e_exceptions.json count
+Exceptions in tools/ci/release_e2e_exceptions.json match the full commit id and,
+when the commit subject contains a PR number, that PR number too. They count
 through their expiry date; stale exceptions fail the gate.
 A no-PR commit may be covered by a `covers:` line containing its full 40-hex commit id as a standalone hexadecimal token.
 """
@@ -702,6 +703,14 @@ SELF_TEST_CASES = (
 )
 
 
+COMMIT_ID_MARKER_CASES = (
+    ("full commit id marker", "feat(api): add endpoint", "full", 0),
+    ("12-hex prefix marker", "feat(api): add endpoint", "prefix", 1),
+    ("embedded commit id marker", "feat(api): add endpoint", "embedded", 1),
+    ("PR commit id marker", "feat(api): add endpoint (#15)", "full", 1),
+)
+
+
 PATH_CHANGE_CASES = (
     ("delete_non_served", "docs/a.md", None, 0),
     ("delete_served", "web/src/a.ts", None, 1),
@@ -850,12 +859,7 @@ def self_test() -> None:
         exception_count = (
             len(EXCEPTION_CASES) + len(NO_PR_EXCEPTION_CASES) + invalid_exception_cases(root)
         )
-        for name, subject, marker_form, want_exit in (
-            ("full commit id marker", "feat(api): add endpoint", "full", 0),
-            ("12-hex prefix marker", "feat(api): add endpoint", "prefix", 1),
-            ("embedded commit id marker", "feat(api): add endpoint", "embedded", 1),
-            ("PR commit id marker", "feat(api): add endpoint (#15)", "full", 1),
-        ):
+        for name, subject, marker_form, want_exit in COMMIT_ID_MARKER_CASES:
             try:
                 commit_id_marker_case(root, name.replace(" ", "_"), subject, marker_form, want_exit)
             except (CheckError, SelfTestError) as error:
@@ -870,7 +874,12 @@ def self_test() -> None:
                 check_path_change_case(root, name, source, destination, want_exit)
             except (CheckError, SelfTestError) as error:
                 raise SelfTestError(f"self-test '{name}': {error}") from error
-    count = len(SELF_TEST_CASES) + len(PATH_CHANGE_CASES) + exception_count
+    count = (
+        len(SELF_TEST_CASES)
+        + len(COMMIT_ID_MARKER_CASES)
+        + len(PATH_CHANGE_CASES)
+        + exception_count
+    )
     print(f"release e2e self-test: {count} cases behaved as required")
 
 

@@ -62,9 +62,10 @@ test('1010: Radarr policy preflight table shows allowed, original-only and skipp
 	page
 }) => {
 	const stub = await startProfileStub();
-	const csrf = await signIn(page);
+	let csrf = '';
 	let instanceId: string | undefined;
 	try {
+		csrf = await signIn(page);
 		instanceId = await createRadarr(page, csrf, stub.url);
 		await openPolicy(page, instanceId);
 		const table = page.getByRole('table', {
@@ -90,9 +91,9 @@ test('1010: Radarr policy preflight table shows allowed, original-only and skipp
 
 test('1010: a viewer gets 403 for foreign-search preflight', async ({ page }) => {
 	const stub = await startProfileStub();
-	const adminCsrf = await signIn(page);
 	let instanceId: string | undefined;
 	try {
+		const adminCsrf = await signIn(page);
 		instanceId = await createRadarr(page, adminCsrf, stub.url);
 		await signInAsViewer(page, `e2e-viewer-1010-${uniqueSuffix()}`);
 		const response = await page.request.get(
@@ -117,9 +118,10 @@ test('1010: upstream preflight failure shows an error instead of an empty table'
 	page
 }) => {
 	const stub = await startProfileStub(503);
-	const csrf = await signIn(page);
+	let csrf = '';
 	let instanceId: string | undefined;
 	try {
+		csrf = await signIn(page);
 		instanceId = await createRadarr(page, csrf, stub.url);
 		await openPolicy(page, instanceId);
 		const preflightAlert = page

@@ -56,6 +56,27 @@ const LIDARR_QUEUE_RESPONSE = {
 	]
 };
 
+// Fully mapped and rejection-free: a fixable queue message could import this file.
+const LIDARR_IMPORT_CANDIDATE = {
+	id: 1,
+	path: '/downloads/Foreign.Album.Release/01-track.flac',
+	name: '01-track.flac',
+	size: 1000,
+	downloadId: 'lidarr-993-download',
+	artist: { id: 77 },
+	album: { id: 88 },
+	albumReleaseId: 89,
+	tracks: [{ id: 99 }],
+	quality: { quality: { id: 4, name: 'FLAC' } },
+	rejections: []
+};
+
+// The queue is empty once the stub has accepted a removal.
+function queueAfter(removals: number): object {
+	if (removals === 0) return LIDARR_QUEUE_RESPONSE;
+	return { ...LIDARR_QUEUE_RESPONSE, totalRecords: 0, records: [] };
+}
+
 // Start a Lidarr-shaped queue stub that records removals and commands.
 async function startLidarrStub(): Promise<LidarrStub> {
 	const deletes: DeleteRecord[] = [];
@@ -63,11 +84,11 @@ async function startLidarrStub(): Promise<LidarrStub> {
 	const server = http.createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 		if (req.method === 'GET' && url.pathname === '/api/v1/queue') {
-			writeJson(res, LIDARR_QUEUE_RESPONSE);
+			writeJson(res, queueAfter(deletes.length));
 			return;
 		}
 		if (req.method === 'GET' && url.pathname === '/api/v1/manualimport') {
-			writeJson(res, []);
+			writeJson(res, [LIDARR_IMPORT_CANDIDATE]);
 			return;
 		}
 		if (req.method === 'DELETE' && url.pathname === '/api/v1/queue/1') {

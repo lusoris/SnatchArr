@@ -195,7 +195,7 @@ async function setInstancePriority(
 	expect(response.status(), await response.text()).toBe(200);
 }
 
-// Waits for enough completed observations to cover a bounded number of reconciler ticks.
+// Wait for observation requests; writes from the latest tick may still be in flight.
 async function waitForObservations(stub: PriorityStub, minimum: number): Promise<void> {
 	await expect
 		.poll(() => stub.observations, {
@@ -221,8 +221,67 @@ async function cleanup(
 	}
 }
 
+// Create both discovery instances, import their clients and return the discovered rows.
+async function seedDiscovered(
+	page: Page,
+	csrf: string,
+	suffix: string,
+	discoveryUrls: [string, string],
+	instanceIds: string[],
+	clientIds: string[]
+): Promise<DownloadClientRow[]> {
+	const [highUrl, lowUrl] = discoveryUrls;
+	instanceIds.push(await createDiscoveryInstance(page, csrf, `e2e-1014-high-${suffix}`, highUrl));
+	instanceIds.push(await createDiscoveryInstance(page, csrf, `e2e-1014-low-${suffix}`, lowUrl));
+	await setInstancePriority(page, csrf, instanceIds[0], 10);
+	await setInstancePriority(page, csrf, instanceIds[1], 90);
+	await discover(page, csrf, instanceIds[0]);
+	await discover(page, csrf, instanceIds[1]);
+	const clientsResponse = await page.request.get('/api/v1/download-clients', {
+		timeout: REQUEST_TIMEOUT_MS
+	});
+	expect(clientsResponse.status()).toBe(200);
+	const clients = (await clientsResponse.json()) as DownloadClientRow[];
+	const discovered = clients.filter((row) => row.name.endsWith(suffix));
+	clientIds.push(...discovered.map((client) => client.id));
+	expect(clientIds).toHaveLength(2);
+	return discovered;
+}
+
+// Drive the pause, manual resume and release phases against an acting client.
+async function checkRelease(qbit: PriorityStub): Promise<void> {
+	const stops = () => qbit.writes.filter((write) => write.path.endsWith('/stop'));
+	const starts = () => qbit.writes.filter((write) => write.path.endsWith('/start'));
+	await expect
+		.poll(stops, { timeout: RECONCILE_TIMEOUT_MS, intervals: [1_000] })
+		.toEqual([{ path: '/api/v2/torrents/stop', hashes: ['b'.repeat(40)] }]);
+
+	const afterPause = qbit.observations;
+	qbit.state.high = 'stoppedUP';
+	await waitForObservations(qbit, afterPause + 2);
+	await expect
+		.poll(starts, { timeout: RECONCILE_TIMEOUT_MS, intervals: [1_000] })
+		.toEqual([{ path: '/api/v2/torrents/start', hashes: ['b'.repeat(40)] }]);
+
+	const afterResume = qbit.observations;
+	qbit.state.high = 'queuedDL';
+	await waitForObservations(qbit, afterResume + 2);
+	await expect.poll(stops, { timeout: RECONCILE_TIMEOUT_MS, intervals: [1_000] }).toHaveLength(2);
+	expect(stops()[1]).toEqual({ path: '/api/v2/torrents/stop', hashes: ['b'.repeat(40)] });
+
+	const afterSecondPause = qbit.observations;
+	qbit.state.high = 'stoppedUP';
+	qbit.state.low = 'downloading';
+	await waitForObservations(qbit, afterSecondPause + 1);
+
+	const afterUserResume = qbit.observations;
+	qbit.state.low = 'stoppedDL';
+	await waitForObservations(qbit, afterUserResume + 2);
+	expect(starts()).toHaveLength(1);
+}
+
 test('1014: a manual resume releases SnatchArr pause ownership', async ({ page }) => {
-	test.setTimeout(180_000);
+	test.setTimeout(240_000); // Includes one additional bounded observe-mode wait.
 	const suffix = uniqueSuffix();
 	const highCategory = `e2e-1014-high-${suffix}`;
 	const lowCategory = `e2e-1014-low-${suffix}`;
@@ -234,51 +293,22 @@ test('1014: a manual resume releases SnatchArr pause ownership', async ({ page }
 	const clientIds: string[] = [];
 	try {
 		csrf = await signIn(page);
-		instanceIds.push(
-			await createDiscoveryInstance(page, csrf, `e2e-1014-high-${suffix}`, highDiscovery.url)
+		const discovered = await seedDiscovered(
+			page,
+			csrf,
+			suffix,
+			[highDiscovery.url, lowDiscovery.url],
+			instanceIds,
+			clientIds
 		);
-		instanceIds.push(
-			await createDiscoveryInstance(page, csrf, `e2e-1014-low-${suffix}`, lowDiscovery.url)
-		);
-		await setInstancePriority(page, csrf, instanceIds[0], 10);
-		await setInstancePriority(page, csrf, instanceIds[1], 90);
-		await discover(page, csrf, instanceIds[0]);
-		await discover(page, csrf, instanceIds[1]);
-		const clientsResponse = await page.request.get('/api/v1/download-clients', {
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(clientsResponse.status()).toBe(200);
-		const clients = (await clientsResponse.json()) as DownloadClientRow[];
-		for (const client of clients.filter((row) => row.name.endsWith(suffix))) {
-			clientIds.push(client.id);
-			await enableAct(page, csrf, client);
-		}
-		expect(clientIds).toHaveLength(2);
-		await waitForObservations(qbit, 2);
-		const stops = () => qbit.writes.filter((write) => write.path.endsWith('/stop'));
-		const starts = () => qbit.writes.filter((write) => write.path.endsWith('/start'));
-		expect(stops()).toEqual([{ path: '/api/v2/torrents/stop', hashes: ['b'.repeat(40)] }]);
+		const beforeObserve = qbit.observations;
+		await waitForObservations(qbit, beforeObserve + 2);
+		expect(qbit.writes).toEqual([]);
 
-		const afterPause = qbit.observations;
-		qbit.state.high = 'stoppedUP';
-		await waitForObservations(qbit, afterPause + 2);
-		expect(starts()).toEqual([{ path: '/api/v2/torrents/start', hashes: ['b'.repeat(40)] }]);
-
-		const afterResume = qbit.observations;
-		qbit.state.high = 'queuedDL';
-		await waitForObservations(qbit, afterResume + 2);
-		expect(stops()).toHaveLength(2);
-		expect(stops()[1]).toEqual({ path: '/api/v2/torrents/stop', hashes: ['b'.repeat(40)] });
-
-		const afterSecondPause = qbit.observations;
-		qbit.state.high = 'stoppedUP';
-		qbit.state.low = 'downloading';
-		await waitForObservations(qbit, afterSecondPause + 1);
-
-		const afterUserResume = qbit.observations;
-		qbit.state.low = 'stoppedDL';
-		await waitForObservations(qbit, afterUserResume + 2);
-		expect(starts()).toHaveLength(1);
+		const beforeAct = qbit.observations;
+		for (const client of discovered) await enableAct(page, csrf, client);
+		await waitForObservations(qbit, beforeAct + 2);
+		await checkRelease(qbit);
 	} finally {
 		await cleanup(page, csrf, instanceIds, clientIds, [qbit, highDiscovery, lowDiscovery]);
 	}

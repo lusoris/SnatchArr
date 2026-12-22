@@ -48,6 +48,11 @@ const servedProject = {
 	}
 };
 
+// Feature tests that PUT /api/v1/settings. The route replaces the whole object, so they run one at
+// a time in features-settings; a new writer belongs in this list.
+const settingsWriters =
+	/(^|\/)features\/(559-instance-priority|854-mcp-config|883-mcp-schema-enums|940-notify-update-keeps-config|943-update-keeps-optional|1172-user-agent-setting)\.test\.ts/;
+
 // Project patterns name files directly under e2e/, so a feature test's slug cannot pull it into
 // a project that runs without the features session.
 export default defineConfig({
@@ -145,7 +150,7 @@ export default defineConfig({
 							{
 								name: 'features',
 								testMatch: /(^|\/)features\/[^/]+\.test\.ts/,
-								testIgnore: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
+								testIgnore: [/(^|\/)features\/\d+-adult-[^/]+\.test\.ts/, settingsWriters],
 								dependencies: ['features-auth'],
 								use: { browserName: 'chromium', storageState: featuresAuthFile }
 							},
@@ -155,6 +160,14 @@ export default defineConfig({
 								name: 'features-adult',
 								testMatch: /(^|\/)features\/\d+-adult-[^/]+\.test\.ts/,
 								dependencies: ['features-auth'],
+								workers: 1,
+								use: { browserName: 'chromium', storageState: featuresAuthFile }
+							},
+							// Settings writers; after sweep and mcp-sweep, which save settings too.
+							{
+								name: 'features-settings',
+								testMatch: settingsWriters,
+								dependencies: ['features-auth', 'sweep', 'mcp-sweep'],
 								workers: 1,
 								use: { browserName: 'chromium', storageState: featuresAuthFile }
 							},

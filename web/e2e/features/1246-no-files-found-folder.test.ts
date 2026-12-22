@@ -141,7 +141,7 @@ test('1246: no-files items act only when the parent lists the job folder', async
 		);
 		expect(listedStrikes.status()).toBe(200);
 		expect(missingStrikes.status()).toBe(200);
-		expect(listed.deletes.length + (await listedStrikes.json()).length).toBeGreaterThan(0);
+		expect(listed.deletes).toEqual([1]);
 		expect((await missingStrikes.json()).length).toBe(0);
 		expect(missing.deletes).toEqual([]);
 	} finally {

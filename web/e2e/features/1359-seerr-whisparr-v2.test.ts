@@ -164,6 +164,23 @@ async function deleteSeerrLink(page: Page, csrf: string, linkID: string): Promis
 	expect([204, 404]).toContain(response.status());
 }
 
+// Run one sync on the link and assert that only the Sonarr instance resolved its request.
+async function checkSync(page: Page, csrf: string, linkID: string): Promise<void> {
+	const response = await page.request.post(`/api/v1/seerr/${linkID}/sync`, {
+		headers: { 'X-CSRF-Token': csrf },
+		timeout: REQUEST_TIMEOUT_MS
+	});
+	expect(response.status()).toBe(200);
+	const result = (await response.json()) as {
+		seen: number;
+		resolved: number;
+		unresolved: number;
+	};
+	expect(result.seen).toBe(2);
+	expect(result.resolved).toBe(1);
+	expect(result.unresolved).toBe(1);
+}
+
 test('1359: a TVDB Seerr request skips Whisparr v2 and queries Sonarr', async ({ page }) => {
 	test.setTimeout(60_000);
 	const suffix = uniqueSuffix();
@@ -188,26 +205,17 @@ test('1359: a TVDB Seerr request skips Whisparr v2 and queries Sonarr', async ({
 			seerr.url,
 			instanceIDs[1]
 		);
-		const response = await page.request.post(`/api/v1/seerr/${linkID}/sync`, {
-			headers: { 'X-CSRF-Token': csrf },
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(response.status()).toBe(200);
-		const result = (await response.json()) as {
-			seen: number;
-			resolved: number;
-			unresolved: number;
-		};
-		expect(result.seen).toBe(2);
-		expect(result.resolved).toBe(1);
-		expect(result.unresolved).toBe(1);
+		await checkSync(page, csrf, linkID);
 		expect(sonarr.requests).toContain('/api/v3/series?tvdbId=1234');
 		expect(sonarr.requests).not.toContain('/api/v3/series?tvdbId=2345');
 		expect(whisparr.requests).not.toContain('/api/v3/series?tvdbId=1234');
 		expect(whisparr.requests).not.toContain('/api/v3/series?tvdbId=2345');
 	} finally {
-		if (linkID) await deleteSeerrLink(page, csrf, linkID);
-		await deleteRows(page, csrf, 'instances', instanceIDs);
-		await Promise.allSettled([sonarr.close(), whisparr.close(), seerr.close()]);
+		try {
+			if (linkID) await deleteSeerrLink(page, csrf, linkID);
+			await deleteRows(page, csrf, 'instances', instanceIDs);
+		} finally {
+			await Promise.all([sonarr.close(), whisparr.close(), seerr.close()]);
+		}
 	}
 });

@@ -5,7 +5,7 @@
 // covers: #1025 #1149
 
 import http from 'node:http';
-import { expect, request, test, type APIResponse } from '@playwright/test';
+import { expect, request, test, type APIResponse, type Page } from '@playwright/test';
 import { createRow, deleteRows, signIn, uniqueSuffix } from './layout-fixtures.js';
 import { listenStub, proxyHeaders, type StubHandle } from './feature-helpers.js';
 
@@ -70,55 +70,70 @@ async function assertViewerForbidden(instanceId: string): Promise<void> {
 	}
 }
 
+// Create one enabled instance on a test-owned stub.
+async function createStubInstance(
+	page: Page,
+	csrf: string,
+	kind: 'sonarr' | 'lidarr',
+	suffix: string,
+	baseUrl: string
+): Promise<string> {
+	return createRow(page, csrf, 'instances', {
+		name: `e2e-1025-${kind}-${suffix}`,
+		kind,
+		base_url: baseUrl,
+		api_key: 'fake-api-key-0123456789',
+		enabled: true
+	});
+}
+
+// Assert the admin result, the viewer denial and the invalid item ID on a Sonarr instance.
+async function checkSonarrTitles(page: Page, instanceId: string): Promise<void> {
+	const adminRes = await page.request.get(foreignTitlesUrl(instanceId, 7), {
+		timeout: REQUEST_TIMEOUT_MS
+	});
+	expect(adminRes.status()).toBe(200);
+	const body = (await adminRes.json()) as {
+		language: string;
+		titles: Array<{ title: string; source: string }>;
+		tvdb: string;
+	};
+	expect(body.language).toBe('de');
+	expect(body.titles).toEqual([{ title: 'Der Titel', source: 'arr' }]);
+	expect(body.tvdb).toBe('disabled');
+	await assertViewerForbidden(foreignTitlesUrl(instanceId, 7));
+	await expectProblem(
+		await page.request.get(foreignTitlesUrl(instanceId, 0), { timeout: REQUEST_TIMEOUT_MS }),
+		400
+	);
+}
+
 // 1025 and 1149: aliases are language-filtered, admin-only, and use problem documents on errors.
 test('1025/1149: foreign titles returns local aliases and validates access and IDs', async ({
 	page
 }) => {
-	const csrf = await signIn(page);
 	const suffix = uniqueSuffix();
 	const stub = await startSonarrStub();
-	const otherStub = await startSonarrStub();
+	let otherStub: StubHandle | undefined;
+	let csrf = '';
 	const instanceIds: string[] = [];
 	try {
-		const sonarrId = await createRow(page, csrf, 'instances', {
-			name: `e2e-1025-sonarr-${suffix}`,
-			kind: 'sonarr',
-			base_url: stub.url,
-			api_key: 'fake-api-key-0123456789',
-			enabled: true
-		});
+		csrf = await signIn(page);
+		otherStub = await startSonarrStub();
+		const sonarrId = await createStubInstance(page, csrf, 'sonarr', suffix, stub.url);
 		instanceIds.push(sonarrId);
-		const adminRes = await page.request.get(foreignTitlesUrl(sonarrId, 7), {
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(adminRes.status()).toBe(200);
-		const body = (await adminRes.json()) as {
-			language: string;
-			titles: Array<{ title: string; source: string }>;
-			tvdb: string;
-		};
-		expect(body.language).toBe('de');
-		expect(body.titles).toEqual([{ title: 'Der Titel', source: 'arr' }]);
-		expect(body.tvdb).toBe('disabled');
-		await assertViewerForbidden(foreignTitlesUrl(sonarrId, 7));
-		await expectProblem(
-			await page.request.get(foreignTitlesUrl(sonarrId, 0), { timeout: REQUEST_TIMEOUT_MS }),
-			400
-		);
-		const otherKindId = await createRow(page, csrf, 'instances', {
-			name: `e2e-1025-lidarr-${suffix}`,
-			kind: 'lidarr',
-			base_url: otherStub.url,
-			api_key: 'fake-api-key-0123456789',
-			enabled: true
-		});
+		await checkSonarrTitles(page, sonarrId);
+		const otherKindId = await createStubInstance(page, csrf, 'lidarr', suffix, otherStub.url);
 		instanceIds.push(otherKindId);
 		await expectProblem(
 			await page.request.get(foreignTitlesUrl(otherKindId, 7), { timeout: REQUEST_TIMEOUT_MS }),
 			422
 		);
 	} finally {
-		await deleteRows(page, csrf, 'instances', instanceIds);
-		await Promise.all([stub.close(), otherStub.close()]);
+		try {
+			await deleteRows(page, csrf, 'instances', instanceIds);
+		} finally {
+			await Promise.all([stub.close(), otherStub?.close()]);
+		}
 	}
 });

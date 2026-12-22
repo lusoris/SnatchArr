@@ -87,11 +87,13 @@ test('917: the download clients page keeps its scroll budget with the add form i
 						);
 					if (boxes.length !== 2) return false;
 					const [kind, field] = boxes;
-					expect(Math.abs(kind.y - field.y), 'kind and name sit in one row').toBeLessThanOrEqual(4);
-					expect(field.x - kind.x, 'name sits in the second column').toBeGreaterThan(100);
-					return true;
+					return Math.abs(kind.y - field.y) <= 4 && field.x - kind.x > 100;
 				},
-				{ timeout: REQUEST_TIMEOUT_MS, intervals: [100, 250, 500] }
+				{
+					message: 'kind and name share one row, name in the second column',
+					timeout: REQUEST_TIMEOUT_MS,
+					intervals: [100, 250, 500]
+				}
 			)
 			.toBe(true);
 

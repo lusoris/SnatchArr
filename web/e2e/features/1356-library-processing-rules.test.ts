@@ -195,6 +195,49 @@ async function expectViewerDenied(page: Page, suffix: string, input: RuleInput):
 	}
 }
 
+// Run every cleanup step even when an earlier one throws, then surface all failures.
+async function runCleanup(steps: Array<() => Promise<void>>): Promise<void> {
+	const failures: unknown[] = [];
+	for (const step of steps) {
+		try {
+			await step();
+		} catch (error) {
+			failures.push(error);
+		}
+	}
+	if (failures.length > 0) throw new AggregateError(failures, failures.map(String).join('\n'));
+}
+
+// Remove what the test created (empty ids were never created) and restore a module state that was read.
+async function removeFixtures(
+	page: Page,
+	csrf: string,
+	ruleIds: string[],
+	instanceId: string,
+	originalEnabled: boolean | undefined
+): Promise<void> {
+	const steps = ruleIds.filter(Boolean).map((id) => () => deleteRule(page, csrf, id));
+	if (instanceId) steps.push(() => deleteRows(page, csrf, 'instances', [instanceId]));
+	if (originalEnabled !== undefined) {
+		steps.push(() => setModule(page, csrf, originalEnabled));
+	}
+	await runCleanup(steps);
+}
+
+// Open the Modules tab and wait for the rules editor of the enabled module.
+async function openRulesEditor(page: Page): Promise<void> {
+	await page.goto('/system?tab=modules', {
+		timeout: REQUEST_TIMEOUT_MS,
+		waitUntil: 'domcontentloaded'
+	});
+	await expect(
+		page.getByRole('heading', {
+			level: 3,
+			name: /library processing rules|regeln für die bibliotheksverarbeitung/i
+		})
+	).toBeVisible();
+}
+
 test('1356: library rules edit, resolve precedence, conflict, and viewer denial', async ({
 	page
 }) => {
@@ -207,21 +250,13 @@ test('1356: library rules edit, resolve precedence, conflict, and viewer denial'
 	let instanceId = '';
 	let generalId = '';
 	let specificId = '';
-	let moduleWasEnabled = false;
+	let originalEnabled: boolean | undefined;
 	try {
-		moduleWasEnabled = (await getModule(page)).enabled;
+		originalEnabled = (await getModule(page)).enabled;
+		expect(originalEnabled, 'library processing is disabled by default').toBe(false);
 		instanceId = await createInstance(page, csrf, instanceName);
-		if (!moduleWasEnabled) await enableModuleInUi(page);
-		await page.goto('/system?tab=modules', {
-			timeout: REQUEST_TIMEOUT_MS,
-			waitUntil: 'domcontentloaded'
-		});
-		await expect(
-			page.getByRole('heading', {
-				level: 3,
-				name: /library processing rules|regeln für die bibliotheksverarbeitung/i
-			})
-		).toBeVisible();
+		await enableModuleInUi(page);
+		await openRulesEditor(page);
 
 		const general: RuleInput = {
 			scope: 'library',
@@ -244,9 +279,7 @@ test('1356: library rules edit, resolve precedence, conflict, and viewer denial'
 		await expectResolved(page, instanceId, itemId, rootPath, generalId, 'library');
 		await expectViewerDenied(page, suffix, specific);
 	} finally {
-		if (specificId) await deleteRule(page, csrf, specificId);
-		if (generalId) await deleteRule(page, csrf, generalId);
-		if (instanceId) await deleteRows(page, csrf, 'instances', [instanceId]);
-		if (!moduleWasEnabled) await setModule(page, csrf, false);
+		const ruleIds = [specificId, generalId];
+		await removeFixtures(page, csrf, ruleIds, instanceId, originalEnabled);
 	}
 });
