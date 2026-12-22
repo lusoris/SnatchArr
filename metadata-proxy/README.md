@@ -36,17 +36,19 @@ Startup fails immediately with a wrapped error when no listener is configured, a
 
 `metadata_proxy.refuse_hosts` is the proxy's own list. It is separate from the proxy bypass list that each app needs, and filling one does not fill the other. It is empty by default. While it is empty, this second line of defence is off, yet the proxy still starts and reports ready. A host that is missing from an app's bypass list is then tunnelled in `log` mode.
 
-1. Fill `refuse_hosts` with the public host of every indexer and download client configured in every app. The entries are host names or leading-dot suffixes. IP literals are rejected at startup, and `refuse_hosts` does not cover a target that an app addresses by IP.
-2. Restart the proxy. The host lists are compiled once at startup, so editing the file or sending `SIGHUP` does not change what a running proxy refuses.
+1. Fill `refuse_hosts` with the public host of every indexer and download client configured in every app. The entries are host names or leading-dot suffixes. IP literals are rejected at startup, and `refuse_hosts` does not cover a target that an app addresses by IP. Add each public address that an app uses directly to `denied_prefixes` instead, as `/32` for IPv4 or `/128` for IPv6 (for example `198.51.100.7/32`).
+2. Restart the proxy. The lists are compiled once at startup, so editing the file or sending `SIGHUP` does not change what a running proxy refuses.
 3. While the proxy runs in `log` mode, verify each entry with a `CONNECT` through one of its listeners. `enforce` mode cannot prove the entry, because it also refuses every unlisted host with the same result. Replace `indexer.example.com` with the host from your entry, and for a suffix entry use a host name under that suffix:
 
 ```bash
 curl -sS -o /dev/null -w '%{http_connect}\n' --noproxy '' --proxy http://127.0.0.1:8081 https://indexer.example.com:443/
 ```
 
-The expected output is `403`, and `curl` also reports a failed tunnel and exits non-zero. A `403` alone is not proof, because a refused port or IP address returns it too. Confirm that the proxy log has a line with `"metadata-proxy: tunnel finished"`, your host and `result=refused_host` (the exact layout depends on the log format), or that `metadata_proxy_tunnels_total{app="sonarr",result="refused_host"}` on `/metrics` of the admin listener has increased. The `host` label of that metric does not name a host outside `allow_hosts`, so the log line is what identifies your entry.
+The expected output is `403`, and `curl` also reports a failed tunnel and exits non-zero. A `403` alone is not proof, because a refused port or IP address returns it too. The proof is a proxy log line with `"metadata-proxy: tunnel finished"`, your host and `result=refused_host` (the exact layout depends on the log format). Do not use `metadata_proxy_tunnels_total` as proof: its `host` label does not name a host outside `allow_hosts`, and any other request through the same listener can increase the same counter.
 
 An output of `200`, `502`, `503` or `504` means the entry did not match, because the request passed the host check and went on to the tunnel limit (`503`) or the dial (`200`, `502`, `504`). A `200` also means that `curl` sent one `GET /` request to the host. With `000` (for example, the proxy is unreachable) or `400` (malformed target) the host check did not run, so look at the log, fix the cause and repeat.
+
+Check each address in `denied_prefixes` with the same command and the address as the target, for example `https://198.51.100.7:443/` (an IPv6 address goes in square brackets). The output is again `403`, and the log line names the address with `result=refused_ip`.
 
 ## Running locally
 
