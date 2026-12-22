@@ -90,6 +90,33 @@ func newTestAdminFXApp(cfgFile, adminAddr string) *fx.App {
 	)
 }
 
+// isAddrInUse recognizes Unix and Winsock address conflicts through wrapped errors.
+func isAddrInUse(err error) bool {
+	return errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.Errno(10048))
+}
+
+// TestIsAddrInUse covers wrapped platform errors, unrelated errors and nil.
+func TestIsAddrInUse(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"wrapped EADDRINUSE", fmt.Errorf("listen: %w", syscall.EADDRINUSE), true},
+		{"wrapped Winsock", fmt.Errorf("listen: %w", syscall.Errno(10048)), true},
+		{"other errno", fmt.Errorf("listen: %w", syscall.EACCES), false},
+		{"nil", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := isAddrInUse(tc.err); got != tc.want {
+				t.Fatalf("isAddrInUse(%v) = %t, want %t", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
 // startAdminAppRetry reserves an admin port and starts fxApp up to maxAdminStartAttempts times on EADDRINUSE.
 func startAdminAppRetry(
 	ctx context.Context,
@@ -107,7 +134,7 @@ func startAdminAppRetry(
 			return fxApp, adminAddr, errs, nil
 		}
 		errs = append(errs, err)
-		if !errors.Is(err, syscall.EADDRINUSE) {
+		if !isAddrInUse(err) {
 			return nil, "", errs, err
 		}
 	}
@@ -220,7 +247,7 @@ func TestStartTestAdminAppRetriesOnAddrInUse(t *testing.T) {
 			}
 			return reservePort(t)
 		})
-		if len(errs) != 1 || !errors.Is(errs[0], syscall.EADDRINUSE) {
+		if len(errs) != 1 || !isAddrInUse(errs[0]) {
 			t.Fatalf("attempt errs = %v, want 1 EADDRINUSE error", errs)
 		}
 		assertAdminProbeOK(t, &http.Client{Timeout: 5 * time.Second}, adminAddr, "/livez", "")
@@ -235,23 +262,27 @@ func TestStartTestAdminAppRetriesOnAddrInUse(t *testing.T) {
 			calls++
 			return heldPort
 		})
-		if calls != maxAdminStartAttempts || len(errs) != maxAdminStartAttempts || !errors.Is(err, syscall.EADDRINUSE) {
+		if calls != maxAdminStartAttempts || len(errs) != maxAdminStartAttempts || !isAddrInUse(err) {
 			t.Fatalf("calls=%d len(errs)=%d err=%v, want %d EADDRINUSE attempts", calls, len(errs), err, maxAdminStartAttempts)
 		}
 	})
 
-	t.Run("negative: non-EADDRINUSE error fails at once without retry", func(t *testing.T) {
-		t.Parallel()
-		badCfg := writeTestAdminConfig(t, "metadata_proxy:\n  mode: enforce\n  listeners:\n    - app: sonarr\n      port: 18081\n")
-		var calls int
-		_, _, errs, err := startAdminAppRetry(t.Context(), badCfg, func() int {
-			calls++
-			return reservePort(t)
-		})
-		if calls != 1 || len(errs) != 1 || err == nil || errors.Is(err, syscall.EADDRINUSE) {
-			t.Fatalf("calls=%d len(errs)=%d err=%v, want 1 non-EADDRINUSE failure", calls, len(errs), err)
-		}
+	t.Run("negative: non-EADDRINUSE error fails at once without retry", assertAdminStartFailsAtOnce)
+}
+
+// assertAdminStartFailsAtOnce verifies that invalid configuration never triggers a bind retry.
+func assertAdminStartFailsAtOnce(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+	badCfg := writeTestAdminConfig(t, "metadata_proxy:\n  mode: enforce\n  listeners:\n    - app: sonarr\n      port: 18081\n")
+	var calls int
+	_, _, errs, err := startAdminAppRetry(t.Context(), badCfg, func() int {
+		calls++
+		return reservePort(t)
 	})
+	if calls != 1 || len(errs) != 1 || err == nil || isAddrInUse(err) {
+		t.Fatalf("calls=%d len(errs)=%d err=%v, want 1 non-EADDRINUSE failure", calls, len(errs), err)
+	}
 }
 
 type errorRecordingTB struct {
@@ -478,6 +509,7 @@ func prepareAppExplicitFiles(t *testing.T, tc appExplicitFileCase) ([]string, st
 	return []string{defaultFile}, explicitFile, explicitFile
 }
 
+// runAppExplicitFileCase loads the fixture through fx while counting explicit-file stat calls.
 func runAppExplicitFileCase(t *testing.T, tc appExplicitFileCase, files []string, explicitFile string) {
 	t.Helper()
 	var statCalls atomic.Int32
@@ -502,24 +534,26 @@ func runAppExplicitFileCase(t *testing.T, tc appExplicitFileCase, files []string
 		}),
 		fx.Populate(&compiled),
 	)
-	err := fxApp.Err()
+	assertAppExplicitOutcome(t, tc, explicitFile, compiled, fxApp.Err(), int(statCalls.Load()))
+}
+
+// assertAppExplicitOutcome checks the load error or mode and the exact number of explicit-file stats.
+func assertAppExplicitOutcome(t *testing.T, tc appExplicitFileCase, path string, compiled *config.Compiled, err error, stats int) {
+	t.Helper()
 	if tc.wantErr != nil {
-		if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), explicitFile) {
-			t.Fatalf("fxApp.Err() = %v, want %v mentioning %q", err, tc.wantErr, explicitFile)
+		if !errors.Is(err, tc.wantErr) || !strings.Contains(err.Error(), path) {
+			t.Fatalf("fxApp.Err() = %v, want %v mentioning %q", err, tc.wantErr, path)
 		}
-		if got := int(statCalls.Load()); got != tc.wantStats {
-			t.Fatalf("stat calls = %d, want %d", got, tc.wantStats)
+	} else {
+		if err != nil {
+			t.Fatalf("fxApp.Err() unexpected error: %v", err)
 		}
-		return
+		if compiled.Options.Mode != tc.wantMode {
+			t.Fatalf("Mode = %q, want %q", compiled.Options.Mode, tc.wantMode)
+		}
 	}
-	if err != nil {
-		t.Fatalf("fxApp.Err() unexpected error: %v", err)
-	}
-	if got := int(statCalls.Load()); got != tc.wantStats {
-		t.Fatalf("stat calls = %d, want %d", got, tc.wantStats)
-	}
-	if compiled.Options.Mode != tc.wantMode {
-		t.Fatalf("Mode = %q, want %q", compiled.Options.Mode, tc.wantMode)
+	if stats != tc.wantStats {
+		t.Fatalf("stat calls = %d, want %d", stats, tc.wantStats)
 	}
 }
 

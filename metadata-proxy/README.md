@@ -12,6 +12,8 @@ SPDX-License-Identifier: EUPL-1.2
 
 Settings load through `golusoris/core/config` under the `metadata_proxy` key tree from `/etc/snatcharr/metadata-proxy.yaml` (if present), the file named by `APP_METADATA_PROXY_CONFIG_FILE` (required when set; it is checked and read once, and those bytes are what loads, so a later change to the path cannot reach startup), and `APP_*` environment variables (highest precedence).
 
+`metadata_proxy.mode` applies to every listener of the instance. Switch an instance to `enforce` only after every app on it has passed its log-mode window, as required by [ADR-0049](../docs/adr/0049-metadata-proxy.md#rollout). Apps still in log mode need a separate instance until then.
+
 | YAML key | Environment variable | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `http.addr` | `APP_HTTP_ADDR` | `":8080"` | Admin HTTP listener address serving `/livez`, `/readyz`, `/startupz`, and `/metrics`. |

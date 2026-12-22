@@ -7,13 +7,16 @@ package config_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -55,31 +58,25 @@ func TestExplicitFileContentAndRegularCheck(t *testing.T) {
 func contentCheckCases() []contentCheckCase {
 	return append(handoverCases(), []contentCheckCase{
 		{
-			name:          "positive: unchanged explicit YAML file accepted",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
-			wantMode:      config.ModeEnforce,
+			name: "positive: unchanged explicit YAML file accepted",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
+			wantMode: config.ModeEnforce,
 		},
 		{
-			name:          "positive: unchanged explicit JSON file accepted",
-			ext:           ".json",
-			explicitBytes: []byte(`{"metadata_proxy":{"mode":"enforce"}}`),
-			wantMode:      config.ModeEnforce,
+			name: "positive: unchanged explicit JSON file accepted",
+			ext:  ".json", explicitBytes: []byte(`{"metadata_proxy":{"mode":"enforce"}}`),
+			wantMode: config.ModeEnforce,
 		},
 		{
-			name:          "positive: symlink to regular explicit file accepted",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
-			useSymlink:    true,
-			wantMode:      config.ModeEnforce,
+			name: "positive: symlink to regular explicit file accepted",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
+			useSymlink: true, wantMode: config.ModeEnforce,
 		},
 		{
-			name:         "negative: explicit file is a named pipe",
-			ext:          ".yaml",
-			useNamedPipe: true,
-			statTimeout:  40 * time.Millisecond,
-			wantErr:      config.ErrConfigFileNotRegular,
-			maxElapsed:   250 * time.Millisecond,
+			name: "negative: explicit file is a named pipe",
+			ext:  ".yaml", useNamedPipe: true,
+			statTimeout: 40 * time.Millisecond, wantErr: config.ErrConfigFileNotRegular,
+			maxElapsed: 250 * time.Millisecond,
 		},
 	}...)
 }
@@ -88,71 +85,57 @@ func contentCheckCases() []contentCheckCase {
 func handoverCases() []contentCheckCase {
 	return []contentCheckCase{
 		{
-			name:          "positive: file rewritten after the check, mtime restored: the checked bytes load",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
+			name: "positive: file rewritten after the check, mtime restored: the checked bytes load",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
 			afterDecorate: rewriteExplicitSameLengthAndMtime,
-			wantMode:      config.ModeEnforce,
-			wantReads:     1,
+			wantMode:      config.ModeEnforce, wantReads: 1,
 		},
 		{
-			name:          "positive: comment-only rewrite after the check: the checked bytes load",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitCommentAYAML),
+			name: "positive: comment-only rewrite after the check: the checked bytes load",
+			ext:  ".yaml", explicitBytes: []byte(explicitCommentAYAML),
 			afterDecorate: rewriteExplicitCommentSameLengthAndMtime,
-			wantMode:      config.ModeEnforce,
-			wantReads:     1,
+			wantMode:      config.ModeEnforce, wantReads: 1,
 		},
 		{
-			name:          "positive: file removed after the check: the checked bytes load",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
+			name: "positive: file removed after the check: the checked bytes load",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
 			afterDecorate: removeExplicitAfterCheck,
-			wantMode:      config.ModeEnforce,
-			wantReads:     1,
+			wantMode:      config.ModeEnforce, wantReads: 1,
 		},
 		{
-			name:          "positive: file replaced by a named pipe after the check: the checked bytes load, no wait",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
+			name: "positive: file replaced by a named pipe after the check: the checked bytes load, no wait",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
 			afterDecorate: replaceExplicitWithNamedPipe,
-			wantMode:      config.ModeEnforce,
-			wantReads:     1,
-			maxElapsed:    250 * time.Millisecond,
+			wantMode:      config.ModeEnforce, wantReads: 1,
+			maxElapsed: 250 * time.Millisecond,
 		},
 	}
 }
 
+// TestExplicitFileReadDeadlineAndSizeBounds checks bounded reads and both sides of the byte cap.
 func TestExplicitFileReadDeadlineAndSizeBounds(t *testing.T) {
 	cases := []contentCheckCase{
 		{
-			name:          "negative: read seam stalls past StatTimeout at decorate",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
-			stallReadCall: 1,
-			statTimeout:   20 * time.Millisecond,
-			wantErr:       context.DeadlineExceeded,
+			name: "negative: read seam stalls past StatTimeout at decorate",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
+			stallReadCall: 1, statTimeout: 20 * time.Millisecond,
+			wantErr: context.DeadlineExceeded,
 		},
 		{
-			name:          "boundary: the explicit path is read once, so a stall on a second read never happens",
-			ext:           ".yaml",
-			explicitBytes: []byte(explicitEnforceYAML),
-			stallReadCall: 2,
-			statTimeout:   20 * time.Millisecond,
-			wantMode:      config.ModeEnforce,
-			wantReads:     1,
+			name: "boundary: the explicit path is read once, so a stall on a second read never happens",
+			ext:  ".yaml", explicitBytes: []byte(explicitEnforceYAML),
+			stallReadCall: 2, statTimeout: 20 * time.Millisecond,
+			wantMode: config.ModeEnforce, wantReads: 1,
 		},
 		{
-			name:          "boundary: explicit file of MaxConfigFileBytes accepted",
-			ext:           ".yaml",
-			explicitBytes: buildSizedExplicitYAML(config.MaxConfigFileBytes),
-			wantMode:      config.ModeEnforce,
+			name: "boundary: explicit file of MaxConfigFileBytes accepted",
+			ext:  ".yaml", explicitBytes: buildSizedExplicitYAML(config.MaxConfigFileBytes),
+			wantMode: config.ModeEnforce,
 		},
 		{
-			name:          "boundary: explicit file of MaxConfigFileBytes+1 rejected",
-			ext:           ".yaml",
-			explicitBytes: buildSizedExplicitYAML(config.MaxConfigFileBytes + 1),
-			wantAnyErr:    true,
+			name: "boundary: explicit file of MaxConfigFileBytes+1 rejected",
+			ext:  ".yaml", explicitBytes: buildSizedExplicitYAML(config.MaxConfigFileBytes + 1),
+			wantAnyErr: true,
 		},
 	}
 	for _, tc := range cases {
@@ -164,12 +147,8 @@ func TestExplicitFileReadDeadlineAndSizeBounds(t *testing.T) {
 	}
 }
 
-func runContentCheckCase(
-	t *testing.T,
-	tc contentCheckCase,
-	defaultFile, explicitPath string,
-	before os.FileInfo,
-) {
+// runContentCheckCase loads a fixture with optional stalls and verifies its content, timing and read count.
+func runContentCheckCase(t *testing.T, tc contentCheckCase, defaultFile, explicitPath string, before os.FileInfo) {
 	t.Helper()
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
@@ -274,11 +253,8 @@ func armPipeBackstop(t *testing.T, fifoPath string, delay time.Duration) {
 	}()
 }
 
-func makeStallingReadFunc(
-	stallCall int32,
-	calls *atomic.Int32,
-	release <-chan struct{},
-) func(string) ([]byte, error) {
+// makeStallingReadFunc stalls only the chosen explicit-file read until release or its backstop.
+func makeStallingReadFunc(stallCall int32, calls *atomic.Int32, release <-chan struct{}) func(string) ([]byte, error) {
 	return func(path string) ([]byte, error) {
 		if !isExplicitFixture(path) {
 			return os.ReadFile(path)
@@ -295,11 +271,8 @@ func makeStallingReadFunc(
 	}
 }
 
-func executeDecoratedFX(
-	t *testing.T,
-	override *config.CoreOptionsOverride,
-	afterDecorate func(),
-) (*config.Compiled, error) {
+// executeDecoratedFX loads configuration through fx and applies the post-decoration fixture change.
+func executeDecoratedFX(t *testing.T, override *config.CoreOptionsOverride, afterDecorate func()) (*config.Compiled, error) {
 	t.Helper()
 	var compiled *config.Compiled
 	fxApp := fx.New(
@@ -488,7 +461,103 @@ func TestExplicitFileNamesDefaultPath(t *testing.T) {
 			assertFileEntries(t, "Files", decorated.Files, tc.want, tc.explicit)
 			assertFileEntries(t, "RequiredFiles", decorated.RequiredFiles, tc.want, tc.explicit)
 			writeFixtureFile(t, tc.explicit, "metadata_proxy:\n  mode: log\n  max_tunnels: 7\n"+listeners)
-			assertCheckedConfig(t, decorated)
+			assertCheckedConfig(t, decorated, 42)
+		})
+	}
+}
+
+// TestExplicitFileAliases excludes filesystem aliases before merging any post-decoration values.
+func TestExplicitFileAliases(t *testing.T) {
+	for _, kind := range []string{"explicit symlink", "default symlink", "hard link", "distinct"} {
+		t.Run(kind, func(t *testing.T) {
+			defaultFile, explicitFile := setupAliasFiles(t, kind)
+			t.Setenv(config.ConfigFileEnv, explicitFile)
+			decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
+				Options: gconfig.Options{
+					EnvPrefix: testEnvPrefix, Delimiter: ".",
+					Files: []string{defaultFile}, RequiredFiles: []string{defaultFile},
+				},
+			})
+			if err != nil {
+				t.Fatalf("DecorateCoreOptionsFX: %v", err)
+			}
+			want := []string{explicitFile}
+			wantMax := config.DefaultMaxTunnels
+			if kind == "distinct" {
+				want = []string{defaultFile, explicitFile}
+				wantMax = 42
+			}
+			assertFileEntries(t, "Files", decorated.Files, want, explicitFile)
+			assertFileEntries(t, "RequiredFiles", decorated.RequiredFiles, want, explicitFile)
+			writeFixtureFile(t, explicitFile, defaultFixtureYAML+"  max_tunnels: 7\n")
+			assertCheckedConfig(t, decorated, wantMax)
+		})
+	}
+}
+
+// setupAliasFiles creates both symlink directions, a hard link, or independent configuration files.
+func setupAliasFiles(t *testing.T, kind string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	defaultFile, explicitFile := filepath.Join(dir, "default.yaml"), filepath.Join(dir, "explicit.yaml")
+	target, link := explicitFile, defaultFile
+	if kind == "explicit symlink" {
+		target, link = defaultFile, explicitFile
+	}
+	writeFixtureFile(t, target, strings.Replace(defaultFixtureYAML, "mode: log", "mode: enforce", 1))
+	if kind == "distinct" {
+		writeFixtureFile(t, defaultFile, defaultFixtureYAML+"  max_tunnels: 42\n")
+	} else if kind == "hard link" {
+		if err := os.Link(target, link); err != nil {
+			t.Fatalf("hard link: %v", err)
+		}
+	} else if err := os.Symlink(target, link); err != nil {
+		if errors.Is(err, os.ErrPermission) || (runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314))) {
+			t.Skipf("symlink not permitted: %v", err)
+		}
+		t.Fatalf("symlink: %v", err)
+	}
+	return defaultFile, explicitFile
+}
+
+// TestExplicitAliasStatFailure keeps unreadable entries for the loader but returns an expired deadline.
+func TestExplicitAliasStatFailure(t *testing.T) {
+	for _, stall := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stalled=%t", stall), func(t *testing.T) {
+			defaultFile, explicitFile := setupAliasFiles(t, "distinct")
+			t.Setenv(config.ConfigFileEnv, explicitFile)
+			release := make(chan struct{})
+			t.Cleanup(func() { close(release) })
+			decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
+				Options: gconfig.Options{RequiredFiles: []string{defaultFile}},
+				Override: &config.CoreOptionsOverride{
+					Files: []string{defaultFile}, StatTimeout: 40 * time.Millisecond,
+					StatFunc: func(path string) (os.FileInfo, error) {
+						if path == explicitFile {
+							return os.Stat(path)
+						}
+						if stall {
+							<-release
+						}
+						return nil, os.ErrPermission
+					},
+				},
+			})
+			if stall {
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), defaultFile) {
+					t.Fatalf("alias stat: %v, want deadline naming %q", err, defaultFile)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("alias stat must defer error to loader: %v", err)
+			}
+			want := []string{defaultFile, explicitFile}
+			assertFileEntries(t, "Files", decorated.Files, want, explicitFile)
+			assertFileEntries(t, "RequiredFiles", decorated.RequiredFiles, want, explicitFile)
+			if _, err := gconfig.New(decorated); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("loader error = %v, want os.ErrPermission", err)
+			}
 		})
 	}
 }
@@ -516,7 +585,7 @@ func assertFileEntries(t *testing.T, name string, list, want []string, explicit 
 }
 
 // assertCheckedConfig verifies that the loader gets the checked values even after a rewrite to log mode.
-func assertCheckedConfig(t *testing.T, decorated gconfig.Options) {
+func assertCheckedConfig(t *testing.T, decorated gconfig.Options, wantMax int) {
 	t.Helper()
 	coreCfg, err := gconfig.New(decorated)
 	if err != nil {
@@ -526,51 +595,43 @@ func assertCheckedConfig(t *testing.T, decorated gconfig.Options) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	if compiled.Options.Mode != config.ModeEnforce || compiled.Options.MaxTunnels != 42 {
-		t.Fatalf("got (mode=%q, max_tunnels=%d), want the checked (enforce, 42)",
-			compiled.Options.Mode, compiled.Options.MaxTunnels)
+	if compiled.Options.Mode != config.ModeEnforce || compiled.Options.MaxTunnels != wantMax {
+		t.Fatalf("got (mode=%q, max_tunnels=%d), want the checked (enforce, %d); post-check value must not merge",
+			compiled.Options.Mode, compiled.Options.MaxTunnels, wantMax)
 	}
 }
 
+// consumptionCases covers file consumption, environment precedence and bypass conditions.
 func consumptionCases() []consumptionCase {
 	fullExplicitLogYAML := "metadata_proxy:\n  mode: log\n  max_tunnels: 42\n  listeners:\n    - app: sonarr\n      port: 18081\n  allow_hosts:\n    - skyhook.sonarr.tv\n"
 	return []consumptionCase{
 		{
-			name:           "positive: explicit file consumed by loader",
-			hasDefault:     true,
-			explicitBody:   "metadata_proxy:\n  mode: enforce\n  max_tunnels: 42\n",
-			wantMode:       config.ModeEnforce,
-			wantMaxTunnels: 42,
+			name:       "positive: explicit file consumed by loader",
+			hasDefault: true, explicitBody: "metadata_proxy:\n  mode: enforce\n  max_tunnels: 42\n",
+			wantMode: config.ModeEnforce, wantMaxTunnels: 42,
 		},
 		{
-			name:           "positive: explicit key overridden by environment under test prefix",
-			hasDefault:     false,
-			explicitBody:   fullExplicitLogYAML,
-			envOverrides:   map[string]string{testEnvPrefix + "METADATA_PROXY_MODE": "enforce"},
-			wantMode:       config.ModeEnforce,
-			wantMaxTunnels: 42,
+			name:       "positive: explicit key overridden by environment under test prefix",
+			hasDefault: false, explicitBody: fullExplicitLogYAML,
+			envOverrides: map[string]string{testEnvPrefix + "METADATA_PROXY_MODE": "enforce"},
+			wantMode:     config.ModeEnforce, wantMaxTunnels: 42,
 		},
 		{
-			name:             "negative: a caller that drops the explicit file from Files fails New",
-			hasDefault:       true,
-			explicitBody:     explicitEnforceYAML,
+			name:       "negative: a caller that drops the explicit file from Files fails New",
+			hasDefault: true, explicitBody: explicitEnforceYAML,
 			dropExplicitFile: true,
 			wantNewErr:       "RequiredFiles",
 		},
 		{
-			name:              "boundary: DisableEnv skips explicit file read and consumption check",
-			hasDefault:        true,
-			disableEnv:        true,
-			wantMode:          config.ModeLog,
-			wantMaxTunnels:    config.DefaultMaxTunnels,
+			name:       "boundary: DisableEnv skips explicit file read and consumption check",
+			hasDefault: true, disableEnv: true,
+			wantMode: config.ModeLog, wantMaxTunnels: config.DefaultMaxTunnels,
 			wantZeroReadCalls: true,
 		},
 		{
-			name:              "boundary: unset ConfigFileEnv skips explicit file read and consumption check",
-			hasDefault:        true,
-			unsetExplicitEnv:  true,
-			wantMode:          config.ModeLog,
-			wantMaxTunnels:    config.DefaultMaxTunnels,
+			name:       "boundary: unset ConfigFileEnv skips explicit file read and consumption check",
+			hasDefault: true, unsetExplicitEnv: true,
+			wantMode: config.ModeLog, wantMaxTunnels: config.DefaultMaxTunnels,
 			wantZeroReadCalls: true,
 		},
 	}
@@ -730,8 +791,7 @@ func assertHookRead(t *testing.T, read func(string) ([]byte, error), path, want 
 	}
 }
 
-// TestExplicitFileReloadReadDeadline: a reload read through the ReadFile hook that stalls returns
-// context.DeadlineExceeded after the configured timeout instead of blocking the watcher goroutine.
+// TestExplicitFileReloadReadDeadline bounds repeated reloads while one read stalls, then verifies recovery.
 func TestExplicitFileReloadReadDeadline(t *testing.T) {
 	dir := t.TempDir()
 	defaultFile := filepath.Join(dir, "default.yaml")
@@ -740,16 +800,22 @@ func TestExplicitFileReloadReadDeadline(t *testing.T) {
 	writeFixtureFile(t, explicitFile, explicitEnforceYAML)
 	t.Setenv(config.ConfigFileEnv, explicitFile)
 	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	var reads atomic.Int32
+	var stats atomic.Int32
 	decorated, err := config.DecorateCoreOptionsFX(config.CoreDecorateParams{
 		Options: gconfig.Options{EnvPrefix: testEnvPrefix, Delimiter: "."},
 		Override: &config.CoreOptionsOverride{
 			Files:       []string{defaultFile},
 			StatTimeout: 40 * time.Millisecond,
+			StatFunc: func(path string) (os.FileInfo, error) {
+				stats.Add(1)
+				return os.Stat(path)
+			},
 			ReadFunc: func(path string) ([]byte, error) {
 				if reads.Add(1) > 1 {
-					<-release // every read after the decorate-time check stalls until cleanup
+					<-release // every read after decoration stalls until explicitly released
 				}
 				return os.ReadFile(path) // #nosec G304 -- test fixture path under t.TempDir
 			},
@@ -762,17 +828,46 @@ func TestExplicitFileReloadReadDeadline(t *testing.T) {
 		t.Fatal("DecorateCoreOptionsFX set no ReadFile hook: reloads would bypass the checked read")
 	}
 	assertHookRead(t, decorated.ReadFile, explicitFile, explicitEnforceYAML)
-	done := make(chan error, 1)
-	go func() {
-		_, readErr := decorated.ReadFile(explicitFile)
-		done <- readErr
-	}()
-	select {
-	case err = <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("stalled reload read still blocked after 2s, want it bounded by the 40ms timeout")
+	beforeStats := stats.Load()
+	assertStalledReloads(t, decorated.ReadFile, explicitFile)
+	if reads.Load() != 2 || stats.Load() != beforeStats+1 {
+		t.Fatalf("20 reloads started reads=%d stats=%d, want one read and one stat", reads.Load()-1, stats.Load()-beforeStats)
 	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("stalled reload read: err = %v, want errors.Is(_, context.DeadlineExceeded)", err)
+	writeFixtureFile(t, explicitFile, explicitPaddedYAML)
+	unblock()
+	assertHookRead(t, decorated.ReadFile, explicitFile, explicitPaddedYAML)
+}
+
+// assertStalledReloads checks per-call deadlines and operation/subject/path diagnostics over twenty retries.
+func assertStalledReloads(t *testing.T, read func(string) ([]byte, error), explicitFile string) {
+	t.Helper()
+	for attempt := range 20 {
+		start := time.Now()
+		done := make(chan error, 1)
+		go func() {
+			_, err := read(explicitFile)
+			done <- err
+		}()
+		var err error
+		select {
+		case err = <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("stalled reload read still blocked after 2s, want it bounded by the 40ms timeout")
+		}
+		if elapsed := time.Since(start); elapsed > 250*time.Millisecond {
+			t.Fatalf("reload %d took %s, want <= 40ms deadline + 210ms margin", attempt, elapsed)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stalled reload %d: err = %v, want context.DeadlineExceeded", attempt, err)
+		}
+		op := "stat"
+		if attempt == 0 {
+			op = "read"
+		}
+		for _, part := range []string{op, config.ConfigFileEnv, explicitFile} {
+			if !strings.Contains(err.Error(), part) {
+				t.Errorf("reload %d: error %q missing %q", attempt, err, part)
+			}
+		}
 	}
 }

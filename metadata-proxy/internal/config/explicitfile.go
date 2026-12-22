@@ -6,11 +6,11 @@ package config
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -35,11 +35,15 @@ type (
 	readFunc = func(string) ([]byte, error)
 )
 
+// maxOutstandingFileCalls bounds stalled stat/read calls across decoration and reloads.
+const maxOutstandingFileCalls = 1
+
 // fileSeams bundles the stat and read functions and the deadline every config file read runs under.
 type fileSeams struct {
 	timeout time.Duration
 	statFn  statFunc
 	readFn  readFunc
+	slots   chan struct{}
 }
 
 // CoreDecorateParams bundles inputs for fx.Decorate of golusoris core/config Options.
@@ -125,14 +129,22 @@ func handOverExplicitFile(
 	envFile string,
 	seams fileSeams,
 ) (gconfig.Options, error) {
-	data, err := readCheckedFile(ctx, seams, envFile, ConfigFileEnv)
+	seams.slots = make(chan struct{}, maxOutstandingFileCalls)
+	data, info, err := readCheckedFile(ctx, seams, envFile, ConfigFileEnv)
 	if err != nil {
 		return gconfig.Options{}, err
 	}
-	// Drop an equal earlier entry (the default path named as the explicit file): a second load of the same
-	// path would read it again after the check and could overwrite the checked values.
-	o.Files = append(withoutPath(o.Files, envFile), envFile)
-	o.RequiredFiles = append(withoutPath(o.RequiredFiles, envFile), envFile)
+	// Drop aliases too: reading the same file again could merge values added after the check.
+	o.Files, err = withoutPath(ctx, seams, o.Files, envFile, info)
+	if err != nil {
+		return gconfig.Options{}, err
+	}
+	o.RequiredFiles, err = withoutPath(ctx, seams, o.RequiredFiles, envFile, info)
+	if err != nil {
+		return gconfig.Options{}, err
+	}
+	o.Files = append(o.Files, envFile)
+	o.RequiredFiles = append(o.RequiredFiles, envFile)
 	o.ReadFile = (&checkedReader{explicit: pathKey(envFile), first: data, seams: seams}).read
 	return o, nil
 }
@@ -147,10 +159,23 @@ func pathKey(path string) string {
 	return abs
 }
 
-// withoutPath returns a copy of paths excluding entries with the same key as path.
-func withoutPath(paths []string, path string) []string {
+// withoutPath excludes equal paths and file aliases, retaining entries whose stat fails for the loader.
+func withoutPath(ctx context.Context, seams fileSeams, paths []string, path string, info os.FileInfo) ([]string, error) {
 	want := pathKey(path)
-	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return pathKey(p) == want })
+	kept := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if pathKey(p) == want {
+			continue
+		}
+		other, err := runWithDeadline(ctx, seams.slots, "stat", "config file", p, seams.statFn)
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, err
+		}
+		if err != nil || !os.SameFile(info, other) {
+			kept = append(kept, p)
+		}
+	}
+	return kept, nil
 }
 
 // checkedReader is the golusoris core/config ReadFile hook. The first load of the explicit file gets the
@@ -176,7 +201,8 @@ func (r *checkedReader) read(path string) ([]byte, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), r.seams.timeout)
 	defer cancel()
-	return readCheckedFile(ctx, r.seams, path, subject)
+	data, _, err := readCheckedFile(ctx, r.seams, path, subject)
+	return data, err
 }
 
 // takeFirst hands out the checked explicit bytes on the first request for the explicit path only.
@@ -197,22 +223,22 @@ func (r *checkedReader) takeFirst(key string) ([]byte, bool) {
 
 // readCheckedFile stats path, requires a regular file, and reads at most MaxConfigFileBytes, each step under
 // ctx. Errors name subject and path and keep their cause, so a missing file still matches os.ErrNotExist.
-func readCheckedFile(ctx context.Context, seams fileSeams, path, subject string) ([]byte, error) {
-	info, err := runWithDeadline(ctx, "stat", subject, path, seams.statFn)
+func readCheckedFile(ctx context.Context, seams fileSeams, path, subject string) ([]byte, os.FileInfo, error) {
+	info, err := runWithDeadline(ctx, seams.slots, "stat", subject, path, seams.statFn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("config: stat %s %q: %w", subject, path, ErrConfigFileNotRegular)
+		return nil, nil, fmt.Errorf("config: stat %s %q: %w", subject, path, ErrConfigFileNotRegular)
 	}
-	data, err := runWithDeadline(ctx, "read", subject, path, seams.readFn)
+	data, err := runWithDeadline(ctx, seams.slots, "read", subject, path, seams.readFn)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) > MaxConfigFileBytes {
-		return nil, fmt.Errorf("config: read %s %q: file exceeds %d bytes", subject, path, MaxConfigFileBytes)
+		return nil, nil, fmt.Errorf("config: read %s %q: file exceeds %d bytes", subject, path, MaxConfigFileBytes)
 	}
-	return data, nil
+	return data, info, nil
 }
 
 // defaultStatFile stats path through os.Stat, following symlinks.
@@ -256,20 +282,32 @@ type boundedCallResult[T any] struct {
 	err error
 }
 
-// runWithDeadline invokes fn(path) in a goroutine and bounds completion by ctx; errors name op, subject
-// and path.
-func runWithDeadline[T any](ctx context.Context, op, subject, path string, fn func(string) (T, error)) (T, error) {
+// runWithDeadline bounds admission and completion by ctx. Only completion releases the shared slot;
+// a timed-out caller leaves at most maxOutstandingFileCalls operations running. Errors name op, subject and path.
+func runWithDeadline[T any](
+	ctx context.Context, slots chan struct{}, op, subject, path string, fn func(string) (T, error),
+) (T, error) {
 	var zero T
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return zero, fmt.Errorf("config: %s %s %q: %w", op, subject, path, ctx.Err())
+	}
 	if err := ctx.Err(); err != nil {
+		<-slots
 		return zero, fmt.Errorf("config: %s %s %q: %w", op, subject, path, err)
 	}
 	resCh := make(chan boundedCallResult[T], 1)
 	go func() {
 		val, err := fn(path)
+		<-slots
 		resCh <- boundedCallResult[T]{val: val, err: err}
 	}()
 	select {
 	case res := <-resCh:
+		if err := ctx.Err(); err != nil {
+			return zero, fmt.Errorf("config: %s %s %q: %w", op, subject, path, err)
+		}
 		if res.err != nil {
 			return zero, fmt.Errorf("config: %s %s %q: %w", op, subject, path, res.err)
 		}
