@@ -15,8 +15,11 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func seedItemSearchUser(t *testing.T, f *integrationFixture, role domain.Role) domain.User {
@@ -25,7 +28,7 @@ func seedItemSearchUser(t *testing.T, f *integrationFixture, role domain.Role) d
 	userID := uuid.New()
 	username := fmt.Sprintf("test-user-%s-%s", role, userID.String()[:8])
 	const ins = `INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)`
-	if _, err := f.st.Pool().Exec(t.Context(), ins, userID, username, "dummy-hash", string(role), now); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), ins, userID, username, "dummy-hash", string(role), now); err != nil {
 		t.Fatalf("seedItemSearchUser: %v", err)
 	}
 	return domain.User{
@@ -89,7 +92,7 @@ func TestSearchItem_Positive(t *testing.T) {
 	}
 
 	var storedLastSearched time.Time
-	err = f.st.Pool().QueryRow(t.Context(), `SELECT last_searched_at FROM item_search_cooldowns WHERE user_id = $1`, user.ID).Scan(&storedLastSearched)
+	err = f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT last_searched_at FROM item_search_cooldowns WHERE user_id = $1`, user.ID).Scan(&storedLastSearched)
 	if err != nil {
 		t.Fatalf("select last_searched_at: %v", err)
 	}

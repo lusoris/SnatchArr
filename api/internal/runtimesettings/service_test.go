@@ -20,6 +20,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	gconfig "github.com/golusoris/golusoris/core/config"
 	"github.com/golusoris/golusoris/core/crypto"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/config"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -67,7 +68,7 @@ func TestListPrecedence(t *testing.T) {
 	ctx := t.Context()
 
 	// Seed DB override for session.ttl
-	_, err := h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+	_, err := h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 		Key:       "snatcharr.session.ttl",
 		Value:     "12h",
 		UpdatedAt: h.clk.Now(),
@@ -106,7 +107,7 @@ func TestListEnvPrecedence(t *testing.T) {
 	const envVar = "APP_SNATCHARR_SESSION_TTL"
 	t.Setenv(envVar, "36h")
 
-	_, err := h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+	_, err := h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 		Key:       testKey,
 		Value:     "12h",
 		UpdatedAt: h.clk.Now(),
@@ -251,7 +252,7 @@ func TestPutSecretEncryptionAndAudit(t *testing.T) {
 		t.Errorf("expected pending_restart=true")
 	}
 
-	row, err := h.st.Q().GetRuntimeSetting(ctx, "snatcharr.setup.secret")
+	row, err := h.st.Q().GetRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), "snatcharr.setup.secret")
 	if err != nil {
 		t.Fatalf("GetRuntimeSetting: %v", err)
 	}
@@ -288,7 +289,7 @@ func TestPutClearSettingDeletesRow(t *testing.T) {
 		t.Fatalf("svc.Put clear: %v", err)
 	}
 
-	_, err = h.st.Q().GetRuntimeSetting(ctx, "snatcharr.session.ttl")
+	_, err = h.st.Q().GetRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), "snatcharr.session.ttl")
 	if !errors.Is(store.MapError(err), domain.ErrNotFound) {
 		t.Fatalf("expected row to be deleted, got err=%v", err)
 	}
@@ -321,7 +322,7 @@ func TestEffectiveOptionsPrecedence(t *testing.T) {
 				t.Setenv(envVar, tc.envVal)
 			}
 			if tc.dbVal != "" {
-				_, err := h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+				_, err := h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 					Key:       testKey,
 					Value:     tc.dbVal,
 					UpdatedAt: h.clk.Now(),
@@ -356,7 +357,7 @@ func TestLoadOverridesUndecryptableSecret(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := t.Context()
 
-	_, err := h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+	_, err := h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 		Key:       "snatcharr.setup.secret",
 		Value:     "!!!not-base64!!!",
 		UpdatedAt: h.clk.Now(),
@@ -374,7 +375,7 @@ func TestLoadOverridesUndecryptableSecret(t *testing.T) {
 	}
 
 	corruptCipher := base64.StdEncoding.EncodeToString([]byte("invalid-sealed-bytes-corrupt"))
-	_, err = h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+	_, err = h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 		Key:       "snatcharr.setup.secret",
 		Value:     corruptCipher,
 		UpdatedAt: h.clk.Now(),
@@ -489,7 +490,7 @@ func TestPutTransactionRollbackAndAudit(t *testing.T) {
 		t.Fatal("expected Put to fail when encryptor is unavailable for secret setting, got nil")
 	}
 
-	_, err = st.Q().GetRuntimeSetting(ctx, "snatcharr.session.ttl")
+	_, err = st.Q().GetRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), "snatcharr.session.ttl")
 	if !errors.Is(store.MapError(err), domain.ErrNotFound) {
 		t.Fatalf("expected snatcharr.session.ttl to be rolled back, got err=%v", err)
 	}
@@ -510,7 +511,7 @@ func TestLoadOverridesSkipsReadOnlyRows(t *testing.T) {
 		"snatcharr.public.url":   "https://example.test",
 	}
 	for k, v := range rows {
-		if _, err := h.st.Q().UpsertRuntimeSetting(ctx, sqlcgen.UpsertRuntimeSettingParams{
+		if _, err := h.st.Q().UpsertRuntimeSetting(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertRuntimeSettingParams{
 			Key: k, Value: v, UpdatedAt: h.clk.Now(),
 		}); err != nil {
 			t.Fatalf("UpsertRuntimeSetting %s: %v", k, err)
@@ -541,7 +542,7 @@ func TestLoadOverridesMissingTable(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := t.Context()
 
-	if _, err := h.st.Pool().Exec(ctx, "DROP TABLE runtime_settings"); err != nil {
+	if _, err := h.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DROP TABLE runtime_settings"); err != nil {
 		t.Fatalf("drop table: %v", err)
 	}
 	got, err := runtimesettings.LoadOverrides(ctx, h.st, h.enc)

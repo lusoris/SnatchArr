@@ -26,6 +26,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -321,7 +322,7 @@ func TestCompleteRunCountsUnconfirmedEvents(t *testing.T) {
 			if got, ok := metricstest.Value(t, f.reg, series, "", ""); !ok || got != float64(tc.n) {
 				t.Errorf("%s = %v (present %t), want %d", series, got, ok, tc.n)
 			}
-			rows, err := f.st.Q().ListEvents(t.Context(), sqlcgen.ListEventsParams{InstanceID: &f.run.InstanceID, PageSize: 10})
+			rows, err := f.st.Q().ListEvents(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.ListEventsParams{InstanceID: &f.run.InstanceID, PageSize: 10})
 			if err != nil {
 				t.Fatalf("ListEvents() = %v", err)
 			}

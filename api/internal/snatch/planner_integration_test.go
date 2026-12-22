@@ -25,6 +25,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -94,7 +95,7 @@ func newPlannerFixture(t *testing.T, gate Gate) plannerFixture {
 // pauseAlways inserts a global pause window that covers every minute of every day.
 func pauseAlways(t *testing.T, f plannerFixture) {
 	t.Helper()
-	_, err := f.st.Q().CreateSchedule(t.Context(), sqlcgen.CreateScheduleParams{
+	_, err := f.st.Q().CreateSchedule(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateScheduleParams{
 		ID: uuid.New(), Name: "always paused", DaysMask: 0b1111111, Tz: "UTC", Action: string(ActionPause), Enabled: true,
 		StartTime: pgtype.Time{Valid: true},
 		EndTime:   pgtype.Time{Microseconds: (24 * time.Hour).Microseconds(), Valid: true},
@@ -109,7 +110,7 @@ func pauseAlways(t *testing.T, f plannerFixture) {
 func count(t *testing.T, st *store.Store, query string) int {
 	t.Helper()
 	var n int
-	if err := st.Pool().QueryRow(t.Context(), query).Scan(&n); err != nil {
+	if err := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), query).Scan(&n); err != nil {
 		t.Fatalf("%s: %v", query, err)
 	}
 	return n
@@ -259,7 +260,7 @@ func TestNewTicker_RecordsTheLastSuccess(t *testing.T) {
 func TestNewTicker_CountsAFailedTick(t *testing.T) {
 	t.Parallel()
 	f := newPlannerFixture(t, AllowAll{})
-	if _, err := f.st.Pool().Exec(t.Context(), `DROP TABLE instances CASCADE`); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `DROP TABLE instances CASCADE`); err != nil {
 		t.Fatalf("drop instances: %v", err)
 	}
 	startTicker(t, f)
@@ -306,7 +307,7 @@ func TestPlanner_DryRunPolicyCreatesDryRunRun(t *testing.T) {
 	ctx := t.Context()
 	instanceID := storetest.Instance(t, f.st, f.clk.Now())
 
-	_, err := f.st.Pool().Exec(ctx, `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_policies (instance_id, dry_run, updated_at)
 		VALUES ($1, true, now())
 		ON CONFLICT (instance_id) DO UPDATE SET dry_run = true`, instanceID)
@@ -319,7 +320,7 @@ func TestPlanner_DryRunPolicyCreatesDryRunRun(t *testing.T) {
 		t.Fatalf("Tick() = %d, %v; want 2 queued", queued, err)
 	}
 
-	rows, err := f.st.Pool().Query(ctx, `SELECT dry_run, seed FROM snatch_runs WHERE instance_id = $1`, instanceID)
+	rows, err := f.st.Pool().Query(testctx.Deadline(t, storetest.DBTimeout), `SELECT dry_run, seed FROM snatch_runs WHERE instance_id = $1`, instanceID)
 	if err != nil {
 		t.Fatalf("query snatch_runs: %v", err)
 	}
@@ -427,7 +428,7 @@ func TestPlannerQueuedRunSingleEventAndRow(t *testing.T) {
 // instance, as decimal strings in ascending string order.
 func storedEventIDs(t *testing.T, st *store.Store, eventType string, instanceID uuid.UUID) []string {
 	t.Helper()
-	rows, err := st.Pool().Query(t.Context(), `SELECT id FROM snatch_events WHERE type = $1 AND instance_id = $2`, eventType, instanceID)
+	rows, err := st.Pool().Query(testctx.Deadline(t, storetest.DBTimeout), `SELECT id FROM snatch_events WHERE type = $1 AND instance_id = $2`, eventType, instanceID)
 	if err != nil {
 		t.Fatalf("query snatch_events ids: %v", err)
 	}
@@ -454,7 +455,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	now := f.clk.Now()
 	sonarrID := storetest.Instance(t, f.st, now)
 	stashID := uuid.New()
-	_, err := f.st.Q().CreateInstance(ctx, sqlcgen.CreateInstanceParams{
+	_, err := f.st.Q().CreateInstance(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateInstanceParams{
 		ID:        stashID,
 		Kind:      string(domain.KindStash),
 		Name:      "stash-companion",
@@ -467,7 +468,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateInstance(stash): %v", err)
 	}
-	if _, err = f.st.Q().EnsureDefaultPolicy(ctx, sqlcgen.EnsureDefaultPolicyParams{InstanceID: stashID, UpdatedAt: now}); err != nil {
+	if _, err = f.st.Q().EnsureDefaultPolicy(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.EnsureDefaultPolicyParams{InstanceID: stashID, UpdatedAt: now}); err != nil {
 		t.Fatalf("EnsureDefaultPolicy(stash): %v", err)
 	}
 
@@ -480,7 +481,7 @@ func TestPlannerSkipsStashInstances(t *testing.T) {
 	}
 	assertQueued(t, f.st, queued)
 	var stashRuns int
-	if err := f.st.Pool().QueryRow(ctx, `SELECT count(*) FROM snatch_runs WHERE instance_id = $1`, stashID).Scan(&stashRuns); err != nil {
+	if err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM snatch_runs WHERE instance_id = $1`, stashID).Scan(&stashRuns); err != nil {
 		t.Fatalf("count stash runs: %v", err)
 	}
 	if stashRuns != 0 {
