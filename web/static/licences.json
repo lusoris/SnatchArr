@@ -250,160 +250,160 @@
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/lidarr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/lidarr/v1.6.5/arr/lidarr/LICENSE",
-      "version": "v1.6.5"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/lidarr/v1.6.6/arr/lidarr/LICENSE",
+      "version": "v1.6.6"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/prowlarr/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/prowlarr/v2.1.9/arr/prowlarr/LICENSE",
-      "version": "v2.1.9"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/prowlarr/v2.1.10/arr/prowlarr/LICENSE",
+      "version": "v2.1.10"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/radarr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/radarr/v1.5.8/arr/radarr/LICENSE",
-      "version": "v1.5.8"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/radarr/v1.5.9/arr/radarr/LICENSE",
+      "version": "v1.5.9"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/readarr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/readarr/v1.5.5/arr/readarr/LICENSE",
-      "version": "v1.5.5"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/readarr/v1.5.6/arr/readarr/LICENSE",
+      "version": "v1.5.6"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/seerr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/seerr/v1.6.4/arr/seerr/LICENSE",
-      "version": "v1.6.4"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/seerr/v1.6.5/arr/seerr/LICENSE",
+      "version": "v1.6.5"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/sonarr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/sonarr/v1.6.2/arr/sonarr/LICENSE",
-      "version": "v1.6.2"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/sonarr/v1.6.3/arr/sonarr/LICENSE",
+      "version": "v1.6.3"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/v2.7.0/arr/LICENSE",
-      "version": "v2.7.0"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/v2.7.1/arr/LICENSE",
+      "version": "v2.7.1"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/arr/whisparr",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/arr/whisparr/v1.8.0/arr/whisparr/LICENSE",
-      "version": "v1.8.0"
+      "url": "https://github.com/golusoris/goenvoy/blob/arr/whisparr/v1.9.0/arr/whisparr/LICENSE",
+      "version": "v1.9.0"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/deluge/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/deluge/v2.0.6/downloadclient/deluge/LICENSE",
-      "version": "v2.0.6"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/deluge/v2.0.7/downloadclient/deluge/LICENSE",
+      "version": "v2.0.7"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/nzbget/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/nzbget/v2.0.5/downloadclient/nzbget/LICENSE",
-      "version": "v2.0.5"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/nzbget/v2.0.6/downloadclient/nzbget/LICENSE",
+      "version": "v2.0.6"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/qbit/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/qbit/v2.1.2/downloadclient/qbit/LICENSE",
-      "version": "v2.1.2"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/qbit/v2.1.3/downloadclient/qbit/LICENSE",
+      "version": "v2.1.3"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/rtorrent/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/rtorrent/v2.1.4/downloadclient/rtorrent/LICENSE",
-      "version": "v2.1.4"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/rtorrent/v2.1.5/downloadclient/rtorrent/LICENSE",
+      "version": "v2.1.5"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/sabnzbd/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/sabnzbd/v2.1.3/downloadclient/sabnzbd/LICENSE",
-      "version": "v2.1.3"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/sabnzbd/v2.1.4/downloadclient/sabnzbd/LICENSE",
+      "version": "v2.1.4"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/downloadclient/transmission/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/transmission/v2.0.4/downloadclient/transmission/LICENSE",
-      "version": "v2.0.4"
+      "url": "https://github.com/golusoris/goenvoy/blob/downloadclient/transmission/v2.0.5/downloadclient/transmission/LICENSE",
+      "version": "v2.0.5"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/mediaserver/emby/v3",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/emby/v3.2.2/mediaserver/emby/LICENSE",
-      "version": "v3.2.2"
+      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/emby/v3.2.3/mediaserver/emby/LICENSE",
+      "version": "v3.2.3"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/mediaserver/jellyfin/v3",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/jellyfin/v3.3.1/mediaserver/jellyfin/LICENSE",
-      "version": "v3.3.1"
+      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/jellyfin/v3.3.2/mediaserver/jellyfin/LICENSE",
+      "version": "v3.3.2"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/mediaserver/stash/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/stash/v2.1.1/mediaserver/stash/LICENSE",
-      "version": "v2.1.1"
+      "url": "https://github.com/golusoris/goenvoy/blob/mediaserver/stash/v2.1.2/mediaserver/stash/LICENSE",
+      "version": "v2.1.2"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/metadata",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/metadata/v1.4.5/metadata/LICENSE",
-      "version": "v1.4.5"
+      "url": "https://github.com/golusoris/goenvoy/blob/metadata/v1.4.6/metadata/LICENSE",
+      "version": "v1.4.6"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/metadata/adult/stashbox/v2",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/metadata/adult/stashbox/v2.2.3/metadata/adult/stashbox/LICENSE",
-      "version": "v2.2.3"
+      "url": "https://github.com/golusoris/goenvoy/blob/metadata/adult/stashbox/v2.2.4/metadata/adult/stashbox/LICENSE",
+      "version": "v2.2.4"
     },
     {
       "ecosystem": "go",
       "licence": "MIT",
       "name": "github.com/golusoris/goenvoy/metadata/video/tvdb",
       "text": "MIT License\n\nCopyright (c) 2026 lusoris\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n",
-      "url": "https://github.com/golusoris/goenvoy/blob/metadata/video/tvdb/v1.3.9/metadata/video/tvdb/LICENSE",
-      "version": "v1.3.9"
+      "url": "https://github.com/golusoris/goenvoy/blob/metadata/video/tvdb/v1.3.10/metadata/video/tvdb/LICENSE",
+      "version": "v1.3.10"
     },
     {
       "ecosystem": "go",
