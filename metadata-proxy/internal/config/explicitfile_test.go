@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -254,10 +255,10 @@ func armPipeBackstop(t *testing.T, fifoPath string, delay time.Duration) {
 }
 
 // makeStallingReadFunc stalls only the chosen explicit-file read until release or its backstop.
-func makeStallingReadFunc(stallCall int32, calls *atomic.Int32, release <-chan struct{}) func(string) ([]byte, error) {
-	return func(path string) ([]byte, error) {
+func makeStallingReadFunc(stallCall int32, calls *atomic.Int32, release <-chan struct{}) func(string) ([]byte, os.FileInfo, error) {
+	return func(path string) ([]byte, os.FileInfo, error) {
 		if !isExplicitFixture(path) {
-			return os.ReadFile(path)
+			return readFixtureWithInfo(path)
 		}
 		if calls.Add(1) == stallCall {
 			timer := time.NewTimer(250 * time.Millisecond)
@@ -267,8 +268,23 @@ func makeStallingReadFunc(stallCall int32, calls *atomic.Int32, release <-chan s
 			case <-timer.C:
 			}
 		}
-		return os.ReadFile(path)
+		return readFixtureWithInfo(path)
 	}
+}
+
+func readFixtureWithInfo(path string) ([]byte, os.FileInfo, error) {
+	// #nosec G304 -- test fixture path under t.TempDir
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(file)
+	return data, info, err
 }
 
 // executeDecoratedFX loads configuration through fx and applies the post-decoration fixture change.
@@ -646,11 +662,11 @@ func runConsumptionCase(t *testing.T, tc consumptionCase, defaultFile, explicitF
 			Files:        []string{defaultFile},
 			DisableEnv:   tc.disableEnv,
 			DisableWatch: true,
-			ReadFunc: func(path string) ([]byte, error) {
+			ReadFunc: func(path string) ([]byte, os.FileInfo, error) {
 				if path == explicitFile {
 					readCalls.Add(1)
 				}
-				return os.ReadFile(path)
+				return readFixtureWithInfo(path)
 			},
 		},
 	})
@@ -813,11 +829,11 @@ func TestExplicitFileReloadReadDeadline(t *testing.T) {
 				stats.Add(1)
 				return os.Stat(path)
 			},
-			ReadFunc: func(path string) ([]byte, error) {
+			ReadFunc: func(path string) ([]byte, os.FileInfo, error) {
 				if reads.Add(1) > 1 {
 					<-release // every read after decoration stalls until explicitly released
 				}
-				return os.ReadFile(path) // #nosec G304 -- test fixture path under t.TempDir
+				return readFixtureWithInfo(path) // #nosec G304 -- test fixture path under t.TempDir
 			},
 		},
 	})

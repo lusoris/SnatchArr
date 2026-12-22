@@ -54,8 +54,9 @@ func (s *Service) dialUpstream(ctx context.Context, targetAddr string) (net.Conn
 	defer cancel()
 
 	dialer := net.Dialer{
-		Timeout: opts.DialTimeout,
-		Control: s.dialControl,
+		Timeout:  opts.DialTimeout,
+		Control:  s.dialControl,
+		Resolver: s.resolver,
 	}
 	conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
 	if err == nil {

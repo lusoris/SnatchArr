@@ -28,6 +28,8 @@ Settings load through `golusoris/core/config` under the `metadata_proxy` key tre
 | `metadata_proxy.max_tunnel` | `APP_METADATA_PROXY_MAX_TUNNEL` | `30m` | Positive maximum lifetime of any single established `CONNECT` tunnel. |
 | `metadata_proxy.max_tunnels` | `APP_METADATA_PROXY_MAX_TUNNELS` | `256` | Positive upper bound on concurrent open tunnels per listener (`503` when full). |
 
+The proxy resolves an approved hostname as an absolute name, so DNS search suffixes from the host are not applied. Short cluster names therefore do not resolve through the proxy.
+
 Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive.
 
 ## Running locally

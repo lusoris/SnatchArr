@@ -24,7 +24,7 @@ import (
 	"github.com/lusoris/SnatchArr/metadata-proxy/internal/proxy"
 )
 
-func TestConnectPreservesRootDotInDialAddr(t *testing.T) {
+func TestConnectDialsHostnamesAsRootedNames(t *testing.T) {
 	t.Parallel()
 
 	echoPort, cleanup := startEchoListener(t)
@@ -34,6 +34,7 @@ func TestConnectPreservesRootDotInDialAddr(t *testing.T) {
 	cases := []struct {
 		name           string
 		target         string
+		mode           config.Mode
 		wantStatus     int
 		wantDialTarget string
 		wantHostLog    string
@@ -46,11 +47,35 @@ func TestConnectPreservesRootDotInDialAddr(t *testing.T) {
 			wantHostLog:    "skyhook.sonarr.tv",
 		},
 		{
-			name:           "boundary: unrooted FQDN dials without trailing dot",
+			name:           "positive: unrooted FQDN dials with trailing dot",
 			target:         "skyhook.sonarr.tv:" + portStr,
 			wantStatus:     http.StatusOK,
-			wantDialTarget: "skyhook.sonarr.tv:" + portStr,
+			wantDialTarget: "skyhook.sonarr.tv.:" + portStr,
 			wantHostLog:    "skyhook.sonarr.tv",
+		},
+		{
+			name:           "positive: log mode unrooted FQDN dials with trailing dot",
+			target:         "skyhook.sonarr.tv:" + portStr,
+			mode:           config.ModeLog,
+			wantStatus:     http.StatusOK,
+			wantDialTarget: "skyhook.sonarr.tv.:" + portStr,
+			wantHostLog:    "skyhook.sonarr.tv",
+		},
+		{
+			name:           "boundary: IPv4 literal dials unchanged",
+			target:         "127.0.0.1:" + portStr,
+			mode:           config.ModeLog,
+			wantStatus:     http.StatusOK,
+			wantDialTarget: "127.0.0.1:" + portStr,
+			wantHostLog:    "other",
+		},
+		{
+			name:           "boundary: IPv6 literal dials unchanged",
+			target:         "[2001:db8::1]:" + portStr,
+			mode:           config.ModeLog,
+			wantStatus:     http.StatusOK,
+			wantDialTarget: "[2001:db8::1]:" + portStr,
+			wantHostLog:    "other",
 		},
 		{
 			name:       "negative: rooted refused host rejected before dial",
@@ -62,12 +87,16 @@ func TestConnectPreservesRootDotInDialAddr(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			runRootDotDialCase(t, echoPort, tc.target, tc.wantStatus, tc.wantDialTarget, tc.wantHostLog)
+			mode := tc.mode
+			if mode == "" {
+				mode = config.ModeEnforce
+			}
+			runRootDotDialCase(t, echoPort, tc.target, mode, tc.wantStatus, tc.wantDialTarget, tc.wantHostLog)
 		})
 	}
 }
 
-func runRootDotDialCase(t *testing.T, echoPort int, target string, wantStatus int, wantDial, wantHost string) {
+func runRootDotDialCase(t *testing.T, echoPort int, target string, mode config.Mode, wantStatus int, wantDial, wantHost string) {
 	t.Helper()
 	var dialed atomic.Value
 	var dialCount atomic.Int32
@@ -84,7 +113,7 @@ func runRootDotDialCase(t *testing.T, echoPort int, target string, wantStatus in
 	}
 
 	opts := config.DefaultOptions()
-	opts.Mode = config.ModeEnforce
+	opts.Mode = mode
 	opts.Listeners = []config.Listener{{App: "sonarr", Port: 18081}}
 	opts.AllowHosts = []string{"skyhook.sonarr.tv"}
 	opts.RefuseHosts = []string{"indexer.secret.example"}
@@ -106,7 +135,7 @@ func runRootDotDialCase(t *testing.T, echoPort int, target string, wantStatus in
 		}
 		return
 	}
-	assertRootDotTunnelOutcome(t, h, conn, br, &dialed, wantDial, wantHost)
+	assertRootDotTunnelOutcome(t, h, conn, br, &dialed, wantDial, wantHost, mode)
 }
 
 func assertRootDotTunnelOutcome(
@@ -116,6 +145,7 @@ func assertRootDotTunnelOutcome(
 	br *bufio.Reader,
 	dialed *atomic.Value,
 	wantDial, wantHost string,
+	mode config.Mode,
 ) {
 	t.Helper()
 	if _, err := io.WriteString(conn, "ping\n"); err != nil {
@@ -133,8 +163,8 @@ func assertRootDotTunnelOutcome(
 	waitForTunnelCount(t, h.reg, 1)
 	wantSeries := fmt.Sprintf(`# HELP metadata_proxy_tunnels_total Total CONNECT requests handled by the metadata proxy, partitioned by outcome.
 # TYPE metadata_proxy_tunnels_total counter
-metadata_proxy_tunnels_total{app="sonarr",host=%q,mode="enforce",result="ok"} 1
-`, wantHost)
+metadata_proxy_tunnels_total{app="sonarr",host=%q,mode=%q,result="ok"} 1
+`, wantHost, mode)
 	if err := testutil.GatherAndCompare(h.reg, strings.NewReader(wantSeries), metrics.MetricTunnelsTotal); err != nil {
 		t.Fatalf("GatherAndCompare: %v", err)
 	}

@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -93,6 +94,7 @@ type Service struct {
 	ephemeralPorts bool
 	dialControl    DialControl
 	customDialCtrl bool
+	resolver       *net.Resolver
 	listen         func(ctx context.Context, network, addr string) (net.Listener, error)
 	dial           func(ctx context.Context, targetAddr string) (net.Conn, int, string, error)
 	listeners      []*appListener
@@ -432,6 +434,9 @@ func normalizeTargetHost(rawHost string) (string, string, bool) {
 		return "", "", false
 	}
 	dialHost := strings.ToLower(rawHost)
+	if _, err := netip.ParseAddr(rawHost); err == nil {
+		return rawHost, config.NormalizeHost(rawHost), true
+	}
 	host := config.NormalizeHost(dialHost)
 	if host == "" || strings.HasSuffix(host, ".") {
 		return "", "", false
@@ -439,7 +444,7 @@ func normalizeTargetHost(rawHost string) (string, string, bool) {
 	if strings.Contains(dialHost, ":") && strings.HasSuffix(dialHost, ".") {
 		return "", "", false
 	}
-	return dialHost, host, true
+	return strings.TrimSuffix(dialHost, ".") + ".", host, true
 }
 
 func (s *Service) checkPolicy(ctx context.Context, app string, t parsedTarget) (int, string) {

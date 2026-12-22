@@ -27,12 +27,12 @@ type CoreOptionsOverride struct {
 	DisableWatch bool
 	StatTimeout  time.Duration
 	StatFunc     func(string) (os.FileInfo, error)
-	ReadFunc     func(string) ([]byte, error)
+	ReadFunc     func(string) ([]byte, os.FileInfo, error)
 }
 
 type (
 	statFunc = func(string) (os.FileInfo, error)
-	readFunc = func(string) ([]byte, error)
+	readFunc = func(string) ([]byte, os.FileInfo, error)
 )
 
 // maxOutstandingFileCalls bounds stalled stat/read calls across decoration and reloads.
@@ -231,14 +231,17 @@ func readCheckedFile(ctx context.Context, seams fileSeams, path, subject string)
 	if !info.Mode().IsRegular() {
 		return nil, nil, fmt.Errorf("config: stat %s %q: %w", subject, path, ErrConfigFileNotRegular)
 	}
-	data, err := runWithDeadline(ctx, seams.slots, "read", subject, path, seams.readFn)
+	result, err := runWithDeadline(ctx, seams.slots, "read", subject, path, func(p string) (fileReadResult, error) {
+		data, info, readErr := seams.readFn(p)
+		return fileReadResult{data: data, info: info}, readErr
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(data) > MaxConfigFileBytes {
+	if len(result.data) > MaxConfigFileBytes {
 		return nil, nil, fmt.Errorf("config: read %s %q: file exceeds %d bytes", subject, path, MaxConfigFileBytes)
 	}
-	return data, info, nil
+	return result.data, result.info, nil
 }
 
 // defaultStatFile stats path through os.Stat, following symlinks.
@@ -249,37 +252,42 @@ func defaultStatFile(path string) (os.FileInfo, error) {
 
 // defaultReadFile opens path, verifies regular mode on the open descriptor, and reads up to cap+1.
 // A close failure after a successful read fails the read, so no partly read file reaches the loader.
-func defaultReadFile(path string) (data []byte, err error) {
+func defaultReadFile(path string) (data []byte, info os.FileInfo, err error) {
 	// #nosec G304 G703 -- operator-supplied config path from APP_METADATA_PROXY_CONFIG_FILE
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, fmt.Errorf("open: %w", err)
+		return nil, nil, fmt.Errorf("open: %w", err)
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
-			data, err = nil, fmt.Errorf("close: %w", cerr)
+			data, info, err = nil, nil, fmt.Errorf("close: %w", cerr)
 		}
 	}()
-	info, err := f.Stat()
+	info, err = f.Stat()
 	if err != nil {
-		return nil, fmt.Errorf("stat open file: %w", err)
+		return nil, nil, fmt.Errorf("stat open file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, ErrConfigFileNotRegular
+		return nil, nil, ErrConfigFileNotRegular
 	}
 	data, err = io.ReadAll(io.LimitReader(f, MaxConfigFileBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read: %w", err)
+		return nil, nil, fmt.Errorf("read: %w", err)
 	}
 	if len(data) > MaxConfigFileBytes {
-		return nil, fmt.Errorf("file exceeds %d bytes", MaxConfigFileBytes)
+		return nil, nil, fmt.Errorf("file exceeds %d bytes", MaxConfigFileBytes)
 	}
-	return data, nil
+	return data, info, nil
 }
 
 type boundedCallResult[T any] struct {
 	val T
 	err error
+}
+
+type fileReadResult struct {
+	data []byte
+	info os.FileInfo
 }
 
 // runWithDeadline bounds admission and completion by ctx. Only completion releases the shared slot;
