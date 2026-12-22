@@ -12,20 +12,22 @@ import (
 )
 
 type AdultExternalRef struct {
-	ID               uuid.UUID
-	EntityType       string
-	EntityID         uuid.UUID
-	SourceKind       string
-	SourceInstanceID *uuid.UUID
-	ForeignID        string
-	SecondaryID      *string
-	CanonicalUrl     *string
-	ExtraUrls        []string
-	IsFavorite       bool
-	ConfidenceScore  *int16
-	MatchMethod      *string
-	FetchedAt        time.Time
-	LastSeenAt       time.Time
+	ID                 uuid.UUID
+	EntityType         string
+	EntityID           uuid.UUID
+	SourceKind         string
+	SourceInstanceID   *uuid.UUID
+	ForeignID          string
+	SecondaryID        *string
+	CanonicalUrl       *string
+	ExtraUrls          []string
+	IsFavorite         bool
+	ConfidenceScore    *int16
+	MatchMethod        *string
+	FetchedAt          time.Time
+	LastSeenAt         time.Time
+	StashboxInstanceID *uuid.UUID
+	WhisparrInstanceID *uuid.UUID
 }
 
 type AdultImageItem struct {

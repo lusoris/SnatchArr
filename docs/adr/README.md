@@ -56,3 +56,4 @@ This directory documents key architectural decisions following the HISS-14 immut
 | [0048](0048-tvdb-metadata-provider.md) | 2026-11-13 | TheTVDB as opt-in metadata provider | Accepted; amends 0019 |
 | [0049](0049-metadata-proxy.md) | 2026-11-13 | Metadata proxy | Accepted |
 | [0050](0050-media-execution-in-torcul.md) | 2026-11-23 | Media execution moves to torcul; SnatchArr triggers jobs and shows their state | Accepted; supersedes execution parts of 0041 and the 0038 hasher and scoring placement |
+| [0051](0051-online-migrations.md) | 2026-12-16 | Stage migrations on tables serving requests | Accepted |
