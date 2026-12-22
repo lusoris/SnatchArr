@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 // covers: #679 #821 #825
+// covers: #1250
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -44,6 +45,42 @@ async function setAdultModuleState(
 		}
 	});
 	expect(res.ok()).toBeTruthy();
+}
+
+// Prove vanished-set cleanup and empty-mount protection through the served API.
+async function verifyVanishedSetsAndMissingMount(
+	page: Page,
+	csrf: string,
+	tmpDir: string,
+	set2Dir: string
+): Promise<void> {
+	fs.rmSync(set2Dir, { recursive: true, force: true });
+	const removedScan = await page.request.post('/api/v1/adult/scan', {
+		headers: { 'X-CSRF-Token': csrf }
+	});
+	expect(removedScan.ok()).toBeTruthy();
+	const removedList = (await (await page.request.get('/api/v1/adult/image-sets')).json()) as {
+		items: Array<{ title: string }>;
+	};
+	const removedTitles = removedList.items.map((item) => item.title);
+	expect(removedTitles).not.toContain('set-two');
+	expect(removedTitles).toHaveLength(2);
+	expect(removedTitles).toEqual(expect.arrayContaining(['set-one', 'empty-set']));
+
+	for (const entry of fs.readdirSync(tmpDir)) {
+		fs.rmSync(path.join(tmpDir, entry), { recursive: true, force: true });
+	}
+	const emptyScan = await page.request.post('/api/v1/adult/scan', {
+		headers: { 'X-CSRF-Token': csrf }
+	});
+	expect(emptyScan.ok()).toBeTruthy();
+	expect(fs.existsSync(path.join(tmpDir, '.stashignore'))).toBe(false);
+	const emptyList = (await (await page.request.get('/api/v1/adult/image-sets')).json()) as {
+		items: Array<{ title: string }>;
+	};
+	const emptyTitles = emptyList.items.map((item) => item.title);
+	expect(emptyTitles).toHaveLength(2);
+	expect(emptyTitles).toEqual(expect.arrayContaining(['set-one', 'empty-set']));
 }
 
 test('679: adult image sets scan, stashignore creation, detail retrieval, file streaming, and containment checks', async ({
@@ -197,6 +234,8 @@ test('679: adult image sets scan, stashignore creation, detail retrieval, file s
 		await expect(scanBtn).toBeVisible();
 		await scanBtn.click();
 		await expect(page.getByText('Scanned 3 image sets and 3 items')).toBeVisible();
+
+		await verifyVanishedSetsAndMissingMount(page, csrf, tmpDir, set2Dir);
 
 		// Restore module off
 		await setAdultModuleState(page, csrf, false, tmpDir);

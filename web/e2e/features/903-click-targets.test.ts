@@ -90,7 +90,7 @@ test('903: an instance row and a phone card are one click target that tints on h
 		await page.goto('/instances');
 		const row = page.locator('tr.target', { hasText: name });
 		await expect(row).toBeVisible();
-		expect(await page.evaluate(targetProblems)).toEqual([]);
+		expect(await page.evaluate(targetProblems, undefined)).toEqual([]);
 		await expect(row.locator('a.target-link')).toHaveAttribute('href', `/instances/${id}`);
 
 		const resting = await tintOf(row);
@@ -104,7 +104,7 @@ test('903: an instance row and a phone card are one click target that tints on h
 		await page.goto('/instances');
 		const card = page.locator('li.card.target', { hasText: name });
 		await expect(card).toBeVisible();
-		expect(await page.evaluate(targetProblems)).toEqual([]);
+		expect(await page.evaluate(targetProblems, undefined)).toEqual([]);
 		await card.click({ position: { x: 4, y: 4 } });
 		await expect(page).toHaveURL(new RegExp(`/instances/${id}$`));
 	} finally {
@@ -202,7 +202,7 @@ async function expectEditOpens(
 	await page.goto(route);
 	const target = page.locator(selector, { hasText: name });
 	await expect(target).toBeVisible();
-	expect(await page.evaluate(targetProblems)).toEqual([]);
+	expect(await page.evaluate(targetProblems, undefined)).toEqual([]);
 	await target.click({ position: { x: 4, y: 4 } });
 	await expect(page.locator(nameField)).toHaveValue(name);
 }
