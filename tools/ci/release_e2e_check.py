@@ -11,6 +11,7 @@ suite only when the Playwright JSON report of the full web e2e suite shows every
 configured project passed on the release head commit.
 Exact commit-and-PR exceptions in tools/ci/release_e2e_exceptions.json count
 through their expiry date; stale exceptions fail the gate.
+A no-PR commit may be covered by a `covers:` line containing its full 40-hex commit id as a standalone hexadecimal token.
 """
 
 import argparse
@@ -123,7 +124,7 @@ def exception_verdict(
     """Apply an exact matching exception through its expiry date, inclusive."""
     prs = PR_NUMBER_RE.findall(subject)
     entry = exceptions.get(sha)
-    if entry is None or not prs or int(prs[-1]) != entry["pr"]:
+    if entry is None or (prs and int(prs[-1]) != entry["pr"]):
         return None
     expires = exception_date(entry["expires"])
     if today <= expires:
@@ -231,6 +232,17 @@ def find_covering_file(
     return None
 
 
+def find_covering_commit_file(
+    sha: str, feature_tests: list[tuple[str, list[str]]]
+) -> str | None:
+    """Return the first feature test file naming the full SHA as a hex token."""
+    token_re = re.compile(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])")
+    for path, covers_lines in feature_tests:
+        if any(token_re.search(line) for line in covers_lines):
+            return path
+    return None
+
+
 def non_served_diff(repository: Path, commit: str) -> bool:
     """Require a nonempty diff entirely within the non-served allow-list."""
     changed = run_git(
@@ -323,7 +335,10 @@ def classify_commit(
     diff_test = own_diff_feature_test(repository, sha)
     if diff_test is not None:
         return True, f"covered {sha12} {pr_label} {diff_test}"
-    marker_test = find_covering_file(prs[-1], feature_tests) if prs else None
+    marker_test = (
+        find_covering_file(prs[-1], feature_tests)
+        if prs else find_covering_commit_file(sha, feature_tests)
+    )
     if marker_test is not None:
         return True, f"covered {sha12} {pr_label} {marker_test}"
     suite_label = suite_coverage_label(repository, sha, subject)
@@ -485,6 +500,27 @@ def check_case(
         else:
             write_commit(repo, rel_path, content, message)
     expect_case(repo, want_exit, needle, suite)
+
+
+def commit_id_marker_case(
+    root: Path, name: str, subject: str, marker_form: str, want_exit: int
+) -> None:
+    """Check full-SHA marker boundaries and PR-only matching."""
+    repo = create_fixture_repo(root, name)
+    write_commit(repo, "api/a.go", "package a\n", subject)
+    sha = run_git(repo, "rev-parse", "HEAD").strip()
+    marker = {
+        "full": sha,
+        "prefix": sha[:12],
+        "embedded": f"0{sha}0",
+    }[marker_form]
+    path = "web/e2e/features/commit-marker.test.ts"
+    write_commit(
+        repo, path, f"// covers: {marker}\ntest('marker', async () => {{}});\n",
+        "test(web): add commit marker",
+    )
+    needle = f"covered {sha[:12]} #- {path}" if want_exit == 0 else "UNCOVERED "
+    expect_case(repo, want_exit, needle, None)
 
 
 FEAT_COMMIT = ("api/a.go", "package a\n", "feat(api): add endpoint (#1)")
@@ -727,12 +763,39 @@ def exception_case(
     print(f"exception self-test: {name}: exit {int(bool(failures))}, {needles}")
 
 
+def no_pr_exception_case(
+    root: Path, name: str, expires: str, want_exit: int, needles: tuple[str, ...]
+) -> None:
+    """Check an exact-SHA exception for a commit without a PR number."""
+    repo = create_fixture_repo(root, name)
+    write_commit(repo, "web/src/a.ts", "fixture\n", "fix(web): repair without PR")
+    sha = run_git(repo, "rev-parse", "HEAD").strip()
+    entry = {
+        "commit": sha, "pr": 951, "reason": "fixture", "category": "B",
+        "expires": expires,
+    }
+    path = write_exception_file(repo, [entry])
+    failures, lines = check_range(
+        repo, exceptions_path=path, today=datetime.date(2026, 11, 3)
+    )
+    output = "\n".join(lines)
+    if bool(failures) != bool(want_exit) or any(needle not in output for needle in needles):
+        raise SelfTestError(f"{name}: expected exit {want_exit}, {needles}:\n{output}")
+    print(f"exception self-test: {name}: exit {int(bool(failures))}, {needles}")
+
+
 EXCEPTION_CASES = (
     ("exception valid through expiry day", {}, 0, ("covered-by-exception ", "#951 B expires 2026-11-03")),
     ("PLANTED exception expired", {"expires": "2026-11-02"}, 1, ("UNCOVERED ", "exception expired 2026-11-02")),
     ("PLANTED exception wrong sha", {"commit": "f" * 40}, 1, ("UNCOVERED ", "stale exception ffffffffffff")),
     ("PLANTED exception wrong pr", {"pr": 950}, 1, ("UNCOVERED ",)),
     ("PLANTED stale alongside covered", {}, 1, ("covered-by-exception ", "stale exception ffffffffffff"), True),
+)
+
+
+NO_PR_EXCEPTION_CASES = (
+    ("exception valid for no-PR commit", "2026-11-03", 0, ("covered-by-exception ",)),
+    ("PLANTED no-PR exception expired", "2026-11-02", 1, ("exception expired 2026-11-02",)),
 )
 
 
@@ -782,7 +845,21 @@ def self_test() -> None:
         root = Path(scratch)
         for case in EXCEPTION_CASES:
             exception_case(root, *case)
-        exception_count = len(EXCEPTION_CASES) + invalid_exception_cases(root)
+        for case in NO_PR_EXCEPTION_CASES:
+            no_pr_exception_case(root, *case)
+        exception_count = (
+            len(EXCEPTION_CASES) + len(NO_PR_EXCEPTION_CASES) + invalid_exception_cases(root)
+        )
+        for name, subject, marker_form, want_exit in (
+            ("full commit id marker", "feat(api): add endpoint", "full", 0),
+            ("12-hex prefix marker", "feat(api): add endpoint", "prefix", 1),
+            ("embedded commit id marker", "feat(api): add endpoint", "embedded", 1),
+            ("PR commit id marker", "feat(api): add endpoint (#15)", "full", 1),
+        ):
+            try:
+                commit_id_marker_case(root, name.replace(" ", "_"), subject, marker_form, want_exit)
+            except (CheckError, SelfTestError) as error:
+                raise SelfTestError(f"self-test '{name}': {error}") from error
         for label, name, commits, want_exit, needle, *suite in SELF_TEST_CASES:
             try:
                 check_case(root, name, commits, want_exit, needle, *suite)
