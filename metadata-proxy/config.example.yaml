@@ -56,6 +56,10 @@ metadata_proxy:
     - api4.thetvdb.com    # docs/adr/0049-metadata-proxy.md:288 (Seerr TVDB v4 constant)
 
   # Seed with indexer and download-client hosts so missing app bypass entries fail loudly (403).
+  # Fill this list before any app is routed through the proxy: while it is empty this defence is off,
+  # although the proxy starts and reports ready. See "Seed `refuse_hosts` before routing the first
+  # app" in metadata-proxy/README.md. Example entry (replace [] with a list of your own hosts):
+  #   - indexer.example.com
   refuse_hosts: []
 
   ports:

@@ -253,10 +253,9 @@ func defaultStatFile(path string) (os.FileInfo, error) {
 // defaultReadFile opens path and reads it through readOpenFile.
 // A close failure after a successful read fails the read, so no partly read file reaches the loader.
 func defaultReadFile(path string) (data []byte, info os.FileInfo, err error) {
-	// #nosec G304 G703 -- operator-supplied config path from APP_METADATA_PROXY_CONFIG_FILE
-	f, err := os.Open(path)
+	f, err := openConfigFile(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open: %w", err)
+		return nil, nil, err
 	}
 	defer func() {
 		if cerr := f.Close(); cerr != nil && err == nil {
