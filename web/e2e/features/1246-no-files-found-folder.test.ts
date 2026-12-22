@@ -25,37 +25,41 @@ function writeJson(res: http.ServerResponse, value: unknown): void {
 	res.end(JSON.stringify(value));
 }
 
+// The single queue item: a finished download that failed import with the no-files message.
+function blockedRecord(): Record<string, unknown> {
+	return {
+		id: 1,
+		downloadId: 'sonarr-1246-download',
+		title: 'Foreign.Show.S01E01',
+		status: 'warning',
+		trackedDownloadStatus: 'warning',
+		trackedDownloadState: 'importPending',
+		protocol: 'usenet',
+		size: 1000,
+		sizeleft: 0,
+		added: '2020-01-01T00:00:00Z',
+		outputPath: `${OUTPUT_PARENT}${OUTPUT_NAME}`,
+		episodeId: 101,
+		seriesId: 10,
+		episode: { id: 101, monitored: true },
+		series: { id: 10, monitored: true },
+		statusMessages: [{ title: 'Foreign.Show.S01E01', messages: [NO_FILES] }]
+	};
+}
+
+// One queue page holding exactly the given records.
+function queuePage(records: unknown[]): Record<string, unknown> {
+	return { page: 1, pageSize: 200, totalRecords: records.length, records };
+}
+
 // Start a Sonarr-shaped stub whose filesystem listing either includes the job folder or does not.
 async function startQueueStub(listsJobFolder: boolean): Promise<QueueStub> {
 	const deletes: number[] = [];
 	const server = http.createServer((req, res) => {
 		const url = new URL(req.url ?? '/', 'http://127.0.0.1');
 		if (req.method === 'GET' && url.pathname === '/api/v3/queue') {
-			writeJson(res, {
-				page: 1,
-				pageSize: 200,
-				totalRecords: 1,
-				records: [
-					{
-						id: 1,
-						downloadId: 'sonarr-1246-download',
-						title: 'Foreign.Show.S01E01',
-						status: 'warning',
-						trackedDownloadStatus: 'warning',
-						trackedDownloadState: 'importPending',
-						protocol: 'usenet',
-						size: 1000,
-						sizeleft: 0,
-						added: '2020-01-01T00:00:00Z',
-						outputPath: `${OUTPUT_PARENT}${OUTPUT_NAME}`,
-						episodeId: 101,
-						seriesId: 10,
-						episode: { id: 101, monitored: true },
-						series: { id: 10, monitored: true },
-						statusMessages: [{ title: 'Foreign.Show.S01E01', messages: [NO_FILES] }]
-					}
-				]
-			});
+			// A removed item is gone, so a later sweep cannot delete it again.
+			writeJson(res, queuePage(deletes.length > 0 ? [] : [blockedRecord()]));
 			return;
 		}
 		if (req.method === 'GET' && url.pathname === '/api/v3/filesystem') {

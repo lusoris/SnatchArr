@@ -9,6 +9,9 @@ const authFile = 'e2e/.auth/admin.json';
 // Own session for the feature tests; flow.test.ts logs the admin session out (features-session.setup.ts).
 const featuresAuthFile = 'e2e/.auth/features.json';
 const e2eReport = process.env.SNATCHARR_E2E_REPORT;
+// Focused runs only: SNATCHARR_E2E_NO_SWEEP_ORDER=1 keeps a selected settings file from pulling in
+// sweep and mcp-sweep. Never set it on a full run, where settings writers must follow both.
+const settingsAfter = process.env.SNATCHARR_E2E_NO_SWEEP_ORDER ? [] : ['sweep', 'mcp-sweep'];
 // Visual baseline (tools/e2e/web_visual.sh): runs only inside the pinned Playwright image.
 const visual = !!process.env.SNATCHARR_VISUAL;
 const visualProject = {
@@ -167,7 +170,7 @@ export default defineConfig({
 							{
 								name: 'features-settings',
 								testMatch: settingsWriters,
-								dependencies: ['features-auth', 'sweep', 'mcp-sweep'],
+								dependencies: ['features-auth', ...settingsAfter],
 								workers: 1,
 								use: { browserName: 'chromium', storageState: featuresAuthFile }
 							},

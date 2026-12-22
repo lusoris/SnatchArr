@@ -5,13 +5,13 @@
 Every non-merge `feat` or `fix` commit between the previous `v*` tag and HEAD must
 either add or modify a `web/e2e/features/*.test.ts` file in its own diff, or be
 named by a `covers: ... #N` line in a `web/e2e/features/*.test.ts` file at HEAD
-that contains at least one `test(` call. A `fix(deps)` commit or a fix touching only
+that contains at least one `test(` call outside comments and string literals. A `fix(deps)` commit or a fix touching only
 tools/release/, tools/ci/, docs/ or an allowed lockfile counts as covered by the
 suite only when the Playwright JSON report of the full web e2e suite shows every
 configured project passed on the release head commit.
-Exceptions in tools/ci/release_e2e_exceptions.json match the full commit id and,
-when the commit subject contains a PR number, that PR number too. They count
-through their expiry date; stale exceptions fail the gate.
+Exceptions in tools/ci/release_e2e_exceptions.json match the full commit id and
+the PR number of the commit subject; `"pr": null` declares a subject without one.
+They count through their expiry date; stale exceptions fail the gate.
 A no-PR commit may be covered by a `covers:` line containing its full 40-hex commit id as a standalone hexadecimal token.
 """
 
@@ -23,11 +23,19 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
+# What cannot hold a call in TypeScript: comments, string literals and escaped
+# characters (regex literals). The leftmost match wins, so `//` inside a string
+# is part of the string. Template interpolations count as string text.
+NOT_CODE_RE = re.compile(
+    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|\\.""",
+    re.DOTALL,
+)
 FEATURE_TEST_RE = re.compile(r"^web/e2e/features/[^/]+\.test\.ts$")
 DEPS_RE = re.compile(r"^fix\(deps\)!?: ")
 NO_SUITE_REPORT = "no full e2e suite report"
@@ -74,11 +82,11 @@ def exception_date(value: str) -> datetime.date:
 
 
 def validate_exception_identity(entry: dict) -> None:
-    """Require a full hexadecimal commit and a positive integer PR number."""
+    """Require a full hexadecimal commit and a PR number: positive integer or null."""
     if not re.fullmatch(r"[0-9a-fA-F]{40}", entry["commit"]):
         raise CheckError("exception commit must be a full 40-hex SHA")
-    if type(entry["pr"]) is not int or entry["pr"] <= 0:
-        raise CheckError("exception pr must be a positive integer")
+    if entry["pr"] is not None and (type(entry["pr"]) is not int or entry["pr"] <= 0):
+        raise CheckError("exception pr must be a positive integer or null")
 
 
 def validate_exception(entry: object) -> dict:
@@ -92,7 +100,7 @@ def validate_exception(entry: object) -> dict:
     if entry["category"] not in ("A", "B", "C", "D"):
         raise CheckError("exception category must be A, B, C or D")
     exception_date(entry["expires"])
-    return entry
+    return {**entry, "commit": entry["commit"].lower()}
 
 
 def load_exceptions(path: Path) -> dict[str, dict]:
@@ -125,12 +133,13 @@ def exception_verdict(
     """Apply an exact matching exception through its expiry date, inclusive."""
     prs = PR_NUMBER_RE.findall(subject)
     entry = exceptions.get(sha)
-    if entry is None or (prs and int(prs[-1]) != entry["pr"]):
+    if entry is None or entry["pr"] != (int(prs[-1]) if prs else None):
         return None
     expires = exception_date(entry["expires"])
     if today <= expires:
+        pr_label = f"#{entry['pr']} " if prs else ""
         return True, (
-            f"covered-by-exception {sha[:12]} #{entry['pr']} "
+            f"covered-by-exception {sha[:12]} {pr_label}"
             f"{entry['category']} expires {entry['expires']}"
         )
     return False, f"UNCOVERED {sha[:12]} {subject} (exception expired {entry['expires']})"
@@ -182,7 +191,7 @@ def default_base_tag(repository: Path) -> str:
 
 
 def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list[str]]]:
-    """Return (path, covers_Fragments) for head feature tests containing test(."""
+    """Return (path, covers_Fragments) for head feature tests that call test(."""
     listing = run_git(repository, "ls-tree", "--name-only", head, "--", "web/e2e/features/")
     paths = sorted(
         line.strip()
@@ -192,7 +201,7 @@ def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list
     loaded: list[tuple[str, list[str]]] = []
     for path in paths:
         content = run_git(repository, "show", f"{head}:{path}")
-        if "test(" not in content:
+        if "test(" not in NOT_CODE_RE.sub(" ", content):
             continue
         covers = [
             line.split("covers:", 1)[1]
@@ -703,6 +712,21 @@ SELF_TEST_CASES = (
 )
 
 
+CALL_SCAN_CASES = (
+    ("only a line-commented call", "// test('x', run);\n", 1),
+    ("only a block-commented call", "/*\n test('x', run);\n*/\n", 1),
+    ("real call after a URL string", "const u = 'http://127.0.0.1'; test('x', run);\n", 0),
+    ("call text only in strings", "const a = 'test(', b = \"test(\", c = `\ntest(`;\n", 1),
+)
+SELF_TEST_CASES += tuple(
+    (label, f"call_scan_{index}", [
+        FEAT_COMMIT,
+        ("web/e2e/features/1-scan.test.ts", f"// covers: #1\n{body}", "test(web): scan (#2)"),
+    ], want_exit, "covered " if want_exit == 0 else "UNCOVERED ")
+    for index, (label, body, want_exit) in enumerate(CALL_SCAN_CASES)
+)
+
+
 COMMIT_ID_MARKER_CASES = (
     ("full commit id marker", "feat(api): add endpoint", "full", 0),
     ("12-hex prefix marker", "feat(api): add endpoint", "prefix", 1),
@@ -749,14 +773,15 @@ def write_exception_file(repo: Path, entries: list[dict]) -> Path:
 
 def exception_case(
     root: Path, name: str, changes: dict, want_exit: int, needles: tuple[str, ...],
-    stale: bool = False,
+    stale: bool = False, subject: str = "fix(web): repair (#950) (#951)",
+    sha_form: Callable[[str], str] = str,
 ) -> None:
     """Check exact identity, expiry, and stale entries in a real git range."""
     repo = create_fixture_repo(root, name)
-    write_commit(repo, "web/src/a.ts", "fixture\n", "fix(web): repair (#950) (#951)")
+    write_commit(repo, "web/src/a.ts", "fixture\n", subject)
     sha = run_git(repo, "rev-parse", "HEAD").strip()
     entry = {
-        "commit": sha, "pr": 951, "reason": "fixture", "category": "B",
+        "commit": sha_form(sha), "pr": 951, "reason": "fixture", "category": "B",
         "expires": "2026-11-03", **changes,
     }
     entries = [entry]
@@ -769,28 +794,12 @@ def exception_case(
     output = "\n".join(lines)
     if bool(failures) != bool(want_exit) or any(needle not in output for needle in needles):
         raise SelfTestError(f"{name}: expected exit {want_exit}, {needles}:\n{output}")
+    if "(#" not in subject and "#" in output:
+        raise SelfTestError(f"{name}: verdict names a PR for a commit without one:\n{output}")
     print(f"exception self-test: {name}: exit {int(bool(failures))}, {needles}")
 
 
-def no_pr_exception_case(
-    root: Path, name: str, expires: str, want_exit: int, needles: tuple[str, ...]
-) -> None:
-    """Check an exact-SHA exception for a commit without a PR number."""
-    repo = create_fixture_repo(root, name)
-    write_commit(repo, "web/src/a.ts", "fixture\n", "fix(web): repair without PR")
-    sha = run_git(repo, "rev-parse", "HEAD").strip()
-    entry = {
-        "commit": sha, "pr": 951, "reason": "fixture", "category": "B",
-        "expires": expires,
-    }
-    path = write_exception_file(repo, [entry])
-    failures, lines = check_range(
-        repo, exceptions_path=path, today=datetime.date(2026, 11, 3)
-    )
-    output = "\n".join(lines)
-    if bool(failures) != bool(want_exit) or any(needle not in output for needle in needles):
-        raise SelfTestError(f"{name}: expected exit {want_exit}, {needles}:\n{output}")
-    print(f"exception self-test: {name}: exit {int(bool(failures))}, {needles}")
+NO_PR_SUBJECT = "fix(web): repair without PR"
 
 
 EXCEPTION_CASES = (
@@ -798,13 +807,15 @@ EXCEPTION_CASES = (
     ("PLANTED exception expired", {"expires": "2026-11-02"}, 1, ("UNCOVERED ", "exception expired 2026-11-02")),
     ("PLANTED exception wrong sha", {"commit": "f" * 40}, 1, ("UNCOVERED ", "stale exception ffffffffffff")),
     ("PLANTED exception wrong pr", {"pr": 950}, 1, ("UNCOVERED ",)),
+    ("PLANTED null pr for a subject with a PR number", {"pr": None}, 1, ("UNCOVERED ",)),
     ("PLANTED stale alongside covered", {}, 1, ("covered-by-exception ", "stale exception ffffffffffff"), True),
-)
-
-
-NO_PR_EXCEPTION_CASES = (
-    ("exception valid for no-PR commit", "2026-11-03", 0, ("covered-by-exception ",)),
-    ("PLANTED no-PR exception expired", "2026-11-02", 1, ("exception expired 2026-11-02",)),
+    ("upper-case sha matches and is not stale", {}, 0, ("covered-by-exception ",), False,
+     "fix(web): repair (#951)", str.upper),
+    ("null pr for a no-PR commit", {"pr": None}, 0, ("covered-by-exception ", " B expires 2026-11-03"),
+     False, NO_PR_SUBJECT),
+    ("PLANTED number for a no-PR commit", {}, 1, ("UNCOVERED ", "(no PR number)"), False, NO_PR_SUBJECT),
+    ("PLANTED no-PR exception expired", {"pr": None, "expires": "2026-11-02"}, 1,
+     ("exception expired 2026-11-02",), False, NO_PR_SUBJECT),
 )
 
 
@@ -822,8 +833,11 @@ def invalid_exception_cases(root: Path) -> int:
         '{}', '{"exceptions": [], "extra": 1}', '{"exceptions": {}}',
         '{"exceptions": [null]}',
     ]
+    twice = [entry, {**entry, "commit": "A" * 40}]
+    invalid.append(json.dumps({"exceptions": twice}))
     invalid.extend(json.dumps({"exceptions": [value]}) for value in (
         {**entry, "extra": True}, {key: value for key, value in entry.items() if key != "reason"},
+        {key: value for key, value in entry.items() if key != "pr"},
         {**entry, "commit": "a" * 12}, {**entry, "commit": "g" * 40},
         {**entry, "expires": "2026-02-30"}, {**entry, "expires": "20261103"},
         {**entry, "category": "E"}, {**entry, "pr": True}, {**entry, "reason": ""},
@@ -854,11 +868,7 @@ def self_test() -> None:
         root = Path(scratch)
         for case in EXCEPTION_CASES:
             exception_case(root, *case)
-        for case in NO_PR_EXCEPTION_CASES:
-            no_pr_exception_case(root, *case)
-        exception_count = (
-            len(EXCEPTION_CASES) + len(NO_PR_EXCEPTION_CASES) + invalid_exception_cases(root)
-        )
+        exception_count = len(EXCEPTION_CASES) + invalid_exception_cases(root)
         for name, subject, marker_form, want_exit in COMMIT_ID_MARKER_CASES:
             try:
                 commit_id_marker_case(root, name.replace(" ", "_"), subject, marker_form, want_exit)
