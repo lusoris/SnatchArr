@@ -31,7 +31,7 @@ require (
 	github.com/golusoris/goenvoy/metadata v1.4.5
 	github.com/golusoris/goenvoy/metadata/adult/stashbox/v2 v2.2.3
 	github.com/golusoris/goenvoy/metadata/video/tvdb v1.3.9
-	github.com/golusoris/golusoris v0.22.8
+	github.com/golusoris/golusoris v0.22.9
 	github.com/golusoris/golusoris/core v0.13.0
 	github.com/google/jsonschema-go v0.4.3
 	github.com/google/uuid v1.6.0
