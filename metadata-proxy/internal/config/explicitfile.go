@@ -250,7 +250,7 @@ func defaultStatFile(path string) (os.FileInfo, error) {
 	return os.Stat(path)
 }
 
-// defaultReadFile opens path, verifies regular mode on the open descriptor, and reads up to cap+1.
+// defaultReadFile opens path and reads it through readOpenFile.
 // A close failure after a successful read fails the read, so no partly read file reaches the loader.
 func defaultReadFile(path string) (data []byte, info os.FileInfo, err error) {
 	// #nosec G304 G703 -- operator-supplied config path from APP_METADATA_PROXY_CONFIG_FILE
@@ -263,14 +263,20 @@ func defaultReadFile(path string) (data []byte, info os.FileInfo, err error) {
 			data, info, err = nil, nil, fmt.Errorf("close: %w", cerr)
 		}
 	}()
-	info, err = f.Stat()
+	return readOpenFile(f)
+}
+
+// readOpenFile verifies regular mode on the open descriptor and reads up to cap+1. The returned
+// FileInfo describes the opened file, whatever its path names by now. The caller closes f.
+func readOpenFile(f *os.File) ([]byte, os.FileInfo, error) {
+	info, err := f.Stat()
 	if err != nil {
 		return nil, nil, fmt.Errorf("stat open file: %w", err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, nil, ErrConfigFileNotRegular
 	}
-	data, err = io.ReadAll(io.LimitReader(f, MaxConfigFileBytes+1))
+	data, err := io.ReadAll(io.LimitReader(f, MaxConfigFileBytes+1))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read: %w", err)
 	}

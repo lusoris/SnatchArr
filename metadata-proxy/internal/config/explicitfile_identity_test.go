@@ -7,7 +7,6 @@ package config
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -20,10 +19,10 @@ import (
 
 func TestExplicitFileIdentityUsesOpenedFileAfterSymlinkSwitch(t *testing.T) {
 	defaultFile, explicitFile := newIdentityFiles(t)
-	writeIdentityConfig(t, defaultFile, "log", 41)
+	writeIdentityConfig(t, defaultFile, 41)
 	writeIdentityHosts(t, defaultFile, "a-only.example")
 	otherFile := filepath.Join(t.TempDir(), "other.yaml")
-	writeIdentityConfig(t, otherFile, "log", 42)
+	writeIdentityConfig(t, otherFile, 42)
 	makeIdentitySymlink(t, defaultFile, explicitFile)
 	t.Setenv(ConfigFileEnv, explicitFile)
 	var swapped bool
@@ -43,7 +42,7 @@ func TestExplicitFileIdentityUsesOpenedFileAfterSymlinkSwitch(t *testing.T) {
 						return nil, nil, err
 					}
 				}
-				return readOpenedIdentityFile(path)
+				return defaultReadFile(path)
 			},
 		},
 	})
@@ -61,12 +60,12 @@ func TestExplicitFileIdentityUsesOpenedFileAfterSymlinkSwitch(t *testing.T) {
 
 func TestExplicitFileIdentityDropsStableSymlinkAlias(t *testing.T) {
 	defaultFile, explicitFile := newIdentityFiles(t)
-	writeIdentityConfig(t, defaultFile, "log", 41)
+	writeIdentityConfig(t, defaultFile, 41)
 	makeIdentitySymlink(t, defaultFile, explicitFile)
 	t.Setenv(ConfigFileEnv, explicitFile)
 	decorated, err := DecorateCoreOptionsFX(CoreDecorateParams{
 		Options:  gconfig.Options{EnvPrefix: "SNATCHARR_TEST_", Delimiter: ".", Files: []string{defaultFile}, RequiredFiles: []string{defaultFile}},
-		Override: &CoreOptionsOverride{Files: []string{defaultFile}, DisableWatch: true, StatFunc: os.Stat, ReadFunc: readOpenedIdentityFile},
+		Override: &CoreOptionsOverride{Files: []string{defaultFile}, DisableWatch: true, StatFunc: os.Stat, ReadFunc: defaultReadFile},
 	})
 	if err != nil {
 		t.Fatalf("DecorateCoreOptionsFX: %v", err)
@@ -79,6 +78,72 @@ func TestExplicitFileIdentityDropsStableSymlinkAlias(t *testing.T) {
 	if compiled.Options.Mode != ModeLog || compiled.Options.MaxTunnels != 41 {
 		t.Fatalf("loaded config = (mode=%q, max_tunnels=%d), want (log, 41)", compiled.Options.Mode, compiled.Options.MaxTunnels)
 	}
+}
+
+func TestReadOpenFileIdentifiesOpenedFileAfterSymlinkSwitch(t *testing.T) {
+	t.Parallel()
+	fileA, fileB := newIdentityFiles(t)
+	writeIdentityConfig(t, fileA, 41)
+	writeIdentityConfig(t, fileB, 42)
+	link := filepath.Join(t.TempDir(), "link.yaml")
+	makeIdentitySymlink(t, fileA, link)
+	f := openIdentityFile(t, link)
+	if err := os.Remove(link); err != nil {
+		t.Fatalf("remove link: %v", err)
+	}
+	makeIdentitySymlink(t, fileB, link)
+
+	data, info, err := readOpenFile(f)
+	if err != nil {
+		t.Fatalf("readOpenFile: %v", err)
+	}
+	want, err := os.ReadFile(fileA)
+	if err != nil {
+		t.Fatalf("read %s: %v", fileA, err)
+	}
+	if !slices.Equal(data, want) {
+		t.Fatalf("data = %q, want %q", data, want)
+	}
+	if !os.SameFile(info, statIdentityFile(t, fileA)) {
+		t.Fatalf("info does not identify the opened file %s", fileA)
+	}
+	if os.SameFile(info, statIdentityFile(t, fileB)) {
+		t.Fatalf("info identifies the new link target %s", fileB)
+	}
+}
+
+func TestReadOpenFileRejectsDirectory(t *testing.T) {
+	t.Parallel()
+	data, info, err := readOpenFile(openIdentityFile(t, t.TempDir()))
+	if !errors.Is(err, ErrConfigFileNotRegular) {
+		t.Fatalf("readOpenFile: err = %v, want errors.Is(_, %v)", err, ErrConfigFileNotRegular)
+	}
+	if data != nil || info != nil {
+		t.Fatalf("readOpenFile returned (%q, %v) with an error, want nil", data, info)
+	}
+}
+
+func openIdentityFile(t *testing.T, path string) *os.File {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close %s: %v", path, err)
+		}
+	})
+	return f
+}
+
+func statIdentityFile(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info
 }
 
 func newIdentityFiles(t *testing.T) (string, string) {
@@ -97,9 +162,9 @@ func makeIdentitySymlink(t *testing.T, target, link string) {
 	}
 }
 
-func writeIdentityConfig(t *testing.T, path, mode string, maxTunnels int) {
+func writeIdentityConfig(t *testing.T, path string, maxTunnels int) {
 	t.Helper()
-	data := []byte(fmt.Sprintf("metadata_proxy:\n  mode: %s\n  max_tunnels: %d\n  listeners:\n    - app: sonarr\n      port: 18081\n", mode, maxTunnels))
+	data := []byte(fmt.Sprintf("metadata_proxy:\n  mode: log\n  max_tunnels: %d\n  listeners:\n    - app: sonarr\n      port: 18081\n", maxTunnels))
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write config %s: %v", path, err)
 	}
@@ -111,20 +176,6 @@ func writeIdentityHosts(t *testing.T, path, host string) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write config %s: %v", path, err)
 	}
-}
-
-func readOpenedIdentityFile(path string) ([]byte, os.FileInfo, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
-	data, err := io.ReadAll(file)
-	return data, info, err
 }
 
 func assertIdentityEntries(t *testing.T, got []string, defaultFile, explicitFile string) {
