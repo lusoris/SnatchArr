@@ -53,7 +53,7 @@ func loadKeysCase(t *testing.T, tc keysCase) error {
 		Delimiter: ".",
 	})
 	if err != nil {
-		t.Fatalf("decorate options: %v", err)
+		return err
 	}
 	cfg, err := gconfig.New(opts)
 	if err != nil {
@@ -111,6 +111,14 @@ func TestLoadRejectsUnknownKeys(t *testing.T) {
 			wantErr: unknown, wantText: "metadata-proxy.mode"},
 		{name: "root without separator", yaml: keysBaseYAML + "metadataproxy:\n  mode: enforce\n",
 			wantErr: unknown, wantText: "metadataproxy.mode"},
+		{name: "env with doubled separator", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA__PROXY_REFUSE_HOSTS": "a.example"},
+			wantErr: unknown, wantText: "proxy.refuse.hosts"},
+		{name: "env without separator", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA_PROXYMODE": "enforce"},
+			wantErr: unknown, wantText: "metadata.proxymode"},
+		{name: "scalar section behind env", yaml: "metadata_proxy: false\n", env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"},
+			wantErr: unknown, wantText: "metadata_proxy"},
+		{name: "root with a suffix", yaml: keysBaseYAML + "metadata_proxy_other:\n  x: 1\n",
+			wantErr: unknown, wantText: "metadata_proxy_other.x"},
 		{name: "root with other case", yaml: keysBaseYAML + "Metadata_Proxy:\n  mode: enforce\n",
 			wantErr: unknown, wantText: "Metadata_Proxy.mode"},
 	})
@@ -119,12 +127,12 @@ func TestLoadRejectsUnknownKeys(t *testing.T) {
 func TestLoadAcceptsKnownKeys(t *testing.T) {
 	runKeysCases(t, []keysCase{
 		{name: "config-file env name only", yaml: keysBaseYAML},
-		{name: "other roots", yaml: keysBaseYAML + "http:\n  addr: :1\nlog:\n  level: debug\nhealth:\n  x: 1\nmetadata_proxy_other:\n  x: 1\n"},
+		{name: "other roots", yaml: keysBaseYAML + "http:\n  addr: :1\nlog:\n  level: debug\nhealth:\n  x: 1\nmetadata:\n  x: 1\n"},
 		{name: "compound env names", yaml: keysBaseYAML, env: map[string]string{
 			"APP_METADATA_PROXY_REFUSE_HOSTS": "a.example", "APP_METADATA_PROXY_MAX_TUNNELS": "4"}},
 		{name: "empty section with env listeners", yaml: "metadata_proxy: {}\n",
 			env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"}},
-		{name: "null section with env listeners", yaml: "metadata_proxy:\n",
+		{name: "null section of the default file with env listeners", yaml: "metadata_proxy:\n", defaultFile: true,
 			env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"}},
 	})
 }
@@ -175,15 +183,41 @@ func TestLoadRejectsDottedKeys(t *testing.T) {
 
 func TestLoadRejectsKeysWithoutValue(t *testing.T) {
 	cases := []keysCase{
-		{name: "env value replaces the null", yaml: keysBaseYAML + "  mode:\n", env: map[string]string{"APP_METADATA_PROXY_MODE": "log"}},
+		{name: "null section of the named file", yaml: "metadata_proxy:\n", env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"},
+			wantErr: config.ErrNoValue, wantText: "metadata_proxy"},
+		{name: "env value does not excuse the named file", yaml: keysBaseYAML + "  mode:\n", env: map[string]string{"APP_METADATA_PROXY_MODE": "log"},
+			wantErr: config.ErrNoValue, wantText: "metadata_proxy.mode"},
+		{name: "empty mapping", yaml: keysBaseYAML + "  refuse_hosts: {}\n",
+			wantErr: config.ErrNoValue, wantText: "metadata_proxy.refuse_hosts"},
+		{name: "empty list is a value", yaml: keysBaseYAML + "  refuse_hosts: []\n"},
 	}
 	for _, key := range config.CompoundKeys() {
 		text := keysBaseYAML + "  " + strings.TrimPrefix(key, "metadata_proxy.") + ":\n"
 		if key == "metadata_proxy.listeners" {
 			text = "metadata_proxy:\n  listeners:\n"
 		}
-		cases = append(cases, keysCase{name: key, yaml: text, wantErr: config.ErrNoValue, wantText: key})
+		name := "APP_" + strings.ToUpper(strings.ReplaceAll(key, ".", "_"))
+		cases = append(cases,
+			keysCase{name: key + " in the file", yaml: text, wantErr: config.ErrNoValue, wantText: key},
+			keysCase{name: key + " empty in env", yaml: keysBaseYAML, env: map[string]string{name: ""}, wantErr: config.ErrNoValue, wantText: key},
+			keysCase{name: key + " blank in env", yaml: keysBaseYAML, env: map[string]string{name: " "}, wantErr: config.ErrNoValue, wantText: key},
+		)
 	}
+	runKeysCases(t, cases)
+}
+
+func TestLoadRejectsListsOfOtherTypes(t *testing.T) {
+	var cases []keysCase
+	for _, name := range []string{"allow_hosts", "refuse_hosts", "denied_prefixes"} {
+		for _, value := range []string{"false", "0", "[1]", "[null]"} {
+			cases = append(cases, keysCase{name: name + " " + value, yaml: keysBaseYAML + "  " + name + ": " + value + "\n",
+				wantErr: config.ErrNotStringList, wantText: "metadata_proxy." + name})
+		}
+	}
+	cases = append(cases,
+		keysCase{name: "one string", yaml: keysBaseYAML + "  refuse_hosts: a.example\n"},
+		keysCase{name: "list of strings", yaml: keysBaseYAML + "  refuse_hosts: [a.example, b.example]\n"},
+	)
 	runKeysCases(t, cases)
 }
 

@@ -325,7 +325,7 @@ func TestLoadPortsFromEnv(t *testing.T) {
 		{name: "positive: single port in env", envPorts: "8443", setEnv: true, wantPorts: []uint16{8443}},
 		{name: "positive: multiple comma-separated ports in env", envPorts: "443, 8443", setEnv: true, wantPorts: []uint16{443, 8443}},
 		{name: "boundary: min and max ports in env", envPorts: "1,65535", setEnv: true, wantPorts: []uint16{1, 65535}},
-		{name: "negative: empty env ports", envPorts: "", setEnv: true, wantErr: config.ErrBadPort},
+		{name: "negative: empty env ports", envPorts: "", setEnv: true, wantErr: config.ErrNoValue},
 		{name: "negative: trailing comma in env ports", envPorts: "443,", setEnv: true, wantErr: config.ErrBadPort},
 		{name: "negative: non-integer element in env ports", envPorts: "443,https", setEnv: true, wantErr: config.ErrBadPort},
 	}

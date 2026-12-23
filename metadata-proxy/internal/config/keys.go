@@ -15,18 +15,18 @@ import (
 
 // Errors for settings that would otherwise be ignored or misread.
 var (
-	ErrUnknownKey   = errors.New("config: unknown key")
-	ErrDottedKey    = errors.New("config: key must be nested below its section, not written with dots")
-	ErrNoValue      = errors.New("config: key has no value")
-	ErrDurationUnit = errors.New("config: duration must be a string with a unit")
+	ErrUnknownKey    = errors.New("config: unknown key")
+	ErrDottedKey     = errors.New("config: key must be nested below its section, not written with dots")
+	ErrNoValue       = errors.New("config: key has no value")
+	ErrNotStringList = errors.New("config: key must be a list of strings")
+	ErrDurationUnit  = errors.New("config: duration must be a string with a unit")
 )
 
 const (
 	rootKey      = "metadata_proxy"
 	listenersKey = rootKey + ".listeners"
-	// envSplitRoot is the path of an APP_METADATA_PROXY_* name that matches no compound key.
-	envSplitRoot     = "metadata.proxy"
-	envConfigFileKey = envSplitRoot + ".config.file"
+	// envConfigFileKey is the path that the loader makes of ConfigFileEnv, which is no setting.
+	envConfigFileKey = "metadata.proxy.config.file"
 )
 
 // checkRawSettings rejects the loaded settings before defaults and type coercion can hide them.
@@ -45,6 +45,9 @@ func checkRawSettings(cfg *gconfig.Config) error {
 	if err := checkMissingValues(all); err != nil {
 		return err
 	}
+	if err := checkListTypes(all); err != nil {
+		return err
+	}
 	return checkDurationUnits(all)
 }
 
@@ -60,15 +63,71 @@ func checkDottedKeys(tree map[string]any) error {
 	return keysError(ErrDottedKey, dotted)
 }
 
-// checkMissingValues refuses a setting without a value, which would leave the default or an empty list in force.
+// checkMissingValues refuses a blank setting: it would leave the default in force or, from the environment,
+// replace a list of the file with an empty one. Only an explicit empty YAML list clears a list.
 func checkMissingValues(all map[string]any) error {
 	var missing []string
 	for _, key := range CompoundKeys() {
-		if value, exists := all[key]; exists && value == nil {
+		if value, exists := all[key]; exists && isBlank(value) {
 			missing = append(missing, key)
 		}
 	}
 	return keysError(ErrNoValue, missing)
+}
+
+func isBlank(value any) bool {
+	switch v := value.(type) {
+	case nil:
+		return true
+	case string:
+		return strings.TrimSpace(v) == ""
+	case map[string]any:
+		return len(v) == 0
+	default:
+		return false
+	}
+}
+
+// checkListTypes refuses values that the decoder would turn into a host or prefix nobody wrote, such as "0" for false.
+func checkListTypes(all map[string]any) error {
+	var wrong []string
+	for _, name := range []string{"allow_hosts", "refuse_hosts", "denied_prefixes"} {
+		key := rootKey + "." + name
+		if value, exists := all[key]; exists && !isStringList(value) {
+			wrong = append(wrong, key)
+		}
+	}
+	return keysError(ErrNotStringList, wrong)
+}
+
+// isStringList accepts the comma-separated form of the environment and a YAML list of strings.
+func isStringList(value any) bool {
+	if _, ok := value.(string); ok {
+		return true
+	}
+	items, ok := value.([]any)
+	return ok && !slices.ContainsFunc(items, func(item any) bool {
+		_, isString := item.(string)
+		return !isString
+	})
+}
+
+// checkFileSettings checks the explicit file by itself. Once merged, a section without a value has already
+// erased the section of the default file, and an environment value can hide that it was there.
+func checkFileSettings(data []byte, path, delimiter string) error {
+	cfg, err := gconfig.New(gconfig.Options{
+		Files:      []string{path},
+		Delimiter:  delimiter,
+		DisableEnv: true,
+		ReadFile:   func(string) ([]byte, error) { return data, nil },
+	})
+	if err != nil {
+		return fmt.Errorf("config: check %s: %w", ConfigFileEnv, err)
+	}
+	if value, exists := cfg.All()[rootKey]; exists && value == nil {
+		return keysError(ErrNoValue, []string{rootKey})
+	}
+	return checkRawSettings(cfg)
 }
 
 // keysError wraps cause with the sorted key names; values stay out because they may be private.
@@ -102,16 +161,14 @@ func isEmptySection(value any) bool {
 	return value == nil || (ok && len(section) == 0)
 }
 
-// addressesProxy tells this program's keys, including misspelled roots, from those of other modules.
+// addressesProxy tells this program's keys, including misspelled ones, from those of other modules. Separators
+// and case are ignored, because an environment name such as APP_METADATA__PROXY_MODE splits in odd places.
 func addressesProxy(key string) bool {
 	if key == envConfigFileKey {
 		return false
 	}
-	if key == envSplitRoot || strings.HasPrefix(key, envSplitRoot+".") {
-		return true
-	}
-	root, _, _ := strings.Cut(key, ".")
-	return strings.EqualFold(strings.NewReplacer("-", "", "_", "").Replace(root), "metadataproxy")
+	squashed := strings.NewReplacer(".", "", "-", "", "_", "").Replace(key)
+	return strings.HasPrefix(strings.ToLower(squashed), "metadataproxy")
 }
 
 // unknownListenerKeys checks the items of a YAML listener list; the string form is parsed strictly elsewhere.
