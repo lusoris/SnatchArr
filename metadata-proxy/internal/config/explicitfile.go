@@ -134,7 +134,7 @@ func handOverExplicitFile(
 	if err != nil {
 		return gconfig.Options{}, err
 	}
-	if err := checkFileSettings(data, envFile, o.Delimiter); err != nil {
+	if err = checkFileSettings(data, envFile, o.Delimiter); err != nil {
 		return gconfig.Options{}, err
 	}
 	// Drop aliases too: reading the same file again could merge values added after the check.

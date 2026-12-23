@@ -11,6 +11,8 @@ import (
 )
 
 func TestListenerWriteTimeoutOutlastsMaxDialTimeout(t *testing.T) {
+	t.Parallel()
+
 	s := &Service{compiled: &config.Compiled{Options: config.Options{
 		Listeners:  []config.Listener{{App: "sonarr", Port: 8081}},
 		MaxTunnels: 1,
