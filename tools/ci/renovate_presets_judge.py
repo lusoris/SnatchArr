@@ -47,6 +47,7 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "gomod",
     "ignorePaths",
     "minimumReleaseAge",
+    "minimumReleaseAgePackageManagerSync",
     "nuget",
     "osvVulnerabilityAlerts",
     "overrideDescription",
@@ -606,6 +607,9 @@ def check_top_prohibited_keys(
 
 def judge_top_release_age(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
     """Validate a preset release wait unless the repository overrides its value."""
+    sync = "minimumReleaseAgePackageManagerSync"
+    if sync in body and body[sync] is not True:
+        raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]

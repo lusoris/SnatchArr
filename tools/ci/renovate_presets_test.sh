@@ -533,6 +533,18 @@ expect_preset_case "top-age-repo-override" 0 "renovate_presets: ok" \
 expect_preset_case "top-age-invalid-type" 1 "minimumReleaseAge must be string or null" \
   '{"minimumReleaseAge":3}'
 
+# 7b. The shared preset may delegate the wait to npm. Keep the wait itself mandatory.
+expect_preset_case "top-age-sync" 0 "renovate_presets: ok" \
+  '{"minimumReleaseAge":"3 days","minimumReleaseAgePackageManagerSync":true}'
+expect_preset_case "top-age-sync-disabled" 3 "minimumReleaseAgePackageManagerSync must be true" \
+  '{"minimumReleaseAgePackageManagerSync":false}'
+expect_preset_case "top-age-sync-number" 3 "minimumReleaseAgePackageManagerSync must be true" \
+  '{"minimumReleaseAgePackageManagerSync":1}'
+expect_preset_case "top-age-sync-zero" 3 "disables the release wait" \
+  '{"minimumReleaseAge":"0 days","minimumReleaseAgePackageManagerSync":true}'
+expect_preset_case "rule-age-sync" 3 "unknown rule key 'minimumReleaseAgePackageManagerSync'" \
+  '{"packageRules":[{"matchManagers":["dockerfile"],"minimumReleaseAgePackageManagerSync":true}]}'
+
 # 8. Nested extends inside packageRules and disallowed nested extends.
 expect_preset_case "nested-rule-extends-refused" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"extends":["monorepo:x"]}]}' \
