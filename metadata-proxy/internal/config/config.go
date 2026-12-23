@@ -40,6 +40,7 @@ const (
 	DefaultIdleTimeout       = 2 * time.Minute
 	DefaultMaxTunnel         = 30 * time.Minute
 	DefaultMaxTunnels        = 256
+	MaxDialTimeout           = 30 * time.Second
 	MaxConfigFileBytes       = 1 << 20
 
 	minPort              = 1
@@ -60,6 +61,7 @@ var (
 	ErrBadCIDR              = errors.New("config: invalid CIDR in denied_prefixes")
 	ErrNonPositiveTimeout   = errors.New("config: timeout must be greater than zero")
 	ErrNonPositiveBound     = errors.New("config: max_tunnels must be greater than zero")
+	ErrDialTimeoutTooLong   = errors.New("config: dial_timeout exceeds the maximum")
 )
 
 // Listener binds one CONNECT proxy port dedicated to one client application.
@@ -135,6 +137,9 @@ type scalarOptions struct {
 
 // Load reads metadata_proxy from cfg, applies defaults to unset fields, and compiles it.
 func Load(cfg *gconfig.Config) (*Compiled, error) {
+	if err := checkRawSettings(cfg); err != nil {
+		return nil, err
+	}
 	defaults := DefaultOptions()
 	scalars := scalarOptions{
 		Mode:        defaults.Mode,
@@ -397,6 +402,9 @@ func validateModeAndBounds(o Options) error {
 	}
 	if o.DialTimeout <= 0 {
 		return fmt.Errorf("%w: dial_timeout=%s", ErrNonPositiveTimeout, o.DialTimeout)
+	}
+	if o.DialTimeout > MaxDialTimeout {
+		return fmt.Errorf("%w: dial_timeout=%s, at most %s", ErrDialTimeoutTooLong, o.DialTimeout, MaxDialTimeout)
 	}
 	if o.IdleTimeout <= 0 {
 		return fmt.Errorf("%w: idle_timeout=%s", ErrNonPositiveTimeout, o.IdleTimeout)

@@ -36,9 +36,11 @@ import (
 const (
 	listenerReadHeaderTimeout = 10 * time.Second
 	listenerReadTimeout       = 30 * time.Second
-	listenerWriteTimeout      = 30 * time.Second
-	listenerIdleTimeout       = 60 * time.Second
-	listenerMaxHeaderBytes    = 1 << 16
+	// The write deadline starts once the request header is read and runs during the dial. It must
+	// outlast config.MaxDialTimeout, or the 504 for a timed-out dial cannot be written.
+	listenerWriteTimeout   = config.MaxDialTimeout + 5*time.Second
+	listenerIdleTimeout    = 60 * time.Second
+	listenerMaxHeaderBytes = 1 << 16
 )
 
 // ErrListenersNotBound reports that one or more CONNECT listeners are not bound.

@@ -23,14 +23,14 @@ Settings load through `golusoris/core/config` under the `metadata_proxy` key tre
 | `metadata_proxy.refuse_hosts` | `APP_METADATA_PROXY_REFUSE_HOSTS` | `[]` | Seeded indexer and download-client hosts refused with `403` in both modes before any dial; same pattern syntax as `allow_hosts`. |
 | `metadata_proxy.ports` | `APP_METADATA_PROXY_PORTS` | `[443]` | Allowed `CONNECT` destination ports (`1..65535`), as a YAML integer list or comma-separated integers in env. |
 | `metadata_proxy.denied_prefixes` | `APP_METADATA_PROXY_DENIED_PREFIXES` | `[]` | Extra IPv4/IPv6 CIDRs refused at dial time in addition to built-in loopback, RFC 1918 private, link-local, CGNAT, and non-global-unicast IPv6 ranges. Cluster Service CIDRs are not auto-discovered: configure your cluster's Service CIDRs here before use (required whenever a cluster uses ranges outside the built-in deny list). IPv4-mapped IPv6 prefixes (`/96..128`) normalize to IPv4 prefixes. |
-| `metadata_proxy.dial_timeout` | `APP_METADATA_PROXY_DIAL_TIMEOUT` | `10s` | Positive deadline for outbound TCP resolution and connection establishment. |
+| `metadata_proxy.dial_timeout` | `APP_METADATA_PROXY_DIAL_TIMEOUT` | `10s` | Positive deadline for outbound TCP resolution and connection establishment, at most `30s`. |
 | `metadata_proxy.idle_timeout` | `APP_METADATA_PROXY_IDLE_TIMEOUT` | `2m` | Closes a tunnel after this positive duration with no bytes transferred in either direction. |
 | `metadata_proxy.max_tunnel` | `APP_METADATA_PROXY_MAX_TUNNEL` | `30m` | Positive maximum lifetime of any single established `CONNECT` tunnel. |
 | `metadata_proxy.max_tunnels` | `APP_METADATA_PROXY_MAX_TUNNELS` | `256` | Positive upper bound on concurrent open tunnels per listener (`503` when full). |
 
 The proxy resolves an approved hostname as an absolute name, so DNS search suffixes from the host are not applied. Short cluster names therefore do not resolve through the proxy.
 
-Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive.
+Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive. It also fails when the file or the environment holds an unknown or misspelled `metadata_proxy` key, when `dial_timeout`, `idle_timeout` or `max_tunnel` is written without a unit (use a string such as `10s`), or when `dial_timeout` is above `30s`. A Kubernetes Service named `app-metadata-proxy` injects `APP_METADATA_PROXY_*` variables into pods, which now stop startup: set `enableServiceLinks: false` on the pod or give the Service another name.
 
 ## Seed `refuse_hosts` before routing the first app
 

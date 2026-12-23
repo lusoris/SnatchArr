@@ -1,0 +1,166 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package config_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	gconfig "github.com/golusoris/golusoris/core/config"
+
+	"github.com/lusoris/SnatchArr/metadata-proxy/internal/config"
+)
+
+const keysBaseYAML = "metadata_proxy:\n  listeners:\n    - app: sonarr\n      port: 18081\n"
+
+type keysCase struct {
+	name     string
+	yaml     string
+	env      map[string]string
+	wantErr  error
+	wantText string
+	secret   string
+	// defaultFile loads the file as the default path, with the config-file variable unset.
+	defaultFile bool
+}
+
+// loadKeysCase loads a real file, named by the config-file variable unless the case says otherwise.
+func loadKeysCase(t *testing.T, tc keysCase) error {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "proxy.yaml")
+	if err := os.WriteFile(file, []byte(tc.yaml), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	defaults := filepath.Join(t.TempDir(), "absent.yaml")
+	t.Setenv(config.ConfigFileEnv, file)
+	if tc.defaultFile {
+		defaults = file
+		if err := os.Unsetenv(config.ConfigFileEnv); err != nil {
+			t.Fatalf("unset config-file variable: %v", err)
+		}
+	}
+	for name, value := range tc.env {
+		t.Setenv(name, value)
+	}
+	opts, err := config.DecorateCoreOptions(gconfig.Options{
+		Files:     []string{defaults},
+		EnvPrefix: "APP_",
+		Delimiter: ".",
+	})
+	if err != nil {
+		t.Fatalf("decorate options: %v", err)
+	}
+	cfg, err := gconfig.New(opts)
+	if err != nil {
+		t.Fatalf("new config: %v", err)
+	}
+	_, err = config.Load(cfg)
+	return err
+}
+
+func runKeysCases(t *testing.T, cases []keysCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := loadKeysCase(t, tc)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Load error = %v, want %v", err, tc.wantErr)
+			}
+			if err == nil {
+				return
+			}
+			if !strings.Contains(err.Error(), tc.wantText) {
+				t.Errorf("error %q does not contain %q", err, tc.wantText)
+			}
+			if tc.secret != "" && strings.Contains(err.Error(), tc.secret) {
+				t.Errorf("error %q leaks a value", err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsUnknownKeys(t *testing.T) {
+	unknown := config.ErrUnknownKey
+	runKeysCases(t, []keysCase{
+		{name: "misspelled key", yaml: keysBaseYAML + "  refuse_host: [private.example]\n",
+			wantErr: unknown, wantText: "metadata_proxy.refuse_host", secret: "private.example"},
+		{name: "all keys sorted", yaml: keysBaseYAML + "  zeta: 1\n  alpha: 2\n",
+			wantErr: unknown, wantText: "metadata_proxy.alpha, metadata_proxy.zeta"},
+		{name: "below scalar key", yaml: keysBaseYAML + "  mode:\n    value: enforce\n",
+			wantErr: unknown, wantText: "metadata_proxy.mode.value"},
+		{name: "section is a scalar", yaml: "metadata_proxy: enforce\n",
+			wantErr: unknown, wantText: "metadata_proxy"},
+		{name: "non-string key hides nothing", yaml: keysBaseYAML + "  1: x\n  refuse_host: [a]\n",
+			wantErr: unknown, wantText: "metadata_proxy.1, metadata_proxy.refuse_host"},
+		{name: "second listener item", yaml: keysBaseYAML + "    - app: radarr\n      port: 18082\n      prot: 1\n",
+			wantErr: unknown, wantText: "metadata_proxy.listeners[1].prot"},
+		{name: "non-string key in listener item", yaml: keysBaseYAML + "      7: x\n      prot: 1\n",
+			wantErr: unknown, wantText: "metadata_proxy.listeners[0].7, metadata_proxy.listeners[0].prot"},
+		{name: "misspelled env name", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA_PROXY_REFUSE_HOST": "private.example"},
+			wantErr: unknown, wantText: "metadata.proxy.refuse.host", secret: "private.example"},
+		{name: "bare env root", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA_PROXY": "x"}, defaultFile: true,
+			wantErr: unknown, wantText: "metadata.proxy"},
+		{name: "near config-file env name", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA_PROXY_CONFIG_FILES": "x"},
+			wantErr: unknown, wantText: "metadata.proxy.config.files"},
+		{name: "root with hyphen", yaml: keysBaseYAML + "metadata-proxy:\n  mode: enforce\n",
+			wantErr: unknown, wantText: "metadata-proxy.mode"},
+		{name: "root without separator", yaml: keysBaseYAML + "metadataproxy:\n  mode: enforce\n",
+			wantErr: unknown, wantText: "metadataproxy.mode"},
+		{name: "root with other case", yaml: keysBaseYAML + "Metadata_Proxy:\n  mode: enforce\n",
+			wantErr: unknown, wantText: "Metadata_Proxy.mode"},
+	})
+}
+
+func TestLoadAcceptsKnownKeys(t *testing.T) {
+	runKeysCases(t, []keysCase{
+		{name: "config-file env name only", yaml: keysBaseYAML},
+		{name: "other roots", yaml: keysBaseYAML + "http:\n  addr: :1\nlog:\n  level: debug\nhealth:\n  x: 1\nmetadata_proxy_other:\n  x: 1\n"},
+		{name: "compound env names", yaml: keysBaseYAML, env: map[string]string{
+			"APP_METADATA_PROXY_REFUSE_HOSTS": "a.example", "APP_METADATA_PROXY_MAX_TUNNELS": "4"}},
+		{name: "empty section with env listeners", yaml: "metadata_proxy: {}\n",
+			env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"}},
+		{name: "null section with env listeners", yaml: "metadata_proxy:\n",
+			env: map[string]string{"APP_METADATA_PROXY_LISTENERS": "sonarr:18081"}},
+	})
+}
+
+func TestLoadRejectsDurationWithoutUnit(t *testing.T) {
+	values := []struct {
+		name, value string
+		wantErr     error
+	}{
+		{"integer", "10", config.ErrDurationUnit},
+		{"float", "1.5", config.ErrDurationUnit},
+		{"bool", "true", config.ErrDurationUnit},
+		{"list", "[10s]", config.ErrDurationUnit},
+		{"empty mapping", "{}", config.ErrDurationUnit},
+		{"string with unit", "10s", nil},
+		{"null", "null", nil},
+	}
+	var cases []keysCase
+	for _, key := range []string{"dial_timeout", "idle_timeout", "max_tunnel"} {
+		for _, v := range values {
+			cases = append(cases, keysCase{
+				name: key + " " + v.name, yaml: keysBaseYAML + "  " + key + ": " + v.value + "\n",
+				wantErr: v.wantErr, wantText: "metadata_proxy." + key + " (for example \"10s\")",
+			})
+		}
+	}
+	runKeysCases(t, cases)
+}
+
+func TestLoadBoundsDialTimeout(t *testing.T) {
+	tooLong := config.ErrDialTimeoutTooLong
+	runKeysCases(t, []keysCase{
+		{name: "at the maximum", yaml: keysBaseYAML + "  dial_timeout: 30s\n"},
+		{name: "one nanosecond above", yaml: keysBaseYAML + "  dial_timeout: 30s1ns\n",
+			wantErr: tooLong, wantText: "at most 30s"},
+		{name: "above from env", yaml: keysBaseYAML, env: map[string]string{"APP_METADATA_PROXY_DIAL_TIMEOUT": "1m"},
+			wantErr: tooLong, wantText: "dial_timeout=1m0s"},
+	})
+}
