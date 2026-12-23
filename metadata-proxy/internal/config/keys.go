@@ -7,6 +7,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -19,6 +20,7 @@ var (
 	ErrDottedKey     = errors.New("config: key must be nested below its section, not written with dots")
 	ErrNoValue       = errors.New("config: key has no value")
 	ErrNotStringList = errors.New("config: key must be a list of strings")
+	ErrNotInteger    = errors.New("config: key must be a whole number")
 	ErrDurationUnit  = errors.New("config: duration must be a string with a unit")
 )
 
@@ -46,6 +48,9 @@ func checkRawSettings(cfg *gconfig.Config) error {
 		return err
 	}
 	if err := checkListTypes(all); err != nil {
+		return err
+	}
+	if err := checkMaxTunnels(all); err != nil {
 		return err
 	}
 	return checkDurationUnits(all)
@@ -110,6 +115,20 @@ func isStringList(value any) bool {
 		_, isString := item.(string)
 		return !isString
 	})
+}
+
+// checkMaxTunnels refuses values that the decoder would turn into another number: 1.9 and true both become 1.
+func checkMaxTunnels(all map[string]any) error {
+	key := rootKey + ".max_tunnels"
+	switch v := all[key].(type) {
+	case nil, string, int, int64, uint64: // nil means the key is absent; the decoder refuses a non-numeric string
+		return nil
+	case float64: // the JSON parser reads every number as a float
+		if math.Trunc(v) == v && math.Abs(v) <= math.MaxInt32 {
+			return nil
+		}
+	}
+	return keysError(ErrNotInteger, []string{key})
 }
 
 // checkFileSettings checks the explicit file by itself. Once merged, a section without a value has already

@@ -221,6 +221,24 @@ func TestLoadRejectsListsOfOtherTypes(t *testing.T) {
 	runKeysCases(t, cases)
 }
 
+func TestLoadRejectsMisreadScalars(t *testing.T) {
+	const listener = "metadata_proxy:\n  listeners:\n    - port: 18081\n"
+	var cases []keysCase
+	for _, value := range []string{"true", "1.9", "[7]", "1.0e+300"} {
+		cases = append(cases, keysCase{name: "max_tunnels " + value, yaml: keysBaseYAML + "  max_tunnels: " + value + "\n",
+			wantErr: config.ErrNotInteger, wantText: "metadata_proxy.max_tunnels"})
+	}
+	for _, value := range []string{"7", "7.0", "\"7\""} {
+		cases = append(cases, keysCase{name: "max_tunnels " + value, yaml: keysBaseYAML + "  max_tunnels: " + value + "\n"})
+	}
+	for _, value := range []string{"true", "1", ""} {
+		cases = append(cases, keysCase{name: "app " + value, yaml: listener + "      app: " + value + "\n",
+			wantErr: config.ErrBadAppName, wantText: "listeners[0]"})
+	}
+	cases = append(cases, keysCase{name: "app missing", yaml: listener, wantErr: config.ErrBadAppName, wantText: "listeners[0]"})
+	runKeysCases(t, cases)
+}
+
 func TestLoadBoundsDialTimeout(t *testing.T) {
 	tooLong := config.ErrDialTimeoutTooLong
 	runKeysCases(t, []keysCase{

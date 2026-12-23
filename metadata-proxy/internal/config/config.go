@@ -175,8 +175,8 @@ func Load(cfg *gconfig.Config) (*Compiled, error) {
 }
 
 type rawListener struct {
-	App  string `koanf:"app"`
-	Port any    `koanf:"port"`
+	App  any `koanf:"app"`
+	Port any `koanf:"port"`
 }
 
 func loadListeners(cfg *gconfig.Config) ([]Listener, error) {
@@ -192,12 +192,16 @@ func loadListeners(cfg *gconfig.Config) ([]Listener, error) {
 		return nil, fmt.Errorf("config: decode metadata_proxy.listeners: %w", err)
 	}
 	out := make([]Listener, 0, len(decoded))
-	for _, item := range decoded {
+	for i, item := range decoded {
+		app, ok := item.App.(string)
+		if !ok {
+			return nil, fmt.Errorf("%w: listeners[%d] needs an app that is a string", ErrBadAppName, i)
+		}
 		port, err := parsePortValue(item.Port)
 		if err != nil {
-			return nil, fmt.Errorf("config: listener %q: %w", item.App, err)
+			return nil, fmt.Errorf("config: listener %q: %w", app, err)
 		}
-		out = append(out, Listener{App: item.App, Port: port})
+		out = append(out, Listener{App: app, Port: port})
 	}
 	return out, nil
 }
