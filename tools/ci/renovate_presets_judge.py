@@ -616,11 +616,14 @@ POSITIVE_WAIT = re.compile(
 
 
 def positive_wait(age: object) -> bool:
-    """Check a single trimmed duration within the 100-character ms parser limit."""
+    """Apply the ms length limit after Renovate converts whole months to days."""
     if not isinstance(age, str):
         return False
     spec = age.strip()
-    return len(spec) <= 100 and POSITIVE_WAIT.fullmatch(spec) is not None
+    if POSITIVE_WAIT.fullmatch(spec) is None:
+        return False
+    # The nine-digit input bound keeps the converted day count below 100 characters.
+    return spec.endswith(("month", "months")) or len(spec) <= 100
 
 
 def check_sync_wait(state: ClosureState) -> None:

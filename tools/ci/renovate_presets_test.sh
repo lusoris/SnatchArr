@@ -566,6 +566,15 @@ expect_preset_case "sync-limit-age" 0 "renovate_presets: ok" \
 expect_preset_case "sync-over-limit-age" 3 "$sync_error" \
   "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"1 ${limit_wait:1}\"}"
 
+# Renovate turns whole months into days before applying the ms length limit.
+printf -v month_wait '1%95smonth' ''
+expect_preset_case "sync-long-month" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"$month_wait\"}"
+expect_preset_case "sync-long-months" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"${month_wait}s\"}"
+expect_preset_case "sync-zero-months" 3 "disables the release wait" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"0 months"}'
+
 # Keep JSON quotes out of directory names on Windows.
 for disabled in 'null:null' 'zero:"0 days"' 'empty:""'; do
   label=${disabled%%:*}
