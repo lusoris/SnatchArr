@@ -10,7 +10,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 ## Configuration
 
-Settings load through `golusoris/core/config` under the `metadata_proxy` key tree from `/etc/snatcharr/metadata-proxy.yaml` (if present), the file named by `APP_METADATA_PROXY_CONFIG_FILE` (required when set; it is checked and read once, and those bytes are what loads, so a later change to the path cannot reach startup), and `APP_*` environment variables (highest precedence).
+The table below writes keys with dots for short; in a file, nest them below `metadata_proxy:` as in [config.example.yaml](config.example.yaml). Settings load through `golusoris/core/config` under the `metadata_proxy` key tree from `/etc/snatcharr/metadata-proxy.yaml` (if present), the file named by `APP_METADATA_PROXY_CONFIG_FILE` (required when set; it is checked and read once, and those bytes are what loads, so a later change to the path cannot reach startup), and `APP_*` environment variables (highest precedence).
 
 `metadata_proxy.mode` applies to every listener of the instance. Switch an instance to `enforce` only after every app on it has passed its log-mode window, as required by [ADR-0049](../docs/adr/0049-metadata-proxy.md#rollout). Apps still in log mode need a separate instance until then.
 
@@ -30,7 +30,11 @@ Settings load through `golusoris/core/config` under the `metadata_proxy` key tre
 
 The proxy resolves an approved hostname as an absolute name, so DNS search suffixes from the host are not applied. Short cluster names therefore do not resolve through the proxy.
 
-Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive. It also fails when the file or the environment holds an unknown or misspelled `metadata_proxy` key, when `dial_timeout`, `idle_timeout` or `max_tunnel` is written without a unit (use a string such as `10s`), or when `dial_timeout` is above `30s`. A Kubernetes Service named `app-metadata-proxy` injects `APP_METADATA_PROXY_*` variables into pods, which now stop startup: set `enableServiceLinks: false` on the pod or give the Service another name.
+Startup fails immediately with a wrapped error when no listener is configured, an app name or port is duplicated, any port is non-integer or outside `1..65535`, `mode` is not `log` or `enforce`, `mode` is `enforce` with an empty `allow_hosts`, a host pattern or CIDR is malformed, an explicit `APP_METADATA_PROXY_CONFIG_FILE` stat or read fails or times out, names a non-regular file or exceeds 1 MiB, or any timeout or concurrency bound is non-positive. It also fails when the file or the environment holds an unknown or misspelled key below `metadata_proxy`, when a file writes a key with dots (`metadata_proxy.mode: enforce`) instead of nesting it below `metadata_proxy:`, when a key has no value (`refuse_hosts:` with nothing after it; write `[]` for an empty list), when `dial_timeout`, `idle_timeout` or `max_tunnel` is written without a unit (use a string such as `10s`), or when `dial_timeout` is above `30s`.
+
+Three mistakes do not stop startup. Only the first document of a YAML file is read, so settings after a `---` separator have no effect. A section name that does not resemble `metadata_proxy` is taken for another module's. `/etc/snatcharr/metadata-proxy.yaml` counts as absent when the proxy cannot access it: name the file in `APP_METADATA_PROXY_CONFIG_FILE` to make it required.
+
+A Kubernetes Service named `app-metadata-proxy` injects `APP_METADATA_PROXY_*` variables into pods, which now stop startup: set `enableServiceLinks: false` on the pod or give the Service another name.
 
 ## Seed `refuse_hosts` before routing the first app
 

@@ -140,7 +140,6 @@ func TestLoadRejectsDurationWithoutUnit(t *testing.T) {
 		{"list", "[10s]", config.ErrDurationUnit},
 		{"empty mapping", "{}", config.ErrDurationUnit},
 		{"string with unit", "10s", nil},
-		{"null", "null", nil},
 	}
 	var cases []keysCase
 	for _, key := range []string{"dial_timeout", "idle_timeout", "max_tunnel"} {
@@ -150,6 +149,40 @@ func TestLoadRejectsDurationWithoutUnit(t *testing.T) {
 				wantErr: v.wantErr, wantText: "metadata_proxy." + key + " (for example \"10s\")",
 			})
 		}
+	}
+	runKeysCases(t, cases)
+}
+
+// A dotted name is one key to the YAML parser, so the section decoder would skip it.
+func TestLoadRejectsDottedKeys(t *testing.T) {
+	dotted := config.ErrDottedKey
+	runKeysCases(t, []keysCase{
+		{name: "mode beside the section", yaml: keysBaseYAML + "metadata_proxy.mode: enforce\n",
+			wantErr: dotted, wantText: "metadata_proxy.mode"},
+		{name: "list beside the section", yaml: keysBaseYAML + "metadata_proxy.refuse_hosts: [private.example]\n",
+			wantErr: dotted, wantText: "metadata_proxy.refuse_hosts", secret: "private.example"},
+		{name: "only dotted keys sorted", yaml: "metadata_proxy.mode: enforce\nmetadata_proxy.listeners:\n  - app: sonarr\n    port: 18081\n",
+			wantErr: dotted, wantText: "metadata_proxy.listeners, metadata_proxy.mode"},
+		{name: "dotted and nested mode", yaml: keysBaseYAML + "  mode: log\nmetadata_proxy.mode: enforce\n",
+			wantErr: dotted, wantText: "metadata_proxy.mode"},
+		{name: "default file", yaml: keysBaseYAML + "metadata_proxy.mode: enforce\n", defaultFile: true,
+			wantErr: dotted, wantText: "metadata_proxy.mode"},
+		{name: "dotted name inside the section", yaml: keysBaseYAML + "  mode.value: enforce\n",
+			wantErr: config.ErrUnknownKey, wantText: "metadata_proxy.mode.value"},
+		{name: "dotted key of another module", yaml: keysBaseYAML + "http.addr: :1\n"},
+	})
+}
+
+func TestLoadRejectsKeysWithoutValue(t *testing.T) {
+	cases := []keysCase{
+		{name: "env value replaces the null", yaml: keysBaseYAML + "  mode:\n", env: map[string]string{"APP_METADATA_PROXY_MODE": "log"}},
+	}
+	for _, key := range config.CompoundKeys() {
+		text := keysBaseYAML + "  " + strings.TrimPrefix(key, "metadata_proxy.") + ":\n"
+		if key == "metadata_proxy.listeners" {
+			text = "metadata_proxy:\n  listeners:\n"
+		}
+		cases = append(cases, keysCase{name: key, yaml: text, wantErr: config.ErrNoValue, wantText: key})
 	}
 	runKeysCases(t, cases)
 }

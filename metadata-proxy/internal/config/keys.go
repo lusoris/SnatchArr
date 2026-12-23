@@ -16,6 +16,8 @@ import (
 // Errors for settings that would otherwise be ignored or misread.
 var (
 	ErrUnknownKey   = errors.New("config: unknown key")
+	ErrDottedKey    = errors.New("config: key must be nested below its section, not written with dots")
+	ErrNoValue      = errors.New("config: key has no value")
 	ErrDurationUnit = errors.New("config: duration must be a string with a unit")
 )
 
@@ -29,11 +31,53 @@ const (
 
 // checkRawSettings rejects the loaded settings before defaults and type coercion can hide them.
 func checkRawSettings(cfg *gconfig.Config) error {
+	var tree map[string]any
+	if err := cfg.Unmarshal("", &tree); err != nil {
+		return fmt.Errorf("config: read settings: %w", err)
+	}
+	if err := checkDottedKeys(tree); err != nil {
+		return err
+	}
 	all := cfg.All()
 	if err := checkUnknownKeys(all); err != nil {
 		return err
 	}
+	if err := checkMissingValues(all); err != nil {
+		return err
+	}
 	return checkDurationUnits(all)
+}
+
+// checkDottedKeys refuses a file key such as "metadata_proxy.mode" written as one name. The flat view shows
+// it like the nested setting, but decoding the section never reads it. tree is the nested view.
+func checkDottedKeys(tree map[string]any) error {
+	var dotted []string
+	for key := range tree {
+		if strings.Contains(key, ".") && addressesProxy(key) {
+			dotted = append(dotted, key)
+		}
+	}
+	return keysError(ErrDottedKey, dotted)
+}
+
+// checkMissingValues refuses a setting without a value, which would leave the default or an empty list in force.
+func checkMissingValues(all map[string]any) error {
+	var missing []string
+	for _, key := range CompoundKeys() {
+		if value, exists := all[key]; exists && value == nil {
+			missing = append(missing, key)
+		}
+	}
+	return keysError(ErrNoValue, missing)
+}
+
+// keysError wraps cause with the sorted key names; values stay out because they may be private.
+func keysError(cause error, keys []string) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	slices.Sort(keys)
+	return fmt.Errorf("%w: %s", cause, strings.Join(keys, ", "))
 }
 
 // checkUnknownKeys reports every key addressed to this program that it does not read.
@@ -50,11 +94,7 @@ func checkUnknownKeys(all map[string]any) error {
 			unknown = append(unknown, key)
 		}
 	}
-	if len(unknown) == 0 {
-		return nil
-	}
-	slices.Sort(unknown)
-	return fmt.Errorf("%w: %s", ErrUnknownKey, strings.Join(unknown, ", "))
+	return keysError(ErrUnknownKey, unknown)
 }
 
 func isEmptySection(value any) bool {
@@ -100,7 +140,7 @@ func checkDurationUnits(all map[string]any) error {
 	for _, name := range []string{"dial_timeout", "idle_timeout", "max_tunnel"} {
 		key := rootKey + "." + name
 		switch all[key].(type) {
-		case nil, string:
+		case nil, string: // nil means the key is absent; checkMissingValues refused a null
 		default:
 			return fmt.Errorf("%w: %s (for example \"10s\")", ErrDurationUnit, key)
 		}
