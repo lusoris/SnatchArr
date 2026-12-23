@@ -151,6 +151,7 @@ class RepoContext:
     repo_rule_extends: tuple[tuple[int, tuple[str, ...]], ...]
     enabled_managers: frozenset[str] | None
     has_top_minimum_release_age: bool
+    top_minimum_release_age: object
     repo_docker_deptypes: frozenset[str]
     repo_has_dynamic_docker_deptype: bool
     repo_docker_manager_patterns: tuple[str, ...]
@@ -175,6 +176,8 @@ class ClosureState:
     reached_presets: set[str] = field(default_factory=set)
     visited_top: set[str] = field(default_factory=set)
     resolved_rule_presets: dict[str, ResolvedRule] = field(default_factory=dict)
+    sync_requested: bool = False
+    inherited_ages: list[object] = field(default_factory=list)
     rules_judged: int = 0
     excluded_reasons: Counter[str] = field(default_factory=Counter)
 
@@ -605,17 +608,36 @@ def check_top_prohibited_keys(
             raise RefusedError(f"{preset_ref}: unknown top-level key {key!r}")
 
 
-def judge_top_release_age(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
+# Prove a positive duration only for single, whole-unit waits supported by Renovate.
+POSITIVE_WAIT = re.compile(
+    r"[1-9][0-9]{0,8} *(?:years?|yrs?|y|months?|weeks?|w|days?|d|hours?|hrs?|h|"
+    r"minutes?|mins?|m|seconds?|secs?|s|milliseconds?|msecs?|ms)"
+)
+
+
+def check_sync_wait(state: ClosureState) -> None:
+    """Require a proven wait across the top-level closure when sync is enabled."""
+    if not state.sync_requested:
+        return
+    repo = state.repo
+    ages = [repo.top_minimum_release_age] if repo.has_top_minimum_release_age else state.inherited_ages
+    if not ages or not all(isinstance(age, str) and POSITIVE_WAIT.fullmatch(age.strip()) for age in ages):
+        raise RefusedError("package manager sync requires a positive top-level minimumReleaseAge")
+
+
+def judge_top_release_age(preset_ref: str, body: dict[str, object], state: ClosureState) -> None:
     """Validate a preset release wait unless the repository overrides its value."""
     sync = "minimumReleaseAgePackageManagerSync"
     if sync in body and body[sync] is not True:
         raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
+    state.sync_requested |= sync in body
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]
     if age is not None and not isinstance(age, str):
         raise ConfigError(f"{preset_ref}: top-level minimumReleaseAge must be string or null")
-    if not repo.has_top_minimum_release_age and is_age_disabled(age):
+    state.inherited_ages.append(age)
+    if not state.repo.has_top_minimum_release_age and is_age_disabled(age):
         raise RefusedError(
             f"{preset_ref}: top-level minimumReleaseAge {age!r} disables the release wait"
         )
@@ -625,7 +647,7 @@ def judge_top_preset(preset_ref: str, body: dict[str, object], state: ClosureSta
     """Judge one top-context preset body against rules 3a–3f and return its `extends` list."""
     check_nested_directives(body, preset_ref, allow_rule_extends=True)
     check_top_prohibited_keys(preset_ref, body, state)
-    judge_top_release_age(preset_ref, body, state.repo)
+    judge_top_release_age(preset_ref, body, state)
     judge_top_subobjects(preset_ref, body, state.repo)
     if "ignorePaths" in body:
         judge_ignore_paths(preset_ref, body["ignorePaths"], state.repo)

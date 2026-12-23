@@ -545,6 +545,27 @@ expect_preset_case "top-age-sync-zero" 3 "disables the release wait" \
 expect_preset_case "rule-age-sync" 3 "unknown rule key 'minimumReleaseAgePackageManagerSync'" \
   '{"packageRules":[{"matchManagers":["dockerfile"],"minimumReleaseAgePackageManagerSync":true}]}'
 
+# Check after walking all top-level presets. Only the repository can override their wait.
+sync_only='{"minimumReleaseAgePackageManagerSync":true}'
+sync_error="sync requires a positive top-level minimumReleaseAge"
+expect_preset_case "sync-missing-age" 3 "$sync_error" "$sync_only"
+expect_preset_case "sync-inherited-age" 0 "renovate_presets: ok" \
+  '{"extends":["config:recommended"],"minimumReleaseAgePackageManagerSync":true}' \
+  '{"config":{"recommended":{"minimumReleaseAge":"3 days"}}}'
+expect_preset_case "sync-repo-age" 0 "renovate_presets: ok" "$sync_only" "{}" "$REPO_TOP_AGE"
+expect_preset_case "sync-rule-only-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"packageRules":[{"matchManagers":["npm"],"minimumReleaseAge":"3 days"}]}'
+expect_preset_case "sync-negative-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"-1 day"}'
+expect_preset_case "sync-malformed-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"later"}'
+for override in null '"0 days"' '""'; do
+  repo="$work/repo-disabled-$override"
+  write_base_repo "$repo" "{\"minimumReleaseAge\":$override}"
+  expect_preset_case "sync-disabled-$override" 3 "$sync_error" \
+    '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"3 days"}' "{}" "$repo"
+done
+
 # 8. Nested extends inside packageRules and disallowed nested extends.
 expect_preset_case "nested-rule-extends-refused" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"extends":["monorepo:x"]}]}' \
