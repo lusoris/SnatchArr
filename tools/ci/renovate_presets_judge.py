@@ -615,13 +615,21 @@ POSITIVE_WAIT = re.compile(
 )
 
 
+def positive_wait(age: object) -> bool:
+    """Check a single trimmed duration within the 100-character ms parser limit."""
+    if not isinstance(age, str):
+        return False
+    spec = age.strip()
+    return len(spec) <= 100 and POSITIVE_WAIT.fullmatch(spec) is not None
+
+
 def check_sync_wait(state: ClosureState) -> None:
     """Require a proven wait across the top-level closure when sync is enabled."""
     if not state.sync_requested:
         return
     repo = state.repo
     ages = [repo.top_minimum_release_age] if repo.has_top_minimum_release_age else state.inherited_ages
-    if not ages or not all(isinstance(age, str) and POSITIVE_WAIT.fullmatch(age.strip()) for age in ages):
+    if not ages or not all(positive_wait(age) for age in ages):
         raise RefusedError("package manager sync requires a positive top-level minimumReleaseAge")
 
 

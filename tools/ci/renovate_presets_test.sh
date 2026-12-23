@@ -559,10 +559,20 @@ expect_preset_case "sync-negative-age" 3 "$sync_error" \
   '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"-1 day"}'
 expect_preset_case "sync-malformed-age" 3 "$sync_error" \
   '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"later"}'
-for override in null '"0 days"' '""'; do
-  repo="$work/repo-disabled-$override"
+# Renovate trims each spec before ms applies its 100-character limit.
+printf -v limit_wait '1%95sdays' ''
+expect_preset_case "sync-limit-age" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\" $limit_wait \"}"
+expect_preset_case "sync-over-limit-age" 3 "$sync_error" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"1 ${limit_wait:1}\"}"
+
+# Keep JSON quotes out of directory names on Windows.
+for disabled in 'null:null' 'zero:"0 days"' 'empty:""'; do
+  label=${disabled%%:*}
+  override=${disabled#*:}
+  repo="$work/repo-disabled-$label"
   write_base_repo "$repo" "{\"minimumReleaseAge\":$override}"
-  expect_preset_case "sync-disabled-$override" 3 "$sync_error" \
+  expect_preset_case "sync-disabled-$label" 3 "$sync_error" \
     '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"3 days"}' "{}" "$repo"
 done
 
