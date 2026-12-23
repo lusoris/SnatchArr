@@ -130,7 +130,7 @@ async function deleteRule(page: Page, csrf: string, id: string): Promise<void> {
 }
 
 // Assert an RFC 9457 problem response from an admin-only rule endpoint.
-async function expectProblem(res: APIResponse, status: number): Promise<void> {
+function expectProblem(res: APIResponse, status: number): void {
 	expect(res.status()).toBe(status);
 	expect(res.headers()['content-type']).toContain('application/problem+json');
 }
@@ -160,7 +160,7 @@ async function createSpecificRule(page: Page, csrf: string, input: RuleInput): P
 		data: input,
 		timeout: REQUEST_TIMEOUT_MS
 	});
-	await expectProblem(duplicate, 409);
+	expectProblem(duplicate, 409);
 	return id;
 }
 
@@ -189,7 +189,7 @@ async function expectViewerDenied(page: Page, suffix: string, input: RuleInput):
 			data: { ...input, item_id: `${input.item_id}-viewer` },
 			timeout: REQUEST_TIMEOUT_MS
 		});
-		await expectProblem(res, 403);
+		expectProblem(res, 403);
 	} finally {
 		await context.dispose();
 	}

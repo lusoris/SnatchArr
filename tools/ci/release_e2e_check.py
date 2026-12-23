@@ -85,7 +85,10 @@ def validate_exception_identity(entry: dict) -> None:
     """Require a full hexadecimal commit and a PR number: positive integer or null."""
     if not re.fullmatch(r"[0-9a-fA-F]{40}", entry["commit"]):
         raise CheckError("exception commit must be a full 40-hex SHA")
-    if entry["pr"] is not None and (type(entry["pr"]) is not int or entry["pr"] <= 0):
+    number = entry["pr"]
+    if number is None:
+        return
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise CheckError("exception pr must be a positive integer or null")
 
 

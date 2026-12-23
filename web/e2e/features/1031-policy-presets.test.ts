@@ -81,7 +81,7 @@ test('1031/1035: presets are served, new Sonarr policies default correctly, and 
 			timeout: REQUEST_TIMEOUT_MS
 		});
 
-		const firstPreset = presets[0];
+		const firstPreset = presets.at(0);
 		if (!firstPreset) throw new Error('preset endpoint returned no first preset');
 		const presetButton = page.locator('div.card:has([data-testid="estimate-text"]) button').first();
 		await expect(presetButton).toBeVisible({ timeout: REQUEST_TIMEOUT_MS });

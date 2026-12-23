@@ -49,13 +49,12 @@ async function startJellyfinStub(
 	// Close the stub and bound the shutdown wait so cleanup cannot hang the test.
 	const close = () =>
 		new Promise<void>((resolve, reject) => {
-			const timer = setTimeout(
-				() => reject(new Error(`Jellyfin stub did not close within ${REQUEST_TIMEOUT_MS}ms`)),
-				REQUEST_TIMEOUT_MS
-			);
+			const timer = setTimeout(() => {
+				reject(new Error(`Jellyfin stub did not close within ${REQUEST_TIMEOUT_MS}ms`));
+			}, REQUEST_TIMEOUT_MS);
 			server.close((error) => {
 				clearTimeout(timer);
-				if (error) reject(error);
+				if (error) reject(new Error('Jellyfin stub did not close cleanly', { cause: error }));
 				else resolve();
 			});
 		});
