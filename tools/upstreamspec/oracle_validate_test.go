@@ -48,26 +48,6 @@ func exactExampleNumbers(example []byte) error {
 	return errOutsideOracle
 }
 
-// oracleSchemaChildren lists subschemas that can apply to an instance without a reference.
-func oracleSchemaChildren(s *jsonschema.Schema) []*jsonschema.Schema {
-	children := []*jsonschema.Schema{
-		s.Items, s.AdditionalItems, s.Contains, s.UnevaluatedItems,
-		s.AdditionalProperties, s.PropertyNames, s.UnevaluatedProperties, s.Not, s.If, s.Then,
-		s.Else, s.ContentSchema,
-	}
-	for _, group := range [][]*jsonschema.Schema{s.PrefixItems, s.ItemsArray, s.AllOf, s.AnyOf, s.OneOf} {
-		children = append(children, group...)
-	}
-	for _, group := range []map[string]*jsonschema.Schema{
-		s.DependencySchemas, s.Properties, s.PatternProperties, s.DependentSchemas,
-	} {
-		for _, child := range group {
-			children = append(children, child)
-		}
-	}
-	return children
-}
-
 // oracleRefTarget resolves a compiler-generated reference through the root definitions.
 func oracleRefTarget(ref string, defs map[string]*jsonschema.Schema) (*jsonschema.Schema, error) {
 	key, ok := strings.CutPrefix(ref, "#/$defs/")
@@ -77,88 +57,18 @@ func oracleRefTarget(ref string, defs map[string]*jsonschema.Schema) (*jsonschem
 	return defs[key], nil
 }
 
-// oracleMultiples collects multipleOf once from each schema reachable through validation keywords
-// or a reference to a root definition.
-func oracleMultiples(root *jsonschema.Schema) ([]float64, error) {
-	var multiples []float64
-	seen := make(map[*jsonschema.Schema]bool)
-	stack := []*jsonschema.Schema{root}
-	for len(stack) > 0 {
-		s := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		if s == nil || seen[s] {
-			continue
-		}
-		seen[s] = true
-		if s.MultipleOf != nil {
-			multiples = append(multiples, *s.MultipleOf)
-		}
-		stack = append(stack, oracleSchemaChildren(s)...)
-		if s.Ref != "" {
-			target, err := oracleRefTarget(s.Ref, root.Defs)
-			if err != nil {
-				return nil, err
-			}
-			stack = append(stack, target)
-		}
-	}
-	return multiples, nil
-}
-
-// oracleNumbers collects float64 values without scheduling more than maxOracleNodes child nodes.
-func oracleNumbers(instance any) ([]float64, error) {
-	var numbers []float64
-	stack := []any{instance}
-	scheduled := 1
-	for len(stack) > 0 {
-		v := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		switch value := v.(type) {
-		case float64:
-			numbers = append(numbers, value)
-		case []any:
-			if len(value) > maxOracleNodes+1-scheduled {
-				return nil, errOutsideOracle
-			}
-			scheduled += len(value)
-			stack = append(stack, value...)
-		case map[string]any:
-			if len(value) > (maxOracleNodes+1-scheduled)/2 {
-				return nil, errOutsideOracle
-			}
-			scheduled += 2 * len(value)
-			for _, child := range value {
-				stack = append(stack, child)
-			}
-		}
-	}
-	return numbers, nil
-}
-
-// exactOracleMultiples refuses rounded divisibility verdicts and more than maxOracleNodes pairs.
-func exactOracleMultiples(root *jsonschema.Schema, instance any) error {
-	multiples, err := oracleMultiples(root)
-	if err != nil {
-		return err
-	}
-	if len(multiples) == 0 {
+// exactOracleMultiple refuses a number whose rounded divisibility by the multipleOf of schema differs
+// from exact arithmetic. Values that are no number are outside multipleOf.
+func exactOracleMultiple(schema *jsonschema.Schema, value any) error {
+	number, ok := value.(float64)
+	if !ok || schema.MultipleOf == nil {
 		return nil
 	}
-	numbers, err := oracleNumbers(instance)
-	if err != nil {
-		return err
-	}
-	if len(numbers) > maxOracleNodes/len(multiples) {
+	divisor := *schema.MultipleOf
+	_, fraction := math.Modf(number / divisor)
+	quotient := new(big.Rat).Quo(new(big.Rat).SetFloat64(number), new(big.Rat).SetFloat64(divisor))
+	if (fraction == 0) != quotient.IsInt() {
 		return errOutsideOracle
-	}
-	for _, x := range numbers {
-		for _, m := range multiples {
-			_, fraction := math.Modf(x / m)
-			quotient := new(big.Rat).Quo(new(big.Rat).SetFloat64(x), new(big.Rat).SetFloat64(m))
-			if (fraction == 0) != quotient.IsInt() {
-				return errOutsideOracle
-			}
-		}
 	}
 	return nil
 }
@@ -346,9 +256,13 @@ func oracleInPlaceVisits(s *jsonschema.Schema, n *oracleInstance, defs map[strin
 	return children, nil
 }
 
-// oracleVisitChildren bounds schema applications and instance expansion under shared allowances.
+// oracleVisitChildren bounds schema applications and instance expansion under shared allowances. It
+// checks multipleOf only for the pair it visits, so a divisor never meets a number of another branch.
 func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema, remaining int, nodes *int) ([]oracleVisit, error) {
 	s, n := v.schema, v.instance
+	if err := exactOracleMultiple(s, n.value); err != nil {
+		return nil, err
+	}
 	children, err := oracleInPlaceVisits(s, n, defs, remaining)
 	if err != nil {
 		return nil, err
@@ -420,8 +334,8 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 }
 
 // validateExample checks example against resolved, refusing oversized input or inexact numbers,
-// rounded multipleOf verdicts that disagree with exact divisibility, and more than maxOracleNodes
-// number/divisor pairs with errOutsideOracle. decodeSpec applies the same exact-number domain to
+// and rounded multipleOf verdicts that disagree with exact divisibility where a schema applies to a
+// number, with errOutsideOracle. decodeSpec applies the same exact-number domain to
 // the schema, keeping equal values equal and distinct values distinct. Validation also refuses
 // in-place cycles, unknown references and visit counts above maxOracleVisits.
 func validateExample(resolved *jsonschema.Resolved, example []byte) error {
@@ -435,9 +349,6 @@ func validateExample(resolved *jsonschema.Resolved, example []byte) error {
 	if err := json.Unmarshal(example, &instance); err != nil {
 		return fmt.Errorf("decode example: %w", err)
 	}
-	if err := exactOracleMultiples(resolved.Schema(), instance); err != nil {
-		return err
-	}
 	if _, err := countOracleVisits(resolved.Schema(), instance, maxOracleVisits); err != nil {
 		return err
 	}
@@ -450,7 +361,7 @@ func validateExample(resolved *jsonschema.Resolved, example []byte) error {
 // TestExampleOracleMultipleOfExactness checks floating-point divisibility against exact arithmetic.
 func TestExampleOracleMultipleOfExactness(t *testing.T) {
 	t.Parallel()
-	checkOracleMultiplePairs(t)
+	checkOracleMultipleVisits(t)
 	cases := []struct {
 		name, schema, example, schemas string
 		outside, valid, build          bool
@@ -469,6 +380,11 @@ func TestExampleOracleMultipleOfExactness(t *testing.T) {
 			"negative referenced divisor still refuses",
 			"{oneOf: [{enum: [36028797018963968]}, {$ref: '#/components/schemas/D'}]}",
 			"36028797018963968", "{D: {type: integer, multipleOf: 3}}", true, false, false,
+		},
+		{
+			"negative oneOf overlap with the divisor on another property",
+			"{oneOf: [{type: object, properties: {x: {enum: [36028797018963968]}}}, {type: object, properties: {y: {multipleOf: 3}}}]}",
+			`{"x":36028797018963968}`, "", false, false, true,
 		},
 	}
 	for _, tc := range cases {
@@ -594,11 +510,7 @@ func TestExampleOracleVisitAllocation(t *testing.T) {
 // TestOracleInstanceNodeBudget refuses children before traversal or expansion exceeds the allowance.
 func TestOracleInstanceNodeBudget(t *testing.T) {
 	t.Parallel()
-	multiple := float64(1)
 	array := slices.Repeat([]any{nil}, maxOracleNodes+1)
-	if err := exactOracleMultiples(&jsonschema.Schema{MultipleOf: &multiple}, array); !errors.Is(err, errOutsideOracle) {
-		t.Errorf("exactOracleMultiples oversized array = %v, want %v", err, errOutsideOracle)
-	}
 	if _, err := countOracleVisits(&jsonschema.Schema{}, array, maxOracleVisits); !errors.Is(err, errOutsideOracle) {
 		t.Errorf("countOracleVisits oversized array = %v, want %v", err, errOutsideOracle)
 	}
@@ -662,24 +574,32 @@ func oraclePatternProduct(t *testing.T, properties, patterns int) (*jsonschema.S
 	return &schema, instance
 }
 
-// checkOracleMultiplePairs checks the number/divisor product on both sides of maxOracleNodes.
-func checkOracleMultiplePairs(t *testing.T) {
+// checkOracleMultipleVisits checks that a divisor meets exactly the numbers its schema applies to.
+func checkOracleMultipleVisits(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
-		name  string
-		pairs int
-		want  error
+		name, schema, instance string
+		want                   error
 	}{
-		{"boundary multipleOf pairs at the bound", maxOracleNodes, nil},
-		{"negative multipleOf pairs past the bound", maxOracleNodes + 1, errOutsideOracle},
+		{"positive divisor of a sibling property", `{"properties":{"x":{},"y":{"multipleOf":3}}}`, `{"x":36028797018963968,"y":6}`, nil},
+		{"negative divisor of the property itself", `{"properties":{"x":{},"y":{"multipleOf":3}}}`, `{"x":6,"y":36028797018963968}`, errOutsideOracle},
+		{"negative divisor of an array item", `{"items":{"multipleOf":3}}`, `[6,36028797018963968]`, errOutsideOracle},
+		{"positive divisor of a prefix index past the array", `{"prefixItems":[{},{"multipleOf":3}]}`, `[36028797018963968]`, nil},
+		{"negative divisor behind a reference", `{"$ref":"#/$defs/D","$defs":{"D":{"multipleOf":3}}}`, `36028797018963968`, errOutsideOracle},
+		{"boundary divisor on a string", `{"multipleOf":3}`, `"36028797018963968"`, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			multiple := float64(3)
-			root := &jsonschema.Schema{MultipleOf: &multiple}
-			instance := slices.Repeat([]any{float64(6)}, tc.pairs)
-			if err := exactOracleMultiples(root, instance); !errors.Is(err, tc.want) {
-				t.Errorf("exactOracleMultiples = %v, want %v", err, tc.want)
+			var root jsonschema.Schema
+			if err := json.Unmarshal([]byte(tc.schema), &root); err != nil {
+				t.Fatalf("decode schema: %v", err)
+			}
+			var instance any
+			if err := json.Unmarshal([]byte(tc.instance), &instance); err != nil {
+				t.Fatalf("decode instance: %v", err)
+			}
+			if _, err := countOracleVisits(&root, instance, maxOracleVisits); !errors.Is(err, tc.want) {
+				t.Errorf("countOracleVisits = %v, want %v", err, tc.want)
 			}
 		})
 	}
