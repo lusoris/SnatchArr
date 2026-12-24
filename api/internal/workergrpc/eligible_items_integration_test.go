@@ -8,7 +8,10 @@ import (
 	"math"
 	"testing"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	snatcharrv1 "github.com/lusoris/SnatchArr/api/internal/gen/snatcharr/v1"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func TestCompleteRunStoresEligibleItems(t *testing.T) {
@@ -33,7 +36,7 @@ func TestCompleteRunStoresEligibleItems(t *testing.T) {
 			if err != nil {
 				t.Fatalf("CompleteRun: %v", err)
 			}
-			row, err := f.st.Q().GetRun(t.Context(), f.run.ID)
+			row, err := f.st.Q().GetRun(testctx.Deadline(t, storetest.DBTimeout), f.run.ID)
 			if err != nil {
 				t.Fatalf("GetRun: %v", err)
 			}

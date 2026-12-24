@@ -14,6 +14,7 @@ import (
 	"github.com/jonboulle/clockwork"
 
 	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store"
@@ -71,7 +72,7 @@ func TestAfterglowDoublesUpToCap(t *testing.T) {
 			t.Fatalf("snatch %d: unprocessed when a %v rest ends = %v, want [7 8]", i+1, rest, got)
 		}
 	}
-	attempts, err := f.st.Q().ProcessedAttempts(t.Context(), sqlcgen.ProcessedAttemptsParams{
+	attempts, err := f.st.Q().ProcessedAttempts(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.ProcessedAttemptsParams{
 		InstanceID: f.instance, Kind: string(domain.SnatchMissing), EntityType: "episode", EntityID: 7,
 	})
 	if err != nil || int(attempts) != len(rests) {

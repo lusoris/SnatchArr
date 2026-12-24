@@ -10,6 +10,8 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/metrics/metricstest"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
@@ -29,7 +31,7 @@ func insertEligibleRun(t *testing.T, f stateLoopFixture, instID uuid.UUID, r eli
 	if r.finished {
 		finished = &at
 	}
-	_, err := f.st.Pool().Exec(t.Context(), `
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `
 		INSERT INTO snatch_runs (id, instance_id, kind, status, queued_at, finished_at, dry_run, eligible_items)
 		VALUES ($1, $2, $3, 'done', $4, $5, $6, $7)
 	`, uuid.New(), instID, r.kind, at, finished, r.dryRun, r.items)
@@ -69,7 +71,7 @@ func TestStateLoop_InstanceEligibleItems(t *testing.T) {
 
 func assertEligibleTick(t *testing.T, f stateLoopFixture, instID uuid.UUID, kind string, want *int32) {
 	t.Helper()
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
@@ -108,11 +110,11 @@ func TestStateLoop_InstanceEligibleItemsLifecycle(t *testing.T) {
 
 	setInstanceEnabled(t, f.st, instID, true, f.clk.Now())
 	assertEligibleTick(t, f, instID, "missing", new(int32(7)))
-	inst, err := f.st.Q().GetInstance(t.Context(), instID)
+	inst, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance: %v", err)
 	}
-	if _, err := f.st.Q().DeleteInstanceUnlessDeclared(t.Context(), instID); err != nil {
+	if _, err := f.st.Q().DeleteInstanceUnlessDeclared(testctx.Deadline(t, storetest.DBTimeout), instID); err != nil {
 		t.Fatalf("DeleteInstance: %v", err)
 	}
 	if err := f.loop.Tick(t.Context()); err != nil {
@@ -127,7 +129,7 @@ func TestStateLoop_InstanceEligibleItemsStashExcluded(t *testing.T) {
 	f := newStateLoopFixture(t)
 	instID := storetest.Instance(t, f.st, f.clk.Now())
 	insertEligibleRun(t, f, instID, eligibleRun{"missing", new(int32(7)), false, true}, f.clk.Now())
-	if _, err := f.st.Pool().Exec(t.Context(), "UPDATE instances SET kind = 'stash' WHERE id = $1", instID); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE instances SET kind = 'stash' WHERE id = $1", instID); err != nil {
 		t.Fatalf("set stash kind: %v", err)
 	}
 	assertEligibleTick(t, f, instID, "missing", nil)

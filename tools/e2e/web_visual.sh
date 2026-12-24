@@ -8,6 +8,9 @@
 #
 #   tools/e2e/web_visual.sh            compare the pages with the baseline
 #   tools/e2e/web_visual.sh --update   rewrite the baseline; review the image diff before committing
+#   tools/e2e/web_visual.sh --readme [--update]
+#                                      the README screenshots (project "readme", issue 688) against
+#                                      docs/assets/screenshots instead
 #
 # SNATCHARR_VISUAL_PLANT=<case> plants a visual change (web/e2e/visual.test.ts); the run must
 # fail. make web-visual runs every planted case through tools/e2e/planted.sh, then the clean run.
@@ -34,28 +37,42 @@ fi
 
 update=
 mode=ro
-case "${1:-}" in
-"") ;;
---update)
-    update=--update-snapshots
-    mode=rw
-    ;;
-*)
-    echo "usage: tools/e2e/web_visual.sh [--update]" >&2
-    exit 2
-    ;;
-esac
+project=visual
+baseline=$root/web/e2e/visual
+for arg in "$@"; do
+    case "$arg" in
+    --update)
+        update=--update-snapshots
+        mode=rw
+        ;;
+    --readme)
+        project=readme
+        baseline=$root/docs/assets/screenshots
+        ;;
+    *)
+        echo "usage: tools/e2e/web_visual.sh [--readme] [--update]" >&2
+        exit 2
+        ;;
+    esac
+done
+visual_env=1
+readme_env=
+if [ "$project" = readme ]; then
+    visual_env=
+    readme_env=1
+fi
 
 results=$root/web/test-results
-mkdir -p "$root/web/e2e/visual" "$results"
+mkdir -p "$baseline" "$results"
 # The web tree is copied inside the container without node_modules and build output, so the
 # host's install is never touched; only the baseline (read-only unless --update) and
 # web/test-results (Playwright replaces its visual directory) are mounted writable.
 docker run --rm --ipc=host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e CI=1 \
-    -e SNATCHARR_VISUAL=1 -e SNATCHARR_VISUAL_DIR=/baseline -e SNATCHARR_VISUAL_OUT=/results/visual \
+    -e SNATCHARR_VISUAL="$visual_env" -e SNATCHARR_README="$readme_env" -e PROJECT="$project" \
+    -e SNATCHARR_VISUAL_DIR=/baseline -e SNATCHARR_VISUAL_OUT="/results/$project" \
     -e SNATCHARR_VISUAL_PLANT="${SNATCHARR_VISUAL_PLANT:-}" -e UPDATE="$update" \
-    -v "$root/web:/src:ro" -v "$root/web/e2e/visual:/baseline:$mode" -v "$results:/results" \
+    -v "$root/web:/src:ro" -v "$baseline:/baseline:$mode" -v "$results:/results" \
     "$PLAYWRIGHT_IMAGE" bash -euo pipefail -c '
         mkdir /tmp/web
         tar -C /src --exclude=./node_modules --exclude=./build --exclude=./.svelte-kit \
@@ -67,4 +84,4 @@ docker run --rm --ipc=host --user "$(id -u):$(id -g)" \
         npm install --global --prefix /tmp/pm --no-audit --no-fund --loglevel=error "${pm%%+*}"
         export PATH=/tmp/pm/bin:$PATH
         pnpm install --frozen-lockfile --reporter=silent
-        pnpm exec playwright test --project visual $UPDATE'
+        pnpm exec playwright test --project "$PROJECT" $UPDATE'
