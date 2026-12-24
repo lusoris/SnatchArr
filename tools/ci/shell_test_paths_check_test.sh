@@ -355,6 +355,71 @@ setup_exec_bash_c_devnull() {
     track a_test.sh "exec bash -c 'command -v go >/dev/null'"
 }
 
+# setup_bash_euo_pipefail_c: -euo takes pipefail as its argument, so -c is still found.
+setup_bash_euo_pipefail_c() {
+    track a_test.sh "bash -euo pipefail -c 'p=\$(command -v go)'"
+}
+
+# setup_bash_ceuo_pipefail: a cluster with both c and o reads the script after pipefail.
+setup_bash_ceuo_pipefail() {
+    track a_test.sh "bash -ceuo pipefail 'p=\$(command -v go)'"
+}
+
+# setup_bash_plus_euo_c: a + cluster with o takes its argument too.
+setup_bash_plus_euo_c() {
+    track a_test.sh "bash +euo pipefail -c 'p=\$(command -v go)'"
+}
+
+# setup_bash_euo_c_devnull: a discarded probe behind -euo pipefail -c passes.
+setup_bash_euo_c_devnull() {
+    track a_test.sh "bash -euo pipefail -c 'command -v go >/dev/null'"
+}
+
+# setup_timeout_command: timeout with its duration before command -v is stripped.
+setup_timeout_command() {
+    track a_test.sh 'p=$(timeout 5 command -v go)'
+}
+
+# setup_timeout_bash_c: timeout before bash -c is stripped and the script read.
+setup_timeout_bash_c() {
+    track a_test.sh "timeout 5 bash -c 'p=\$(command -v go)'"
+}
+
+# setup_timeout_options: timeout short, long and valued options are stripped.
+setup_timeout_options() {
+    track a_test.sh "timeout -v -k 2 -sKILL --signal=TERM --kill-after 3 --foreground -- 5 bash -c 'p=\$(command -v go)'"
+}
+
+# setup_timeout_dynamic: a dynamic duration and a dynamic option value are stripped.
+setup_timeout_dynamic() {
+    track a_test.sh "timeout --signal=\$sig \$secs bash -c 'p=\$(command -v go)'"
+}
+
+# setup_timeout_devnull: timeout before a discarded probe passes.
+setup_timeout_devnull() {
+    track a_test.sh 'timeout 5 command -v go >/dev/null'
+}
+
+# setup_timeout_bare: timeout with a duration and no command passes.
+setup_timeout_bare() {
+    track a_test.sh 'timeout 5'
+}
+
+# setup_run_bounded_command: run_bounded with its seconds before command -v is stripped.
+setup_run_bounded_command() {
+    track a_test.sh 'p=$(run_bounded 5 command -v go)'
+}
+
+# setup_run_bounded_bash_c: run_bounded before bash -c is stripped and the script read.
+setup_run_bounded_bash_c() {
+    track a_test.sh "run_bounded 5 bash -euo pipefail -c 'p=\$(command -v go)'"
+}
+
+# setup_run_bounded_devnull: run_bounded before a discarded probe passes.
+setup_run_bounded_devnull() {
+    track a_test.sh "run_bounded 5 bash -c 'command -v go >/dev/null'"
+}
+
 # setup_zsh_c: zsh -c re-parses and catches inner capture (F2).
 setup_zsh_c() {
     track a_test.sh "zsh -c 'p=\$(command -v go)'"
@@ -467,6 +532,19 @@ run_parser_case env-bash-c 1 setup_env_bash_c 'a_test.sh:1: command -v output us
 run_parser_case usr-bin-env-dash-c 1 setup_usr_bin_env_dash_c 'a_test.sh:1: command -v output used'
 run_parser_case exec-bash-c-devnull 0 setup_exec_bash_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case zsh-c 1 setup_zsh_c 'a_test.sh:1: command -v output used'
+run_parser_case bash-euo-pipefail-c 1 setup_bash_euo_pipefail_c 'a_test.sh:1: command -v output used'
+run_parser_case bash-ceuo-pipefail 1 setup_bash_ceuo_pipefail 'a_test.sh:1: command -v output used'
+run_parser_case bash-plus-euo-c 1 setup_bash_plus_euo_c 'a_test.sh:1: command -v output used'
+run_parser_case bash-euo-c-devnull 0 setup_bash_euo_c_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case timeout-command 1 setup_timeout_command 'a_test.sh:1: command -v output used'
+run_parser_case timeout-bash-c 1 setup_timeout_bash_c 'a_test.sh:1: command -v output used'
+run_parser_case timeout-options 1 setup_timeout_options 'a_test.sh:1: command -v output used'
+run_parser_case timeout-dynamic 1 setup_timeout_dynamic 'a_test.sh:1: command -v output used'
+run_parser_case timeout-devnull 0 setup_timeout_devnull 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case timeout-bare 0 setup_timeout_bare 'shell_test_paths_check: ok (1 test scripts)'
+run_parser_case run-bounded-command 1 setup_run_bounded_command 'a_test.sh:1: command -v output used'
+run_parser_case run-bounded-bash-c 1 setup_run_bounded_bash_c 'a_test.sh:1: command -v output used'
+run_parser_case run-bounded-devnull 0 setup_run_bounded_devnull 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case env-s-wrapper-stop 0 setup_env_s_wrapper_stop 'shell_test_paths_check: ok (1 test scripts)'
 run_parser_case wrapper-stop 2 setup_wrapper_stop 'shell_test_paths_check: cannot run: a_test.sh:1: time option was not inspected'
 run_parser_case wrapper-stop-exec 0 setup_wrapper_stop_exec 'shell_test_paths_check: ok (1 test scripts)'
@@ -1060,6 +1138,30 @@ check_cache_case cache-matching-fingerprint matching matching no
 check_cache_case cache-wrong-version matching mismatch yes
 check_cache_case cache-broken-import matching broken-import yes
 check_cache_case cache-explicit-interpreter explicit mismatch no
+
+# check_cache_stall_case NAME: a cached venv python that never returns ends on the 1 s deadline of the
+# version check, and the venv is rebuilt, inside the 20 s outer bound.
+check_cache_stall_case() {
+    local name=$1 dir="$work/$1" rc=0 out
+    prepare_cache_fixture "$dir" matching
+    printf '#!/bin/sh\nprintf "checked\\n" >> "$FIXTURE_CALLS"\nexec sleep 60\n' \
+        > "$dir/.cache/shell-parser-venv/bin/python"
+    out=$(FIXTURE_CALLS="$dir/calls" run_bounded 20 bash -c '
+        HERE=$1/tools/ci
+        . "$HERE/test_lib.sh"
+        SHELL_PARSER_PYTHON_BIN=""
+        ensure_shell_parser_python 1
+        printf "%s\n" "$SHELL_PARSER_PYTHON_BIN"
+    ' bash "$dir" 2>&1) || rc=$?
+    check_case "$name" 0 "$rc" "$dir/.cache/shell-parser-venv/bin/python" "$out"
+    if [ "$(cat "$dir/calls")" != $'checked\nrebuilt' ]; then
+        printf 'FAIL %s: want one check then one rebuild, got: %s\n' "$name" "$(cat "$dir/calls")" >&2
+        exit 1
+    fi
+    echo "ok   $name"
+}
+
+check_cache_stall_case cache-check-deadline
 
 # check_cache_digest_case NAME DIGEST WANT_RC NEEDLE: ensure_shell_parser_python on a matching cache with
 # PATH holding only bash, cat, link_bounded_python and the DIGEST tool; rc 0 must check the pins

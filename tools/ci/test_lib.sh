@@ -144,12 +144,13 @@ ensure_pyyaml_python() {
   export PYTHON_BIN
 }
 
-# ensure_shell_parser_python: export SHELL_PARSER_PYTHON_BIN as the pinned
+# ensure_shell_parser_python [SECONDS]: export SHELL_PARSER_PYTHON_BIN as the pinned
 # tree-sitter-bash python. An explicit SHELL_PARSER_PYTHON_BIN is kept as
 # given; with none, the venv under .cache/shell-parser-venv of the repository
 # above HERE is used (no host python3 fallback, since parse behaviour is pinned
 # by version). Rebuild via tools/ci/shell_parser_venv.sh when absent, broken,
-# or when the requirements fingerprint or installed versions differ from the pins.
+# when the requirements fingerprint or installed versions differ from the pins, or
+# when the version check of that venv passes its deadline of SECONDS (default 60).
 # Exits 1 when that build fails or file_sha256 cannot fingerprint the requirements.
 ensure_shell_parser_python() {
   if [ -n "${SHELL_PARSER_PYTHON_BIN:-}" ]; then
@@ -164,7 +165,7 @@ ensure_shell_parser_python() {
   if [ ! -x "$shell_parser_venv/bin/python" ] || \
     [ ! -f "$shell_parser_venv/.requirements.sha256" ] || \
     [ "$(cat "$shell_parser_venv/.requirements.sha256")" != "$shell_parser_fingerprint" ] || \
-    ! "$shell_parser_venv/bin/python" -I -c '
+    ! run_bounded "${1:-60}" "$shell_parser_venv/bin/python" -I -c '
 import importlib.metadata as m
 import re
 import sys

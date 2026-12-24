@@ -7,7 +7,10 @@ Scope: tracked *_test.sh files, skipping tools/**/testdata/**.
 Exit 0 = clean, 1 = findings, 2 = the check could not run.
 The parser does not read the `<>` operator, so a script using it cannot be checked (exit 2).
 Check function bodies where defined; caller redirects do not clear inner findings.
-`coproc` and unsupported wrapper options stop stripping without findings.
+Unsupported wrapper options stop stripping without findings.
+Not read, so no finding: `coproc`, a command word or shell name held in a variable, a wrapper that is
+not in WRAPPER_NAMES (`xargs`, `nice`, `sudo`, `python3 -I run_bounded.py`), a script given to a shell
+on stdin or by heredoc, `trap` strings, and options between `-c` and its script (`sh -c -e SCRIPT`).
 A `time` option other than `-p` or `--` fails closed (exit 2).
 `env -S` supports safe literal strings; unsupported or dynamic strings fail closed (exit 2).
 """
@@ -38,17 +41,28 @@ MAX_NESTED_DEPTH = 4
 MAX_WRAPPER_DEPTH = 8
 MAX_AST_NODES = 500_000
 MAX_SCAN_STEPS = 2_000_000
-WRAPPER_NAMES = ("builtin", "command", "exec", "time", "nohup", "env")
+WRAPPER_NAMES = (
+    "builtin",
+    "command",
+    "exec",
+    "time",
+    "nohup",
+    "env",
+    "timeout",
+    "run_bounded",
+)
 SHELL_NAMES = ("sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "yash", "posh")
 SHELL_SET = frozenset(SHELL_NAMES)
 COMMAND_FLAGS = frozenset({"p", "v", "V"})
 COMMAND_NON_WRAPPER_FLAGS = frozenset({"v", "V"})
 ENV_LONG_FLAGS = frozenset({"--ignore-environment", "--null"})
+TIMEOUT_LONG_FLAGS = frozenset({"--foreground", "--preserve-status", "--verbose"})
+TIMEOUT_LONG_VALUES = ("--kill-after", "--signal")
 ENV_SPLIT_CLUSTER_FLAGS = frozenset("0iv")
 BOUNDARY_TYPES = frozenset(
     {"command_substitution", "process_substitution", "function_definition"}
 )
-SH_ARG_OPTIONS = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+SH_LONG_ARG_OPTIONS = frozenset({"--rcfile", "--init-file"})
 DOUBLE_QUOTE_ESCAPABLE = frozenset(b'"\\$`')
 OCTAL_DIGITS = frozenset(b"01234567")
 HEX_DIGITS = frozenset(b"0123456789abcdefABCDEF")
@@ -573,8 +587,58 @@ def env_split_source(
     return None
 
 
+def step_timeout_cluster(flags: str, idx: int) -> tuple[str, int]:
+    """Scan one short option cluster of `timeout` (`-f`, `-p`, `-v`, `-k DURATION`, `-s SIGNAL`)."""
+    for pos, ch in enumerate(flags):
+        if ch in ("k", "s"):
+            return "next", idx + (1 if pos + 1 < len(flags) else 2)
+        if ch not in ("f", "p", "v"):
+            return "stop", 0
+    return "next", idx + 1
+
+
+def step_timeout_option(val: str, idx: int) -> tuple[str, int]:
+    """Inspect one literal option word of `timeout`."""
+    if not val.startswith("--"):
+        return step_timeout_cluster(val[1:], idx)
+    if val in TIMEOUT_LONG_VALUES:
+        return "next", idx + 2
+    if val in TIMEOUT_LONG_FLAGS or val.partition("=")[0] in TIMEOUT_LONG_VALUES:
+        return "next", idx + 1
+    return "stop", 0
+
+
+def step_timeout_wrapper(arg_nodes: list[Node]) -> tuple[str, int]:
+    """Parse `timeout` options and its duration word."""
+    idx = 0
+    limit = len(arg_nodes)
+    while idx < limit:
+        val = literal_text(arg_nodes[idx])
+        if val is None:
+            prefix = leading_literal_prefix(arg_nodes[idx])
+            if prefix.partition("=")[0] in TIMEOUT_LONG_VALUES and "=" in prefix:
+                idx += 1
+                continue
+            if is_dynamic_option(arg_nodes[idx]):
+                return "stop", 0
+            break
+        if val == "--":
+            idx += 1
+            break
+        if val == "-" or not val.startswith("-"):
+            break
+        action, idx = step_timeout_option(val, idx)
+        if action == "stop":
+            return "stop", 0
+    return "strip", idx + 1
+
+
 def wrapper_step(base: str, arg_nodes: list[Node]) -> tuple[str, int] | None:
     """Dispatch one wrapper word by basename, returning None for non-wrappers."""
+    if base == "timeout":
+        return step_timeout_wrapper(arg_nodes)
+    if base == "run_bounded":
+        return "strip", 1  # run_bounded SECONDS CMD...: no options
     if base in ("builtin", "nohup"):
         return step_no_option_wrapper(arg_nodes)
     if base == "command":
@@ -802,6 +866,11 @@ def apply_ancestor_context(
     return pipe_err
 
 
+def sh_cluster_args(flags: str) -> int:
+    """Count the argument words a short shell option cluster takes: one per `o` or `O`."""
+    return flags.count("o") + flags.count("O")
+
+
 def sh_c_script_arg(arg_nodes: list[Node]) -> Node | None:
     """Return the script operand after `-c` for a supported shell, or None when absent."""
     idx = 0
@@ -810,19 +879,17 @@ def sh_c_script_arg(arg_nodes: list[Node]) -> Node | None:
         val = literal_text(arg_nodes[idx])
         if val is None or val in ("-", "--"):
             return None
-        if val in SH_ARG_OPTIONS:
-            idx += 2
+        if val.startswith("--"):
+            idx += 2 if val in SH_LONG_ARG_OPTIONS else 1
             continue
-        if val.startswith("--") or (val.startswith("+") and len(val) >= 2):
-            idx += 1
-            continue
-        if val.startswith("-") and len(val) >= 2:
-            if "c" in val[1:]:
-                script_idx = idx + 1
+        if val[:1] in ("-", "+") and len(val) >= 2:
+            next_idx = idx + 1 + sh_cluster_args(val[1:])
+            if val[0] == "-" and "c" in val[1:]:
+                script_idx = next_idx
                 if script_idx < limit and literal_text(arg_nodes[script_idx]) == "--":
                     script_idx += 1
                 return arg_nodes[script_idx] if script_idx < limit else None
-            idx += 1
+            idx = next_idx
             continue
         return None
     return None
