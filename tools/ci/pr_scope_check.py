@@ -6,10 +6,15 @@
 The local form of CodeRabbit's pre-merge Out of Scope Changes check (PRs 1267, 1293): the files
 a description leaves out are where changes the linked issue did not ask for hide. A changed
 path counts as named when the visible text of the description (before the first bot section and
-without HTML comments and image alt text, parsed as pr_body_check.py parses it) holds its full
-path, its file name alone, the end of its path from a directory name on (snatch/runs.go), or one
-of its parent directories written from the repository root with a trailing slash. Text inside a
-longer path names nothing: web/src/lib/api/ is not api/. A test file is also covered by a
+without HTML comments and image alt text, parsed as pr_body_check.py parses it) holds one of these
+as a whole written name: its full path, its file name alone, the end of its path from a directory
+name on (snatch/runs.go), or one of its parent directories written from the repository root with a
+trailing slash (docs/ or docs/**). A name that starts with / or ./ is read from the repository root.
+A written name is one code span, or outside code spans the text between two spaces, each without
+the quotes, brackets and punctuation around it and without a line number. It is compared for
+equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
+web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
+its own. A test file is also covered by a
 file in the same directory that is itself changed, not exempt, no test file and named; naming an
 unchanged or exempt file there covers nothing. Paths the Codacy configuration excludes from
 analysis are exempt: that list holds the generated outputs, and codacy_config.py keeps it
@@ -28,6 +33,7 @@ import argparse
 import re
 import sys
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 import yaml
 
@@ -39,30 +45,70 @@ from pr_body_check import (
     _html_block_text,
     load_parser,
     read_lines,
-    visible_text,
 )
+
+if TYPE_CHECKING:
+    from markdown_it.token import Token
 
 MAX_PATHS = 2000
 TEST_SUFFIXES = ("_test.go", "_test.py", "_test.sh", ".test.ts", ".spec.ts")
 TEST_DIRS = frozenset({"testdata", "tests"})
 GLOB_CHARS = frozenset("*?[]{}!\\")
+OPENING = "([{<\"'\u201c\u201e\u2018\u00ab"
+CLOSING = ")]}>\"'\u201c\u201d\u2019\u00bb.,;:!?\u2026"
+# What may follow a name: a line reference (:12, :12-20, #L12-L20) or a possessive s.
+TAIL = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L\d+)?|['\u2019]s)$")
+# Stands where a code span or an image was, so the text on both sides never becomes one name.
+GAP = "\ufffc"
 
 
-def human_text(lines: list[str]) -> str:
-    """Return the visible text of the description LINES before its first bot section."""
-    tokens = load_parser().parse("\n".join(lines) + "\n")
+def bare(name: str) -> str:
+    """Return the written NAME without the marks around it, a line reference and a ** after a slash."""
+    name = TAIL.sub("", name.lstrip(OPENING).rstrip(CLOSING)).rstrip(CLOSING)
+    if name.endswith("/**"):
+        name = name[:-2]
+    return name[1:] if name.startswith("./") else name
+
+
+def written_names(text: str) -> set[str]:
+    """Return the names in TEXT: each run of characters without a space, as written and bare."""
+    words = text.split()
+    return {*words, *map(bare, words)}
+
+
+def inline_names(children: list[Token]) -> set[str]:
+    """Return the names in one inline token: every code span as one name, and the words around them."""
+    names: set[str] = set()
     parts: list[str] = []
+    for child in children:
+        if child.type == "code_inline":
+            names |= {child.content, bare(child.content)}
+            parts.append(GAP)
+        elif child.type == "image":
+            parts.append(GAP)
+        elif child.type in ("softbreak", "hardbreak"):
+            parts.append("\n")
+        elif child.type == "html_inline":
+            parts.append("\n" if child.content.lower().startswith("<br") else "")
+        else:
+            parts.append(child.content)
+    return names | written_names("".join(parts))
+
+
+def human_names(lines: list[str]) -> set[str]:
+    """Return the names in the visible text of the description LINES before its first bot section."""
+    tokens = load_parser().parse("\n".join(lines) + "\n")
+    names: set[str] = set()
     for idx, tok in enumerate(tokens):
         if _bot_stop(tokens, idx):
             break
         if tok.type == "html_block":
-            parts.append(_html_block_text(tok.content))
+            names |= written_names(_html_block_text(tok.content))
         elif tok.type in ("fence", "code_block"):
-            parts.append(tok.content)
+            names |= written_names(tok.content)
         elif tok.type == "inline":
-            words = [child for child in tok.children or () if child.type != "image"]
-            parts.append(visible_text(tok.copy(children=words)))
-    return "\n".join(parts)
+            names |= inline_names(tok.children or [])
+    return names
 
 
 def read_paths(path: Path) -> list[str]:
@@ -121,38 +167,26 @@ def is_test(path: str) -> bool:
     return any(part in TEST_DIRS for part in parts[:-1])
 
 
-def mentions(text: str, token: str) -> bool:
-    """Report whether TOKEN occurs in TEXT as a whole name, not inside a longer name or path.
-
-    A leading ./ is allowed. A dot after TOKEN ends a sentence unless a name character follows it
-    (server.go.bak).
-    """
-    pattern = r"(?<![\w./-])(?:\./)?" + re.escape(token) + r"(?![\w-]|\.[\w-])"
-    return re.search(pattern, text) is not None
-
-
-def named(path: str, text: str) -> bool:
-    """Report whether TEXT names PATH: its path, an end of it, or a parent directory with a slash."""
-    pure = PurePosixPath(path)
-    parts = pure.parts
-    if any(mentions(text, "/".join(parts[i:])) for i in range(len(parts))):
-        return True
-    return any(
-        mentions(text, f"{parent}/") for parent in pure.parents if str(parent) != "."
-    )
+def named(path: str, names: set[str]) -> bool:
+    """Report whether NAMES holds PATH, an end of it, or a parent directory with a slash."""
+    parts = PurePosixPath(path).parts
+    ends = {"/".join(parts[i:]) for i in range(len(parts))}
+    parents = {"/".join(parts[:i]) + "/" for i in range(1, len(parts))}
+    rooted = {f"/{name}" for name in (path, *parents)}
+    return not names.isdisjoint(ends | parents | rooted)
 
 
-def findings(paths: list[str], text: str, exempt: list[str]) -> list[str]:
-    """Return one finding per changed path TEXT does not name, in input order."""
+def findings(paths: list[str], names: set[str], exempt: list[str]) -> list[str]:
+    """Return one finding per changed path NAMES does not cover, in input order."""
     checked = [path for path in paths if not covered(path, exempt)]
     named_dirs = {
         str(PurePosixPath(path).parent)
         for path in checked
-        if not is_test(path) and named(path, text)
+        if not is_test(path) and named(path, names)
     }
     out = []
     for path in checked:
-        if named(path, text):
+        if named(path, names):
             continue
         if is_test(path) and str(PurePosixPath(path).parent) in named_dirs:
             continue
@@ -178,9 +212,9 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
-        text = human_text(read_lines(Path(args.body_file)))
+        names = human_names(read_lines(Path(args.body_file)))
         paths = read_paths(Path(args.paths_file))
-        found = findings(paths, text, exempt_patterns(Path(args.config)))
+        found = findings(paths, names, exempt_patterns(Path(args.config)))
     except CheckError as exc:
         print(f"pr_scope_check: cannot run: {exc}", file=sys.stderr)
         return 2

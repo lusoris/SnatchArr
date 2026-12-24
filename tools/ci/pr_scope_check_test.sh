@@ -111,8 +111,14 @@ expect "name only inside a trailing bot section" 1 "not named" "$work/bot.md" "$
 
 body "$work/lookalike.md" "Fixes the handler in \`xserver.go\`."
 expect "look-alike file name" 1 "not named" "$work/lookalike.md" "$work/server.txt"
-body "$work/dotslash.md" "Fixes the handler in ./api/internal/workergrpc/server.go."
-expect "full path with a leading ./" 0 "ok (1 changed paths" "$work/dotslash.md" "$work/server.txt"
+for root in ./ /; do
+    body "$work/root.md" "Fixes the handler in ${root}api/internal/workergrpc/server.go."
+    expect "full path with a leading $root" 0 "ok (1 changed paths" "$work/root.md" "$work/server.txt"
+    body "$work/root.md" "Everything in ${root}api/internal/ changes."
+    expect "parent directory with a leading $root" 0 "ok (1 changed paths" "$work/root.md" "$work/server.txt"
+    body "$work/root.md" "Fixes the handler in ${root}server.go."
+    expect "a file of that name in the repository root, ${root}server.go" 1 "not named" "$work/root.md" "$work/server.txt"
+done
 body "$work/tail.md" "Fixes the handler in \`workergrpc/server.go\`."
 expect "end of the path from a directory name on" 0 "ok (1 changed paths" "$work/tail.md" "$work/server.txt"
 for other in api/internal/other/server.go web/api/internal/workergrpc/server.go ../server.go; do
@@ -123,14 +129,44 @@ body "$work/taildir.md" "Only the SPA client in \`web/src/lib/api/\` changes."
 expect "top directory as the end of another directory" 1 "not named" "$work/taildir.md" "$work/server.txt"
 body "$work/topdir.md" "Everything in api/ and ./docs/ changes."
 expect "top directory named by itself" 0 "ok (1 changed paths" "$work/topdir.md" "$work/server.txt"
-for longer in server.go.bak server.go.d/x server.go-old server.gob; do
+# A path below a directory names that one path, whatever character its next part starts with.
+# shellcheck disable=SC2016 # literal characters of a path or of Markdown, nothing to expand
+for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts' '$x.ts' '~x.ts' '#x.ts' '.x.ts' 'x y.ts'; do
+    body "$work/deeper.md" "Only \`api/internal/workergrpc/$deeper\` changes."
+    expect "code span below the directory: $deeper" 1 "not named" "$work/deeper.md" "$work/server.txt"
+done
+# shellcheck disable=SC2016 # literal characters of a path or of Markdown, nothing to expand
+for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts' '`x`.ts' '<b>x</b>.ts' '![x](y)'; do
+    body "$work/deeper.md" "Only api/internal/workergrpc/$deeper changes."
+    expect "plain text below the directory: $deeper" 1 "not named" "$work/deeper.md" "$work/server.txt"
+done
+body "$work/aftercode.md" "Only \`web\`/api/internal/workergrpc/server.go changes."
+expect "path that starts with a code span" 1 "not named" "$work/aftercode.md" "$work/server.txt"
+# shellcheck disable=SC2016 # literal characters of a path or of Markdown, nothing to expand
+for all in 'api/**' '`api/internal/**`' '(api/)' '**api/**'; do
+    body "$work/all.md" "Everything in $all changes."
+    expect "whole directory written as $all" 0 "ok (1 changed paths" "$work/all.md" "$work/server.txt"
+done
+for longer in server.go/handler server.go/ server.go.bak server.go.d/x server.go-old server.gob; do
     body "$work/longer.md" "Fixes the handler in \`$longer\`."
     expect "longer name $longer" 1 "not named" "$work/longer.md" "$work/server.txt"
 done
-for ending in '.' ', then more.' '; done' ')' '...' ':12'; do
+for ending in '.' ', then more.' '; done' ')' '...' ':12' ':12-20).' '#L12-L20' "'s case" '<br>and more'; do
     body "$work/ending.md" "Fixes the handler in server.go$ending"
     expect "complete name before '$ending'" 0 "ok (1 changed paths" "$work/ending.md" "$work/server.txt"
 done
+
+for quoted in '"server.go"' '(server.go)' '<b>server.go</b>' '[server.go](https://example.invalid)' '**server.go**' '„server.go“'; do
+    body "$work/quoted.md" "Fixes the handler in $quoted."
+    expect "complete name in $quoted" 0 "ok (1 changed paths" "$work/quoted.md" "$work/server.txt"
+done
+
+body "$work/wrap.md" 'Fixes the handler in' 'server.go' 'only.'
+expect "name on a line of its own" 0 "ok (1 changed paths" "$work/wrap.md" "$work/server.txt"
+paths "$work/bracket.txt" 'docs/notes (old)'
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+body "$work/bracket.md" 'Drops `docs/notes (old)`.'
+expect "a closing bracket is part of the name" 0 "ok (1 changed paths" "$work/bracket.md" "$work/bracket.txt"
 
 body "$work/details.md" '<details>' "The handler in server.go changes." '</details>'
 expect "name in the text of an HTML block" 0 "ok (1 changed paths" "$work/details.md" "$work/server.txt"
@@ -151,6 +187,7 @@ expect "name beside an image" 0 "ok (1 changed paths" "$work/afterimage.md" "$wo
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
 body "$work/pytest.md" "Fixes \`status.py\`."
 expect "_test.py beside a named changed file" 0 "ok (2 changed paths" "$work/pytest.md" "$work/pytest.txt"
+expect "_test.py beside an unnamed changed file is found too" 1 "2 changed path(s)" "$work/plain.md" "$work/pytest.txt"
 # Every form of test file is covered by the named file beside it, and covers no other file itself.
 for test in a_test.go a_test.py a_test.sh a.test.ts a.spec.ts test_a.py; do
     paths "$work/forms.txt" "pkg/impl.x" "pkg/$test"
@@ -185,7 +222,7 @@ git_c add -A
 git_c commit -q -m change
 git_c diff -z --name-only HEAD~1...HEAD >"$work/odd.txt"
 # shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
-body "$work/odd.md" 'Notes in docs/über.md, docs/a "quoted" name.md and `docs/trail.md `.'
+body "$work/odd.md" 'Notes in docs/über.md, `docs/a "quoted" name.md` and `docs/trail.md `.'
 expect "quoted and non-ASCII names: only the unnamed one is found, on one line" 1 "not named in the description: 'docs/two\nlines.md'" "$work/odd.md" "$work/odd.txt"
 expect "quoted and non-ASCII names: one finding" 1 "1 changed path(s)" "$work/odd.md" "$work/odd.txt"
 body "$work/odddir.md" "Everything in \`docs/\`."
