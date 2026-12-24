@@ -460,6 +460,7 @@ def load_repo_context(
         repo_rule_extends=rule_extends,
         enabled_managers=enabled,
         has_top_minimum_release_age="minimumReleaseAge" in repo_cfg,
+        top_minimum_release_age=repo_cfg.get("minimumReleaseAge"),
         repo_docker_deptypes=deptypes,
         repo_has_dynamic_docker_deptype=dynamic_dt,
         repo_docker_manager_patterns=mgr_patterns,
@@ -485,6 +486,7 @@ def walk_closure(state: ClosureState) -> None:
         for child_ref in judge_top_preset(canon, body, state):
             queue.append((child_ref, f"{canon} extends"))
 
+    renovate_presets_judge.check_sync_wait(state)
     for rule_idx, rule_exts in state.repo.repo_rule_extends:
         stub_rule: dict[str, object] = {"extends": list(rule_exts)}
         judge_preset_rule("renovate.json", rule_idx, stub_rule, state)
