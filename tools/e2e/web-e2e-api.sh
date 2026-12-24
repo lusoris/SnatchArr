@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+# SPDX-FileCopyrightText: 2026 lusoris
 # SPDX-License-Identifier: EUPL-1.2
 #
 # Web end-to-end run against a real API (#34): Postgres, the SnatchArr API and two fakearr
 # Sonarr instances (one seeded by the auth setup, one for the UI flow), then Playwright against
 # the Vite preview server, which proxies /api to the Go API. `make web-e2e-api` builds the
 # binaries and provides Postgres. Needs curl.
+#
+# The Jellyfin test needs a second, isolated database. SMOKE_JELLYFIN_DSN names one the caller
+# provides; without it postgres.sh starts a container. With SMOKE_DSN and SMOKE_JELLYFIN_DSN both
+# set, nothing here needs Docker.
 set -euo pipefail
 
 : "${SMOKE_API_BIN:?path to the snatcharr binary}"
@@ -15,12 +19,17 @@ script_path="$script_dir/$(basename -- "$0")"
 
 # The Jellyfin test needs an isolated database and API process. Re-enter through postgres.sh so
 # both the caller-owned and this process-owned containers are removed by their owning wrapper.
+# postgres.sh uses a DSN it is given and starts a container only for an empty one.
 if [ -z "${SNATCHARR_E2E_SECOND_API:-}" ]; then
     : "${SMOKE_DSN:?set SMOKE_DSN to a Postgres DSN}"
     primary_dsn="$SMOKE_DSN"
+    if [ "${SMOKE_JELLYFIN_DSN:-}" = "$primary_dsn" ]; then
+        echo "web-e2e-api: SMOKE_JELLYFIN_DSN must name another database than SMOKE_DSN" >&2
+        exit 1
+    fi
     SNATCHARR_E2E_PRIMARY_DSN="$primary_dsn" \
     SNATCHARR_E2E_SECOND_API=1 \
-    SMOKE_DSN='' \
+    SMOKE_DSN="${SMOKE_JELLYFIN_DSN:-}" \
     bash "$script_dir/postgres.sh" "$script_path" "$@"
     exit $?
 fi
@@ -51,8 +60,14 @@ default_jellyfin_port=$((FIXABLE_PORT >= 18993 ? FIXABLE_PORT + 1 : 18993))
 JELLYFIN_PORT=$(free_port "${SMOKE_JELLYFIN_PORT:-$default_jellyfin_port}")
 API_PORT=$(free_port "${SMOKE_API_PORT:-18080}")
 GRPC_PORT=$(free_port "${SMOKE_GRPC_PORT:-19090}")
-JELLYFIN_API_PORT=$(free_port "${SMOKE_JELLYFIN_API_PORT:-18081}")
-JELLYFIN_GRPC_PORT=$(free_port "${SMOKE_JELLYFIN_GRPC_PORT:-19091}")
+default_jellyfin_api_port=$((API_PORT >= 18081 ? API_PORT + 1 : 18081))
+JELLYFIN_API_PORT=$(free_port "${SMOKE_JELLYFIN_API_PORT:-$default_jellyfin_api_port}")
+default_jellyfin_grpc_port=$((GRPC_PORT >= 19091 ? GRPC_PORT + 1 : 19091))
+JELLYFIN_GRPC_PORT=$(free_port "${SMOKE_JELLYFIN_GRPC_PORT:-$default_jellyfin_grpc_port}")
+# free_port reserves nothing, so two overrides, or an override and a default, can still meet.
+distinct_ports "sonarr=$SONARR_PORT" "sonarr_flow=$SONARR_FLOW_PORT" "whisparr=$WHISPARR_PORT" \
+    "fixable=$FIXABLE_PORT" "jellyfin=$JELLYFIN_PORT" "api=$API_PORT" "grpc=$GRPC_PORT" \
+    "jellyfin_api=$JELLYFIN_API_PORT" "jellyfin_grpc=$JELLYFIN_GRPC_PORT"
 TOKEN=smoke-worker-token
 FAKE_KEY=fake-api-key-0123456789
 

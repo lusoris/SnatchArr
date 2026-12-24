@@ -53,3 +53,14 @@ free_port() {
     done
     echo "$port"
 }
+
+# distinct_ports NAME=PORT...: fails when two names share a port, and names both.
+distinct_ports() {
+    local pair port
+    local -A owner=()
+    for pair in "$@"; do
+        port=${pair#*=}
+        [ -z "${owner[$port]:-}" ] || fail "port $port is chosen for both ${owner[$port]} and ${pair%%=*}"
+        owner[$port]=${pair%%=*}
+    done
+}

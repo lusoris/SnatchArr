@@ -4,7 +4,8 @@
 #
 # Unit tests for tools/e2e/live_lib.sh: fail() caller prefix formatting and exit code,
 # answers() against reachable and closed endpoints with bounded timeout, free_port()
-# allocation and exhaustion bounds, qbit_password() retrieval, and add_image() parsing.
+# allocation and exhaustion bounds, qbit_password() retrieval, add_image() parsing, and
+# distinct_ports() against a shared port.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -203,5 +204,18 @@ for ref in "ghcr.io/lusoris/snatcharr" "localhost:5000/snatcharr" "snatcharr@sha
     ' 2>&1) && status=0 || status=$?
     expect "add_image() refuses $ref" 1 "^image-neg: api image $ref is not repository:tag\$" "$status" "$out"
 done
+
+# 6. distinct_ports() positive, shared-port negative, and empty boundary
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1002" 2>&1) || status=$?
+expect "distinct_ports() accepts different ports" 0 '^$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1000" 2>&1) || status=$?
+expect "distinct_ports() refuses a shared port and names both" 1 '^test-runner: port 1000 is chosen for both a and c$' "$status" "$out"
+
+status=0
+out=$(distinct_ports 2>&1) || status=$?
+expect "distinct_ports() accepts an empty list" 0 '^$' "$status" "$out"
 
 exit "$failed"

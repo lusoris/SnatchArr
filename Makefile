@@ -502,7 +502,9 @@ web-gen: ## OpenAPI -> src/lib/api/schema.d.ts
 web-e2e: ## Playwright + axe-core (zero violations; never suppressed)
 	cd web && pnpm test:e2e
 
-web-e2e-api: ## Postgres + api + fakearr + fakeworker + web e2e Playwright axe sweep (needs Docker unless SMOKE_DSN is set)
+web-e2e-api: ## Postgres + api + fakearr + fakeworker + web e2e Playwright axe sweep (needs Docker unless SMOKE_DSN and SMOKE_JELLYFIN_DSN are set)
+	bash tools/e2e/live_lib_test.sh
+	bash tools/e2e/web-e2e-api_test.sh
 	mkdir -p $(E2E_BIN)
 	go build -o $(E2E_BIN)/snatcharr ./api/cmd/snatcharr
 	go build -o $(E2E_BIN)/fakearr ./api/cmd/fakearr
