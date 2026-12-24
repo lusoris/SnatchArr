@@ -46,12 +46,14 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "gitIgnoredAuthors",
     "gomod",
     "ignorePaths",
+    "internalChecksFilter",
     "minimumReleaseAge",
     "minimumReleaseAgePackageManagerSync",
     "nuget",
     "osvVulnerabilityAlerts",
     "overrideDescription",
     "packageRules",
+    "platformAutomerge",
     "postUpdateOptions",
     "prHeader",
     "semanticCommits",
@@ -81,6 +83,7 @@ ALLOWED_PRESET_VULN_KEYS = frozenset({
 
 MEASURED_RULE_KEYS = frozenset({
     "allowedVersions",
+    "automerge",
     "changelogUrl",
     "commitMessageExtra",
     "commitMessageTopic",
@@ -96,6 +99,7 @@ MEASURED_RULE_KEYS = frozenset({
     "matchDatasources",
     "matchDepNames",
     "matchDepTypes",
+    "matchFileNames",
     "matchJsonata",
     "matchManagers",
     "matchPackageNames",
@@ -126,9 +130,37 @@ FORBIDDEN_DOCKER_RULE_KEYS: tuple[str, ...] = (
 KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
 
 # Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
-BOOLEAN_RULE_KEYS: tuple[str, ...] = ("enabled", "updateNotScheduled")
+BOOLEAN_RULE_KEYS: tuple[str, ...] = ("automerge", "enabled", "updateNotScheduled")
 
 EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
+
+# Disabling rules of the shared preset that may reach Docker images: engine packages, engine-managed
+# files and registry names reserved by RFC 2606. Renovate patterns are not evaluated here, so only
+# these exact matchers pass; a changed list in the preset needs a change here first.
+ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
+    {
+        "matchPackageNames": [
+            "github.com/cordanaLLM/praetor",
+            "github.com/cordanaLLM/praetor/**",
+            "github.com/cordanaLLM/praetor/cmd/standardsctl",
+            "cordanaLLM/praetor",
+            "cordanaLLM/praetor/**",
+            "tekmora/praetor",
+            "tekmora/praetor/**",
+        ],
+    },
+    {
+        "matchFileNames": [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"],
+    },
+    {
+        "matchDatasources": ["docker"],
+        "matchPackageNames": [
+            r"/^[^\/]+\.(example|invalid|test|localhost)(:[0-9]+)?\//i",
+            r"/^localhost(:[0-9]+)?\//i",
+            r"/^([^\/]+\.)?example\.(com|net|org)(:[0-9]+)?\//i",
+        ],
+    },
+)
 
 SKIP_WALK_KEYS = frozenset({"content", "onboardingConfig"})
 
@@ -452,6 +484,14 @@ def rule_exclusion_reason(
     return None
 
 
+def is_accepted_disable(rule: dict[str, object]) -> bool:
+    """Accept only `enabled: false` with exactly one matcher set of `ACCEPTED_DISABLE_MATCHERS`."""
+    matchers = {key: value for key, value in rule.items() if key.startswith("match")}
+    if set(rule) - set(matchers) - {"description"} != {"enabled"}:
+        return False
+    return rule["enabled"] is False and matchers in ACCEPTED_DISABLE_MATCHERS
+
+
 def judge_preset_rule(
     preset_ref: str, rule_index: int, raw_rule: object, state: ClosureState
 ) -> None:
@@ -460,6 +500,10 @@ def judge_preset_rule(
     if not isinstance(raw_rule, dict):
         raise ConfigError(f"{where}: rule must be an object")
     validate_rule_keys(where, raw_rule)
+    if is_accepted_disable(raw_rule):
+        state.rules_judged += 1
+        state.excluded_reasons["accepted"] += 1
+        return
     parts: list[tuple[dict[str, object], dict[str, tuple[str, ...]]]] = []
     for ext_ref in parse_extends(raw_rule):
         resolved = resolve_rule_preset(ext_ref, state, f"{where} extends")
@@ -642,6 +686,8 @@ def judge_top_release_age(preset_ref: str, body: dict[str, object], state: Closu
     if sync in body and body[sync] is not True:
         raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
     state.sync_requested |= sync in body
+    if body.get("internalChecksFilter", "strict") != "strict":
+        raise RefusedError(f"{preset_ref}: top-level internalChecksFilter must be 'strict'")
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]

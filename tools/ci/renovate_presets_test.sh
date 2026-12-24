@@ -515,6 +515,61 @@ expect_preset_case "update-not-scheduled-not-boolean" 1 "packageRules[0]: key 'u
   '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":"false"}]}'
 expect_preset_case "update-not-scheduled-forbidden-docker-key" 3 "packageRules[0]: key 'overridePackageName' is not allowed on a Docker-reachable rule" \
   '{"packageRules":[{"updateNotScheduled":false,"overridePackageName":"x"}]}'
+# Keys of the shared automerge preset. A file name is no proof that a rule spares Docker images, and
+# only the strict filter keeps a release that still waits out of the proposals.
+expect_preset_case "top-key-platform-automerge" 0 "renovate_presets: ok" \
+  '{"platformAutomerge":false}'
+expect_preset_case "top-key-internal-checks-filter" 0 "renovate_presets: ok" \
+  '{"internalChecksFilter":"strict"}'
+for filter in '"none"' '"flexible"' 'null'; do
+  expect_preset_case "internal-checks-filter-${filter//\"/}" 3 "top-level internalChecksFilter must be 'strict'" \
+    "{\"internalChecksFilter\":$filter}"
+done
+expect_preset_case "rule-key-automerge" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchUpdateTypes":["minor"],"automerge":true}]}'
+expect_preset_case "rule-automerge-not-boolean" 1 "packageRules[0]: key 'automerge' must be a boolean" \
+  '{"packageRules":[{"matchUpdateTypes":["minor"],"automerge":"true"}]}'
+expect_preset_case "rule-key-match-file-names" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchFileNames":["docs/x.json"],"automerge":false}]}'
+expect_preset_case "match-file-names-disable" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
+  '{"packageRules":[{"matchFileNames":["docs/x.json"],"enabled":false}]}'
+# The three disabling rules of the shared preset pass by exact match of their matchers; one added,
+# removed or changed entry, another matcher or another key is refused again.
+declare -A accepted_rules=(
+  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","tekmora/praetor","tekmora/praetor/**"]}'
+  [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
+  [reserved]='{"matchDatasources":["docker"],"matchPackageNames":["/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i","/^localhost(:[0-9]+)?\\//i","/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"]}'
+)
+# disable_variants MATCHERS_JSON: print NAME and packageRules JSON per line, the accepted rule first, then its changed forms.
+disable_variants() {
+  python3 -I -c '
+import json, sys
+base = json.loads(sys.argv[1])
+def emit(name, matchers, **extra):
+    rule = {"description": "x", **matchers, "enabled": False, **extra}
+    print(name, json.dumps({"packageRules": [rule]}, separators=(",", ":")))
+emit("exact", base)
+for key in base:
+    emit("added-" + key, {**base, key: [*base[key], "mirror.gcr.io/library/postgres"]})
+    emit("removed-" + key, {**base, key: base[key][:-1]})
+    emit("changed-" + key, {**base, key: ["*", *base[key][1:]]})
+    emit("without-" + key, {k: v for k, v in base.items() if k != key})
+emit("other-matcher", {**base, "matchDepNames": ["postgres"]})
+emit("redirect", base, overridePackageName="x")
+emit("extends", base, extends=["monorepo:clean"])
+' "$1"
+}
+for accepted in engine files reserved; do
+  variants=$(disable_variants "${accepted_rules[$accepted]}")
+  while read -r variant rules <&3; do
+    if [ "$variant" = exact ]; then
+      expect_preset_case "accepted-disable-$accepted-$variant" 0 "excluded=1 (accepted=1)" "$rules"
+    else
+      expect_preset_case "accepted-disable-$accepted-$variant" 3 \
+        "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" "$rules"
+    fi
+  done 3<<<"$variants"
+done
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
   '{"dockerfile":{"enabled":false}}'
 expect_preset_case "top-enabled-managers" 3 "top-level key 'enabledManagers' is not allowed" \
