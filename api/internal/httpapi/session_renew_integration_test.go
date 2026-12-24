@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/testdiag"
 )
 
@@ -37,7 +40,7 @@ func TestLoginRenewsSessionID(t *testing.T) {
 			completeInitialSetup(t, f)
 			planted := "planted-" + strings.Repeat("a", 32)
 			if tc.seed {
-				if err := f.st.Q().SaveSession(t.Context(), sqlcgen.SaveSessionParams{
+				if err := f.st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{
 					ID: planted, Data: []byte(`{}`), ExpiresAt: f.clk.Now().Add(time.Hour),
 				}); err != nil {
 					t.Fatalf("SaveSession: %v", err)

@@ -64,6 +64,13 @@ precedence = "override"
 SPDX-FileCopyrightText = ["2024 T. Kebert", "2026 lusoris <lusoris@pm.me>"]
 SPDX-License-Identifier = "CC-BY-SA-4.0"
 
+# Hand mark derived from "Hand reaching down Pinhead icon.svg" by Quincy Morgan (CC0 1.0).
+[[annotations]]
+path = ["docs/assets/screenshots/*.png"]
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 Quincy Morgan", "2026 lusoris <lusoris@pm.me>"]
+SPDX-License-Identifier = "CC-BY-SA-4.0"
+
 # Unmodified upstream logo from https://github.com/Sonarr/Sonarr at commit 58fe69664800283237cbca06ace87766dfc66615; trademark owner: Sonarr project
 [[annotations]]
 path = ["web/static/logos/sonarr.svg"]
