@@ -91,8 +91,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The same check as the commits job step above. An edit starts a run of its own, so the body
-      # of the event is the current one here.
+      # The same check as the commits job step above. An edit starts a run of its own, whose event
+      # holds the new body; a rerun of an older run judges the older body again.
       - name: markdown-it-py for the description parser (pinned by hash)
         run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the pull request description against the template

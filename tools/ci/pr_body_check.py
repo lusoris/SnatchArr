@@ -239,6 +239,13 @@ def _has_reason(first_line_text: str, prefix: str) -> bool:
     return any(ch.isalnum() for ch in reason)
 
 
+def _one_space(text: str) -> str:
+    """Return TEXT with one space after its task marker; GFM accepts any run of spaces or tabs."""
+    if text[:3] in ("[x]", "[X]", "[ ]") and text[3:4] in (" ", "\t"):
+        return text[:3] + " " + text[3:].lstrip(" \t")
+    return text
+
+
 def item_finding(
     items: list[tuple[str, str, tuple[str, str]]], item: tuple[str, str]
 ) -> str | None:
@@ -246,7 +253,9 @@ def item_finding(
     text, raw = item
     checked = (f"[x] {text}", f"[X] {text}")
     unchecked = f"[ ] {text}"
-    for body_text, body_raw, (alone, whole) in items:
+    for entry_text, entry_raw, lines in items:
+        body_text, body_raw = _one_space(entry_text), _one_space(entry_raw)
+        alone, whole = _one_space(lines[0]), _one_space(lines[1])
         if body_raw.startswith(("[x] ", "[X] ")) and body_text.startswith(checked):
             return None
         if body_raw.startswith("[ ] ") and body_text.startswith(unchecked):

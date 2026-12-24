@@ -91,6 +91,18 @@ expect "item unchecked without a reason" 1 "unchecked without a reason: $first_i
 sed "1,/^- \[x\] /s/^- \[x\] \(.*\)$/- [ ] \1 — not applicable: no public API/" "$work/good.md" >"$work/reason.md"
 expect "item unchecked with a reason" 0 "ok (" "$work/reason.md"
 
+# GFM accepts any run of spaces or tabs between the task marker and the label.
+for gap in '  ' $'\t' $' \t '; do
+    sed "s/^- \[x\] /- [x]$gap/" "$work/good.md" >"$work/gap.md"
+    expect "checked items with $(printf '%q' "$gap") after the marker" 0 "ok (" "$work/gap.md"
+    sed "s/^- \[x\] /- [ ]$gap/" "$work/good.md" >"$work/gap-open.md"
+    expect "unchecked items with $(printf '%q' "$gap") after the marker" 1 "unchecked without a reason: $first_item" "$work/gap-open.md"
+    sed "1,/^- \[x\] /s/^- \[x\] \(.*\)$/- [ ]$gap\1 — not applicable/" "$work/good.md" >"$work/gap-reason.md"
+    expect "reason after an item with $(printf '%q' "$gap") after the marker" 0 "ok (" "$work/gap-reason.md"
+done
+sed 's/^- \[x\] /- [x]/' "$work/good.md" >"$work/gap-none.md"
+expect "no whitespace after the marker is no task item" 1 "missing checklist item: $first_item" "$work/gap-none.md"
+
 grep -vF -- "- [x] $first_item" "$work/good.md" >"$work/deleted.md"
 expect "item line deleted" 1 "missing checklist item: $first_item" "$work/deleted.md"
 
@@ -401,12 +413,15 @@ policy=$HERE/../../.github/workflows/commit-policy.yml
 job() {
     awk -v key="  $1:" '$0 == key { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "${2:-$policy}"
 }
-# step JOB NAME: one step of a job, without the comments that follow it.
+# step JOB NAME: one step of a job without comment lines; a key behind a comment still belongs to it.
 step() {
     job "$1" | awk -v name="      - name: $2" \
-        '$0 == name { on = 1; print; next } on && /^      (- |#)/ { exit } on'
+        '/^ *#/ { next } $0 == name { on = 1; print; next } on && /^      - / { exit } on'
 }
-direct="contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@')"
+# job_keys NAME: the job without its steps and comment lines, keys after the steps included.
+job_keys() {
+    job "$1" | awk '/^ *(#|$)/ { next } /^    [^ ]/ { skip = 0 } !skip; /^    steps:$/ { skip = 1 }'
+}
 body_step='Check the pull request description against the template'
 venv_step='markdown-it-py for the description parser (pinned by hash)'
 
@@ -424,19 +439,37 @@ wired() {
 # same_step JOB NAME: the step must equal standard input, so a dropped command, an added condition,
 # continue-on-error or a masked exit status fails.
 same_step() { diff -u - <(step "$1" "$2"); }
-# job_has JOB LINE: the job holds exactly that line.
-job_has() { grep -qxF -- "$2" <<<"$(job "$1")"; }
 
 wired 'hooks-verify runs these cases' \
     grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile"
 wired 'trigger types' \
     grep -qxF '    types: [opened, edited, reopened, synchronize, ready_for_review]' "$policy"
-wired 'the commits job runs only when called' job_has commits "    if: \${{ !$direct }}"
-wired 'the description job has its own status name' job_has description '    name: Pull request description'
-wired 'the description job runs only on its own trigger' job_has description \
-    "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}"
-wired 'the commits job may read pull requests' job_has commits \
-    '      pull-requests: read # the description step reads the current description'
+# same_keys JOB: the job keys must equal standard input, so continue-on-error, a wider permission, a
+# default shell or a changed condition fails.
+same_keys() { diff -u - <(job_keys "$1"); }
+wired 'workflow keys: no default shell or other key' \
+    [ "$(grep -E '^[^ #]' "$policy" | tr '\n' ' ')" = 'name: Commit policy on: permissions: jobs: ' ]
+wired 'workflow permissions' [ "$(sed -n '/^permissions:/,/^$/p' "$policy")" = 'permissions:
+  contents: read' ]
+wired 'commits job keys' same_keys commits <<'EOF'
+  commits:
+    name: Commit messages (Conventional Commits + DCO)
+    if: ${{ !contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the description step reads the current description
+    steps:
+EOF
+wired 'description job keys' same_keys description <<'EOF'
+  description:
+    name: Pull request description
+    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+EOF
 grants=$(job commits "$HERE/../../.github/workflows/ci.yml" | sed -n '/^    permissions:$/,/^    uses:/p')
 wired 'ci.yml grants the commits job that read and nothing wider' [ "$grants" = '    permissions:
       contents: read
