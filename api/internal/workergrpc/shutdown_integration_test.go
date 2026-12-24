@@ -114,3 +114,41 @@ func TestLeaseRunAroundShutdown(t *testing.T) {
 		t.Fatalf("the queued run was handed out while stopping: Lease() = %v, %v; want run %s", run.ID, err, queued.ID)
 	}
 }
+
+// stopDuringLookup stops the control plane inside the User-Agent lookup and answers once the
+// lookup's context ends. released reports that it ended before the bound.
+type stopDuringLookup struct {
+	srv      *Server
+	released bool
+}
+
+func (p *stopDuringLookup) Current(ctx context.Context) string {
+	p.srv.Shutdown()
+	bounded, cancel := context.WithTimeout(ctx, leaseWait)
+	defer cancel()
+	<-bounded.Done()
+	p.released = ctx.Err() != nil
+	return "custom/lookup"
+}
+
+// A stop during the User-Agent lookup cancels the lookup's context, and LeaseRun answers Unavailable
+// without claiming the queued run. The provider here honours its context; the real one lets the caller
+// that started the settings read wait for it, at most 5 s.
+func TestLeaseRunStopsDuringUserAgentLookup(t *testing.T) {
+	t.Parallel()
+	f := newPriorityFixture(t)
+	provider := &stopDuringLookup{srv: f.srv}
+	f.srv.userAgentProvider = provider
+	queued := enqueuePriorityRun(t, f, seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-stop-ua", nil))
+	resp, err := f.srv.LeaseRun(t.Context(), &snatcharrv1.LeaseRunRequest{WorkerId: "worker"})
+	if got := status.Convert(err); got.Code() != codes.Unavailable || got.Message() != stoppingMessage {
+		t.Errorf("LeaseRun() = run %q, %v; want Unavailable %q", resp.GetRun().GetRunId(), err, stoppingMessage)
+	}
+	if !provider.released {
+		t.Error("the stop did not end the User-Agent lookup")
+	}
+	run, err := f.srv.runs.Lease(t.Context(), "worker")
+	if err != nil || run.ID != queued.ID {
+		t.Fatalf("Lease() after the stop = %v, %v; want the unclaimed run %s", run.ID, err, queued.ID)
+	}
+}

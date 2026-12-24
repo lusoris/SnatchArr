@@ -1293,13 +1293,29 @@ mod tests {
     }
 
     #[test]
-    fn user_agent_rejects_line_feed() {
-        let mut invalid = opts();
-        invalid.user_agent = "Foo/1\n".to_owned();
-        assert!(matches!(
-            ArrClient::new(Kind::Sonarr, "http://localhost", "k", invalid),
-            Err(Error::UserAgent(_))
-        ));
+    fn user_agent_control_character_boundaries() {
+        // HTAB is the only control character a header value may hold; SP and ~ are the edges of
+        // the visible range, 0x1f and DEL the first bytes outside it.
+        for (value, valid) in [
+            ("Foo/1\tbar", true),
+            ("Foo/1 bar", true),
+            ("Foo/1~", true),
+            ("Foo/1\n", false),
+            ("Foo/1\u{1f}", false),
+            ("Foo/1\u{7f}", false),
+        ] {
+            let mut custom = opts();
+            custom.user_agent = value.to_owned();
+            let built = ArrClient::new(Kind::Sonarr, "http://localhost", "k", custom);
+            if valid {
+                assert!(built.is_ok(), "{value:?} must be accepted");
+            } else {
+                assert!(
+                    matches!(built, Err(Error::UserAgent(_))),
+                    "{value:?} must be refused"
+                );
+            }
+        }
     }
 
     #[tokio::test]

@@ -212,7 +212,11 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 // the call has left the line, so that the next one asks while this one builds its response.
 func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
 	// Read identity before the claim so a slow settings read never holds an assigned run.
-	ua := s.userAgent(ctx)
+	ua := s.lookupUserAgent(ctx)
+	// The control plane can stop during that read; a run claimed now would go out after the stop.
+	if s.isStopping() {
+		return nil, true, status.Error(codes.Unavailable, stoppingMessage)
+	}
 	run, err := s.runs.Lease(ctx, workerID)
 	if errors.Is(err, snatch.ErrNoRun) {
 		return nil, false, nil
@@ -224,6 +228,22 @@ func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn)
 	s.recordLeased(run)
 	resp, err = s.leaseResponse(ctx, run, ua)
 	return resp, true, err
+}
+
+// lookupUserAgent reads the identity for a lease and cancels the lookup when the control plane stops.
+// A caller that joined a running settings read then returns at once; the caller that started the read
+// still waits for it, at most 5 s (readTimeout in package useragent).
+func (s *Server) lookupUserAgent(ctx context.Context) string {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-s.stopping:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return s.userAgent(ctx)
 }
 
 func (s *Server) recordLeased(run domain.Run) {
