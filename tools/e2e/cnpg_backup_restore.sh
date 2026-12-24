@@ -23,7 +23,7 @@ set -euo pipefail
 
 # The S3 store of the test, by version and digest (the plugin documents RustFS as a store for
 # tests); mirror.gcr.io avoids Docker Hub's anonymous pull limit on shared runners.
-RUSTFS_IMAGE=mirror.gcr.io/rustfs/rustfs:1.0.6@sha256:ee717072290bec9b11abfc0365f8310b00df1cd9b3639943edae47bdef05044a
+RUSTFS_IMAGE=mirror.gcr.io/rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
 plugin=barman-cloud.cloudnative-pg.io
 store=snatcharr-backups
 
