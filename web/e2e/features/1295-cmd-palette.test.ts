@@ -227,7 +227,7 @@ for (const target of pages) {
 		test('boundary: the one option left by a query is on top', async ({ page }) => {
 			await openPalette(page, target.path);
 			await page.keyboard.type('Account');
-			await expect(commandList(page).getByRole('option')).toHaveCount(1);
+			await expect(optionTitles(page)).toHaveText(['Account']);
 			expect(await optionLayering(page)).toEqual({ probed: 1, covered: [] });
 		});
 	});
