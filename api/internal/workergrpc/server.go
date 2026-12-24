@@ -194,11 +194,11 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 			return nil, status.Error(codes.Unavailable, stoppingMessage)
 		}
 		if turn == nil || s.line.isHead(turn) {
-			if resp, done, err := s.tryLease(ctx, req.GetWorkerId(), turn); done {
+			if resp, done, err := s.tryLease(ctx, req.GetWorkerId(), turn, deadline); done {
 				return resp, err
 			}
 		}
-		if !s.clk.Now().Before(deadline) {
+		if s.expired(deadline) {
 			break
 		}
 		if err := s.await(ctx, turn, deadline); err != nil {
@@ -208,14 +208,20 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 	return &snatcharrv1.LeaseRunResponse{}, nil
 }
 
+// expired reports whether a call's wait is over.
+func (s *Server) expired(deadline time.Time) bool { return !s.clk.Now().Before(deadline) }
+
 // tryLease asks for the oldest queued run. done reports that the call has its answer; then
 // the call has left the line, so that the next one asks while this one builds its response.
-func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
+// A call that waits (turn is set) claims nothing once its deadline has passed.
+func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn, deadline time.Time) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
 	// Read identity before the claim so a slow settings read never holds an assigned run.
-	ua := s.lookupUserAgent(ctx)
-	// The control plane can stop during that read; a run claimed now would go out after the stop.
-	if s.isStopping() {
-		return nil, true, status.Error(codes.Unavailable, stoppingMessage)
+	ua, err := s.lookupUserAgent(ctx, turn != nil, deadline)
+	if err != nil {
+		return nil, true, err
+	}
+	if turn != nil && s.expired(deadline) {
+		return &snatcharrv1.LeaseRunResponse{}, true, nil
 	}
 	run, err := s.runs.Lease(ctx, workerID)
 	if errors.Is(err, snatch.ErrNoRun) {
@@ -230,20 +236,39 @@ func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn)
 	return resp, true, err
 }
 
-// lookupUserAgent reads the identity for a lease and cancels the lookup when the control plane stops.
-// A caller that joined a running settings read then returns at once; the caller that started the read
-// still waits for it, at most 5 s (readTimeout in package useragent).
-func (s *Server) lookupUserAgent(ctx context.Context) string {
+// lookupUserAgent reads the identity for a lease. It returns at the stop of the control plane, at the
+// end of the caller's context and, for a call that waits, at the deadline; the caller checks the deadline.
+// The caller that started a settings read cannot leave it (package useragent), so the read runs in its
+// own goroutine, which ends with that read, at most 5 s later.
+func (s *Server) lookupUserAgent(ctx context.Context, waits bool, deadline time.Time) (string, error) {
+	if s.userAgentProvider == nil {
+		return s.userAgent(ctx), nil
+	}
+	var timeUp <-chan time.Time // stays nil for a call that does not wait: it has one attempt
+	if waits {
+		timer := s.clk.NewTimer(deadline.Sub(s.clk.Now()))
+		defer timer.Stop()
+		timeUp = timer.Chan()
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go func() {
-		select {
-		case <-s.stopping:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
-	return s.userAgent(ctx)
+	found := make(chan string, 1)
+	go func() { found <- s.userAgent(ctx) }()
+	ua := ""
+	select {
+	case ua = <-found:
+	case <-timeUp:
+	case <-s.stopping:
+	case <-ctx.Done():
+	}
+	// The stop or the end of the call can coincide with the answer; neither may claim a run.
+	if s.isStopping() {
+		return "", status.Error(codes.Unavailable, stoppingMessage)
+	}
+	if ctx.Err() != nil {
+		return "", status.FromContextError(ctx.Err()).Err()
+	}
+	return ua, nil
 }
 
 func (s *Server) recordLeased(run domain.Run) {

@@ -115,40 +115,107 @@ func TestLeaseRunAroundShutdown(t *testing.T) {
 	}
 }
 
-// stopDuringLookup stops the control plane inside the User-Agent lookup and answers once the
-// lookup's context ends. released reports that it ended before the bound.
-type stopDuringLookup struct {
-	srv      *Server
-	released bool
+// heldLookup is a User-Agent provider whose settings read hangs. begin runs inside the lookup; the
+// lookup then holds until release closes, whatever its context does, as the caller that started the
+// real settings read is held. ended carries whether the lookup's context had ended by then.
+type heldLookup struct {
+	begin   func()
+	release chan struct{}
+	ended   chan bool
 }
 
-func (p *stopDuringLookup) Current(ctx context.Context) string {
-	p.srv.Shutdown()
-	bounded, cancel := context.WithTimeout(ctx, leaseWait)
-	defer cancel()
-	<-bounded.Done()
-	p.released = ctx.Err() != nil
+func (p *heldLookup) Current(ctx context.Context) string {
+	p.begin()
+	<-p.release
+	p.ended <- ctx.Err() != nil
 	return "custom/lookup"
 }
 
-// A stop during the User-Agent lookup cancels the lookup's context, and LeaseRun answers Unavailable
-// without claiming the queued run. The provider here honours its context; the real one lets the caller
-// that started the settings read wait for it, at most 5 s.
-func TestLeaseRunStopsDuringUserAgentLookup(t *testing.T) {
+// While the User-Agent lookup hangs, LeaseRun still answers when the control plane stops, when the
+// caller gives up and when the wait is over, and it claims no run.
+func TestLeaseRunLeavesHangingUserAgentLookup(t *testing.T) {
 	t.Parallel()
-	f := newPriorityFixture(t)
-	provider := &stopDuringLookup{srv: f.srv}
-	f.srv.userAgentProvider = provider
-	queued := enqueuePriorityRun(t, f, seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-stop-ua", nil))
-	resp, err := f.srv.LeaseRun(t.Context(), &snatcharrv1.LeaseRunRequest{WorkerId: "worker"})
-	if got := status.Convert(err); got.Code() != codes.Unavailable || got.Message() != stoppingMessage {
-		t.Errorf("LeaseRun() = run %q, %v; want Unavailable %q", resp.GetRun().GetRunId(), err, stoppingMessage)
+	const wait = time.Second
+	cases := []struct {
+		name  string
+		begin func(f completeFixture, cancel context.CancelFunc)
+		want  codes.Code
+	}{
+		{"the control plane stops", func(f completeFixture, _ context.CancelFunc) { f.srv.Shutdown() }, codes.Unavailable},
+		{"the caller gives up", func(_ completeFixture, cancel context.CancelFunc) { cancel() }, codes.Canceled},
+		{"the wait is over", func(f completeFixture, _ context.CancelFunc) { f.clk.Advance(wait) }, codes.OK},
 	}
-	if !provider.released {
-		t.Error("the stop did not end the User-Agent lookup")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newPriorityFixture(t)
+			ctx, cancel := context.WithTimeout(t.Context(), leaseWait)
+			defer cancel()
+			provider := &heldLookup{begin: func() { tc.begin(f, cancel) }, release: make(chan struct{}), ended: make(chan bool, 1)}
+			f.srv.userAgentProvider = provider
+			queued := enqueuePriorityRun(t, f, seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-held-ua", nil))
+
+			answer := make(chan error, 1)
+			go func() {
+				resp, err := f.srv.LeaseRun(ctx, &snatcharrv1.LeaseRunRequest{WorkerId: "worker", WaitSeconds: uint32(wait / time.Second)})
+				if resp.GetRun() != nil {
+					t.Errorf("LeaseRun() handed out run %s", resp.GetRun().GetRunId())
+				}
+				answer <- err
+			}()
+			select {
+			case err := <-answer:
+				if got := status.Code(err); got != tc.want {
+					t.Errorf("LeaseRun() = %v (%v), want %v", got, err, tc.want)
+				}
+			case <-time.After(leaseWait):
+				t.Error("LeaseRun waits for the hanging lookup")
+			}
+			close(provider.release)
+			if !<-provider.ended {
+				t.Error("the lookup's context outlived the call")
+			}
+			run, err := f.srv.runs.Lease(t.Context(), "worker")
+			if err != nil || run.ID != queued.ID {
+				t.Fatalf("Lease() afterwards = %v, %v; want the unclaimed run %s", run.ID, err, queued.ID)
+			}
+		})
 	}
-	run, err := f.srv.runs.Lease(t.Context(), "worker")
-	if err != nil || run.ID != queued.ID {
-		t.Fatalf("Lease() after the stop = %v, %v; want the unclaimed run %s", run.ID, err, queued.ID)
+}
+
+// The deadline can pass during a lookup that still answers. A call that waits then claims no run; a
+// call that does not wait keeps its one attempt, however long the lookup took.
+func TestLeaseRunAfterSlowUserAgentLookup(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		wait   uint32
+		took   time.Duration
+		leased bool
+	}{
+		{name: "positive answer inside the wait leases", wait: 2, took: time.Second, leased: true},
+		{name: "boundary answer at the deadline claims nothing", wait: 1, took: time.Second},
+		{name: "negative answer after the deadline claims nothing", wait: 1, took: 4 * time.Second},
+		{name: "boundary zero wait keeps its attempt", took: 4 * time.Second, leased: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newPriorityFixture(t)
+			release := make(chan struct{})
+			close(release) // the lookup answers as soon as the clock has moved
+			f.srv.userAgentProvider = &heldLookup{begin: func() { f.clk.Advance(tc.took) }, release: release, ended: make(chan bool, 1)}
+			queued := enqueuePriorityRun(t, f, seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-slow-ua", nil))
+			resp, err := f.srv.LeaseRun(t.Context(), &snatcharrv1.LeaseRunRequest{WorkerId: "worker", WaitSeconds: tc.wait})
+			if err != nil {
+				t.Fatalf("LeaseRun() = %v", err)
+			}
+			want := ""
+			if tc.leased {
+				want = queued.ID.String()
+			}
+			if got := resp.GetRun().GetRunId(); got != want {
+				t.Errorf("LeaseRun() handed out run %q, want %q", got, want)
+			}
+		})
 	}
 }

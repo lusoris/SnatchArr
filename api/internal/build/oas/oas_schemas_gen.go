@@ -11094,7 +11094,10 @@ type Settings struct {
 	// trimming, so a trailing newline is refused too. It then trims surrounding white space and limits
 	// an override to 200 UTF-8 bytes. Other replicas can serve the previous value for up to 30 seconds
 	// after an update, plus the time a settings read already in flight takes to finish (at most 5
-	// seconds).
+	// seconds). That bound covers how a replica resolves the value and needs successful settings reads:
+	// after a failed read the replica uses the built-in value for up to 30 seconds and then reads again.
+	// A worker keeps the value it received with a run until that run ends, so a run leased around the
+	// update can send the previous value for longer.
 	UserAgent string `json:"user_agent"`
 	// Shared stamina across every instance for setups where several *arr apps hit the same indexers (0 =
 	// off).
