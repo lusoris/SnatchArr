@@ -27,7 +27,7 @@ source:
   repository: golusoris/goenvoy
   commit: e455e0a487d0c27a7b0bf06928880e6e86143d8a
   path: upstream/specs.yaml
-  sha256: a7e9e87da936184e71ad93f70a4f83d7f007edcc6353c52288956ec46f1d6830
+  sha256: 269184ab6c843fca50426ecd6d93828c113c50300e17046ade5132db5d8d6148
 specs:
   - name: sonarr
     operations:
@@ -105,9 +105,9 @@ specs:
       - GET /api/v1/command/{id}
     commands:
       - path: src/NzbDrone.Core/IndexerSearch/AuthorSearchCommand.cs
-        sha256: 376f808e69bc965b0fec6e7e61631c590cc19c9660e2d9996386db814b685d89
+        sha256: 26a5a1ccc95e6de909de38bc88bf6caf75f437e786f2ab76223e497c4c39c74e
       - path: src/NzbDrone.Core/IndexerSearch/BookSearchCommand.cs
-        sha256: 9181253bc3903cef9a9d8e4268dc82676dbd0a4e865dbcc2055c4ed0084aea47
+        sha256: cfe02a1a64ba0546b8dc1d146d95e021b07b9ae4268be278c18c333d75cb344a
   - name: readarr-faustvii
     operations:
       - GET /api/v1/system/status
