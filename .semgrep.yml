@@ -328,6 +328,54 @@ rules:
       - pattern: context.WithTimeout($T.Context(), time.Duration(0))
       - pattern: context.WithTimeout($T.Context(), -$X)
 
+  # ── HISS-02 · deadline on every database call in tests ──────────────────────
+  # t.Context() ends only when the test ends, so a stuck query on it hangs until
+  # the go test timeout and names no call; storetest.DBTimeout bounds each call.
+  - id: test-db-call-bare-t-context
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+        - "api/internal/store/storetest/*.go"
+    message: >-
+      a database call on a test context without a deadline can hang until the
+      go test timeout; derive a deadline context before the call.
+    mode: taint
+    pattern-sources:
+      - pattern: '($T : *testing.T).Context()'
+      - pattern: '($B : *testing.B).Context()'
+      - pattern: '($TB : testing.TB).Context()'
+      # WithoutCancel removes the deadline even when its argument was sanitized.
+      - pattern: context.WithoutCancel(...)
+    pattern-sanitizers:
+      - pattern: context.WithTimeout(...)
+      - pattern: context.WithDeadline(...)
+      - pattern: context.WithTimeoutCause(...)
+      - pattern: context.WithDeadlineCause(...)
+      - pattern: testctx.Deadline(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $X.Exec($CTX, ...)
+              - pattern: $X.Query($CTX, ...)
+              - pattern: $X.QueryRow($CTX, ...)
+              - pattern: $X.Begin($CTX, ...)
+              - pattern: $X.BeginTx($CTX, ...)
+              - pattern: $X.SendBatch($CTX, ...)
+              - pattern: $X.CopyFrom($CTX, ...)
+              - pattern: $X.Ping($CTX, ...)
+              - pattern: $X.Acquire($CTX, ...)
+              - pattern: $X.AcquireItems($CTX, ...)
+              - pattern: $X.Quote($CTX, ...)
+              - pattern: $X.QuoteItems($CTX, ...)
+              - pattern: $X.Used($CTX, ...)
+              - pattern: $X.GlobalUsed($CTX, ...)
+              - pattern: $X.Purge($CTX, ...)
+              - pattern: $S.Q().$M($CTX, ...)
+              - pattern: '($S : *Service).Get($CTX, ...)'
+          - focus-metavariable: $CTX
+
   # ── HISS-02 · no sub-second HTTP client timeout in tests ───────────────────
   # Client.Timeout starts before the handler holds the request: dial latency
   # and scheduling can consume it before the behavior under test is reached.
@@ -456,12 +504,46 @@ rules:
         to: $TO
     pattern-sinks:
       - patterns:
-          - pattern-inside: |
-              $R.Run($NAME, func($ST *testing.T) {
-                ...
-                $ST.Parallel()
-                ...
-              })
+          # The subtest is a func literal passed to t.Run, or a func value that
+          # reaches a t.Run call: declared with =, := or var (typed or not),
+          # then handed to t.Run directly or through one alias (fixture cases
+          # "func value", "var", "typed var", "loop", "alias", "var alias").
+          # t.Run may stand anywhere in a statement: a statement of its own, an
+          # assignment, an argument, a loop body or an if condition (fixture
+          # cases "if not", "if not alias", "if and"). A func value no t.Run
+          # receives stays allowed ("unused", "nil check"), as do uses of the
+          # context around the t.Run call. Not followed, so not reported: a
+          # chain of two aliases (m := l; n := m; t.Run("n", n)). $ST is the
+          # subtest's own *testing.T name, independent of the parent's.
+          - pattern-either:
+              - pattern-inside: |
+                  $R.Run($NAME, func($ST *testing.T) {
+                    ...
+                    $ST.Parallel()
+                    ...
+                  })
+              - patterns:
+                  - pattern-either:
+                      - pattern-inside: |
+                          $SUB = func($ST *testing.T) {
+                            ...
+                          }
+                          ...
+                          <... $R.Run($NAME, $SUB) ...>
+                      - pattern-inside: |
+                          $SUB = func($ST *testing.T) {
+                            ...
+                          }
+                          ...
+                          $ALIAS = $SUB
+                          ...
+                          <... $R.Run($NAME, $ALIAS) ...>
+                  - pattern-inside: |
+                      $SUB = func($ST *testing.T) {
+                        ...
+                        $ST.Parallel()
+                        ...
+                      }
           - pattern-inside: |
               $ST.Parallel()
               ...
@@ -630,6 +712,74 @@ rules:
             - pattern: '"/usr/bin/env"'
             - pattern: '"/usr/bin/pwsh"'
             - pattern: '"/usr/local/bin/pwsh"'
+
+  # ── HISS-02 · a function holding a context calls the context variant ───────
+  # A function, method or func literal with a context.Context parameter that
+  # calls the plain form of an API with a context-taking sibling (exec.Command,
+  # http.NewRequest, net.Dial and DialTimeout, net.Listen and ListenPacket, the
+  # net.Lookup* helpers, Dialer.Dial) cannot be cancelled or given a deadline by that
+  # context; a ctx.Err() check before the call does not bound the call. Call
+  # exec.CommandContext, http.NewRequestWithContext, (&net.Dialer{}).DialContext,
+  # (&net.ListenConfig{}).Listen or ListenPacket, or net.DefaultResolver.Lookup*.
+  # A literal nested in such a function counts: the context is a captured
+  # variable there, so a plain call in it ignores a context in scope. An
+  # http.NewRequest whose result the same block passes through WithContext with
+  # the context is not reported. Import aliases resolve; dot imports are not
+  # matched (revive dot-imports bans them).
+  # Not decided: a function without a context parameter, a context held in a
+  # field or a closure variable of an enclosing function without one, and
+  # signal.Notify.
+  - id: io-call-ignores-context
+    languages: [go]
+    severity: ERROR
+    message: >-
+      This function holds a context.Context but calls an API that cannot take
+      it. Call the context variant: exec.CommandContext, http.NewRequestWithContext,
+      (&net.Dialer{}).DialContext, (&net.ListenConfig{}).Listen or ListenPacket,
+      or net.DefaultResolver.Lookup* with the context.
+    paths:
+      exclude:
+        - "*_test.go"
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              func $F(..., $CTX context.Context, ...) {
+                ...
+              }
+          - pattern-inside: |
+              func ($RECV $T) $F(..., $CTX context.Context, ...) {
+                ...
+              }
+          - pattern-inside: |
+              func(..., $CTX context.Context, ...) {
+                ...
+              }
+      - pattern-either:
+          - pattern: exec.Command(...)
+          - patterns:
+              - pattern: http.NewRequest(...)
+              # A request bound to a name that the same block later gives the
+              # context through WithContext is cancellable: not reported.
+              - pattern-not-inside: |
+                  $REQ, $ERR := http.NewRequest(...)
+                  ...
+                  $REQ = $REQ.WithContext($CTX)
+          - pattern: net.Dial(...)
+          - pattern: net.DialTimeout(...)
+          - pattern: '($D : net.Dialer).Dial(...)'
+          - pattern: '($D : *net.Dialer).Dial(...)'
+          - pattern: (&net.Dialer{...}).Dial(...)
+          - pattern: net.Listen(...)
+          - pattern: net.ListenPacket(...)
+          - pattern: net.LookupHost(...)
+          - pattern: net.LookupIP(...)
+          - pattern: net.LookupPort(...)
+          - pattern: net.LookupAddr(...)
+          - pattern: net.LookupCNAME(...)
+          - pattern: net.LookupMX(...)
+          - pattern: net.LookupTXT(...)
+          - pattern: net.LookupSRV(...)
+          - pattern: net.LookupNS(...)
 
   # ── HISS-06 · no goroutine per input element ───────────────────────────────
   # A spawn inside a loop over the input starts one goroutine per element, so
