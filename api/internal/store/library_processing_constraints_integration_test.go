@@ -30,12 +30,10 @@ func TestLibraryProcessingRulesRuleCheckConstraint(t *testing.T) {
 	t.Parallel()
 	db := storetest.New(t).Pool()
 
-	// One explicit deadline shared by every statement in this test. Cleanup
-	// runs only after all parallel subtests finish, so the context stays alive
-	// throughout them.
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	t.Cleanup(cancel)
-
+	// Each subtest makes its own deadline after t.Parallel returns. A deadline
+	// made here would keep running while a subtest waits in t.Parallel for this
+	// test to return and for a -parallel slot, and could expire before the
+	// subtest's first statement (issue 1498).
 	rejected := []struct {
 		name string
 		rule string
@@ -60,6 +58,8 @@ func TestLibraryProcessingRulesRuleCheckConstraint(t *testing.T) {
 	for _, tc := range rejected {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
 			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
 
 			_, err := db.Exec(ctx, insertGlobalDefaultRule, uuid.NewString(), tc.rule, time.Now().UTC())
 			if err == nil {
@@ -97,6 +97,8 @@ WHERE conrelid = 'library_processing_rules'::regclass AND contype = 'c' AND conn
 
 	t.Run("accept/track languages", func(t *testing.T) {
 		t.Parallel()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
 
 		id := uuid.NewString()
 		if _, err := db.Exec(ctx, insertGlobalDefaultRule, id, `{"track":{"languages":["eng"]}}`, time.Now().UTC()); err != nil {

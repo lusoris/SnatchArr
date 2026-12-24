@@ -3,16 +3,12 @@
 // SPDX-License-Identifier: EUPL-1.2
 
 import { screen, waitFor } from '@testing-library/svelte';
-import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { m } from '#lib/paraglide/messages.js';
-import { installDialogPolyfill, renderWithQuery, stubGet } from '#lib/testing/harness.js';
+import { renderWithQuery, stubGet } from '#lib/testing/harness.js';
 import { getNavItems } from './nav.js';
 import NavDrawer from './NavDrawer.svelte';
 import Sidebar from './Sidebar.svelte';
-
-beforeAll(() => {
-	installDialogPolyfill();
-});
 
 vi.mock('$app/paths', () => ({
 	resolve: (path: string) => (path.startsWith('/') ? path : `/${path}`)

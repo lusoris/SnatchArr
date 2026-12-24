@@ -5,6 +5,7 @@ import { ProblemError } from '@sveltesentio/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { components } from '#lib/api/schema.js';
 import { eventLevelLabel } from '#lib/overview.js';
+import { m } from '#lib/paraglide/messages.js';
 import { formatWhen } from '#lib/stamina.js';
 import { getLocale } from '#lib/paraglide/runtime.js';
 import { forkInstance, renderWithQuery, stubGet } from '#lib/testing/harness.js';
@@ -60,6 +61,9 @@ describe('EventDialog', () => {
 		const dialog = within(screen.getByRole('dialog'));
 		expect(dialog.queryByRole('link')).toBeNull();
 		expect(dialog.queryByRole('button', { name: 'run-1' })).toBeNull();
-		expect(dialog.getAllByRole('button')).toHaveLength(1);
+		const own = dialog
+			.getAllByRole('button')
+			.filter((button) => button.getAttribute('aria-label') !== 'Close dialog');
+		expect(own.map((button) => button.textContent?.trim())).toEqual([m.action_close()]);
 	});
 });

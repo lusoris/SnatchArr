@@ -16,6 +16,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -65,7 +66,7 @@ func TestExhaustedRunIsRecorded(t *testing.T) {
 		t.Errorf("%s{lease_exhausted} = %v, want 1", runsFinished, got)
 	}
 	kind := "run_finished"
-	rows, err := st.Q().ListEvents(t.Context(), sqlcgen.ListEventsParams{InstanceID: &instanceID, Type: &kind, PageSize: 10})
+	rows, err := st.Q().ListEvents(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.ListEventsParams{InstanceID: &instanceID, Type: &kind, PageSize: 10})
 	if err != nil || len(rows) != 1 || rows[0].Level != "error" || rows[0].RunID == nil || *rows[0].RunID != run.ID {
 		t.Fatalf("history run_finished rows = %+v, %v; want one error row for run %s", rows, err, run.ID)
 	}

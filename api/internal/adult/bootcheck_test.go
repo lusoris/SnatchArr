@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/lusoris/SnatchArr/api/internal/adult"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -142,4 +143,59 @@ func TestCheckBoot(t *testing.T) {
 			t.Fatalf("CheckBoot() .stashignore %q is a directory", ignorePath)
 		}
 	})
+}
+
+// deadlineChecker records the deadline of the context its first module read receives.
+type deadlineChecker struct {
+	mockBootModuleChecker
+	deadline    time.Time
+	hasDeadline bool
+	calls       int
+}
+
+func (d *deadlineChecker) IsEnabled(ctx context.Context, id string) (bool, error) {
+	d.calls++
+	if d.calls == 1 {
+		d.deadline, d.hasDeadline = ctx.Deadline()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("deadline checker: %w", err)
+	}
+	return d.mockBootModuleChecker.IsEnabled(ctx, id)
+}
+
+// TestCheckBootKeepsTheCallerDeadline pins #1499 for the adult boot hook: the
+// module reads run under the caller's context, so the fx start deadline bounds
+// them, not a shorter fixed one.
+func TestCheckBootKeepsTheCallerDeadline(t *testing.T) {
+	t.Parallel()
+	logger := slog.New(slog.DiscardHandler)
+	cases := []struct {
+		name   string
+		bound  time.Duration
+		cancel bool
+	}{
+		{name: "start deadline of 15 s reaches the module read", bound: 15 * time.Second},
+		{name: "6 s deadline, past the old fixed 5 s, reaches the module read", bound: 6 * time.Second},
+		{name: "canceled start context fails the boot check", bound: 15 * time.Second, cancel: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), tc.bound)
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			checker := &deadlineChecker{enabled: false}
+			err := adult.CheckBoot(ctx, checker, logger)
+			want, _ := ctx.Deadline()
+			if !checker.hasDeadline || !checker.deadline.Equal(want) {
+				t.Fatalf("module read deadline = %v (set %v), want the caller's %v", checker.deadline, checker.hasDeadline, want)
+			}
+			if tc.cancel != (err != nil) || tc.cancel && !errors.Is(err, context.Canceled) {
+				t.Fatalf("CheckBoot() error = %v, want canceled %v", err, tc.cancel)
+			}
+		})
+	}
 }

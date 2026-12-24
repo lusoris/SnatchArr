@@ -22,8 +22,8 @@ set -euo pipefail
 
 # Operand images of the same OS distribution, by version and digest; Renovate moves them and
 # holds the old one on its major (renovate.json).
-OLD_IMAGE=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:0f34d3fb12f415713ec94c3f2aa8295c7975f7114a0a8d360f26c958253bd032
-NEW_IMAGE=ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:c437b7c6c00aa7e66f5d6de1dd83602391fdebd4ff776ffb1ab7aaba5e7351ad
+OLD_IMAGE=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:9031753b7f53a7a5196ad877cf1f11daf13139a64e49244264c8ba032afede3c
+NEW_IMAGE=ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:c3c5892ccc22ed7767e3ba27dedfe6befe460d4b2a8aaa4b0371c1041b2dc701
 old_major=17
 new_major=18
 

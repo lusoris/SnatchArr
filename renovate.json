@@ -394,16 +394,6 @@
       "groupName": "tonic"
     },
     {
-      "description": "Rust release: rust-toolchain.toml channel and Cargo.toml rust-version in one pull request",
-      "matchDepNames": [
-        "rust"
-      ],
-      "matchDatasources": [
-        "rust-version"
-      ],
-      "groupName": "rust"
-    },
-    {
       "description": "Automerge non-major updates once the required checks pass; majors stay manual",
       "matchUpdateTypes": [
         "minor",
@@ -421,6 +411,16 @@
       ],
       "groupName": "upstream specs",
       "automerge": false
+    },
+    {
+      "description": "Rust release: rust-toolchain.toml channel and Cargo.toml rust-version in one pull request",
+      "matchDepNames": [
+        "rust"
+      ],
+      "matchDatasources": [
+        "rust-version"
+      ],
+      "groupName": "rust"
     },
     {
       "description": "The three images of the workflow gate move in a pull request of their own",

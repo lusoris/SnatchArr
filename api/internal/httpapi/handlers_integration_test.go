@@ -27,6 +27,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/adult"
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
@@ -471,7 +472,7 @@ func seedTestSeerrRequest(t *testing.T, f *integrationFixture, linkID uuid.UUID,
 	t.Helper()
 	reqID := int(testRequestSeq.Add(1))
 	now := f.clk.Now()
-	err := f.st.Q().UpsertSeerrRequest(t.Context(), sqlcgen.UpsertSeerrRequestParams{
+	err := f.st.Q().UpsertSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertSeerrRequestParams{
 		LinkID:        linkID,
 		RequestID:     int32(reqID),
 		MediaType:     string(domain.SeerrMovie),
@@ -1997,13 +1998,16 @@ func TestSettingsOperations(t *testing.T) {
 		cap      int
 		wantErr  error
 	}{
-		{"positive get settings", false, nil, 90, "SnatchArr/1.0 (https://github.com/lusoris/SnatchArr)", 0, nil},
+		{"positive get settings", false, nil, 90, "", 0, nil},
 		{"positive update settings", true, &domain.User{Role: domain.RoleAdmin}, 45, "CustomUA", 150, nil},
 		{"negative update settings no user", true, nil, 45, "CustomUA", 150, domain.ErrUnauthorized},
 		{"negative update settings viewer", true, &domain.User{Role: domain.RoleViewer}, 45, "CustomUA", 150, domain.ErrForbidden},
 		{"boundary update settings cap 5001", true, &domain.User{Role: domain.RoleAdmin}, 45, "CustomUA", 5001, domain.ErrInvalid},
 		{"boundary update settings days 0", true, &domain.User{Role: domain.RoleAdmin}, 0, "CustomUA", 150, domain.ErrInvalid},
-		{"boundary update settings empty ua", true, &domain.User{Role: domain.RoleAdmin}, 45, "", 150, domain.ErrInvalid},
+		{"boundary update settings empty ua", true, &domain.User{Role: domain.RoleAdmin}, 45, "", 150, nil},
+		{"boundary update settings ua 200", true, &domain.User{Role: domain.RoleAdmin}, 45, strings.Repeat("a", 200), 150, nil},
+		{"boundary update settings ua 201", true, &domain.User{Role: domain.RoleAdmin}, 45, strings.Repeat("a", 201), 150, domain.ErrInvalid},
+		{"negative update settings ua inner newline", true, &domain.User{Role: domain.RoleAdmin}, 45, "a\nb", 150, domain.ErrInvalid},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2015,8 +2019,8 @@ func TestSettingsOperations(t *testing.T) {
 			}
 			if !tc.isUpdate {
 				got, err := f.h.GetSettings(ctx)
-				if err != nil || got.HistoryRetentionDays != 90 {
-					t.Fatalf("GetSettings() = %+v, %v; want 90 days", got, err)
+				if err != nil || got.HistoryRetentionDays != 90 || got.UserAgent != tc.ua {
+					t.Fatalf("GetSettings() = %+v, %v; want 90 days ua=%q", got, err, tc.ua)
 				}
 				return
 			}
@@ -2039,8 +2043,12 @@ func TestSettingsOperations(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || got.HistoryRetentionDays != tc.days || got.GlobalHourlyCap != tc.cap {
+			if err != nil || got.HistoryRetentionDays != tc.days || got.GlobalHourlyCap != tc.cap || got.UserAgent != tc.ua {
 				t.Fatalf("UpdateSettings() = %+v, %v", got, err)
+			}
+			cur, getErr := f.h.GetSettings(t.Context())
+			if getErr != nil || cur.HistoryRetentionDays != tc.days || cur.GlobalHourlyCap != tc.cap || cur.UserAgent != tc.ua {
+				t.Fatalf("GetSettings() after update = %+v, %v; want ua=%q", cur, getErr, tc.ua)
 			}
 		})
 	}
@@ -2143,7 +2151,7 @@ func TestHourlyCapsDetails(t *testing.T) {
 	if _, updateErr := f.h.policies.Update(ctx, pol); updateErr != nil {
 		t.Fatalf("policies.Update() = %v", updateErr)
 	}
-	grant, err := f.h.budget.Acquire(ctx, instID, 40, 0, 15)
+	grant, err := f.h.budget.Acquire(testctx.Deadline(t, storetest.DBTimeout), instID, 40, 0, 15)
 	if err != nil || grant.Granted != 15 {
 		t.Fatalf("budget.Acquire() = %+v, %v; want 15 granted", grant, err)
 	}
@@ -2275,7 +2283,7 @@ func TestCreateStashInstanceEncryptedKeyAndExclusions(t *testing.T) {
 
 func assertStashEncryptedAtRest(t *testing.T, f *integrationFixture, instID uuid.UUID, wantPlaintext string) {
 	t.Helper()
-	row, err := f.st.Q().GetInstance(t.Context(), instID)
+	row, err := f.st.Q().GetInstance(testctx.Deadline(t, storetest.DBTimeout), instID)
 	if err != nil {
 		t.Fatalf("GetInstance(stash) = %v", err)
 	}

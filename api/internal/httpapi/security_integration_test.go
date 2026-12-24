@@ -17,11 +17,13 @@ import (
 	"github.com/ogen-go/ogen/ogenerrors"
 
 	"github.com/golusoris/golusoris/auth/apikey"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/auth"
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 // streamCreds are the credentials one stream test case sends.
@@ -60,7 +62,7 @@ func newStreamFixture(t *testing.T) streamFixture {
 	if err != nil {
 		t.Fatalf("Issue() = %v", err)
 	}
-	viewer, err := f.st.Q().CreateUser(t.Context(), sqlcgen.CreateUserParams{
+	viewer, err := f.st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID: uuid.New(), Username: "stream-viewer", PasswordHash: "unused", Role: string(domain.RoleViewer), CreatedAt: f.clk.Now(),
 	})
 	if err != nil {

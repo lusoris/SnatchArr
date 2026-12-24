@@ -27,14 +27,22 @@ jobs:
     # so its pull request is checked like a person's (#1036). The status job's COMMITS_EXPECTED
     # repeats this condition word for word (tools/ci/status.sh mirror).
     if: github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))
+    # A called workflow cannot hold more than its caller grants.
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/commit-policy.yml
 
   # Runs on every change, with no filter: a change that touches no component skips the jobs
   # below, so workflow lint and CI/release script self-tests still gate it.
   workflows:
     name: Workflows (actionlint, pinned actions)
+    # Linux only (HISS-21): the checks read repository files, workflow text and planted fixtures,
+    # so their verdict is independent of the runner OS. The Renovate steps use Docker to pull and
+    # run the image and cosign to verify it. tools/ci/workflow-check.sh needs bash 4.4 or newer.
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    # 25 min for steps without a step timeout + 3 + 5 + 18 for Renovate + 15 for workflows-verify = 66 min.
+    timeout-minutes: 66
     steps:
       - &stop-draft
         name: Stop on a draft pull request
@@ -97,34 +105,27 @@ jobs:
       # The devcontainer installs the engine at a literal ref; it must be the PRAETOR_REF pin below.
       - name: Every literal Praetor ref equals the engine pin, after its planted cases
         run: bash tools/ci/engine_pin_check_test.sh && python3 -I tools/ci/engine_pin_check.py
+      # A pnpm patch key pinned to an exact version stops lock maintenance (ERR_PNPM_UNUSED_PATCH).
+      - name: Every pnpm patch key is a version range, after its planted cases
+        run: bash tools/ci/pnpm_patch_keys_check_test.sh && python3 -I tools/ci/pnpm_patch_keys_check.py
       # CI services, scripts and testcontainers pin one image tag in several files; all name one digest,
       # and every undated image pin carries Renovate release-age coverage. Both readers of each check
       # run: the working tree as checked out, and the index, where a working-tree-encoding file
       # reads as its staged UTF-8 blob.
       - name: Image digest pins use one digest per tag and carry Renovate release-age coverage, after their planted cases
         run: bash tools/ci/image_pin_check_test.sh && python3 -I tools/ci/image_pin_check.py && python3 -I tools/ci/image_pin_check.py --index && bash tools/ci/image_release_age_check_test.sh && python3 -I tools/ci/image_release_age_check.py && python3 -I tools/ci/image_release_age_check.py --index
-      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
-      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # mirror.gcr.io carries no signatures, so the same digest is verified on ghcr.io.
-          RENOVATE_SIGNED_REPO: ghcr.io/renovatebot/renovate
-          RENOVATE_SIGNER_ISSUER: https://token.actions.githubusercontent.com
-          RENOVATE_SIGNER: https://github.com/renovatebot/renovate/.github/workflows/build.yml@refs/heads/main
-        run: |
-          set -euo pipefail
-          bash tools/ci/renovate_presets_test.sh
-          . tools/ci/tool-versions.env
-          digest="${RENOVATE_IMAGE##*@}"
-          timeout 300 cosign verify --certificate-oidc-issuer "$RENOVATE_SIGNER_ISSUER" --certificate-identity "$RENOVATE_SIGNER" "$RENOVATE_SIGNED_REPO@$digest" > /dev/null
-          timeout 600 docker pull --quiet "$RENOVATE_IMAGE"
-          python3 -I tools/ci/renovate_presets.py
       - name: The release dogfood gate and pass recorder refuse their planted cases
         run: make release-dogfood-check
       - name: Python lint (ruff, pinned) and its planted cases
         run: bash tools/ci/ruff_check_test.sh && sh tools/ci/ruff_check.sh "$RUNNER_TEMP/ruff"
       - name: PyYAML for the workflow parser (pinned by hash)
         run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/pyyaml"
+      - name: tree-sitter-bash for the shell test path check (pinned by hash)
+        run: bash tools/ci/shell_parser_venv.sh "$RUNNER_TEMP/shell-parser"
+      - name: Shell test scripts call abs_command for command paths, after the planted cases
+        env:
+          SHELL_PARSER_PYTHON_BIN: ${{ runner.temp }}/shell-parser/bin/python
+        run: bash tools/ci/shell_test_paths_check_test.sh && python3 -I tools/ci/run_bounded.py 300 "$SHELL_PARSER_PYTHON_BIN" -I tools/ci/shell_test_paths_check.py
       - name: The workflow check refuses its planted cases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -139,6 +140,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
         run: bash tools/ci/workflow-check.sh
+      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        timeout-minutes: 3
+      - name: The Renovate pull helper and preset check refuse their planted cases
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          bash tools/ci/renovate_presets_test.sh
+          bash tools/ci/renovate_image_pull_test.sh
+          BASH_ENV=tools/ci/bash3_builtins.sh bash tools/ci/renovate_image_pull_test.sh
+      # Subprocess budget: 540 s pulls (2 * 3 * 90 s) + 54 s backoff + 300 s cosign + 120 s
+      # Docker dump = 1014 s; ceil(1014 / 60) + 1 = 17 + 1 = 18 min.
+      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases
+        timeout-minutes: 18
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          . tools/ci/tool-versions.env
+          export RENOVATE_IMAGE RENOVATE_SIGNED_REPO RENOVATE_SIGNER_ISSUER RENOVATE_SIGNER
+          ref="$(bash tools/ci/renovate_image_pull.sh)"
+          python3 -I tools/ci/renovate_presets.py --image "$ref"
+      - name: The full workflows-verify target passes every check and its planted cases
+        timeout-minutes: 15
+        env:
+          PYTHON_BIN: ${{ runner.temp }}/pyyaml/bin/python
+          # The baseline shrink check compares against the event base, not origin/main, which
+          # can move on during the run. A push compares the pushed commit with itself; the step
+          # "The Opengrep baseline only shrinks" checks it against its before commit.
+          OPENGREP_BASE_REF: ${{ github.event.pull_request.base.sha || github.sha }}
+        run: make workflows-verify
 
   # The three scanners run on every change, with no filter: a secret or a vulnerable lockfile can
   # arrive in any path. Each script first scans a case planted at run time and fails unless the
@@ -231,6 +262,7 @@ jobs:
     outputs:
       # A component runs when it changed. A missing manifest fails its job instead of skipping it.
       api: ${{ steps.filter.outputs.api }}
+      metadata_proxy: ${{ steps.filter.outputs.metadata_proxy }}
       worker: ${{ steps.filter.outputs.worker }}
       web: ${{ steps.filter.outputs.web }}
       proto: ${{ steps.filter.outputs.proto }}
@@ -259,13 +291,28 @@ jobs:
               - 'tools/oasdiff/**'
               - 'tools/cover/**'
               - 'tools/e2e/**'
+              - 'tools/ci/file_lock.sh'
               - 'tools/**/*.go'
               - 'tools/go/**'
               - 'tools/ci/lint_exceptions*.sh'
+              - 'tools/ci/gosec_packages*.sh'
               - 'tools/ci/govulncheck_pinned*.sh'
               - 'tools/ci/tmpdir_abs*.sh'
               - 'Makefile'
               - 'Dockerfile'
+              - '.github/workflows/ci.yml'
+            metadata_proxy:
+              - 'metadata-proxy/**'
+              - 'go.mod'
+              - 'go.sum'
+              - 'tools/ci/gosec_packages*.sh'
+              - 'tools/ci/govulncheck_pinned*.sh'
+              - 'tools/ci/tmpdir_abs*.sh'
+              - 'tools/go/go.mod'
+              - 'tools/go/go.sum'
+              - 'Makefile'
+              - '.golangci.yml'
+              - '.gosec.json'
               - '.github/workflows/ci.yml'
             worker:
               - 'worker/**'
@@ -309,6 +356,10 @@ jobs:
               - 'tools/e2e/cnpg_backup_restore.sh'
               - 'tools/e2e/cnpg_lib.sh'
               - 'tools/e2e/chart_install.sh'
+              # The deploy job runs these through deploy-verify and e2e-chart-install.
+              - 'tools/e2e/chart_drain.sh'
+              - 'tools/e2e/chart_drain_test.sh'
+              - 'tools/e2e/live_lib.sh'
               - 'tools/e2e/fingerprint.sql'
               - 'tools/e2e/dev_compose_smoke.sh'
               - 'tools/e2e/planted.sh'
@@ -363,10 +414,13 @@ jobs:
               - 'tools/docs/**'
               - 'tools/ci/docs_check.sh'
               - 'tools/ci/docs_check_test.sh'
+              - 'tools/ci/file_lock.sh'
+              - 'tools/ci/file_lock_test.sh'
               - '.github/workflows/ci.yml'
             licences:
               - 'go.mod'
               - 'go.sum'
+              - 'metadata-proxy/**'
               - 'tools/go/go.mod'
               - 'tools/go/go.sum'
               - 'Cargo.toml'
@@ -408,7 +462,7 @@ jobs:
         run: go mod tidy -diff
       - name: golangci-lint
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           golangci-lint run --config ../.golangci.yml --timeout 10m ./...
       - name: golangci-lint over tools/
         # The same config from the module root, without and with the apicompatgate build tag. A
@@ -449,6 +503,11 @@ jobs:
         run: make tools-test
       - name: Coverage ratchet (non-generated packages)
         run: make api-cover
+      # Linux only (HISS-21), as the rest of this job: the two latency tests run on Postgres Linux
+      # containers that testcontainers starts through Docker; the macOS runners have no Docker and
+      # the Windows runners run no Linux containers.
+      - name: Serial latency step (wall-clock bounds, #1297)
+        run: make api-latency
 
   api-security:
     name: api / security (gosec + govulncheck)
@@ -540,6 +599,22 @@ jobs:
             echo "Skipping OpenAPI breaking check: event $EVENT_NAME not pull_request or push"
           fi
 
+  metadata-proxy:
+    name: metadata-proxy / verify
+    needs: changes
+    if: needs.changes.outputs.metadata_proxy == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-go
+      - name: Install pinned linters and scanners
+        run: |
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+          make gosec-install
+      - name: Verify metadata-proxy
+        run: make metadata-proxy-verify
+
   worker:
     name: worker (Rust)
     needs: changes
@@ -586,7 +661,7 @@ jobs:
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: &postgres
-        image: mirror.gcr.io/library/postgres:18-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
+        image: mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
         env:
           POSTGRES_PASSWORD: smoke
         options: >-
@@ -718,19 +793,28 @@ jobs:
         run: make dlclients-live
 
   arr-forceimport-live:
-    name: force import (real Sonarr and Radarr)
+    name: force import (real Sonarr and Radarr, ${{ matrix.client }})
     needs: changes
     if: needs.changes.outputs.api == 'true'
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        client: [qbittorrent, transmission]
     steps:
       - *stop-draft
       - *checkout
       - uses: ./.github/actions/setup-go
       # Rule id_matched (ADR-0013) on real Sonarr and Radarr: the production client
-      # force-imports an ID-matched release after four planted cases it must refuse.
+      # force-imports an ID-matched release and removes a stalled torrent with the
+      # blocklist; one leg per download client, qBittorrent after seven planted cases it must
+      # refuse, Transmission after one. The client reaches the run script through env, never
+      # as an expression inside it (zizmor template-injection, tools/ci/workflow-check.sh).
       - name: make arr-forceimport-live
-        run: make arr-forceimport-live
+        env:
+          FORCEIMPORT_CLIENT: ${{ matrix.client }}
+        run: make "arr-forceimport-live-$FORCEIMPORT_CLIENT"
 
   arr-pushtitle-live:
     name: push-title import (real Sonarr v3 and v4)
@@ -878,7 +962,7 @@ jobs:
         # Without a version the action asks the GitHub API for the newest release and, when that
         # call fails, installs its built-in 3.18.4 (main 6a83713996). Renovate moves this pin.
         with:
-          version: v4.3.2
+          version: v4.3.3
       # Pinned release tarball, checksum from the release's checksums.txt (no install action
       # covers kustomize).
       - name: kustomize v5.8.2
@@ -977,7 +1061,7 @@ jobs:
       # runs in the operator's namespace (the plugin's installation docs). Renovate moves both.
       - name: cert-manager and the Barman Cloud plugin
         run: |
-          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
           kubectl -n cert-manager wait deploy --all --for=condition=Available --timeout=180s
           curl -fsSL --max-time 60 -o "$RUNNER_TEMP/barman-cloud.yaml" \
             https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml
@@ -1099,6 +1183,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
+      - name: Check the lock the docs check shares
+        run: bash tools/ci/file_lock_test.sh
       - name: Replay the planted docs cases
         # Each case must fail as planted, so a check that stopped refusing it fails here first.
         run: bash tools/ci/docs_check_test.sh "$RUNNER_TEMP/docs-cache"
@@ -1194,6 +1280,7 @@ jobs:
       - api-test
       - api-security
       - api-openapi
+      - metadata-proxy
       - worker
       - e2e
       - image-smoke

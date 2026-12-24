@@ -6,6 +6,6 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@codacy/analysis-cli": "0.32.0"
+    "@codacy/analysis-cli": "0.33.0"
   }
 }

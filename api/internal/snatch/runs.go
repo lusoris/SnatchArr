@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jonboulle/clockwork"
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
@@ -254,7 +255,9 @@ func (r *Runs) CompleteWithProgress(ctx context.Context, c Completion, persist f
 		return domain.Run{}, err
 	}
 	var row sqlcgen.SnatchRun
-	txCtx, cancel := context.WithTimeout(ctx, r.txTimeout)
+	// The injected clock sets the deadline: a fake clock in tests expires it only when advanced,
+	// the real clock behaves as context.WithTimeout (clockwork v0.5.0 context.go:72).
+	txCtx, cancel := clockwork.WithTimeout(ctx, r.clk, r.txTimeout)
 	defer cancel()
 	err = r.st.Tx(txCtx, func(q *sqlcgen.Queries) error {
 		var txErr error
@@ -271,12 +274,23 @@ func (r *Runs) CompleteWithProgress(ctx context.Context, c Completion, persist f
 		return persist(txCtx, q)
 	})
 	if err != nil {
-		if errors.Is(txCtx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+		if deadlinePassed(txCtx) && !errors.Is(err, context.DeadlineExceeded) {
 			err = errors.Join(context.DeadlineExceeded, err)
 		}
 		return domain.Run{}, fmt.Errorf("snatch: complete: %w", err)
 	}
 	return runFromRow(row), nil
+}
+
+// deadlinePassed reports whether ctx ended on its deadline, without blocking while it is still open: a
+// clockwork fake-clock context blocks in Err until it is done (clockwork v0.5.0 context.go:126-129).
+func deadlinePassed(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return errors.Is(ctx.Err(), context.DeadlineExceeded)
+	default:
+		return false
+	}
 }
 
 // completeParams checks that c ends the run in a terminal status and builds the closing UPDATE.

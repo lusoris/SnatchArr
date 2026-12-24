@@ -3,8 +3,9 @@
 """Pure Renovate 44.234.0 manager, preset, record-file and `custom.regex` capture logic.
 
 Split from `renovate_rules.py`: owns `BUILTIN_MANAGER_FILE_PATTERNS`, `MODELED_PRESETS` and
-`extends` parsing, `customManagers` validation, exact-path classification and two-pass snapshot
-comparison, `record`-file protection, and Docker `custom.regex` `depName` capture extraction.
+`extends` parsing, `customManagers` validation, exact-path classification and content-hash
+snapshot entries, `record`-file protection, and Docker `custom.regex` `depName` capture
+extraction.
 """
 
 from __future__ import annotations
@@ -231,12 +232,6 @@ def wanted_manager_paths(config_text: str) -> set[str]:
 def snapshot_entry(path: str, raw: bytes | None) -> SnapshotEntry:
     """Return `(path, sha256_bytes_or_None)` for one `(path, raw)` item from `read_contents`."""
     return (path, None if raw is None else hashlib.sha256(raw).digest())
-
-
-def check_same_snapshot(pass1: set[SnapshotEntry], pass2: set[SnapshotEntry]) -> None:
-    """Refuse when pass 2 over `read_contents` yields a different `(path, sha256)` set than pass 1."""
-    if pass1 != pass2:
-        raise RefusedError("tree changed during check")
 
 
 def is_non_docker_manager(mgr: dict[str, object], named_groups: set[str]) -> bool:
@@ -542,22 +537,21 @@ def self_test_extends_and_wanted() -> None:
         raise AssertionError("wanted_manager_paths must return empty set on malformed JSON")
 
 
-def self_test_snapshot_compare() -> None:
-    """Assert `check_same_snapshot` accepts equal sets and refuses changed/added/removed paths."""
-    base = {snapshot_entry("a.yml", b"one"), snapshot_entry("link.env", None)}
-    check_same_snapshot(base, {snapshot_entry("link.env", None), snapshot_entry("a.yml", b"one")})
-    changed_hash = {snapshot_entry("a.yml", b"two"), snapshot_entry("link.env", None)}
-    none_to_empty = {snapshot_entry("a.yml", b"one"), snapshot_entry("link.env", b"")}
-    added_path = base | {snapshot_entry("b.yml", b"new")}
-    removed_path = {snapshot_entry("a.yml", b"one")}
-    for label, other in (
-        ("changed hash", changed_hash),
-        ("None vs empty", none_to_empty),
-        ("added path", added_path),
-        ("removed path", removed_path),
-    ):
-        expect_failure(
-            lambda o=other: check_same_snapshot(base, o), RefusedError, f"snapshot {label}"
+def self_test_snapshot_entry() -> None:
+    """Assert `snapshot_entry` hashes equal bytes alike and separates `None`, `b""` and paths."""
+    same_a = snapshot_entry("a.yml", b"one")
+    same_b = snapshot_entry("a.yml", b"one")
+    if same_a != same_b:
+        raise AssertionError("equal path and bytes must yield equal snapshot entries")
+    if same_a == snapshot_entry("a.yml", b"two"):
+        raise AssertionError("different bytes must yield different snapshot entries")
+    if same_a == snapshot_entry("b.yml", b"one"):
+        raise AssertionError("different paths must yield different snapshot entries")
+    none_entry = snapshot_entry("link.env", None)
+    empty_entry = snapshot_entry("link.env", b"")
+    if none_entry != ("link.env", None) or none_entry == empty_entry:
+        raise AssertionError(
+            "None and empty bytes must yield distinct snapshot entries"
         )
 
 
@@ -614,7 +608,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         self_test_builtin_managers()
         self_test_extends_and_wanted()
-        self_test_snapshot_compare()
+        self_test_snapshot_entry()
         self_test_docker_captures()
         print("ok   renovate_managers self-test")
     return 0

@@ -21,6 +21,7 @@ import (
 
 	"github.com/golusoris/golusoris/httpx/csrf"
 	"github.com/golusoris/golusoris/httpx/middleware"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/config"
@@ -28,6 +29,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/jellyfin"
 	"github.com/lusoris/SnatchArr/api/internal/sso"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 type identitiesFixture struct {
@@ -114,7 +116,7 @@ func createAndLoginUser(t *testing.T, f *identitiesFixture, username, password s
 		t.Fatalf("Hash: %v", err)
 	}
 	userID := uuid.New()
-	u, err := f.st.Q().CreateUser(t.Context(), sqlcgen.CreateUserParams{
+	u, err := f.st.Q().CreateUser(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateUserParams{
 		ID:           userID,
 		Username:     username,
 		PasswordHash: hash,

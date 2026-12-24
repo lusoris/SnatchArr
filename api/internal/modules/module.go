@@ -5,21 +5,15 @@
 package modules
 
 import (
-	"context"
-	"time"
-
 	"go.uber.org/fx"
 )
 
-const bootTimeout = 5 * time.Second
-
+// registerLifecycle seeds the registered modules on start, under the app's start deadline
+// as fx passes it (fx.DefaultTimeout unless fx.StartTimeout sets one). A fixed deadline of
+// its own failed start on a loaded host while the start deadline still had time left (#1499).
 func registerLifecycle(lc fx.Lifecycle, svc *Service) {
 	lc.Append(fx.Hook{
-		OnStart: func(ctx context.Context) error {
-			bCtx, cancel := context.WithTimeout(ctx, bootTimeout)
-			defer cancel()
-			return svc.Ensure(bCtx)
-		},
+		OnStart: svc.Ensure,
 	})
 }
 

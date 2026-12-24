@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/golusoris/goenvoy/arr/v2"
 	"github.com/google/uuid"
@@ -503,6 +504,82 @@ func TestDiscoverDownloadClients(t *testing.T) {
 			t.Fatalf("DiscoverDownloadClients() empty = %+v, %v", res, err)
 		}
 	})
+}
+
+type categoryRediscoveryCase struct {
+	name                  string
+	firstFields           []arr.ProviderField
+	secondFields          []arr.ProviderField
+	firstWant, secondWant string
+}
+
+func TestDiscoverDownloadClientsCategoryRediscovery(t *testing.T) {
+	t.Parallel()
+	cases := []categoryRediscoveryCase{
+		{"positive changed category updates", []arr.ProviderField{{Name: "movieCategory", Value: "movies"}}, []arr.ProviderField{{Name: "movieCategory", Value: "films"}}, "movies", "films"},
+		{"positive category gained", nil, []arr.ProviderField{{Name: "tvCategory", Value: "tv"}}, "", "tv"},
+		{"negative ambiguous rediscovery clears", []arr.ProviderField{{Name: "movieCategory", Value: "movies"}}, []arr.ProviderField{{Name: "movieCategory", Value: "movies"}, {Name: "tvCategory", Value: "tv"}}, "movies", ""},
+		{"negative removed category clears", []arr.ProviderField{{Name: "movieCategory", Value: "movies"}}, nil, "movies", ""},
+		{"boundary empty category clears", []arr.ProviderField{{Name: "movieCategory", Value: "movies"}}, []arr.ProviderField{{Name: "movieCategory", Value: ""}}, "movies", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runCategoryRediscoveryCase(t, tc)
+		})
+	}
+}
+
+func runCategoryRediscoveryCase(t *testing.T, tc categoryRediscoveryCase) {
+	t.Helper()
+	f := newIntegrationFixture(t)
+	instID := seedTestInstance(t, f)
+	firstRes, firstList := discoverAndListDownloadClient(t, f, instID, tc.name, "first", tc.firstFields)
+	checkDiscoveredClient(t, tc.name, "first", firstRes, firstList, 1, 0, tc.firstWant)
+	secondRes, secondList := discoverAndListDownloadClient(t, f, instID, tc.name, "second", tc.secondFields)
+	checkDiscoveredClient(t, tc.name, "second", secondRes, secondList, 0, 1, tc.secondWant)
+	if secondList[0].ID != firstList[0].ID {
+		t.Fatalf("%s second client ID = %s, want first client ID %s", tc.name, secondList[0].ID, firstList[0].ID)
+	}
+}
+
+func checkDiscoveredClient(t *testing.T, caseName, call string, res oas.DiscoveryResult, list []domain.DownloadClient, wantImported, wantUpdated int, wantCategory string) {
+	t.Helper()
+	if res.Imported != wantImported || res.Updated != wantUpdated {
+		t.Fatalf("%s %s discovery counts = imported %d, updated %d, want imported %d, updated %d", caseName, call, res.Imported, res.Updated, wantImported, wantUpdated)
+	}
+	if len(list) != 1 || list[0].Category != wantCategory {
+		t.Fatalf("%s %s clients = %+v, want exactly one client with category %q", caseName, call, list, wantCategory)
+	}
+}
+
+func discoverAndListDownloadClient(t *testing.T, f *integrationFixture, instID uuid.UUID, caseName, call string, categoryFields []arr.ProviderField) (oas.DiscoveryResult, []domain.DownloadClient) {
+	t.Helper()
+	enabled := true
+	fields := make([]arr.ProviderField, 0, 4+len(categoryFields))
+	fields = append(fields,
+		arr.ProviderField{Name: "host", Value: "127.0.0.1"},
+		arr.ProviderField{Name: "port", Value: float64(8080)},
+		arr.ProviderField{Name: "username", Value: "admin"},
+		arr.ProviderField{Name: "password", Value: "secret"},
+	)
+	fields = append(fields, categoryFields...)
+	f.dlDisc.res = []arr.ProviderResource{{
+		ID: 101, Name: "qbit-disc", Implementation: "QBittorrent", ImplementationName: "qBittorrent", Enable: &enabled,
+		Fields: fields,
+	}}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	ctx = withUser(ctx, f.admin)
+	res, err := f.h.DiscoverDownloadClients(ctx, oas.DiscoverDownloadClientsParams{InstanceId: instID})
+	if err != nil {
+		t.Fatalf("%s %s discovery error = %v, want nil", caseName, call, err)
+	}
+	list, err := f.h.clients.List(ctx)
+	if err != nil {
+		t.Fatalf("%s %s list error = %v, want nil", caseName, call, err)
+	}
+	return *res, list
 }
 
 func testConfigarrImportPositiveAndStatus(t *testing.T, f *integrationFixture, adminCtx context.Context) {

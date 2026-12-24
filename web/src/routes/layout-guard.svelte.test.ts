@@ -7,7 +7,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createRawSnippet } from 'svelte';
 import { m } from '#lib/paraglide/messages.js';
 import { session } from '#lib/session.svelte.js';
-import { installDialogPolyfill, stubGet } from '#lib/testing/harness.js';
+import { stubGet } from '#lib/testing/harness.js';
 import * as nav from '#lib/components/shell/nav.js';
 import Layout from './+layout.svelte';
 
@@ -22,7 +22,6 @@ beforeAll(() => {
 		removeEventListener: vi.fn(),
 		dispatchEvent: vi.fn()
 	}));
-	installDialogPolyfill();
 });
 
 vi.mock('$app/paths', () => ({
