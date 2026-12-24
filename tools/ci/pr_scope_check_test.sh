@@ -111,6 +111,18 @@ expect "name only inside a trailing bot section" 1 "not named" "$work/bot.md" "$
 
 body "$work/lookalike.md" "Fixes the handler in \`xserver.go\`."
 expect "look-alike file name" 1 "not named" "$work/lookalike.md" "$work/server.txt"
+body "$work/dotslash.md" "Fixes the handler in ./api/internal/workergrpc/server.go."
+expect "full path with a leading ./" 0 "ok (1 changed paths" "$work/dotslash.md" "$work/server.txt"
+body "$work/tail.md" "Fixes the handler in \`workergrpc/server.go\`."
+expect "end of the path from a directory name on" 0 "ok (1 changed paths" "$work/tail.md" "$work/server.txt"
+for other in api/internal/other/server.go web/api/internal/workergrpc/server.go ../server.go; do
+    body "$work/other.md" "Fixes the handler in \`$other\`."
+    expect "same file name in another path: $other" 1 "not named" "$work/other.md" "$work/server.txt"
+done
+body "$work/taildir.md" "Only the SPA client in \`web/src/lib/api/\` changes."
+expect "top directory as the end of another directory" 1 "not named" "$work/taildir.md" "$work/server.txt"
+body "$work/topdir.md" "Everything in api/ and ./docs/ changes."
+expect "top directory named by itself" 0 "ok (1 changed paths" "$work/topdir.md" "$work/server.txt"
 for longer in server.go.bak server.go.d/x server.go-old server.gob; do
     body "$work/longer.md" "Fixes the handler in \`$longer\`."
     expect "longer name $longer" 1 "not named" "$work/longer.md" "$work/server.txt"
@@ -130,10 +142,29 @@ expect "comment markers in code spans hide nothing" 0 "ok (1 changed paths" "$wo
 body "$work/inlinecomment.md" 'Fixes the handler <!-- server.go --> only.'
 expect "name only inside an inline comment" 1 "not named" "$work/inlinecomment.md" "$work/server.txt"
 
+body "$work/alt.md" 'Fixes the handler. ![api/internal/workergrpc/server.go](x.png)'
+expect "name only in an image's alt text" 1 "not named" "$work/alt.md" "$work/server.txt"
+body "$work/afterimage.md" 'See ![a drawing](x.png) for server.go.'
+expect "name beside an image" 0 "ok (1 changed paths" "$work/afterimage.md" "$work/server.txt"
+
 # A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
 body "$work/pytest.md" "Fixes \`status.py\`."
 expect "_test.py beside a named changed file" 0 "ok (2 changed paths" "$work/pytest.md" "$work/pytest.txt"
+# Every form of test file is covered by the named file beside it, and covers no other file itself.
+for test in a_test.go a_test.py a_test.sh a.test.ts a.spec.ts test_a.py; do
+    paths "$work/forms.txt" "pkg/impl.x" "pkg/$test"
+    body "$work/forms.md" "Fixes \`impl.x\`."
+    expect "$test beside a named file" 0 "ok (2 changed paths" "$work/forms.md" "$work/forms.txt"
+    paths "$work/forms.txt" "pkg/$test" pkg/other_test.go
+    body "$work/forms.md" "Extends \`$test\`."
+    expect "a named $test covers no test beside it" 1 "not named in the description: pkg/other_test.go" "$work/forms.md" "$work/forms.txt"
+done
+for dir in testdata tests; do
+    paths "$work/forms.txt" "pkg/$dir/run.x" "pkg/$dir/case_test.go"
+    body "$work/forms.md" "Extends \`run.x\`."
+    expect "a named file under $dir covers no file beside it" 1 "not named in the description: pkg/$dir/case_test.go" "$work/forms.md" "$work/forms.txt"
+done
 paths "$work/lonetest.txt" tools/ci/status_test.py
 expect "test beside a named file the pull request does not change" 1 "not named in the description: tools/ci/status_test.py" "$work/pytest.md" "$work/lonetest.txt"
 paths "$work/exemptbeside.txt" web/src/lib/api/schema.d.ts web/src/lib/api/client.test.ts
@@ -258,7 +289,7 @@ wired 'commits job: every other pull request, base exemptions, NUL paths' same_s
         run: |
           timeout 60 gh api "repos/\$GITHUB_REPOSITORY/pulls/\$NUMBER" --jq '.body // ""' > "\$RUNNER_TEMP/scope-body.md"
           git show "\$BASE:.codacy.yml" > "\$RUNNER_TEMP/scope-codacy.yml"
-          git diff -z --name-only "\$BASE...\$HEAD" > "\$RUNNER_TEMP/scope-paths"
+          git diff -z --no-renames --name-only "\$BASE...\$HEAD" > "\$RUNNER_TEMP/scope-paths"
           "\$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "\$RUNNER_TEMP/scope-body.md" --paths-file "\$RUNNER_TEMP/scope-paths" --config "\$RUNNER_TEMP/scope-codacy.yml"
 EOF
 wired 'description job: event description, base exemptions, NUL paths' same_step description "$scope_step" <<'EOF'
@@ -270,7 +301,7 @@ wired 'description job: event description, base exemptions, NUL paths' same_step
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/scope-body.md"
           git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
-          git diff -z --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
 EOF
 
@@ -285,10 +316,14 @@ chmod +x "$runner/markdown/bin/python"
 git init -q "$trust"
 repo=$trust
 printf '%s\n' 'exclude_paths:' '  - gen/**' >"$trust/.codacy.yml"
+mkdir "$trust/lib"
+seq 1 40 >"$trust/lib/moved.go"
 git_c add -A
 git_c commit -q -m base
 printf '%s\n' 'exclude_paths:' '  - gen/**' '  - src/**' >"$trust/.codacy.yml"
 printf 'x\n' >"$trust/src/hidden.go"
+mkdir "$trust/gen"
+git_c mv lib/moved.go gen/moved.go
 git_c add -A
 git_c commit -q -m change
 base=$(git_c rev-parse HEAD~1)
@@ -305,8 +340,9 @@ step_case() {
         echo "ok   $name"
     fi
 }
-step_case "a pull request cannot exempt its own file" 1 "not named in the description: src/hidden.go" 'Extends .codacy.yml.'
-step_case "the edited description clears the finding" 0 "ok (2 changed paths" 'Extends .codacy.yml for src/hidden.go.'
+step_case "a pull request cannot exempt its own file" 1 "not named in the description: src/hidden.go" 'Extends .codacy.yml, drops lib/moved.go.'
+step_case "a file moved to an exempt directory" 1 "not named in the description: lib/moved.go" 'Extends .codacy.yml for src/hidden.go.'
+step_case "the edited description clears the finding" 0 "ok (4 changed paths" 'Extends .codacy.yml for src/hidden.go, moves lib/moved.go.'
 
 if [ "$failed" -ne 0 ]; then
     exit 1

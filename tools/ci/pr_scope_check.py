@@ -6,8 +6,10 @@
 The local form of CodeRabbit's pre-merge Out of Scope Changes check (PRs 1267, 1293): the files
 a description leaves out are where changes the linked issue did not ask for hide. A changed
 path counts as named when the visible text of the description (before the first bot section and
-without HTML comments, parsed as pr_body_check.py parses it) holds its full path, its file name,
-or one of its parent directories written with a trailing slash. A test file is also covered by a
+without HTML comments and image alt text, parsed as pr_body_check.py parses it) holds its full
+path, its file name alone, the end of its path from a directory name on (snatch/runs.go), or one
+of its parent directories written from the repository root with a trailing slash. Text inside a
+longer path names nothing: web/src/lib/api/ is not api/. A test file is also covered by a
 file in the same directory that is itself changed, not exempt, no test file and named; naming an
 unchanged or exempt file there covers nothing. Paths the Codacy configuration excludes from
 analysis are exempt: that list holds the generated outputs, and codacy_config.py keeps it
@@ -58,7 +60,8 @@ def human_text(lines: list[str]) -> str:
         elif tok.type in ("fence", "code_block"):
             parts.append(tok.content)
         elif tok.type == "inline":
-            parts.append(visible_text(tok))
+            words = [child for child in tok.children or () if child.type != "image"]
+            parts.append(visible_text(tok.copy(children=words)))
     return "\n".join(parts)
 
 
@@ -119,18 +122,20 @@ def is_test(path: str) -> bool:
 
 
 def mentions(text: str, token: str) -> bool:
-    """Report whether TOKEN occurs in TEXT as a whole name, not inside a longer name.
+    """Report whether TOKEN occurs in TEXT as a whole name, not inside a longer name or path.
 
-    A dot after TOKEN ends a sentence unless a name character follows it (server.go.bak).
+    A leading ./ is allowed. A dot after TOKEN ends a sentence unless a name character follows it
+    (server.go.bak).
     """
-    pattern = r"(?<![\w.-])" + re.escape(token) + r"(?![\w-]|\.[\w-])"
+    pattern = r"(?<![\w./-])(?:\./)?" + re.escape(token) + r"(?![\w-]|\.[\w-])"
     return re.search(pattern, text) is not None
 
 
 def named(path: str, text: str) -> bool:
-    """Report whether TEXT names PATH by full path, file name or a parent directory with a trailing slash."""
+    """Report whether TEXT names PATH: its path, an end of it, or a parent directory with a slash."""
     pure = PurePosixPath(path)
-    if mentions(text, path) or mentions(text, pure.name):
+    parts = pure.parts
+    if any(mentions(text, "/".join(parts[i:])) for i in range(len(parts))):
         return True
     return any(
         mentions(text, f"{parent}/") for parent in pure.parents if str(parent) != "."

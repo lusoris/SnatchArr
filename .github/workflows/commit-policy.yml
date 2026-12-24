@@ -65,14 +65,17 @@ jobs:
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # A changed file the description does not name is where out-of-scope changes hide (PRs 1267,
       # 1293). The exempt generated paths come from the base commit's .codacy.yml, so a pull request
-      # cannot exempt its own files; -z keeps every path as it is, without git's quoting.
+      # cannot exempt its own files; -z keeps every path as it is, without git's quoting, and
+      # --no-renames lists the old path of a moved file too.
       - name: PyYAML for the scope check (pinned by hash)
         run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the scope checker against its cases
         run: PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_scope_check_test.sh
       # Renovate, release-please and Dependabot write their descriptions from their own templates,
-      # so their pull requests from this repository are exempt, and the result says so. A bot/ branch
-      # (ci.yml, commits job), a fork and any other bot account are checked like a person's.
+      # so their pull requests from this repository are exempt. ci.yml already skips this whole job
+      # for Renovate and release-please; for Dependabot, the notice below says what was not checked.
+      # A bot/ branch (ci.yml, commits job), a fork and any other bot account are checked like a
+      # person's.
       - name: Report the scope check exception
         if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/') }}
         env:
@@ -90,7 +93,7 @@ jobs:
         run: |
           timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/scope-body.md"
           git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
-          git diff -z --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
@@ -143,5 +146,5 @@ jobs:
         run: |
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/scope-body.md"
           git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
-          git diff -z --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
