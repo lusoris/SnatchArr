@@ -20,6 +20,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
 	"github.com/lusoris/SnatchArr/api/internal/config"
@@ -208,7 +209,7 @@ func TestCreateNormalisesAndSealsTheKey(t *testing.T) {
 	if link.Name != "prowlarr" || link.BaseURL != linkURL || !link.Enabled {
 		t.Errorf("Create() = %+v, want the trimmed name and URL", link)
 	}
-	row, err := f.st.Q().GetProwlarrLink(t.Context(), link.ID)
+	row, err := f.st.Q().GetProwlarrLink(testctx.Deadline(t, storetest.DBTimeout), link.ID)
 	if err != nil {
 		t.Fatalf("GetProwlarrLink() = %v", err)
 	}
@@ -341,7 +342,7 @@ func TestObserveFailsGracefullyWhenUnreachable(t *testing.T) {
 		t.Errorf("unreachable link must report error: %+v", views[0])
 	}
 
-	row, err := f.st.Q().GetProwlarrLink(t.Context(), link.ID)
+	row, err := f.st.Q().GetProwlarrLink(testctx.Deadline(t, storetest.DBTimeout), link.ID)
 	if err != nil {
 		t.Fatalf("GetProwlarrLink() = %v", err)
 	}

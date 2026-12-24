@@ -10,6 +10,8 @@ import (
 
 	"github.com/jonboulle/clockwork"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/store"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
@@ -87,7 +89,7 @@ func TestWorkersPurge(t *testing.T) {
 			seen(t, workersAt(st, contactStart.Add(-2*time.Second)), "old1")
 			seen(t, workersAt(st, contactStart.Add(-time.Second)), "old2")
 			seen(t, workersAt(st, contactStart), "at-cutoff")
-			n, err := workersAt(st, contactStart).Purge(t.Context(), contactStart, tc.limit)
+			n, err := workersAt(st, contactStart).Purge(testctx.Deadline(t, storetest.DBTimeout), contactStart, tc.limit)
 			if err != nil || n != tc.want {
 				t.Fatalf("Purge() = %d, %v; want %d", n, err, tc.want)
 			}
