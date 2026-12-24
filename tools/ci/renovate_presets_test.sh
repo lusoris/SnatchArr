@@ -5,6 +5,7 @@
 # Offline planted cases for renovate_presets.py and renovate_presets_dump.mjs.
 # Builds stub dump, horistes and repository fixtures in a scratch directory (no Docker, no
 # network, no .cache reads) and checks both exit code and diagnostic substring on each case.
+# Platforms: bash, runs in CI on the ubuntu workflows job and on Linux maintainer hosts; macOS and Windows skipped: the repository's CI and landing run on Linux only.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
