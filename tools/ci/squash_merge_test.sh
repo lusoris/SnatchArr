@@ -207,7 +207,7 @@ git -C "$WORK/repo" remote remove origin
 land "no origin remote" 9 "no origin remote" "" "$WORK/signed"
 [ ! -s "$WORK/guard-log" ] || { echo "FAIL no origin remote: guard check ran" >&2; exit 1; }
 git -C "$WORK/repo" remote add origin https://github.com/lusoris/SnatchArr.git
-real_git="$(command -v git)"
+real_git="$(abs_command git)"
 mkdir -p "$WORK/slow-git"
 {
   printf "#!/bin/sh\nset -eu\nreal_git='%s'\n" "$(printf '%s' "$real_git" | sed "s/'/'\\\\''/g")"
