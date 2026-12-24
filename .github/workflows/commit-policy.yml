@@ -22,6 +22,9 @@ jobs:
     if: ${{ !contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # the description step reads the current description
     steps:
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
@@ -41,19 +44,23 @@ jobs:
           persist-credentials: false
       - name: Check the policy against its cases
         run: sh .config/hooks/commit-msg_test.sh
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the description checker against its cases
+        run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
       # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
       # through a file, never the shell line. The template comes from the base commit, so a pull
-      # request that edits it is still judged by the one it would change.
-      - name: markdown-it-py for the description parser (pinned by hash)
-        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
-        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      # request that edits it is still judged by the one it would change. A rerun replays the event
+      # payload of the first attempt, so the step reads the description from the API: rerunning the
+      # failed job after a correction clears it. A failed read fails the step (bash -e).
       - name: Check the pull request description against the template
         if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
         env:
-          BODY: ${{ github.event.pull_request.body }}
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
@@ -84,8 +91,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The same check as the commits job step above, with the body in a file and the template
-      # from the base commit.
+      # The same check as the commits job step above. An edit starts a run of its own, so the body
+      # of the event is the current one here.
       - name: markdown-it-py for the description parser (pinned by hash)
         run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the pull request description against the template

@@ -26,8 +26,9 @@ without text and comments, an unterminated one included, do not fill a section. 
 that the tokenizer refuses (older interpreters raise on an unknown marked section) makes the check
 fail with status 2 instead of passing or reporting a finding. A section of the template that the
 description leaves out is reported once as a missing section, without its checklist items. CI
-passes the template of the pull request's base commit, so a pull request cannot weaken the check it
-is judged by. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
+passes the template of the pull request's base commit, so editing the template does not change the
+verdict on the same pull request. This checker, markdown_venv.sh and the workflow come from the pull
+request's own merge commit: a change to them is not guarded here and needs review. Exit 0 = no finding, 1 = findings, 2 = the check could not run.
 """
 
 from __future__ import annotations

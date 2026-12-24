@@ -397,25 +397,111 @@ expect_run 'markdown_venv.sh without a DIR' 2 "usage: markdown_venv.sh DIR" \
     bash "$HERE/markdown_venv.sh"
 
 policy=$HERE/../../.github/workflows/commit-policy.yml
-# The Pull request description job: from its key line to the next job key or the end of the file.
-job=$(awk '/^  description:$/ { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "$policy")
+# job NAME [FILE]: one job of a workflow, from its key line to the next job key or the end.
+job() {
+    awk -v key="  $1:" '$0 == key { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "${2:-$policy}"
+}
+# step JOB NAME: one step of a job, without the comments that follow it.
+step() {
+    job "$1" | awk -v name="      - name: $2" \
+        '$0 == name { on = 1; print; next } on && /^      (- |#)/ { exit } on'
+}
 direct="contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@')"
-# shellcheck disable=SC2016 # the workflow lines hold literal $RUNNER_TEMP and $BASE
-if grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile" &&
-    grep -qxF '    types: [opened, edited, reopened, synchronize, ready_for_review]' "$policy" &&
-    grep -qxF "    if: \${{ !$direct }}" "$policy" &&
-    grep -qxF '    name: Pull request description' <<<"$job" &&
-    grep -qxF "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}" <<<"$job" &&
-    grep -qxF '        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"' <<<"$job" &&
-    grep -qF 'git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"' <<<"$job" &&
-    grep -qF 'tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' <<<"$job" &&
-    [ "$(grep -cF '"$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"' "$policy")" -eq 2 ] &&
-    ! grep -qF 'python3 -I tools/ci/pr_body_check.py' "$policy"; then
-    echo "ok   wired into hooks-verify and the Pull request description job of commit-policy.yml (own trigger, base template, pinned parser)"
-else
-    echo "FAIL wiring: hooks-verify, the trigger types, a job condition, the pinned markdown-it-py venv step or the base template check of the Pull request description job in commit-policy.yml is missing"
-    failed=1
-fi
+body_step='Check the pull request description against the template'
+venv_step='markdown-it-py for the description parser (pinned by hash)'
+
+# wired NAME CMD...: CMD must succeed.
+wired() {
+    local name=$1
+    shift
+    if "$@"; then
+        echo "ok   wiring: $name"
+    else
+        echo "FAIL wiring: $name"
+        failed=1
+    fi
+}
+# same_step JOB NAME: the step must equal standard input, so a dropped command, an added condition,
+# continue-on-error or a masked exit status fails.
+same_step() { diff -u - <(step "$1" "$2"); }
+# job_has JOB LINE: the job holds exactly that line.
+job_has() { grep -qxF -- "$2" <<<"$(job "$1")"; }
+
+wired 'hooks-verify runs these cases' \
+    grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile"
+wired 'trigger types' \
+    grep -qxF '    types: [opened, edited, reopened, synchronize, ready_for_review]' "$policy"
+wired 'the commits job runs only when called' job_has commits "    if: \${{ !$direct }}"
+wired 'the description job has its own status name' job_has description '    name: Pull request description'
+wired 'the description job runs only on its own trigger' job_has description \
+    "    if: \${{ $direct && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}"
+wired 'the commits job may read pull requests' job_has commits \
+    '      pull-requests: read # the description step reads the current description'
+grants=$(job commits "$HERE/../../.github/workflows/ci.yml" | sed -n '/^    permissions:$/,/^    uses:/p')
+wired 'ci.yml grants the commits job that read and nothing wider' [ "$grants" = '    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/commit-policy.yml' ]
+for name in commits description; do
+    wired "$name job: pinned parser" same_step "$name" "$venv_step" <<'EOF'
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+EOF
+done
+wired 'commits job: runs these cases' same_step commits 'Check the description checker against its cases' <<'EOF'
+      - name: Check the description checker against its cases
+        run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
+EOF
+wired 'commits job: current description, base template' same_step commits "$body_step" <<'EOF'
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+EOF
+wired 'description job: event description, base template' same_step description "$body_step" <<'EOF'
+      - name: Check the pull request description against the template
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+EOF
+
+# Run the commits job's step as the runner does (bash -e), with gh and git replaced by stubs that
+# accept only the expected request: gh prints $BODY_FILE or fails, git prints the real template.
+stubs=$work/stubs
+mkdir -p "$stubs" "$work/runner/markdown/bin"
+cat >"$stubs/gh" <<'EOF'
+#!/bin/sh
+[ "$*" = 'api repos/o/r/pulls/7 --jq .body // ""' ] || { echo "unexpected gh call: $*" >&2; exit 9; }
+[ -n "$BODY_FILE" ] || { echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }
+cat "$BODY_FILE"
+EOF
+cat >"$stubs/git" <<'EOF'
+#!/bin/sh
+[ "$*" = 'show base1:.github/pull_request_template.md' ] || { echo "unexpected git call: $*" >&2; exit 9; }
+cat .github/pull_request_template.md
+EOF
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$md_python" >"$work/runner/markdown/bin/python"
+chmod +x "$stubs/gh" "$stubs/git" "$work/runner/markdown/bin/python"
+step commits "$body_step" | sed -n '/^        run: |$/,$p' | sed -e 1d -e 's/^          //' >"$work/step.sh"
+# run_step BODY_FILE: the step with that current description; an empty name is a failed read.
+run_step() {
+    (cd "$HERE/../.." && env PATH="$stubs:$PATH" BODY_FILE="$1" GITHUB_REPOSITORY=o/r NUMBER=7 \
+        BASE=base1 RUNNER_TEMP="$work/runner" bash -e "$work/step.sh")
+}
+printf '%s\n' 'No template here.' >"$work/step-bad.md"
+expect_run 'commits job step: bad description' 1 'missing section' run_step "$work/step-bad.md"
+expect_run 'commits job step: rerun after the correction' 0 'ok (' run_step "$work/good.md"
+expect_run 'commits job step: failed read' 1 'HTTP 404' run_step ''
 
 if [ "$failed" -ne 0 ]; then
     exit 1
