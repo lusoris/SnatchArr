@@ -5,14 +5,15 @@
     python3 -I arr_setup.py WORK PLANT
 
 The API keys come from the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR),
-never from a file. WORK holds the qBittorrent password (qbit.pass) and the .torrent files under
-WORK/dl/torrents. Each app gets a root folder, qBittorrent as
-download client and one library entry (Breaking Bad, tvdb 81189; The Matrix, tmdb 603). The
+never from a file. WORK holds the download client password (client.pass) and the .torrent files
+under WORK/dl/torrents. SNATCHARR_FORCEIMPORT_CLIENT (qbittorrent by default, or transmission)
+picks the client. Each app gets a root folder, that client as download client and one library
+entry (Breaking Bad, tvdb 81189; The Matrix, tmdb 603). The
 release push names the item by ID under a title the parser cannot match, so grab history is
 the only link: the queue item blocks with the ID-match note. Writes WORK/live.json (no key), the input
 of TestLiveForceImport, with the planted case of PLANT (second-line, skip) applied.
 
-A second release per app has a parseable title and torrent data qBittorrent never finds
+A second release per app has a parseable title and torrent data the client never finds
 (WORK/<app>-stalled.hash holds the hashes), so it stays downloading without progress: Sonarr
 gets a missing episode of the same series, Radarr a second movie (Fight Club, tmdb
 550, in no collection), since a second release for 603 is refused while its first is queued, and
@@ -33,6 +34,7 @@ import urllib.request
 SONARR = f"http://127.0.0.1:{os.environ.get('SONARR_PORT', '18201')}"
 RADARR = f"http://127.0.0.1:{os.environ.get('RADARR_PORT', '18202')}"
 QBIT_PORT = int(os.environ.get("QBITTORRENT_PORT", "18203"))
+CLIENT = os.environ.get("SNATCHARR_FORCEIMPORT_CLIENT", "qbittorrent")
 SONARR_TITLE = "Totally Unrelated Show S01E02 1080p WEB-DL x264-SNATCH"
 RADARR_TITLE = "Ganz Anderer Film 1999 1080p WEB-DL x264-SNATCH"
 SONARR_STALLED_TITLE = "Breaking Bad S01E03 1080p WEB-DL x264-SNATCH"
@@ -76,19 +78,42 @@ def wait_ready(base, key):
     raise SetupError(f"forceimport-live: {base} did not serve its API within 90 s")
 
 
-def download_client(qbit_pass, category_field, category):
-    """Return the qBittorrent download-client payload for an *arr with the given category field."""
+def download_client(password, kind):
+    """Return the download-client payload of the chosen client for the *arr kind (sonarr or radarr)."""
+    tv = kind == "sonarr"
+    category = ("tvCategory", "tv-sonarr") if tv else ("movieCategory", "radarr")
+    if CLIENT == "transmission":
+        # The directory field names the download folder outright and excludes a category,
+        # so Transmission seeds the shared /downloads like qBittorrent's save path.
+        directory = "tvDirectory" if tv else "movieDirectory"
+        fields = [
+            {"name": "host", "value": "transmission"},
+            {"name": "port", "value": 9091},
+            {"name": "urlBase", "value": "/transmission/"},
+            {"name": "username", "value": "snatch"},
+            {"name": "password", "value": password},
+            {"name": category[0], "value": ""},
+            {"name": directory, "value": "/downloads"},
+        ]
+        return client_payload(
+            "transmission", "Transmission", "TransmissionSettings", fields
+        )
     fields = [
         {"name": "host", "value": "qbittorrent"},
         {"name": "port", "value": QBIT_PORT},
         {"name": "username", "value": "admin"},
-        {"name": "password", "value": qbit_pass},
-        {"name": category_field, "value": category},
+        {"name": "password", "value": password},
+        {"name": category[0], "value": category[1]},
     ]
+    return client_payload("qbittorrent", "QBittorrent", "QBittorrentSettings", fields)
+
+
+def client_payload(name, implementation, contract, fields):
+    """Return the *arr download-client body for the torrent client with the given settings fields."""
     return {
-        "name": "qbittorrent",
-        "implementation": "QBittorrent",
-        "configContract": "QBittorrentSettings",
+        "name": name,
+        "implementation": implementation,
+        "configContract": contract,
         "protocol": "torrent",
         "enable": True,
         "priority": 1,
@@ -98,15 +123,15 @@ def download_client(qbit_pass, category_field, category):
     }
 
 
-def setup_sonarr(key, qbit_pass):
-    """Give Sonarr a root folder, the qBittorrent client and the Breaking Bad series (tvdb 81189)."""
+def setup_sonarr(key, client_pass):
+    """Give Sonarr a root folder, the download client and the Breaking Bad series (tvdb 81189)."""
     call(SONARR, key, "POST", "/api/v3/rootfolder", {"path": "/downloads/library/tv"})
     call(
         SONARR,
         key,
         "POST",
         "/api/v3/downloadclient",
-        download_client(qbit_pass, "tvCategory", "tv-sonarr"),
+        download_client(client_pass, "sonarr"),
     )
     series = call(SONARR, key, "GET", "/api/v3/series/lookup?term=tvdb:81189")[0]
     series.update(
@@ -123,8 +148,8 @@ def setup_sonarr(key, qbit_pass):
     call(SONARR, key, "POST", "/api/v3/series", series)
 
 
-def setup_radarr(key, qbit_pass):
-    """Give Radarr a root folder, the qBittorrent client and the movies tmdb 603 and 550."""
+def setup_radarr(key, client_pass):
+    """Give Radarr a root folder, the download client and the movies tmdb 603 and 550."""
     call(
         RADARR, key, "POST", "/api/v3/rootfolder", {"path": "/downloads/library/movies"}
     )
@@ -133,7 +158,7 @@ def setup_radarr(key, qbit_pass):
         key,
         "POST",
         "/api/v3/downloadclient",
-        download_client(qbit_pass, "movieCategory", "radarr"),
+        download_client(client_pass, "radarr"),
     )
     movie = call(RADARR, key, "GET", "/api/v3/movie/lookup/tmdb?tmdbId=603")
     movie.update(
@@ -234,7 +259,7 @@ def read_keys():
 
 
 def read_state(work):
-    """Read the API keys (environment), qBittorrent password and torrent hashes of the run."""
+    """Read the API keys (environment), download client password and torrent hashes of the run."""
 
     def read(name):
         """Return the stripped content of a file in work."""
@@ -243,7 +268,7 @@ def read_state(work):
 
     return {
         "keys": read_keys(),
-        "qbit_pass": read("qbit.pass"),
+        "client_pass": read("client.pass"),
         "hashes": {"sonarr": read("sonarr.hash"), "radarr": read("radarr.hash")},
         "stalled": {
             "sonarr": read("sonarr-stalled.hash"),
@@ -326,8 +351,8 @@ def main():
     keys = state["keys"]
     wait_ready(SONARR, keys["sonarr"])
     wait_ready(RADARR, keys["radarr"])
-    setup_sonarr(keys["sonarr"], state["qbit_pass"])
-    setup_radarr(keys["radarr"], state["qbit_pass"])
+    setup_sonarr(keys["sonarr"], state["client_pass"])
+    setup_radarr(keys["radarr"], state["client_pass"])
     push_releases(keys)
     wait_queues(state, plant)
     write_json(os.path.join(work, "live.json"), live_cases(state, plant))

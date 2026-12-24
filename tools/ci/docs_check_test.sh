@@ -80,38 +80,55 @@ run_case 'wildcard == is not an exact pin' 1 'exact == version pin' "$stub"
 cp "$REPO_ROOT/tools/docs/requirements.txt" "$root/tools/docs/requirements.txt"
 # A held environment lock blocks a second check until released, and fails it after the bound.
 # The lock cases use their own cache, so a docs check running on the shared cache cannot
-# disturb them and an interrupted test leaves no lock behind there.
+# disturb them. A holder is a sh that took the lock (tools/ci/file_lock.sh) and sleeps.
 lock_cache="$work/lock-cache"
 mkdir -p "$lock_cache"
-lock="$lock_cache/docs-$req_hash.lock"
-mkdir "$lock"
-printf '%s\n' "$$" > "$lock/pid"
+lock="$lock_cache/docs-$req_hash.flock"
+holder=""
+# hold_lock: start a holder of the lock; sets holder to its process id once it holds the lock.
+hold_lock() {
+    rm -f "$work/held"
+    sh -c '. "$1"; file_lock "$2" 5 || exit 9; : > "$3"; exec sleep 60' sh "$HERE/file_lock.sh" "$lock" "$work/held" &
+    holder=$!
+    for _ in $(seq 1 50); do
+        if [ -f "$work/held" ]; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "FAIL lock holder did not get the lock" >&2
+    failed=1
+}
+# lock_free: 0 when a fresh sh gets the lock at once (it releases it on exit).
+lock_free() {
+    sh -c '. "$1"; file_lock "$2" 0' sh "$HERE/file_lock.sh" "$lock" 2>/dev/null
+}
+hold_lock
 out=$(DOCS_LOCK_SECONDS=1 MKDOCS_BIN="$stub" sh "$check" "$lock_cache" "$root" 2>&1) && status=0 || status=$?
 if (check_case 'held lock refused after bound' 1 "$([ "$status" -ne 0 ] && echo 1 || echo 0)" 'held for 1s' "$out"); then
     echo "ok   held lock refused after bound"
 else
     failed=1
 fi
-(sleep 2 && rm -r "$lock") &
+(sleep 2 && kill "$holder") &
 out=$(DOCS_LOCK_SECONDS=20 MKDOCS_BIN="$stub" sh "$check" "$lock_cache" "$root" 2>&1) && status=0 || status=$?
 wait
-if (check_case 'released lock taken and freed' 0 "$status" 'unexpected build reached' "$out") && [ ! -d "$lock" ]; then
+if (check_case 'released lock taken and freed' 0 "$status" 'unexpected build reached' "$out") && lock_free; then
     echo "ok   released lock taken and freed"
 else
     echo "FAIL released lock taken and freed: lock left or run failed" >&2
     failed=1
 fi
-# A lock whose owner process is gone (killed check, reboot) is taken over at once.
-sh -c 'exit 0' &
-dead=$!
-wait "$dead"
-mkdir "$lock"
-printf '%s\n' "$dead" > "$lock/pid"
-out=$(DOCS_LOCK_SECONDS=3 MKDOCS_BIN="$stub" sh "$check" "$lock_cache" "$root" 2>&1) && status=0 || status=$?
-if (check_case 'stale lock taken over' 0 "$status" 'took over' "$out") && [ ! -d "$lock" ]; then
-    echo "ok   stale lock taken over"
+# A check killed with SIGKILL (or a reboot) leaves no lock: the kernel released it.
+hold_lock
+holder_rc=0
+kill -9 "$holder" 2>/dev/null || holder_rc=$?
+wait "$holder" 2>/dev/null || holder_rc=$?
+out=$(DOCS_LOCK_SECONDS=0 MKDOCS_BIN="$stub" sh "$check" "$lock_cache" "$root" 2>&1) && status=0 || status=$?
+if [ "$holder_rc" -eq 137 ] && (check_case 'killed holder leaves no lock' 0 "$status" 'unexpected build reached' "$out") && lock_free; then
+    echo "ok   killed holder leaves no lock"
 else
-    echo "FAIL stale lock taken over: run failed or lock left" >&2
+    echo "FAIL killed holder leaves no lock: run failed or lock left" >&2
     failed=1
 fi
 rm "$root/tools/docs/requirements.txt"

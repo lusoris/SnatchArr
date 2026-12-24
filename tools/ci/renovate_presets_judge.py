@@ -47,6 +47,7 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "gomod",
     "ignorePaths",
     "minimumReleaseAge",
+    "minimumReleaseAgePackageManagerSync",
     "nuget",
     "osvVulnerabilityAlerts",
     "overrideDescription",
@@ -111,6 +112,7 @@ MEASURED_RULE_KEYS = frozenset({
     "replacementVersion",
     "schedule",
     "semanticCommitType",
+    "updateNotScheduled",
     "versionCompatibility",
     "versioning",
 })
@@ -122,6 +124,9 @@ FORBIDDEN_DOCKER_RULE_KEYS: tuple[str, ...] = (
 )
 
 KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
+
+# Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
+BOOLEAN_RULE_KEYS: tuple[str, ...] = ("enabled", "updateNotScheduled")
 
 EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
 
@@ -146,6 +151,7 @@ class RepoContext:
     repo_rule_extends: tuple[tuple[int, tuple[str, ...]], ...]
     enabled_managers: frozenset[str] | None
     has_top_minimum_release_age: bool
+    top_minimum_release_age: object
     repo_docker_deptypes: frozenset[str]
     repo_has_dynamic_docker_deptype: bool
     repo_docker_manager_patterns: tuple[str, ...]
@@ -170,6 +176,8 @@ class ClosureState:
     reached_presets: set[str] = field(default_factory=set)
     visited_top: set[str] = field(default_factory=set)
     resolved_rule_presets: dict[str, ResolvedRule] = field(default_factory=dict)
+    sync_requested: bool = False
+    inherited_ages: list[object] = field(default_factory=list)
     rules_judged: int = 0
     excluded_reasons: Counter[str] = field(default_factory=Counter)
 
@@ -281,8 +289,9 @@ def validate_rule_keys(where: str, obj: dict[str, object]) -> None:
     for key in obj:
         if key not in KNOWN_RULE_KEYS:
             raise RefusedError(f"{where}: unknown rule key {key!r}")
-    if "enabled" in obj and not isinstance(obj["enabled"], bool):
-        raise ConfigError(f"{where}: key 'enabled' must be a boolean")
+    for key in BOOLEAN_RULE_KEYS:
+        if key in obj and not isinstance(obj[key], bool):
+            raise ConfigError(f"{where}: key {key!r} must be a boolean")
 
 
 def append_unique_strings(bucket: list[str], items: object) -> None:
@@ -599,14 +608,47 @@ def check_top_prohibited_keys(
             raise RefusedError(f"{preset_ref}: unknown top-level key {key!r}")
 
 
-def judge_top_release_age(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
+# Prove a positive duration only for single, whole-unit waits supported by Renovate.
+POSITIVE_WAIT = re.compile(
+    r"[1-9][0-9]{0,8} *(?:years?|yrs?|y|months?|weeks?|w|days?|d|hours?|hrs?|h|"
+    r"minutes?|mins?|m|seconds?|secs?|s|milliseconds?|msecs?|ms)"
+)
+
+
+def positive_wait(age: object) -> bool:
+    """Apply the ms length limit after Renovate converts whole months to days."""
+    if not isinstance(age, str):
+        return False
+    spec = age.strip()
+    if POSITIVE_WAIT.fullmatch(spec) is None:
+        return False
+    # The nine-digit input bound keeps the converted day count below 100 characters.
+    return spec.endswith(("month", "months")) or len(spec) <= 100
+
+
+def check_sync_wait(state: ClosureState) -> None:
+    """Require a proven wait across the top-level closure when sync is enabled."""
+    if not state.sync_requested:
+        return
+    repo = state.repo
+    ages = [repo.top_minimum_release_age] if repo.has_top_minimum_release_age else state.inherited_ages
+    if not ages or not all(positive_wait(age) for age in ages):
+        raise RefusedError("package manager sync requires a positive top-level minimumReleaseAge")
+
+
+def judge_top_release_age(preset_ref: str, body: dict[str, object], state: ClosureState) -> None:
     """Validate a preset release wait unless the repository overrides its value."""
+    sync = "minimumReleaseAgePackageManagerSync"
+    if sync in body and body[sync] is not True:
+        raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
+    state.sync_requested |= sync in body
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]
     if age is not None and not isinstance(age, str):
         raise ConfigError(f"{preset_ref}: top-level minimumReleaseAge must be string or null")
-    if not repo.has_top_minimum_release_age and is_age_disabled(age):
+    state.inherited_ages.append(age)
+    if not state.repo.has_top_minimum_release_age and is_age_disabled(age):
         raise RefusedError(
             f"{preset_ref}: top-level minimumReleaseAge {age!r} disables the release wait"
         )
@@ -616,7 +658,7 @@ def judge_top_preset(preset_ref: str, body: dict[str, object], state: ClosureSta
     """Judge one top-context preset body against rules 3a–3f and return its `extends` list."""
     check_nested_directives(body, preset_ref, allow_rule_extends=True)
     check_top_prohibited_keys(preset_ref, body, state)
-    judge_top_release_age(preset_ref, body, state.repo)
+    judge_top_release_age(preset_ref, body, state)
     judge_top_subobjects(preset_ref, body, state.repo)
     if "ignorePaths" in body:
         judge_ignore_paths(preset_ref, body["ignorePaths"], state.repo)

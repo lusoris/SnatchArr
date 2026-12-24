@@ -5,10 +5,14 @@
     python3 -I verify_removal.py WORK
 
 The *arr API keys come from the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR).
-For each case of WORK/stalled.json, qBittorrent no longer holds the torrent and the *arr
-blocklist holds the release. Prints one ok line per check; exits non-zero on the first miss.
+For each case of WORK/stalled.json, the download client (qBittorrent, or Transmission when
+SNATCHARR_FORCEIMPORT_CLIENT says so) no longer holds the torrent and the *arr blocklist holds
+the release. Transmission is asked over its RPC (torrent-get by hashString, after the session
+id handshake). The plant held (Transmission only) adds the removed torrent back first, so the
+check must refuse. Prints one ok line per check; exits non-zero on the first miss.
 """
 
+import base64
 import json
 import os
 import sys
@@ -18,6 +22,11 @@ import urllib.parse
 import urllib.request
 
 QBIT = f"http://127.0.0.1:{os.environ.get('QBITTORRENT_PORT', '18203')}"
+TRANSMISSION = (
+    f"http://127.0.0.1:{os.environ.get('TRANSMISSION_PORT', '18204')}/transmission/rpc"
+)
+CLIENT = os.environ.get("SNATCHARR_FORCEIMPORT_CLIENT", "qbittorrent")
+PLANT = os.environ.get("SNATCHARR_FORCEIMPORT_PLANT", "")
 
 
 class CheckError(Exception):
@@ -57,6 +66,58 @@ def qbit_cookie(password):
     if not cookie:
         raise CheckError("forceimport-live: qBittorrent login returned no session")
     return cookie
+
+
+def transmission_rpc(auth, session, method, arguments):
+    """Call one Transmission RPC method and return its arguments; raise CheckError on a failure.
+
+    Transmission answers HTTP 409 with X-Transmission-Session-Id first; the call repeats
+    once with that id.
+    """
+    body = json.dumps({"method": method, "arguments": arguments}).encode()
+    for _ in range(2):
+        headers = {"Authorization": auth, "X-Transmission-Session-Id": session}
+        req = urllib.request.Request(TRANSMISSION, data=body, headers=headers)
+        try:
+            with open_http(req, 30) as resp:
+                out = json.loads(resp.read())
+        except urllib.error.HTTPError as err:
+            if err.code != 409:
+                raise CheckError(
+                    f"forceimport-live: Transmission {method}: HTTP {err.code}"
+                )
+            session = err.headers.get("X-Transmission-Session-Id", "")
+            continue
+        except (urllib.error.URLError, OSError) as err:
+            raise CheckError(f"forceimport-live: Transmission {method}: {err}")
+        if out.get("result") != "success":
+            raise CheckError(
+                f"forceimport-live: Transmission {method}: {out.get('result')}"
+            )
+        return out.get("arguments", {})
+    raise CheckError(f"forceimport-live: Transmission {method}: no session id accepted")
+
+
+def transmission_auth(password):
+    """Return the Basic authorization header of the harness's Transmission login."""
+    return "Basic " + base64.b64encode(f"snatch:{password}".encode()).decode()
+
+
+def check_transmission_gone(auth, case):
+    """Require that Transmission no longer holds the case's torrent; raise CheckError after the bound."""
+    if PLANT == "held":
+        # The planted defect: the torrent is back in the client when the check looks.
+        path = f"/downloads/torrents/{case['kind']}-stalled.torrent"
+        transmission_rpc(auth, "", "torrent-add", {"filename": path})
+    for _ in range(15):
+        args = {"ids": [case["download_id"]], "fields": ["hashString"]}
+        if not transmission_rpc(auth, "", "torrent-get", args).get("torrents"):
+            print(f"ok   Transmission dropped the stalled {case['kind']} torrent")
+            return
+        time.sleep(2)
+    raise CheckError(
+        f"forceimport-live: Transmission still holds the stalled {case['kind']} torrent {case['download_id']}"
+    )
 
 
 def check_qbit_gone(cookie, case):
@@ -101,14 +162,22 @@ def check_blocklisted(case):
 
 
 def main():
-    """Check every case of work/stalled.json: torrent dropped and release blocklisted."""
+    """Check every case of work/stalled.json: torrent dropped by the client and release blocklisted."""
     work = sys.argv[1]
-    with open(os.path.join(work, "qbit.pass"), encoding="utf-8") as f:
-        cookie = qbit_cookie(f.read().strip())
+    with open(os.path.join(work, "client.pass"), encoding="utf-8") as f:
+        password = f.read().strip()
+    credential = (
+        transmission_auth(password)
+        if CLIENT == "transmission"
+        else qbit_cookie(password)
+    )
     with open(os.path.join(work, "stalled.json"), encoding="utf-8") as f:
         cases = json.load(f)
     for case in cases:
-        check_qbit_gone(cookie, case)
+        if CLIENT == "transmission":
+            check_transmission_gone(credential, case)
+        else:
+            check_qbit_gone(credential, case)
         check_blocklisted(case)
 
 

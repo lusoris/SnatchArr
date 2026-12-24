@@ -23,11 +23,14 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	snatcharrv1 "github.com/lusoris/SnatchArr/api/internal/gen/snatcharr/v1"
 	"github.com/lusoris/SnatchArr/api/internal/metrics/metricstest"
 	"github.com/lusoris/SnatchArr/api/internal/snatch"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/testdiag"
 	"github.com/lusoris/SnatchArr/api/internal/workergrpc"
 )
@@ -636,7 +639,7 @@ func TestNotificationSecretsEncryptionAndRedaction(t *testing.T) {
 	}
 
 	// 5. Verify database row is encrypted at rest.
-	row, err := f.st.Q().GetNotificationChannel(ctx, created.ID)
+	row, err := f.st.Q().GetNotificationChannel(withUser(testctx.Deadline(t, storetest.DBTimeout), f.admin), created.ID)
 	if err != nil {
 		t.Fatalf("GetNotificationChannel DB = %v", err)
 	}

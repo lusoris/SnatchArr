@@ -25,6 +25,7 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 [![Issues](https://img.shields.io/static/v1?label=issues&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/issues)
 [![Discussions](https://img.shields.io/static/v1?label=discussions&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/discussions)
 [![Security policy](https://img.shields.io/static/v1?label=security&message=policy&style=for-the-badge&color=e2a000&labelColor=141229)](SECURITY.md)
+[![Discord](https://img.shields.io/static/v1?label=Discord&message=join&style=for-the-badge&color=71c1f7&labelColor=141229&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
 
 **Keeps your \*arr libraries complete without hammering your indexers.**
 
@@ -57,6 +58,43 @@ SnatchArr asks Sonarr, Radarr, Lidarr, Whisparr (v2 and v3) and Readarr ([legacy
 - **Seerr request priority:** Syncs approved [Seerr](https://lusoris.github.io/SnatchArr/seerr/) requests and searches requested movies and series ahead of the backlog within normal stamina caps.
 - **Observe-first queue management:** Classifies stalled, slow, failed, import-blocked and unwanted items through the \*arr queue API ([Queue management](https://lusoris.github.io/SnatchArr/queue-management/)), starting every rule in `observe` mode before any removal or force-import.
 - **Deterministic dry-run previews:** Evaluates candidate filtering, selection and stamina quotes without dispatching searches or writing afterglow memory ([Concepts](https://lusoris.github.io/SnatchArr/concepts/#preview-and-dry-run)).
+
+## 📸 Screenshots
+
+Captured from an invented demo state, never a live instance; each image follows your light or dark theme. `make readme-screenshots` captures them again in the pinned Playwright image.
+
+<table>
+<tr>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/overview-dark.png">
+<img src="docs/assets/screenshots/overview-light.png" alt="Overview page showing hourly search use, instance health, schedules and recent searches" width="420">
+</picture><br><sub>Overview</sub></td>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/activity-dark.png">
+<img src="docs/assets/screenshots/activity-light.png" alt="Activity page: the live feed of dispatched searches" width="420">
+</picture><br><sub>Activity</sub></td>
+</tr>
+<tr>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/instances-dark.png">
+<img src="docs/assets/screenshots/instances-light.png" alt="Instances page: the Sonarr, Radarr and Lidarr instances SnatchArr drives" width="420">
+</picture><br><sub>Instances</sub></td>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/automation-dark.png">
+<img src="docs/assets/screenshots/automation-light.png" alt="Automation page: schedule windows that pause snatching or override the hourly cap" width="420">
+</picture><br><sub>Automation</sub></td>
+</tr>
+<tr>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/connections-dark.png">
+<img src="docs/assets/screenshots/connections-light.png" alt="Connections page showing two linked download clients and a linked Seerr, with Prowlarr and Configarr unlinked" width="420">
+</picture><br><sub>Connections</sub></td>
+<td width="50%"><picture>
+<source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/system-dark.png">
+<img src="docs/assets/screenshots/system-light.png" alt="System page: installation-wide settings" width="420">
+</picture><br><sub>System</sub></td>
+</tr>
+</table>
 
 ## 🚀 Get started
 

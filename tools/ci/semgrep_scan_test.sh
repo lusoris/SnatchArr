@@ -22,7 +22,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh
 # shellcheck disable=SC1091 # shellcheck without -x does not follow this local helper.
 . "$HERE/test_lib.sh"
-PY3="$(command -v python3 2>/dev/null)" || PY3=""
+PY3="$(abs_command python3)" || PY3=""
 if [ -z "$PY3" ]; then
   printf 'semgrep_scan_test: python3 not on PATH\n' >&2
   exit 1
@@ -55,8 +55,7 @@ PATH="$WORK/python-bin:$PATH"
 export PATH
 PATH="$WORK/refuse-docker:$PATH"
 export PATH
-REAL_GIT="$(command -v git)"
-case "$REAL_GIT" in /*) ;; *) REAL_GIT="$PWD/$REAL_GIT" ;; esac
+REAL_GIT="$(abs_command git)"
 export REAL_GIT
 SED_HELPER="$WORK/sed-file"
 cat > "$SED_HELPER" <<'EOF'
@@ -984,8 +983,7 @@ DOCKER_OVERRIDE=docker EXPECT_PATH="$WORK/via/link/../bin:$PATH" \
   expect 0 "--docker docker found through a symlink and .. PATH entry" clean yes \
   "Semgrep: 1 files scanned (snapshot sha256:"
 
-GIT="$(command -v git)"
-case "$GIT" in /*) ;; *) GIT="$PWD/$GIT" ;; esac
+GIT="$(abs_command git)"
 mkdir -p "$WORK/bin"
 ln -s "$GIT" "$WORK/bin/git"
 CALLER_DIR="$WORK" EXPECT_PATH="bin:$PATH" \

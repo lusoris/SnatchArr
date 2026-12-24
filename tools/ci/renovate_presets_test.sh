@@ -5,6 +5,7 @@
 # Offline planted cases for renovate_presets.py and renovate_presets_dump.mjs.
 # Builds stub dump, horistes and repository fixtures in a scratch directory (no Docker, no
 # network, no .cache reads) and checks both exit code and diagnostic substring on each case.
+# Platforms: bash, runs in CI on the ubuntu workflows job and on Linux maintainer hosts; macOS and Windows skipped: the repository's CI and landing run on Linux only.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -504,6 +505,16 @@ expect_preset_case "unknown-top-key" 3 "unknown top-level key 'mysteryTopOption'
   '{"mysteryTopOption":true}'
 expect_preset_case "unknown-rule-key" 3 "packageRules[0]: unknown rule key 'mysteryRuleOption'" \
   '{"packageRules":[{"mysteryRuleOption":1}]}'
+# updateNotScheduled (Renovate 44.234.0: boolean, branch stage) only decides whether branches
+# update outside the schedule: accepted, and it never makes a forbidden Docker key pass.
+expect_preset_case "rule-key-update-not-scheduled" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":false}]}'
+expect_preset_case "rule-enabled-not-boolean" 1 "packageRules[0]: key 'enabled' must be a boolean" \
+  '{"packageRules":[{"matchManagers":["npm"],"enabled":"false"}]}'
+expect_preset_case "update-not-scheduled-not-boolean" 1 "packageRules[0]: key 'updateNotScheduled' must be a boolean" \
+  '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":"false"}]}'
+expect_preset_case "update-not-scheduled-forbidden-docker-key" 3 "packageRules[0]: key 'overridePackageName' is not allowed on a Docker-reachable rule" \
+  '{"packageRules":[{"updateNotScheduled":false,"overridePackageName":"x"}]}'
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
   '{"dockerfile":{"enabled":false}}'
 expect_preset_case "top-enabled-managers" 3 "top-level key 'enabledManagers' is not allowed" \
@@ -522,6 +533,58 @@ expect_preset_case "top-age-repo-override" 0 "renovate_presets: ok" \
   '{"minimumReleaseAge":null}' "{}" "$REPO_TOP_AGE"
 expect_preset_case "top-age-invalid-type" 1 "minimumReleaseAge must be string or null" \
   '{"minimumReleaseAge":3}'
+
+# 7b. The shared preset may delegate the wait to npm. Keep the wait itself mandatory.
+expect_preset_case "top-age-sync" 0 "renovate_presets: ok" \
+  '{"minimumReleaseAge":"3 days","minimumReleaseAgePackageManagerSync":true}'
+expect_preset_case "top-age-sync-disabled" 3 "minimumReleaseAgePackageManagerSync must be true" \
+  '{"minimumReleaseAgePackageManagerSync":false}'
+expect_preset_case "top-age-sync-number" 3 "minimumReleaseAgePackageManagerSync must be true" \
+  '{"minimumReleaseAgePackageManagerSync":1}'
+expect_preset_case "top-age-sync-zero" 3 "disables the release wait" \
+  '{"minimumReleaseAge":"0 days","minimumReleaseAgePackageManagerSync":true}'
+expect_preset_case "rule-age-sync" 3 "unknown rule key 'minimumReleaseAgePackageManagerSync'" \
+  '{"packageRules":[{"matchManagers":["dockerfile"],"minimumReleaseAgePackageManagerSync":true}]}'
+
+# Check after walking all top-level presets. Only the repository can override their wait.
+sync_only='{"minimumReleaseAgePackageManagerSync":true}'
+sync_error="sync requires a positive top-level minimumReleaseAge"
+expect_preset_case "sync-missing-age" 3 "$sync_error" "$sync_only"
+expect_preset_case "sync-inherited-age" 0 "renovate_presets: ok" \
+  '{"extends":["config:recommended"],"minimumReleaseAgePackageManagerSync":true}' \
+  '{"config":{"recommended":{"minimumReleaseAge":"3 days"}}}'
+expect_preset_case "sync-repo-age" 0 "renovate_presets: ok" "$sync_only" "{}" "$REPO_TOP_AGE"
+expect_preset_case "sync-rule-only-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"packageRules":[{"matchManagers":["npm"],"minimumReleaseAge":"3 days"}]}'
+expect_preset_case "sync-negative-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"-1 day"}'
+expect_preset_case "sync-malformed-age" 3 "$sync_error" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"later"}'
+# Renovate trims each spec before ms applies its 100-character limit.
+printf -v limit_wait '1%95sdays' ''
+expect_preset_case "sync-limit-age" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\" $limit_wait \"}"
+expect_preset_case "sync-over-limit-age" 3 "$sync_error" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"1 ${limit_wait:1}\"}"
+
+# Renovate turns whole months into days before applying the ms length limit.
+printf -v month_wait '1%95smonth' ''
+expect_preset_case "sync-long-month" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"$month_wait\"}"
+expect_preset_case "sync-long-months" 0 "renovate_presets: ok" \
+  "{\"minimumReleaseAgePackageManagerSync\":true,\"minimumReleaseAge\":\"${month_wait}s\"}"
+expect_preset_case "sync-zero-months" 3 "disables the release wait" \
+  '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"0 months"}'
+
+# Keep JSON quotes out of directory names on Windows.
+for disabled in 'null:null' 'zero:"0 days"' 'empty:""'; do
+  label=${disabled%%:*}
+  override=${disabled#*:}
+  repo="$work/repo-disabled-$label"
+  write_base_repo "$repo" "{\"minimumReleaseAge\":$override}"
+  expect_preset_case "sync-disabled-$label" 3 "$sync_error" \
+    '{"minimumReleaseAgePackageManagerSync":true,"minimumReleaseAge":"3 days"}' "{}" "$repo"
+done
 
 # 8. Nested extends inside packageRules and disallowed nested extends.
 expect_preset_case "nested-rule-extends-refused" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
