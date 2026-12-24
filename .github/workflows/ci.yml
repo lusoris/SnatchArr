@@ -452,7 +452,7 @@ jobs:
         run: go mod tidy -diff
       - name: golangci-lint
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           golangci-lint run --config ../.golangci.yml --timeout 10m ./...
       - name: golangci-lint over tools/
         # The same config from the module root, without and with the apicompatgate build tag. A
@@ -600,7 +600,7 @@ jobs:
       - uses: ./.github/actions/setup-go
       - name: Install pinned linters and scanners
         run: |
-          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
           make gosec-install
       - name: Verify metadata-proxy
         run: make metadata-proxy-verify
@@ -952,7 +952,7 @@ jobs:
         # Without a version the action asks the GitHub API for the newest release and, when that
         # call fails, installs its built-in 3.18.4 (main 6a83713996). Renovate moves this pin.
         with:
-          version: v4.3.2
+          version: v4.3.3
       # Pinned release tarball, checksum from the release's checksums.txt (no install action
       # covers kustomize).
       - name: kustomize v5.8.2
@@ -1051,7 +1051,7 @@ jobs:
       # runs in the operator's namespace (the plugin's installation docs). Renovate moves both.
       - name: cert-manager and the Barman Cloud plugin
         run: |
-          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.yaml
+          kubectl apply -f https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.yaml
           kubectl -n cert-manager wait deploy --all --for=condition=Available --timeout=180s
           curl -fsSL --max-time 60 -o "$RUNNER_TEMP/barman-cloud.yaml" \
             https://github.com/cloudnative-pg/plugin-barman-cloud/releases/download/v0.16.0/manifest.yaml

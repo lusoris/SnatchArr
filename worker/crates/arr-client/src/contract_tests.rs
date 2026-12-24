@@ -457,6 +457,12 @@ async fn calls(client: &ArrClient, kind: Kind) -> Vec<String> {
     problems
 }
 
+/// The one property a body may lack, as spec, command and property. Chaptarr reads it in
+/// `BookSearchService.cs` line 213 (commit 04c1ed1fba2b). Absent means `false`: a search also takes
+/// books that are unmonitored. v0.9.965 did that only for a search of one book. Remove this once
+/// the worker sends the property (#1372).
+const UNSENT_PROPERTY: (&str, &str, &str) = ("chaptarr", "BookSearch", "monitoredOnly");
+
 /// The differences between the body of a command request and the upstream class of its command.
 /// `sent` collects the names of the commands the client sent.
 fn body_problems(contract: &Contract, body: &[u8], sent: &mut BTreeSet<String>) -> Vec<String> {
@@ -481,7 +487,8 @@ fn body_problems(contract: &Contract, body: &[u8], sent: &mut BTreeSet<String>) 
         }
     }
     for property in properties {
-        if !fields.contains_key(property) {
+        let unsent = (contract.spec.as_str(), name, property.as_str()) == UNSENT_PROPERTY;
+        if !fields.contains_key(property) && !unsent {
             problems.push(format!(
                 "command {name}: the upstream class has the property \"{property}\" and the body lacks it"
             ));
@@ -906,6 +913,35 @@ async fn a_property_the_body_lacks_is_reported() {
             "command SeasonSearch: the upstream class has the property \"monitored\" and the body lacks it"
         ]
     );
+}
+
+/// `monitoredOnly` may be missing only from Chaptarr's `BookSearch`: any other property, command or
+/// spec is reported.
+#[test]
+fn only_chaptarr_book_search_may_lack_monitored_only() {
+    let cases = [
+        ("chaptarr", "BookSearch", "monitoredOnly", false),
+        ("chaptarr", "BookSearch", "monitored", true),
+        ("chaptarr", "AuthorSearch", "monitoredOnly", true),
+        ("bookshelf", "BookSearch", "monitoredOnly", true),
+        ("sonarr", "EpisodeSearch", "monitoredOnly", true),
+    ];
+    for (spec, command, property, reported) in cases {
+        let mut contract = sample(Kind::Readarr);
+        contract.spec = spec.to_owned();
+        contract.commands = BTreeMap::from([(command.to_owned(), vec![property.to_owned()])]);
+        let body = json!({ "name": command }).to_string();
+        let problems = body_problems(&contract, body.as_bytes(), &mut BTreeSet::new());
+        let expected: Vec<String> = reported
+            .then(|| {
+                format!(
+                    "command {command}: the upstream class has the property \"{property}\" and the body lacks it"
+                )
+            })
+            .into_iter()
+            .collect();
+        assert_eq!(problems, expected, "{spec} {command} {property}");
+    }
 }
 
 #[tokio::test]
