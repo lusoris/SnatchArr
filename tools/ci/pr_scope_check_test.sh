@@ -212,6 +212,7 @@ expect "test beside a named exempt file" 1 "not named in the description: web/sr
 repo=$work/repo
 odd_names=("docs/über.md" 'docs/a "quoted" name.md' $'docs/two\nlines.md' 'docs/trail.md ')
 git init -q "$repo"
+# git_c ARG...: git in the scratch repository with its own identity, unsigned and without hooks.
 git_c() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
 git_c commit -q --allow-empty -m base
 mkdir "$repo/docs"
