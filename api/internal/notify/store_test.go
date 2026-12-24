@@ -14,6 +14,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
@@ -30,7 +31,7 @@ func TestUserTargetStore_RefusesUnsealedAndHidesPlaintext(t *testing.T) {
 	uts := NewUserTargetStore(st, enc, clk)
 
 	userID := uuid.New()
-	_, err = st.Pool().Exec(t.Context(),
+	_, err = st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout),
 		"INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, 'store-user', 'hash', 'viewer', NOW(), NOW())",
 		userID,
 	)
@@ -75,7 +76,7 @@ func TestUserTargetStore_RefusesUnsealedAndHidesPlaintext(t *testing.T) {
 
 	// 4. Security check: after create, the raw bytea column does not contain the plaintext secret.
 	var rawDBBytes []byte
-	err = st.Pool().QueryRow(t.Context(),
+	err = st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout),
 		"SELECT config_enc FROM user_notify_targets WHERE id = $1", targetID,
 	).Scan(&rawDBBytes)
 	if err != nil {

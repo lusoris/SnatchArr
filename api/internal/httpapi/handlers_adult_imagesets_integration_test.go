@@ -19,8 +19,11 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func createTestPNG(t *testing.T) []byte {
@@ -217,7 +220,7 @@ func TestAdultImageSets_Negative_FileOutsideRootRefused(t *testing.T) {
 	enableAdultWithDir(t, f, adminCsrf, rootDir)
 
 	setID := uuid.New()
-	if _, err := f.st.Q().UpsertAdultImageSet(t.Context(), sqlcgen.UpsertAdultImageSetParams{
+	if _, err := f.st.Q().UpsertAdultImageSet(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertAdultImageSetParams{
 		ID:            setID,
 		Title:         "Escaped Set",
 		DirectoryPath: filepath.Join(rootDir, "escaped"),
@@ -233,7 +236,7 @@ func TestAdultImageSets_Negative_FileOutsideRootRefused(t *testing.T) {
 	}
 
 	itemID := uuid.New()
-	if _, err := f.st.Q().UpsertAdultImageItem(t.Context(), sqlcgen.UpsertAdultImageItemParams{
+	if _, err := f.st.Q().UpsertAdultImageItem(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertAdultImageItemParams{
 		ID:             itemID,
 		ImageSetID:     setID,
 		FilePath:       outsidePath,

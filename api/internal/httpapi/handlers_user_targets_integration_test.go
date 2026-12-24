@@ -15,13 +15,16 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func seedTestUser(t *testing.T, f *integrationFixture, u domain.User) {
 	t.Helper()
-	_, err := f.st.Pool().Exec(t.Context(),
+	_, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout),
 		"INSERT INTO users (id, username, password_hash, role, created_at, updated_at) VALUES ($1, $2, 'hash', $3, NOW(), NOW()) ON CONFLICT (id) DO NOTHING",
 		u.ID, u.Username, string(u.Role),
 	)

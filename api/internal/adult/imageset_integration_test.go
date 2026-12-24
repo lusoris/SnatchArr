@@ -29,8 +29,10 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func createTestPNG(t *testing.T, path string, w, h int) {
@@ -762,7 +764,7 @@ func TestImageSetEmptyMountKeepsIndexAcrossScans(t *testing.T) {
 		t.Fatalf("initial scan: %v", err)
 	}
 	var sets []sqlcgen.AdultImageSet
-	sets, err = env.st.Q().ListAdultImageSets(ctx)
+	sets, err = env.st.Q().ListAdultImageSets(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("list sets after initial scan: %v", err)
 	}
@@ -781,7 +783,7 @@ func TestImageSetEmptyMountKeepsIndexAcrossScans(t *testing.T) {
 		if err = env.svc.ScanImageSets(ctx); err != nil {
 			t.Fatalf("empty scan %d: %v", scan, err)
 		}
-		sets, err = env.st.Q().ListAdultImageSets(ctx)
+		sets, err = env.st.Q().ListAdultImageSets(testctx.Deadline(t, storetest.DBTimeout))
 		if err != nil {
 			t.Fatalf("empty scan %d list sets: %v", scan, err)
 		}
@@ -894,7 +896,7 @@ func TestImageSetPortabilitySkippedDirKeepsRow(t *testing.T) {
 		t.Fatalf("new uuid: %v", err)
 	}
 	now := env.clk.Now()
-	if _, err = env.st.Q().UpsertAdultImageSet(ctx, sqlcgen.UpsertAdultImageSetParams{
+	if _, err = env.st.Q().UpsertAdultImageSet(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertAdultImageSetParams{
 		ID:            skippedID,
 		Title:         filepath.Base(skippedDir),
 		DirectoryPath: skippedDir,
@@ -907,7 +909,7 @@ func TestImageSetPortabilitySkippedDirKeepsRow(t *testing.T) {
 	if err = env.svc.ScanImageSets(ctx); err != nil {
 		t.Fatalf("first scan: %v", err)
 	}
-	setsAfterFirst, err := env.st.Q().ListAdultImageSets(ctx)
+	setsAfterFirst, err := env.st.Q().ListAdultImageSets(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("list sets after first scan: %v", err)
 	}
@@ -923,7 +925,7 @@ func TestImageSetPortabilitySkippedDirKeepsRow(t *testing.T) {
 	if err = env.svc.ScanImageSets(ctx); err != nil {
 		t.Fatalf("second scan: %v", err)
 	}
-	setsAfterSecond, err := env.st.Q().ListAdultImageSets(ctx)
+	setsAfterSecond, err := env.st.Q().ListAdultImageSets(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("list sets after second scan: %v", err)
 	}
