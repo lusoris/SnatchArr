@@ -10,23 +10,36 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 check=$HERE/pr_scope_check.py
+config=$HERE/../../.codacy.yml
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
+
+# Use PYTHON_BIN when set, else the cached venv under .cache/scope-venv, building or refreshing it
+# when PyYAML or the pinned markdown-it-py is missing.
+venv_dir="$(cd "$HERE/../.." && pwd)/.cache/scope-venv"
+# usable PYTHON: it runs what the check imports, at the pinned markdown-it-py version.
+usable() {
+    "$1" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import yaml, pr_body_check; pr_body_check.load_parser()' "$HERE" >/dev/null 2>&1
+}
+if [ -z "${PYTHON_BIN:-}" ]; then
+    PYTHON_BIN=$venv_dir/bin/python
+    if ! usable "$PYTHON_BIN"; then
+        bash "$HERE/markdown_venv.sh" "$venv_dir"
+        bash "$HERE/pyyaml_venv.sh" "$venv_dir"
+    fi
+fi
 
 # expect NAME WANT_STATUS WANT_TEXT BODYFILE PATHSFILE [CONFIG]: run the check (against CONFIG
 # instead of the real .codacy.yml when given) and compare status and output.
 expect() {
     local name=$1 want=$2 text=$3 body=$4 paths=$5 out status
-    local args=(--body-file "$body" --paths-file "$paths")
-    if [ "$#" -ge 6 ]; then
-        args+=(--config "$6")
-    fi
+    local args=(--body-file "$body" --paths-file "$paths" --config "${6:-$config}")
     set +e
-    out=$(python3 -I "$check" "${args[@]}" 2>&1)
+    out=$("$PYTHON_BIN" -I "$check" "${args[@]}" 2>&1)
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
+    if [ "$status" -ne "$want" ] || ! grep -qF -- "$text" <<<"$out"; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -41,11 +54,11 @@ body() {
     printf '%s\n' '## Description' '' "$@" >"$file"
 }
 
-# paths FILE PATH...: one changed path per line.
+# paths FILE PATH...: the changed paths as git diff -z writes them, each ended by NUL.
 paths() {
     local file=$1
     shift
-    printf '%s\n' "$@" >"$file"
+    printf '%s\0' "$@" >"$file"
 }
 
 paths "$work/1293.txt" api/internal/policies/service.go api/internal/snatch/memory.go \
@@ -98,6 +111,59 @@ expect "name only inside a trailing bot section" 1 "not named" "$work/bot.md" "$
 
 body "$work/lookalike.md" "Fixes the handler in \`xserver.go\`."
 expect "look-alike file name" 1 "not named" "$work/lookalike.md" "$work/server.txt"
+for longer in server.go.bak server.go.d/x server.go-old server.gob; do
+    body "$work/longer.md" "Fixes the handler in \`$longer\`."
+    expect "longer name $longer" 1 "not named" "$work/longer.md" "$work/server.txt"
+done
+for ending in '.' ', then more.' '; done' ')' '...' ':12'; do
+    body "$work/ending.md" "Fixes the handler in server.go$ending"
+    expect "complete name before '$ending'" 0 "ok (1 changed paths" "$work/ending.md" "$work/server.txt"
+done
+
+body "$work/details.md" '<details>' "The handler in server.go changes." '</details>'
+expect "name in the text of an HTML block" 0 "ok (1 changed paths" "$work/details.md" "$work/server.txt"
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+body "$work/fence.md" '```' 'server.go' '```'
+expect "name in a code block" 0 "ok (1 changed paths" "$work/fence.md" "$work/server.txt"
+body "$work/spancomment.md" "The \`<!--\` in server.go changes, \`-->\` stays."
+expect "comment markers in code spans hide nothing" 0 "ok (1 changed paths" "$work/spancomment.md" "$work/server.txt"
+body "$work/inlinecomment.md" 'Fixes the handler <!-- server.go --> only.'
+expect "name only inside an inline comment" 1 "not named" "$work/inlinecomment.md" "$work/server.txt"
+
+# A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
+paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
+body "$work/pytest.md" "Fixes \`status.py\`."
+expect "_test.py beside a named changed file" 0 "ok (2 changed paths" "$work/pytest.md" "$work/pytest.txt"
+paths "$work/lonetest.txt" tools/ci/status_test.py
+expect "test beside a named file the pull request does not change" 1 "not named in the description: tools/ci/status_test.py" "$work/pytest.md" "$work/lonetest.txt"
+paths "$work/exemptbeside.txt" web/src/lib/api/schema.d.ts web/src/lib/api/client.test.ts
+body "$work/exemptbeside.md" "Regenerates \`schema.d.ts\`."
+expect "test beside a named exempt file" 1 "not named in the description: web/src/lib/api/client.test.ts" "$work/exemptbeside.md" "$work/exemptbeside.txt"
+
+# Paths come from a real git diff -z, so a name git would quote stays as it is.
+repo=$work/repo
+odd_names=("docs/über.md" 'docs/a "quoted" name.md' $'docs/two\nlines.md' 'docs/trail.md ')
+git init -q "$repo"
+git_c() { git -C "$repo" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+git_c commit -q --allow-empty -m base
+mkdir "$repo/docs"
+for name in "${odd_names[@]}"; do
+    printf 'x\n' >"$repo/$name"
+done
+git_c add -A
+git_c commit -q -m change
+git_c diff -z --name-only HEAD~1...HEAD >"$work/odd.txt"
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+body "$work/odd.md" 'Notes in docs/über.md, docs/a "quoted" name.md and `docs/trail.md `.'
+expect "quoted and non-ASCII names: only the unnamed one is found, on one line" 1 "not named in the description: 'docs/two\nlines.md'" "$work/odd.md" "$work/odd.txt"
+expect "quoted and non-ASCII names: one finding" 1 "1 changed path(s)" "$work/odd.md" "$work/odd.txt"
+body "$work/odddir.md" "Everything in \`docs/\`."
+expect "a directory names every odd path below it" 0 "ok (4 changed paths" "$work/odddir.md" "$work/odd.txt"
+paths "$work/trail.txt" 'docs/trail.md '
+body "$work/trail.md" 'Notes in docs/trail.md, no space after it.'
+expect "a trailing space is part of the name" 1 "not named" "$work/trail.md" "$work/trail.txt"
+printf '%s\n' api/internal/workergrpc/server.go >"$work/lines.txt"
+expect "newline-separated paths refused" 2 "does not end with NUL" "$work/plain.md" "$work/lines.txt"
 
 : >"$work/empty.txt"
 expect "no changed path" 0 "ok (0 changed paths" "$work/plain.md" "$work/empty.txt"
@@ -105,8 +171,8 @@ expect "no changed path" 0 "ok (0 changed paths" "$work/plain.md" "$work/empty.t
 expect "missing paths file" 2 "cannot run" "$work/plain.md" "$work/absent.txt"
 
 # Boundary: exactly MAX_PATHS (2000) paths run; one more refuses to run.
-seq -f 'bulk/f%g.txt' 1 2000 >"$work/2000.txt"
-seq -f 'bulk/f%g.txt' 1 2001 >"$work/2001.txt"
+seq -f 'bulk/f%g.txt' 1 2000 | tr '\n' '\0' >"$work/2000.txt"
+seq -f 'bulk/f%g.txt' 1 2001 | tr '\n' '\0' >"$work/2001.txt"
 body "$work/bulk.md" "Every file under \`bulk/\` changes."
 expect "exactly 2000 changed paths" 0 "ok (2000 changed paths" "$work/bulk.md" "$work/2000.txt"
 expect "2001 changed paths" 2 "lists 2001 paths, more than 2000" "$work/bulk.md" "$work/2001.txt"
@@ -122,13 +188,125 @@ expect "exclude_paths not a list" 2 "has no exclude_paths list of strings" "$wor
 expect "exclude_paths entries not strings" 2 "has no exclude_paths list of strings" "$work/plain.md" "$work/server.txt" "$work/int.yml"
 expect "configuration that is no YAML" 2 "cannot read" "$work/plain.md" "$work/server.txt" "$work/broken.yml"
 
-if grep -qE '^\s+bash tools/ci/pr_scope_check_test.sh$' "$HERE/../../Makefile" &&
-    grep -qF 'tools/ci/pr_scope_check.py --body-file' "$HERE/../../.github/workflows/commit-policy.yml"; then
-    echo "ok   wired into hooks-verify and the commit policy workflow"
-else
-    echo "FAIL wiring: Makefile hooks-verify or commit-policy.yml does not run the check"
-    failed=1
-fi
+# covered() reads exact paths and dir/** only, so any other pattern stops the check.
+for pattern in '**/*.go' 'api/*.go' 'api/**/gen' '!api/**' 'web/[id].ts' '/**' ''; do
+    printf 'exclude_paths:\n  - "%s"\n' "$pattern" >"$work/glob.yml"
+    expect "unsupported exclude_paths entry '$pattern'" 2 "is neither an exact path nor dir/**" "$work/plain.md" "$work/server.txt" "$work/glob.yml"
+done
+printf '%s\n' 'exclude_paths:' '  - api/internal/workergrpc/**' >"$work/supported.yml"
+expect "supported dir/** entry exempts" 0 "ok (1 changed paths" "$work/plain.md" "$work/server.txt" "$work/supported.yml"
+
+policy=$HERE/../../.github/workflows/commit-policy.yml
+# job NAME: one job of the policy workflow, from its key line to the next job key or the end.
+job() {
+    awk -v key="  $1:" '$0 == key { on = 1; print; next } on && /^  [a-z_-]+:$/ { exit } on' "$policy"
+}
+# step JOB NAME: one step of a job without comment lines.
+step() {
+    job "$1" | awk -v name="      - name: $2" \
+        '/^ *#/ { next } $0 == name { on = 1; print; next } on && /^      - / { exit } on'
+}
+# wired NAME CMD...: CMD must succeed.
+wired() {
+    local name=$1
+    shift
+    if "$@"; then
+        echo "ok   wiring: $name"
+    else
+        echo "FAIL wiring: $name"
+        failed=1
+    fi
+}
+# same_step JOB NAME: the step must equal standard input, so a dropped command or option, an added
+# condition or a masked exit status fails.
+same_step() { diff -u - <(step "$1" "$2"); }
+scope_step='Check that the description names every changed file'
+# The pull requests whose description a tool writes from its own template.
+automation="github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('[\"renovate[bot]\",\"snatcharr-release[bot]\",\"dependabot[bot]\"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')"
+
+wired 'hooks-verify runs these cases' \
+    grep -qE '^\s+bash tools/ci/pr_scope_check_test.sh$' "$HERE/../../Makefile"
+wired 'a description edit starts the workflow' \
+    grep -qE '^    types: \[.*\bedited\b.*\]$' "$policy"
+for name in commits description; do
+    wired "$name job: PyYAML beside the parser" same_step "$name" 'PyYAML for the scope check (pinned by hash)' <<'EOF'
+      - name: PyYAML for the scope check (pinned by hash)
+        run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/markdown"
+EOF
+done
+wired 'commits job: runs these cases' same_step commits 'Check the scope checker against its cases' <<'EOF'
+      - name: Check the scope checker against its cases
+        run: PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_scope_check_test.sh
+EOF
+wired 'commits job: the exception is named in the result' same_step commits 'Report the scope check exception' <<EOF
+      - name: Report the scope check exception
+        if: \${{ github.event_name == 'pull_request' && $automation }}
+        env:
+          LOGIN: \${{ github.event.pull_request.user.login }}
+        run: |
+          echo "::notice title=Changed-file scope not checked::\$LOGIN writes its description from its own template."
+          echo "Changed-file scope not checked: \$LOGIN writes its description from its own template." >> "\$GITHUB_STEP_SUMMARY"
+EOF
+wired 'commits job: every other pull request, base exemptions, NUL paths' same_step commits "$scope_step" <<EOF
+      - name: Check that the description names every changed file
+        if: \${{ github.event_name == 'pull_request' && !($automation) }}
+        env:
+          GH_TOKEN: \${{ github.token }}
+          NUMBER: \${{ github.event.pull_request.number }}
+          BASE: \${{ github.event.pull_request.base.sha }}
+          HEAD: \${{ github.event.pull_request.head.sha }}
+        run: |
+          timeout 60 gh api "repos/\$GITHUB_REPOSITORY/pulls/\$NUMBER" --jq '.body // ""' > "\$RUNNER_TEMP/scope-body.md"
+          git show "\$BASE:.codacy.yml" > "\$RUNNER_TEMP/scope-codacy.yml"
+          git diff -z --name-only "\$BASE...\$HEAD" > "\$RUNNER_TEMP/scope-paths"
+          "\$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "\$RUNNER_TEMP/scope-body.md" --paths-file "\$RUNNER_TEMP/scope-paths" --config "\$RUNNER_TEMP/scope-codacy.yml"
+EOF
+wired 'description job: event description, base exemptions, NUL paths' same_step description "$scope_step" <<'EOF'
+      - name: Check that the description names every changed file
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/scope-body.md"
+          git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
+          git diff -z --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
+EOF
+
+# Run the description job's step as the runner does (bash -e) in a repository whose change adds a
+# file and exempts it in its own .codacy.yml: only the base commit's list counts.
+trust=$work/trust
+runner=$work/runner
+mkdir -p "$trust/tools/ci" "$trust/src" "$runner/markdown/bin"
+cp "$HERE"/{pr_scope_check,pr_body_check,codacy_config,func_headers_check}.py "$HERE/markdown-requirements.txt" "$trust/tools/ci/"
+printf '#!/bin/sh\nexec "%s" "$@"\n' "$PYTHON_BIN" >"$runner/markdown/bin/python"
+chmod +x "$runner/markdown/bin/python"
+git init -q "$trust"
+repo=$trust
+printf '%s\n' 'exclude_paths:' '  - gen/**' >"$trust/.codacy.yml"
+git_c add -A
+git_c commit -q -m base
+printf '%s\n' 'exclude_paths:' '  - gen/**' '  - src/**' >"$trust/.codacy.yml"
+printf 'x\n' >"$trust/src/hidden.go"
+git_c add -A
+git_c commit -q -m change
+base=$(git_c rev-parse HEAD~1)
+head=$(git_c rev-parse HEAD)
+step description "$scope_step" | sed -n '/^        run: |$/,$p' | sed -e 1d -e 's/^          //' >"$work/step.sh"
+# step_case NAME WANT_STATUS WANT_TEXT BODY: the step's status and output for the description BODY.
+step_case() {
+    local name=$1 want=$2 text=$3 out status=0
+    out=$(cd "$trust" && env BODY="$4" BASE="$base" HEAD="$head" RUNNER_TEMP="$runner" bash -e "$work/step.sh" 2>&1) || status=$?
+    if [ "$status" -ne "$want" ] || ! grep -qF -- "$text" <<<"$out"; then
+        echo "FAIL $name: status $status (want $want), output: $out"
+        failed=1
+    else
+        echo "ok   $name"
+    fi
+}
+step_case "a pull request cannot exempt its own file" 1 "not named in the description: src/hidden.go" 'Extends .codacy.yml.'
+step_case "the edited description clears the finding" 0 "ok (2 changed paths" 'Extends .codacy.yml for src/hidden.go.'
 
 if [ "$failed" -ne 0 ]; then
     exit 1
