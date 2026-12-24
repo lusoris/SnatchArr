@@ -14,7 +14,9 @@ inherited `SEMGREP_*` variables stripped and state stored in a temporary directo
 Both modes use bounded reads, a bounded Git listing, and checked executable paths.
 Git-local environment variables are removed from Git children, and Git discovery
 stops when `run_bounded.GROUP` is false (on Windows, without process groups for the
-listing deadline).
+listing deadline). Snapshot reads walk below the root without following a symlink, which
+needs os.open with dir_fd, O_DIRECTORY and O_NOFOLLOW; a host without them is refused
+before the first read.
 
 Copied from tekmora/discord-bot tools/ci/semgrep_scan.py (EUPL-1.2, same author)
 at commit 70642249adc9d99375b707cebe0eb756970905cc. Changed here: this paragraph,
@@ -400,14 +402,18 @@ def _read_regular_fd(fd, path, limit, before):
 
 
 def read_bounded_bytes(path, limit):
-    """Refuse symlinks and read at most limit bytes from a verified regular file."""
+    """Refuse symlinks and read at most limit bytes from a verified regular file.
+
+    O_NONBLOCK, wherever it exists, keeps the open of a FIFO from blocking, also when
+    O_NOFOLLOW is missing and the lstat check runs before the open.
+    """
     if limit < 0:
         raise BoundedReadError(f"{path}: negative byte limit {limit}")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     before = None
     try:
-        if hasattr(os, "O_NONBLOCK") and hasattr(os, "O_NOFOLLOW"):
-            flags |= os.O_NONBLOCK | os.O_NOFOLLOW
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
         else:
             before = os.lstat(path)
             if not stat.S_ISREG(before.st_mode):
@@ -743,17 +749,26 @@ def read_beneath(root, name, limit):
     return data
 
 
+def require_beneath():
+    """Refuse a host whose os.open cannot read below the root without following symlinks."""
+    if not beneath_supported():
+        raise ScanError(
+            "snapshot reads need os.open with dir_fd, O_DIRECTORY and O_NOFOLLOW, "
+            "so that no parent symlink is followed; this host lacks them"
+        )
+
+
 def read_scan_input(root, name):
     """Read a rule configuration, fixture, or Go target using its byte limit.
 
-    Where os.open takes dir_fd (POSIX), the read walks name below root and follows no
-    symlink in any component; elsewhere (Windows) read_bounded_bytes refuses a symlink
-    in the final component only.
+    The read walks name below root and follows no symlink in any component. A host
+    without that support is refused (require_beneath runs before the first snapshot
+    read), so no read falls back to a path that follows a parent symlink.
     """
     limit = MAX_CONFIG_BYTES if is_config_input(name) else MAX_TARGET_BYTES
-    if beneath_supported():
-        return read_beneath(root, name, limit)
-    return read_bounded_bytes(root / name, limit)
+    if not beneath_supported():
+        raise BoundedReadError(f"{name}: os.open takes no dir_fd here")
+    return read_beneath(root, name, limit)
 
 
 def write_snapshot(root, snapshot, names):
@@ -992,6 +1007,7 @@ def check_fixture_set(root, names):
 
 def prepare_snapshot(root, snapshot, git, git_env):
     """Copy rules, fixtures and targets into snapshot and validate rule coverage."""
+    require_beneath()
     fixture_names = fixture_paths(root)
     target_names = targets(root, git=git, git_env=git_env)
     before = write_snapshot(root, snapshot, [*fixture_names, *target_names])

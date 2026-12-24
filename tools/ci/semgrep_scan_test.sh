@@ -37,6 +37,20 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 # Refuse accidental host Docker execution while cases select their own stubs.
 export WORK
+# The caller's Git-local variables (git rev-parse --local-env-vars: GIT_DIR, GIT_INDEX_FILE,
+# which a pre-commit hook sets, and the rest) would send git init and git add of the fixture
+# repositories to the caller's repository. They are dropped for the whole test; the
+# inherited-variable case sets its own for its run only. GIT_INDEX_FILE names a decoy first:
+# the case "test setup ignores the caller's Git index" fails if a fixture writes to it.
+export GIT_INDEX_FILE="$WORK/caller-index"
+git_local_vars="$(env -i PATH="$PATH" git rev-parse --local-env-vars)"
+while IFS= read -r git_local_var; do
+  if [ -n "$git_local_var" ]; then
+    unset "$git_local_var"
+  fi
+done <<EOF
+$git_local_vars
+EOF
 mkdir -p "$WORK/refuse-docker"
 cat > "$WORK/refuse-docker/docker" <<'EOF'
 #!/bin/sh
@@ -293,6 +307,13 @@ fresh_go_and_py() {
   git -C "$1" add -A
 }
 
+fresh "$WORK/git-setup"
+if [ -e "$WORK/caller-index" ] || [ ! -f "$WORK/git-setup/.git/index" ]; then
+  echo "FAIL test setup ignores the caller's Git index: git add used GIT_INDEX_FILE" >&2
+  exit 1
+fi
+echo "ok   test setup ignores the caller's Git index"
+
 accepted=0
 refused=0
 
@@ -460,6 +481,48 @@ PY
 )" || got=$?
 check_regression "bounded open without O_NONBLOCK and O_NOFOLLOW" 0 "$got" \
   "regular file read; symlink, FIFO, directory and replacement refused" "$out"
+
+# Without O_NOFOLLOW the lstat check runs before the open; a FIFO swapped in between must
+# be refused by fstat after a non-blocking open, not block the open for want of a writer.
+got=0
+out="$(run_bounded 20 python3 -I - "$SCAN" "$root" 2>&1 <<'PY'
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+module = runpy.run_path(sys.argv[1])
+if not hasattr(os, "O_NONBLOCK"):
+    print("skip: no O_NONBLOCK here")
+    print("FIFO swapped in after lstat refused without blocking")
+    sys.exit(0)
+del os.O_NOFOLLOW
+target = Path(sys.argv[2], "swap.txt")
+target.write_bytes(b"regular\n")
+original_open = os.open
+
+
+def fifo_then_open(path, flags):
+    os.unlink(target)
+    os.mkfifo(target)
+    return original_open(path, flags)
+
+
+with patch.object(os, "open", fifo_then_open):
+    try:
+        module["read_bounded_bytes"](target, 1024)
+    except module["BoundedReadError"] as err:
+        if "not a regular file" not in str(err):
+            raise
+    else:
+        raise AssertionError("a FIFO swapped in after lstat was accepted")
+os.unlink(target)
+print("FIFO swapped in after lstat refused without blocking")
+PY
+)" || got=$?
+check_regression "bounded open without O_NOFOLLOW keeps O_NONBLOCK for a swapped-in FIFO" 0 "$got" \
+  "FIFO swapped in after lstat refused without blocking" "$out"
 
 mkdir "$WORK/git-stub"
 cat > "$WORK/git-stub/git" <<'EOF'
@@ -700,6 +763,40 @@ PY
 )" || got=$?
 check_regression "snapshot read refuses a parent symlink, .. and an absolute name" 0 "$got" \
   "snapshot reads stay below the root" "$out"
+
+# A host whose os.open takes no dir_fd (or lacks O_DIRECTORY / O_NOFOLLOW) is refused before
+# the first snapshot read, even with process groups: no read falls back to following a parent
+# symlink.
+beneath_root="$WORK/beneath-false-root"
+fresh "$beneath_root"
+got=0
+out="$(run_bounded 30 python3 -I - "$HERE" "$beneath_root" 2>&1 <<'PY'
+from pathlib import Path
+import sys
+import tempfile
+
+sys.path.insert(0, sys.argv[1])
+import run_bounded
+import semgrep_scan
+
+run_bounded.GROUP = True
+semgrep_scan.beneath_supported = lambda: False
+reads = []
+semgrep_scan.read_bounded_bytes = lambda path, limit: reads.append(str(path)) or b""
+semgrep_scan.read_beneath = lambda root, name, limit: reads.append(name) or b""
+with tempfile.TemporaryDirectory() as snapshot:
+    try:
+        semgrep_scan.prepare_snapshot(Path(sys.argv[2]), Path(snapshot), None, None)
+    except semgrep_scan.ScanError as err:
+        if reads:
+            sys.exit(f"read {reads[:3]} before the refusal")
+        print(err)
+        sys.exit(1)
+sys.exit(f"snapshot prepared without dir_fd, reads {reads[:3]}")
+PY
+)" || got=$?
+check_regression "a host without dir_fd is refused before any snapshot read" 1 "$got" \
+  "dir_fd" "$out"
 
 group_root="$WORK/group-false-root"
 fresh "$group_root"
@@ -1289,27 +1386,30 @@ import yaml
 
 source = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 for stage in ("impl", "fix"):
-    source["required_by_stage"][stage].insert(0, "ruff check tools/ci")
+    # Neither entry is the scan command; the second ends in " semgrep" like it does.
+    source["required_by_stage"][stage][0:0] = ["ruff check tools/ci", "command -v semgrep"]
 pathlib.Path(sys.argv[2]).write_text(yaml.safe_dump(source), encoding="utf-8")
 PY
 wiring_rc=0
 wiring_out="$("$PYTHON_BIN" -I "$WIRING" "$reordered_brief" 2>&1)" || wiring_rc=$?
 check_case "lane brief with a preceding command in impl and fix" 0 "$wiring_rc" "" "$wiring_out"
-"$PYTHON_BIN" -I - "$reordered_brief" "$WORK" <<'PY'
+"$PYTHON_BIN" -I - "$reordered_brief" "$WORK" "$HERE" <<'PY'
 import pathlib
 import sys
 
 import yaml
 
+sys.path.insert(0, sys.argv[3])
+from lane_brief_wiring import COMMAND
+
 source = yaml.safe_load(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 destination = pathlib.Path(sys.argv[2])
-line = next(
-    (entry for entry in source["required_by_stage"]["impl"]
-     if isinstance(entry, str) and entry.endswith(" semgrep")),
-    None,
-)
-if line is None:
-    raise AssertionError("impl has no command with the ' semgrep' suffix")
+impl = source["required_by_stage"]["impl"]
+if COMMAND not in impl:
+    raise AssertionError(f"impl lacks the required command {COMMAND!r}")
+if "command -v semgrep" not in impl[: impl.index(COMMAND)]:
+    raise AssertionError("no command ending in ' semgrep' precedes the required one")
+line = COMMAND
 prefix = line.removesuffix(" semgrep")
 review_only = {"required_by_stage": {"impl": [], "fix": [], "review": [line]}}
 missing_fix = {"required_by_stage": {"impl": [line], "fix": []}}
