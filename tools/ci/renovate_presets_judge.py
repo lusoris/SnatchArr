@@ -132,11 +132,19 @@ KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
 # Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
 BOOLEAN_RULE_KEYS: tuple[str, ...] = ("automerge", "enabled", "updateNotScheduled")
 
-EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
+# Matcher keys whose values are collected across a rule's `extends` chain, so no inherited value is lost.
+TRACKED_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes", "matchUpdateTypes")
+
+# Update types a preset rule may merge without a person; renovate.json keeps majors manual.
+AUTOMERGE_UPDATE_TYPES = frozenset({"minor", "patch", "digest", "pin", "pinDigest"})
+
+# Top-level preset keys that Renovate types as boolean, besides `enabled`.
+BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
 
 # Disabling rules of the shared preset that may reach Docker images: engine packages, engine-managed
-# files and registry names reserved by RFC 2606. Renovate patterns are not evaluated here, so only
-# these exact matchers pass; a changed list in the preset needs a change here first.
+# files and registry names reserved by RFC 2606. Only these exact matchers pass; a changed list in the
+# preset needs a change here first. A package list also passes only while no image pin of the
+# repository matches it, since a private registry or a mirrored engine image may use such a name.
 ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
     {
         "matchPackageNames": [
@@ -187,7 +195,8 @@ class RepoContext:
     repo_docker_deptypes: frozenset[str]
     repo_has_dynamic_docker_deptype: bool
     repo_docker_manager_patterns: tuple[str, ...]
-    pin_paths: tuple[str, ...]
+    pins: tuple[tuple[str, str], ...]
+    """Sorted `(path, canonical image name)` of each literal image pin outside record files."""
 
 
 @dataclass(frozen=True)
@@ -231,12 +240,14 @@ def inspect_dict_children(
     *,
     allow_rule_extends: bool,
 ) -> list[tuple[object, str]]:
-    """Validate keys of one dict node for `ignorePresets` / `extends` and return child nodes."""
+    """Validate the directive keys of one dict node and return its child nodes."""
     children: list[tuple[object, str]] = []
     for key, val in node.items():
         child_path = f"{path}.{key}" if path else key
         if key == "ignorePresets":
             raise RefusedError(f"{label}: key 'ignorePresets' at {child_path} is refused")
+        if key == "internalChecksFilter" and val != "strict":
+            raise RefusedError(f"{label}: key 'internalChecksFilter' at {child_path} must be 'strict'")
         if key == "extends":
             is_rule_ext = allow_rule_extends and child_path == "packageRules[*].extends"
             if child_path != "extends" and not is_rule_ext:
@@ -252,7 +263,7 @@ def inspect_dict_children(
 def check_nested_directives(
     root_obj: dict[str, object], label: str, *, allow_rule_extends: bool
 ) -> None:
-    """Iteratively refuse `ignorePresets` anywhere and `extends` outside modeled positions."""
+    """Refuse `ignorePresets` and a non-strict `internalChecksFilter` anywhere, stray `extends` too."""
     stack: list[tuple[object, str]] = [(root_obj, "")]
     visited = 0
     while stack:
@@ -346,7 +357,7 @@ def merge_rule_parts(
             if key == "extends":
                 continue
             merged[key] = val
-            if key in EXCLUSION_MATCHER_KEYS:
+            if key in TRACKED_MATCHER_KEYS:
                 append_unique_strings(unions.setdefault(key, []), val)
         for mkey, mvals in part_unions.items():
             append_unique_strings(unions.setdefault(mkey, []), mvals)
@@ -492,6 +503,40 @@ def is_accepted_disable(rule: dict[str, object]) -> bool:
     return rule["enabled"] is False and matchers in ACCEPTED_DISABLE_MATCHERS
 
 
+def package_entry_re(entry: str) -> re.Pattern[str]:
+    """Translate one `matchPackageNames` entry of `ACCEPTED_DISABLE_MATCHERS` (`/re/i`, `x/**`, `x`)."""
+    if entry.startswith("/"):
+        return re.compile(entry.removeprefix("/").removesuffix("/i"), re.IGNORECASE)
+    stem = entry.removesuffix("/**")
+    tail = "/" if stem != entry else r"\Z"
+    return re.compile(rf"\A{re.escape(stem)}{tail}", re.IGNORECASE)
+
+
+def refuse_disabled_pins(where: str, rule: dict[str, object], repo: RepoContext) -> None:
+    """Refuse an accepted disabling RULE whose package list matches an image pin of the repository."""
+    entries = rule.get("matchPackageNames", [])
+    if not is_str_list(entries):
+        raise ConfigError(f"{where}: matchPackageNames must be a list of strings")
+    for entry in entries:  # type: ignore[attr-defined]
+        pattern = package_entry_re(entry)
+        for path, name in repo.pins:
+            if pattern.search(name):
+                raise RefusedError(
+                    f"{where}: key 'enabled' is false for image pin {name!r} in {path!r} ({entry!r})"
+                )
+
+
+def refuse_major_automerge(
+    where: str, rule: dict[str, object], union_matchers: dict[str, tuple[str, ...]]
+) -> None:
+    """Refuse `automerge: true` unless every update type of RULE is one of the non-major types."""
+    if rule.get("automerge") is not True:
+        return
+    types = literal_matcher_values(rule, union_matchers, "matchUpdateTypes")
+    if types is None or not AUTOMERGE_UPDATE_TYPES.issuperset(types):
+        raise RefusedError(f"{where}: key 'automerge' is true beyond the non-major update types")
+
+
 def judge_preset_rule(
     preset_ref: str, rule_index: int, raw_rule: object, state: ClosureState
 ) -> None:
@@ -501,6 +546,7 @@ def judge_preset_rule(
         raise ConfigError(f"{where}: rule must be an object")
     validate_rule_keys(where, raw_rule)
     if is_accepted_disable(raw_rule):
+        refuse_disabled_pins(where, raw_rule, state.repo)
         state.rules_judged += 1
         state.excluded_reasons["accepted"] += 1
         return
@@ -512,6 +558,7 @@ def judge_preset_rule(
     final_rule = merge_rule_parts(parts)
     merged = final_rule.merged
     state.rules_judged += 1
+    refuse_major_automerge(where, merged, final_rule.union_matchers)
 
     has_disable = merged.get("enabled") is False
     bad_keys = [k for k in FORBIDDEN_DOCKER_RULE_KEYS if k in merged]
@@ -557,7 +604,7 @@ def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
     if match is None or match.group(1) in (".", ".."):
         raise RefusedError(f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>/**'")
     seg = ascii_lower(match.group(1))
-    for pin_path in repo.pin_paths:
+    for pin_path, _name in repo.pins:
         if path_has_segment(pin_path, seg):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches image pin path {pin_path!r}"
@@ -629,6 +676,15 @@ def check_top_disable_and_redirects(preset_ref: str, body: dict[str, object]) ->
         raise RefusedError(f"{preset_ref}: top-level key 'enabledManagers' is not allowed")
 
 
+def check_top_automerge(preset_ref: str, body: dict[str, object]) -> None:
+    """Refuse non-boolean merge keys and a top-level `automerge: true`, which would cover majors."""
+    for key in BOOLEAN_TOP_KEYS:
+        if key in body and not isinstance(body[key], bool):
+            raise ConfigError(f"{preset_ref}: key {key!r} must be a boolean")
+    if body.get("automerge") is True:
+        raise RefusedError(f"{preset_ref}: top-level key 'automerge' is true for major updates too")
+
+
 def is_forbidden_top_manager_block(key: str, state: ClosureState) -> bool:
     """Report whether top-level KEY is a forbidden Docker-capable built-in manager block."""
     lowered = ascii_lower(key)
@@ -643,6 +699,7 @@ def check_top_prohibited_keys(
 ) -> None:
     """Refuse top-level disable/redirect/manager blocks and keys outside `ALLOWED_PRESET_TOP_KEYS`."""
     check_top_disable_and_redirects(preset_ref, body)
+    check_top_automerge(preset_ref, body)
     for key in body:
         if is_forbidden_top_manager_block(key, state):
             raise RefusedError(
@@ -686,8 +743,6 @@ def judge_top_release_age(preset_ref: str, body: dict[str, object], state: Closu
     if sync in body and body[sync] is not True:
         raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
     state.sync_requested |= sync in body
-    if body.get("internalChecksFilter", "strict") != "strict":
-        raise RefusedError(f"{preset_ref}: top-level internalChecksFilter must be 'strict'")
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]
