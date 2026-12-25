@@ -1,0 +1,208 @@
+// SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
+//
+// SPDX-License-Identifier: EUPL-1.2
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/core/retry"
+)
+
+// brokenReply makes the scripted upstream announce more bytes than it sends.
+const brokenReply = -1
+
+// scripted answers the first requests with the given statuses and every later one with the last
+// of them. A 200 carries body.
+func scripted(t *testing.T, body []byte, statuses ...int) *mockServer {
+	t.Helper()
+	var ms mockServer
+	ms.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		answered := int(ms.requests.Add(1))
+		switch status := statuses[min(answered, len(statuses))-1]; status {
+		case http.StatusOK:
+			_, _ = w.Write(body)
+		case brokenReply:
+			w.Header().Set("Content-Length", "1000")
+			_, _ = w.Write([]byte("cut"))
+		default:
+			w.WriteHeader(status)
+		}
+	}))
+	t.Cleanup(ms.Close)
+	return &ms
+}
+
+// skipWaits returns a clock whose waits end at once, and the number of waits it ended.
+func skipWaits(t *testing.T) (clock.Clock, *atomic.Int32) {
+	t.Helper()
+	clk := clock.NewFake()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	var waits atomic.Int32
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 2 * maxAttempts {
+			if clk.BlockUntilContext(ctx, 1) != nil {
+				return
+			}
+			waits.Add(1)
+			clk.Advance(time.Minute)
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return clk, &waits
+}
+
+func TestFetchRetries(t *testing.T) {
+	t.Parallel()
+	body := []byte(sampleSpec)
+	tests := []struct {
+		name     string
+		statuses []int
+		served   []byte
+		requests int32
+		want     string // part of the error; empty when the fetch passes
+		is       error
+	}{
+		{"503 then 200", []int{503, 200}, body, 2, "", nil},
+		{"429 then 200", []int{429, 200}, body, 2, "", nil},
+		{"a cut reply then 200", []int{brokenReply, 200}, body, 2, "", nil},
+		{"200 on the last attempt", []int{500, 502, 503, 504, 429, 200}, body, maxAttempts, "", nil},
+		{"an endless 503", []int{503}, body, maxAttempts, "HTTP 503", retry.ErrExhausted},
+		{"404 is final", []int{404, 200}, body, 1, "HTTP 404", retry.ErrPermanent},
+		{"wrong content is final", []int{200}, []byte("other"), 1, "the manifest pins " + digest(body), nil},
+		{"wrong content after a 503", []int{503, 200}, []byte("other"), 2, "the manifest pins " + digest(body), nil},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			up := scripted(t, test.served, test.statuses...)
+			clk, waits := skipWaits(t)
+			cache := filepath.Join(t.TempDir(), "cache")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			err := fetcher{client: up.Client(), clk: clk, base: up.URL, cache: cache, out: &bytes.Buffer{}}.all(ctx, []pin{fetchPin(body)})
+			if got := up.requests.Load(); got != test.requests {
+				t.Errorf("requests = %d, want %d", got, test.requests)
+			}
+			if got := waits.Load(); got != test.requests-1 {
+				t.Errorf("waits = %d, want %d", got, test.requests-1)
+			}
+			if test.want == "" {
+				if err != nil {
+					t.Fatalf("fetch: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) || (test.is != nil && !errors.Is(err, test.is)) {
+				t.Fatalf("fetch = %v, want an error with %q that is %v", err, test.want, test.is)
+			}
+			if left := entries(t, cache); len(left) != 0 {
+				t.Errorf("a failed fetch left %v in the cache", left)
+			}
+		})
+	}
+}
+
+func TestSourceManifestRetries(t *testing.T) {
+	t.Parallel()
+	upstreamBody := []byte(defaultUpstreamSpec(nil))
+	file := filepath.Join(t.TempDir(), "specs.yaml")
+	writeFile(t, file, defaultLocalSpec(digest(upstreamBody), nil))
+	tests := []struct {
+		name     string
+		statuses []int
+		served   []byte
+		requests int32
+		want     string
+	}{
+		{"503 then 200", []int{503, 200}, upstreamBody, 2, ""},
+		{"an endless 503", []int{503}, upstreamBody, maxAttempts, "HTTP 503"},
+		{"wrong content", []int{200}, []byte("other"), 1, "specs.yaml pins"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			up := scripted(t, test.served, test.statuses...)
+			clk, _ := skipWaits(t)
+			cache := filepath.Join(t.TempDir(), "cache")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			pins, err := readManifest(ctx, file, cache, up.URL, up.Client(), clk)
+			if got := up.requests.Load(); got != test.requests {
+				t.Errorf("requests = %d, want %d", got, test.requests)
+			}
+			if test.want == "" {
+				if err != nil || len(pins) != 1 {
+					t.Fatalf("readManifest = %d pin(s), %v, want one pin", len(pins), err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("readManifest = %v, want an error with %q", err, test.want)
+			}
+			if left := entries(t, cache); len(left) != 0 {
+				t.Errorf("a refused manifest left %v in the cache", left)
+			}
+		})
+	}
+}
+
+// The wait between two requests ends with the context, long before its own time is up.
+func TestRetryWaitEndsWithContext(t *testing.T) {
+	t.Parallel()
+	up := scripted(t, nil, http.StatusServiceUnavailable)
+	clk := clock.NewFake()
+	limit, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(limit)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := get(ctx, up.Client(), clk, up.URL)
+		ended <- err
+	}()
+	if err := clk.BlockUntilContext(limit, 1); err != nil {
+		t.Fatalf("no wait began: %v", err)
+	}
+	cancel()
+	if err := <-ended; !errors.Is(err, context.Canceled) {
+		t.Errorf("get = %v, want context.Canceled", err)
+	}
+	if got := up.requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+// The longest waits for one file leave most of the deadline of a run to the downloads.
+func TestRetryBudgetFitsDeadline(t *testing.T) {
+	t.Parallel()
+	policy := downloadPolicy()
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("policy: %v", err)
+	}
+	var total time.Duration
+	wait := policy.Initial
+	for range policy.MaxAttempts - 1 {
+		total += wait
+		wait = min(time.Duration(float64(wait)*policy.Multiplier), policy.Max)
+	}
+	if want := 31 * time.Second; total != want || total > deadline/3 {
+		t.Errorf("the waits add up to %s, want %s and at most a third of %s", total, want, deadline)
+	}
+}

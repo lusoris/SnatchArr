@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/golusoris/golusoris/core/clock"
 )
 
 // pin is one upstream OpenAPI spec, fixed to the bytes of one file at one commit.
@@ -134,20 +136,21 @@ var (
 // manifest from goenvoy, verifies its sha256, and joins the pins by name.
 type manifestReader struct {
 	client *http.Client
+	clk    clock.Clock
 	base   string
 	cache  string
 }
 
 // readManifest reads the local manifest and the goenvoy manifest it pins, and returns the joined
 // pins. A nil client or an empty base take the defaults of fetch.
-func readManifest(ctx context.Context, file, cache, base string, client *http.Client) ([]pin, error) {
+func readManifest(ctx context.Context, file, cache, base string, client *http.Client, clk clock.Clock) ([]pin, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
 	if base == "" {
 		base = rawBase
 	}
-	return manifestReader{client: client, base: base, cache: cache}.read(ctx, file)
+	return manifestReader{client: client, clk: clk, base: base, cache: cache}.read(ctx, file)
 }
 
 func (r manifestReader) read(ctx context.Context, file string) ([]pin, error) {
@@ -238,21 +241,9 @@ func (r manifestReader) sourceBytes(ctx context.Context, s manifestSource) ([]by
 // larger than the bound or its sha256 differs from the pin.
 func (r manifestReader) downloadSource(ctx context.Context, s manifestSource) ([]byte, error) {
 	sourceURL := s.sourceOf(r.base)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sourceURL, http.NoBody)
+	data, err := get(ctx, r.client, r.clk, sourceURL)
 	if err != nil {
-		return nil, fmt.Errorf("request %s: %w", sourceURL, err)
-	}
-	// #nosec G107 G704 -- the address is the base plus validated manifest source fields
-	reply, err := r.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", sourceURL, err)
-	}
-	data, err := body(reply)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", sourceURL, err)
-	}
-	if len(data) > maxSpecBytes {
-		return nil, fmt.Errorf("%s is larger than %d bytes; nothing was written", sourceURL, maxSpecBytes)
+		return nil, err
 	}
 	got := digest(data)
 	if got != s.SHA256 {
