@@ -31,6 +31,8 @@ MAX_RULE_STEPS = MAX_PRESETS * 8
 
 LITERAL_MATCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
+LITERAL_PATH_RE = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+
 IGNORE_SEGMENT_RE = re.compile(r"^\*\*/([A-Za-z0-9._-]+)/\*\*$")
 
 NON_DOCKER_DEP_TYPES = frozenset({"github-runner", "php2shell-runtime"})
@@ -143,8 +145,11 @@ BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
 
 # Disabling rules of the shared preset that may reach Docker images: engine packages, engine-managed
 # files and registry names reserved by RFC 2606. Only these exact matchers pass; a changed list in the
-# preset needs a change here first. A package list also passes only while no image pin of the
-# repository matches it, since a private registry or a mirrored engine image may use such a name.
+# preset needs a change here first. A set also passes only while it covers no image pin of the
+# repository: a package list is compared with the image names, since a private registry or a mirrored
+# engine image may use such a name, and a file list with the files that hold the pins.
+# `matchRepositories` is no known rule key: it passes only inside these sets, and the pins are judged
+# as if the rule applied here.
 ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
     {
         "matchPackageNames": [
@@ -153,12 +158,32 @@ ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
             "github.com/cordanaLLM/praetor/cmd/standardsctl",
             "cordanaLLM/praetor",
             "cordanaLLM/praetor/**",
+            "github.com/tekmora/praetor",
+            "github.com/tekmora/praetor/**",
+            "github.com/tekmora/praetor/cmd/standardsctl",
             "tekmora/praetor",
             "tekmora/praetor/**",
         ],
     },
     {
         "matchFileNames": [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"],
+    },
+    {
+        "matchRepositories": ["!tekmora/praetor"],
+        "matchFileNames": [
+            ".devcontainer/Dockerfile.praetor",
+            ".devcontainer/devcontainer.json",
+            ".github/workflows/praetor-api.yml",
+            ".github/workflows/praetor-docs.yml",
+            "tools/apicompat/gate/main.go",
+            "tools/figures/player.lock.json",
+            "tools/markdownlint/package-lock.json",
+            "tools/markdownlint/package.json",
+        ],
+    },
+    {
+        "matchRepositories": ["!plurano/*", "!tekmora/praetor"],
+        "matchFileNames": [".github/workflows/reuse.yml"],
     },
     {
         "matchDatasources": ["docker"],
@@ -512,18 +537,34 @@ def package_entry_re(entry: str) -> re.Pattern[str]:
     return re.compile(rf"\A{re.escape(stem)}{tail}", re.IGNORECASE)
 
 
+def disabled_pin_entry(rule: dict[str, object], path: str, name: str) -> str | None:
+    """Return the entry by which accepted RULE disables image NAME in PATH, or `None`.
+
+    Renovate combines matchers with AND and compares file names without case. The file names of the
+    accepted sets are literal paths, which `run_self_test` checks.
+    """
+    entry: str | None = None
+    files = rule.get("matchFileNames")
+    if isinstance(files, list):
+        entry = next((item for item in files if ascii_lower(item) == ascii_lower(path)), None)
+        if entry is None:
+            return None
+    packages = rule.get("matchPackageNames")
+    if isinstance(packages, list):
+        entry = next((item for item in packages if package_entry_re(item).search(name)), None)
+    return entry
+
+
 def refuse_disabled_pins(where: str, rule: dict[str, object], repo: RepoContext) -> None:
-    """Refuse an accepted disabling RULE whose package list matches an image pin of the repository."""
-    entries = rule.get("matchPackageNames", [])
-    if not is_str_list(entries):
-        raise ConfigError(f"{where}: matchPackageNames must be a list of strings")
-    for entry in entries:  # type: ignore[attr-defined]
-        pattern = package_entry_re(entry)
-        for path, name in repo.pins:
-            if pattern.search(name):
-                raise RefusedError(
-                    f"{where}: key 'enabled' is false for image pin {name!r} in {path!r} ({entry!r})"
-                )
+    """Refuse an accepted disabling RULE that covers an image pin of the repository."""
+    if "matchPackageNames" not in rule and "matchFileNames" not in rule:
+        raise ConfigError(f"{where}: accepted rule names neither packages nor files")
+    for path, name in repo.pins:
+        entry = disabled_pin_entry(rule, path, name)
+        if entry is not None:
+            raise RefusedError(
+                f"{where}: key 'enabled' is false for image pin {name!r} in {path!r} ({entry!r})"
+            )
 
 
 def refuse_major_automerge(
@@ -544,12 +585,12 @@ def judge_preset_rule(
     where = f"{preset_ref} packageRules[{rule_index}]"
     if not isinstance(raw_rule, dict):
         raise ConfigError(f"{where}: rule must be an object")
-    validate_rule_keys(where, raw_rule)
     if is_accepted_disable(raw_rule):
         refuse_disabled_pins(where, raw_rule, state.repo)
         state.rules_judged += 1
         state.excluded_reasons["accepted"] += 1
         return
+    validate_rule_keys(where, raw_rule)
     parts: list[tuple[dict[str, object], dict[str, tuple[str, ...]]]] = []
     for ext_ref in parse_extends(raw_rule):
         resolved = resolve_rule_preset(ext_ref, state, f"{where} extends")
@@ -789,3 +830,7 @@ def run_self_test() -> None:
     for value in ([], ["/docker/"], ["__proto__"], [3]):
         if literal_matcher_values({"matchManagers": value}, {}, "matchManagers") is not None:
             raise AssertionError("nonliteral matcher allowed an exclusion")
+    for accepted in ACCEPTED_DISABLE_MATCHERS:
+        for file_name in accepted.get("matchFileNames", []):
+            if LITERAL_PATH_RE.fullmatch(file_name) is None:
+                raise AssertionError(f"accepted file name {file_name!r} is no literal path")
