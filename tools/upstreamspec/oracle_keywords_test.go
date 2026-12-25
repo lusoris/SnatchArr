@@ -773,12 +773,16 @@ func TestOraclePatternDialect(t *testing.T) {
 		})
 	}
 	outside := []string{
-		`^\s$`, `^\S$`, `^.$`, `\ba`, `\Aa`, `a\z`, `(?i)^a$`, `(?i:a)`, `(?P<n>a)`, `(?=a)`, `(a)\1`, `\pL`, `\x41`,
+		`^\s$`, `^\S$`, `^.$`, `\ba`, `\Aa`, `a\z`, `(?i)^a$`, `(?i:a)`, `(?P<n>a)`, `(?=a)`, `(a)\1`, `\101`, `\pL`, `\x41`,
 		`[[:alpha:]]`, `[[:alpha:][b]`, `[]a]`, `[]a[b]`, `[^]`, `[\s]`, `[\w-a]`, `[+--]`, `^*`, `a{,2}`, `a{01}`, `a{`, `a}`, `a]`, `a**`,
 		`\-`, `\Qa\E`, `a{1001}`, `(a`, "\u00e9",
 	}
 	cases := make([]outsideSpecCase, 0, len(outside)+1)
 	for _, pattern := range outside {
+		// The YAML text check refuses some of these before the pattern check reads them.
+		if isSharedPattern(pattern) {
+			t.Errorf("isSharedPattern(%s) = true, want false", pattern)
+		}
 		cases = append(cases, outsideSpecCase{"negative " + pattern, patternSpec(pattern)})
 	}
 	cases = append(cases, outsideSpecCase{
