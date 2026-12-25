@@ -12,7 +12,7 @@ name: snatcharr
 
 services:
   postgres:
-    image: postgres:18.6-alpine@sha256:10a5c69a83035ab5239f5620d708520e8b28f5aa1f2b20143e6024532edadfb5
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
     environment:
       POSTGRES_USER: snatcharr
       POSTGRES_PASSWORD: snatcharr
@@ -52,7 +52,7 @@ services:
       - radarr-config:/config
 
   otel-collector:
-    image: otel/opentelemetry-collector-contrib:0.164.0@sha256:340c9ca6a36617084c6661bdc4f0fe92b7cda5a805d61673ec8db375fddc522b
+    image: otel/opentelemetry-collector-contrib:0.167.0@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0
     profiles: [observability]
     command: ["--config=/etc/otelcol/config.yaml"]
     volumes:
@@ -61,7 +61,7 @@ services:
       - "127.0.0.1:4317:4317"
 
   prometheus:
-    image: prom/prometheus:v3.15.1@sha256:fa3302279710be2f21a8301ec17a8b4f2301fd829bd113839b3b6b02b6f191a2
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     profiles: [observability]
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -71,7 +71,7 @@ services:
       - "127.0.0.1:9091:9090"
 
   grafana:
-    image: grafana/grafana:13.3.0@sha256:488984b716c0862639f91a698adbe2862677a5a07bad42da5f03f3030883b205
+    image: grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2
     profiles: [observability]
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"

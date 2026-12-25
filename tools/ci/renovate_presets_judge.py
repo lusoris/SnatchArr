@@ -31,6 +31,8 @@ MAX_RULE_STEPS = MAX_PRESETS * 8
 
 LITERAL_MATCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
+LITERAL_PATH_RE = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+
 IGNORE_SEGMENT_RE = re.compile(r"^\*\*/([A-Za-z0-9._-]+)/\*\*$")
 
 NON_DOCKER_DEP_TYPES = frozenset({"github-runner", "php2shell-runtime"})
@@ -46,11 +48,14 @@ ALLOWED_PRESET_TOP_KEYS = frozenset({
     "gitIgnoredAuthors",
     "gomod",
     "ignorePaths",
+    "internalChecksFilter",
     "minimumReleaseAge",
+    "minimumReleaseAgePackageManagerSync",
     "nuget",
     "osvVulnerabilityAlerts",
     "overrideDescription",
     "packageRules",
+    "platformAutomerge",
     "postUpdateOptions",
     "prHeader",
     "semanticCommits",
@@ -80,6 +85,7 @@ ALLOWED_PRESET_VULN_KEYS = frozenset({
 
 MEASURED_RULE_KEYS = frozenset({
     "allowedVersions",
+    "automerge",
     "changelogUrl",
     "commitMessageExtra",
     "commitMessageTopic",
@@ -95,6 +101,7 @@ MEASURED_RULE_KEYS = frozenset({
     "matchDatasources",
     "matchDepNames",
     "matchDepTypes",
+    "matchFileNames",
     "matchJsonata",
     "matchManagers",
     "matchPackageNames",
@@ -125,9 +132,68 @@ FORBIDDEN_DOCKER_RULE_KEYS: tuple[str, ...] = (
 KNOWN_RULE_KEYS = MEASURED_RULE_KEYS | frozenset(FORBIDDEN_DOCKER_RULE_KEYS)
 
 # Measured rule keys that Renovate 44.234.0 types as boolean; any other value is refused.
-BOOLEAN_RULE_KEYS: tuple[str, ...] = ("enabled", "updateNotScheduled")
+BOOLEAN_RULE_KEYS: tuple[str, ...] = ("automerge", "enabled", "updateNotScheduled")
 
-EXCLUSION_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes")
+# Matcher keys whose values are collected across a rule's `extends` chain, so no inherited value is lost.
+TRACKED_MATCHER_KEYS = ("matchDatasources", "matchManagers", "matchDepTypes", "matchUpdateTypes")
+
+# Update types a preset rule may merge without a person; renovate.json keeps majors manual.
+AUTOMERGE_UPDATE_TYPES = frozenset({"minor", "patch", "digest", "pin", "pinDigest"})
+
+# Top-level preset keys that Renovate types as boolean, besides `enabled`.
+BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
+
+# Disabling rules of the shared preset that may reach Docker images: engine packages, engine-managed
+# files and registry names reserved by RFC 2606. Only these exact matchers pass; a changed list in the
+# preset needs a change here first. A set also passes only while it covers no image pin of the
+# repository: a package list is compared with the image names, since a private registry or a mirrored
+# engine image may use such a name, and a file list with the files that hold the pins.
+# `matchRepositories` is no known rule key: it passes only inside these sets, and the pins are judged
+# as if the rule applied here.
+ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
+    {
+        "matchPackageNames": [
+            "github.com/cordanaLLM/praetor",
+            "github.com/cordanaLLM/praetor/**",
+            "github.com/cordanaLLM/praetor/cmd/standardsctl",
+            "cordanaLLM/praetor",
+            "cordanaLLM/praetor/**",
+            "github.com/tekmora/praetor",
+            "github.com/tekmora/praetor/**",
+            "github.com/tekmora/praetor/cmd/standardsctl",
+            "tekmora/praetor",
+            "tekmora/praetor/**",
+        ],
+    },
+    {
+        "matchFileNames": [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"],
+    },
+    {
+        "matchRepositories": ["!tekmora/praetor"],
+        "matchFileNames": [
+            ".devcontainer/Dockerfile.praetor",
+            ".devcontainer/devcontainer.json",
+            ".github/workflows/praetor-api.yml",
+            ".github/workflows/praetor-docs.yml",
+            "tools/apicompat/gate/main.go",
+            "tools/figures/player.lock.json",
+            "tools/markdownlint/package-lock.json",
+            "tools/markdownlint/package.json",
+        ],
+    },
+    {
+        "matchRepositories": ["!plurano/*", "!tekmora/praetor"],
+        "matchFileNames": [".github/workflows/reuse.yml"],
+    },
+    {
+        "matchDatasources": ["docker"],
+        "matchPackageNames": [
+            r"/^[^\/]+\.(example|invalid|test|localhost)(:[0-9]+)?\//i",
+            r"/^localhost(:[0-9]+)?\//i",
+            r"/^([^\/]+\.)?example\.(com|net|org)(:[0-9]+)?\//i",
+        ],
+    },
+)
 
 SKIP_WALK_KEYS = frozenset({"content", "onboardingConfig"})
 
@@ -150,10 +216,12 @@ class RepoContext:
     repo_rule_extends: tuple[tuple[int, tuple[str, ...]], ...]
     enabled_managers: frozenset[str] | None
     has_top_minimum_release_age: bool
+    top_minimum_release_age: object
     repo_docker_deptypes: frozenset[str]
     repo_has_dynamic_docker_deptype: bool
     repo_docker_manager_patterns: tuple[str, ...]
-    pin_paths: tuple[str, ...]
+    pins: tuple[tuple[str, str], ...]
+    """Sorted `(path, canonical image name)` of each literal image pin outside record files."""
 
 
 @dataclass(frozen=True)
@@ -174,6 +242,8 @@ class ClosureState:
     reached_presets: set[str] = field(default_factory=set)
     visited_top: set[str] = field(default_factory=set)
     resolved_rule_presets: dict[str, ResolvedRule] = field(default_factory=dict)
+    sync_requested: bool = False
+    inherited_ages: list[object] = field(default_factory=list)
     rules_judged: int = 0
     excluded_reasons: Counter[str] = field(default_factory=Counter)
 
@@ -195,12 +265,14 @@ def inspect_dict_children(
     *,
     allow_rule_extends: bool,
 ) -> list[tuple[object, str]]:
-    """Validate keys of one dict node for `ignorePresets` / `extends` and return child nodes."""
+    """Validate the directive keys of one dict node and return its child nodes."""
     children: list[tuple[object, str]] = []
     for key, val in node.items():
         child_path = f"{path}.{key}" if path else key
         if key == "ignorePresets":
             raise RefusedError(f"{label}: key 'ignorePresets' at {child_path} is refused")
+        if key == "internalChecksFilter" and val != "strict":
+            raise RefusedError(f"{label}: key 'internalChecksFilter' at {child_path} must be 'strict'")
         if key == "extends":
             is_rule_ext = allow_rule_extends and child_path == "packageRules[*].extends"
             if child_path != "extends" and not is_rule_ext:
@@ -216,7 +288,7 @@ def inspect_dict_children(
 def check_nested_directives(
     root_obj: dict[str, object], label: str, *, allow_rule_extends: bool
 ) -> None:
-    """Iteratively refuse `ignorePresets` anywhere and `extends` outside modeled positions."""
+    """Refuse `ignorePresets` and a non-strict `internalChecksFilter` anywhere, stray `extends` too."""
     stack: list[tuple[object, str]] = [(root_obj, "")]
     visited = 0
     while stack:
@@ -310,7 +382,7 @@ def merge_rule_parts(
             if key == "extends":
                 continue
             merged[key] = val
-            if key in EXCLUSION_MATCHER_KEYS:
+            if key in TRACKED_MATCHER_KEYS:
                 append_unique_strings(unions.setdefault(key, []), val)
         for mkey, mvals in part_unions.items():
             append_unique_strings(unions.setdefault(mkey, []), mvals)
@@ -448,6 +520,64 @@ def rule_exclusion_reason(
     return None
 
 
+def is_accepted_disable(rule: dict[str, object]) -> bool:
+    """Accept only `enabled: false` with exactly one matcher set of `ACCEPTED_DISABLE_MATCHERS`."""
+    matchers = {key: value for key, value in rule.items() if key.startswith("match")}
+    if set(rule) - set(matchers) - {"description"} != {"enabled"}:
+        return False
+    return rule["enabled"] is False and matchers in ACCEPTED_DISABLE_MATCHERS
+
+
+def package_entry_re(entry: str) -> re.Pattern[str]:
+    """Translate one `matchPackageNames` entry of `ACCEPTED_DISABLE_MATCHERS` (`/re/i`, `x/**`, `x`)."""
+    if entry.startswith("/"):
+        return re.compile(entry.removeprefix("/").removesuffix("/i"), re.IGNORECASE)
+    stem = entry.removesuffix("/**")
+    tail = "/" if stem != entry else r"\Z"
+    return re.compile(rf"\A{re.escape(stem)}{tail}", re.IGNORECASE)
+
+
+def disabled_pin_entry(rule: dict[str, object], path: str, name: str) -> str | None:
+    """Return the entry by which accepted RULE disables image NAME in PATH, or `None`.
+
+    Renovate combines matchers with AND and compares file names without case. The file names of the
+    accepted sets are literal paths, which `run_self_test` checks.
+    """
+    entry: str | None = None
+    files = rule.get("matchFileNames")
+    if isinstance(files, list):
+        entry = next((item for item in files if ascii_lower(item) == ascii_lower(path)), None)
+        if entry is None:
+            return None
+    packages = rule.get("matchPackageNames")
+    if isinstance(packages, list):
+        entry = next((item for item in packages if package_entry_re(item).search(name)), None)
+    return entry
+
+
+def refuse_disabled_pins(where: str, rule: dict[str, object], repo: RepoContext) -> None:
+    """Refuse an accepted disabling RULE that covers an image pin of the repository."""
+    if "matchPackageNames" not in rule and "matchFileNames" not in rule:
+        raise ConfigError(f"{where}: accepted rule names neither packages nor files")
+    for path, name in repo.pins:
+        entry = disabled_pin_entry(rule, path, name)
+        if entry is not None:
+            raise RefusedError(
+                f"{where}: key 'enabled' is false for image pin {name!r} in {path!r} ({entry!r})"
+            )
+
+
+def refuse_major_automerge(
+    where: str, rule: dict[str, object], union_matchers: dict[str, tuple[str, ...]]
+) -> None:
+    """Refuse `automerge: true` unless every update type of RULE is one of the non-major types."""
+    if rule.get("automerge") is not True:
+        return
+    types = literal_matcher_values(rule, union_matchers, "matchUpdateTypes")
+    if types is None or not AUTOMERGE_UPDATE_TYPES.issuperset(types):
+        raise RefusedError(f"{where}: key 'automerge' is true beyond the non-major update types")
+
+
 def judge_preset_rule(
     preset_ref: str, rule_index: int, raw_rule: object, state: ClosureState
 ) -> None:
@@ -455,6 +585,11 @@ def judge_preset_rule(
     where = f"{preset_ref} packageRules[{rule_index}]"
     if not isinstance(raw_rule, dict):
         raise ConfigError(f"{where}: rule must be an object")
+    if is_accepted_disable(raw_rule):
+        refuse_disabled_pins(where, raw_rule, state.repo)
+        state.rules_judged += 1
+        state.excluded_reasons["accepted"] += 1
+        return
     validate_rule_keys(where, raw_rule)
     parts: list[tuple[dict[str, object], dict[str, tuple[str, ...]]]] = []
     for ext_ref in parse_extends(raw_rule):
@@ -464,6 +599,7 @@ def judge_preset_rule(
     final_rule = merge_rule_parts(parts)
     merged = final_rule.merged
     state.rules_judged += 1
+    refuse_major_automerge(where, merged, final_rule.union_matchers)
 
     has_disable = merged.get("enabled") is False
     bad_keys = [k for k in FORBIDDEN_DOCKER_RULE_KEYS if k in merged]
@@ -509,7 +645,7 @@ def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
     if match is None or match.group(1) in (".", ".."):
         raise RefusedError(f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>/**'")
     seg = ascii_lower(match.group(1))
-    for pin_path in repo.pin_paths:
+    for pin_path, _name in repo.pins:
         if path_has_segment(pin_path, seg):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches image pin path {pin_path!r}"
@@ -581,6 +717,15 @@ def check_top_disable_and_redirects(preset_ref: str, body: dict[str, object]) ->
         raise RefusedError(f"{preset_ref}: top-level key 'enabledManagers' is not allowed")
 
 
+def check_top_automerge(preset_ref: str, body: dict[str, object]) -> None:
+    """Refuse non-boolean merge keys and a top-level `automerge: true`, which would cover majors."""
+    for key in BOOLEAN_TOP_KEYS:
+        if key in body and not isinstance(body[key], bool):
+            raise ConfigError(f"{preset_ref}: key {key!r} must be a boolean")
+    if body.get("automerge") is True:
+        raise RefusedError(f"{preset_ref}: top-level key 'automerge' is true for major updates too")
+
+
 def is_forbidden_top_manager_block(key: str, state: ClosureState) -> bool:
     """Report whether top-level KEY is a forbidden Docker-capable built-in manager block."""
     lowered = ascii_lower(key)
@@ -595,6 +740,7 @@ def check_top_prohibited_keys(
 ) -> None:
     """Refuse top-level disable/redirect/manager blocks and keys outside `ALLOWED_PRESET_TOP_KEYS`."""
     check_top_disable_and_redirects(preset_ref, body)
+    check_top_automerge(preset_ref, body)
     for key in body:
         if is_forbidden_top_manager_block(key, state):
             raise RefusedError(
@@ -604,14 +750,47 @@ def check_top_prohibited_keys(
             raise RefusedError(f"{preset_ref}: unknown top-level key {key!r}")
 
 
-def judge_top_release_age(preset_ref: str, body: dict[str, object], repo: RepoContext) -> None:
+# Prove a positive duration only for single, whole-unit waits supported by Renovate.
+POSITIVE_WAIT = re.compile(
+    r"[1-9][0-9]{0,8} *(?:years?|yrs?|y|months?|weeks?|w|days?|d|hours?|hrs?|h|"
+    r"minutes?|mins?|m|seconds?|secs?|s|milliseconds?|msecs?|ms)"
+)
+
+
+def positive_wait(age: object) -> bool:
+    """Apply the ms length limit after Renovate converts whole months to days."""
+    if not isinstance(age, str):
+        return False
+    spec = age.strip()
+    if POSITIVE_WAIT.fullmatch(spec) is None:
+        return False
+    # The nine-digit input bound keeps the converted day count below 100 characters.
+    return spec.endswith(("month", "months")) or len(spec) <= 100
+
+
+def check_sync_wait(state: ClosureState) -> None:
+    """Require a proven wait across the top-level closure when sync is enabled."""
+    if not state.sync_requested:
+        return
+    repo = state.repo
+    ages = [repo.top_minimum_release_age] if repo.has_top_minimum_release_age else state.inherited_ages
+    if not ages or not all(positive_wait(age) for age in ages):
+        raise RefusedError("package manager sync requires a positive top-level minimumReleaseAge")
+
+
+def judge_top_release_age(preset_ref: str, body: dict[str, object], state: ClosureState) -> None:
     """Validate a preset release wait unless the repository overrides its value."""
+    sync = "minimumReleaseAgePackageManagerSync"
+    if sync in body and body[sync] is not True:
+        raise RefusedError(f"{preset_ref}: top-level {sync} must be true")
+    state.sync_requested |= sync in body
     if "minimumReleaseAge" not in body:
         return
     age = body["minimumReleaseAge"]
     if age is not None and not isinstance(age, str):
         raise ConfigError(f"{preset_ref}: top-level minimumReleaseAge must be string or null")
-    if not repo.has_top_minimum_release_age and is_age_disabled(age):
+    state.inherited_ages.append(age)
+    if not state.repo.has_top_minimum_release_age and is_age_disabled(age):
         raise RefusedError(
             f"{preset_ref}: top-level minimumReleaseAge {age!r} disables the release wait"
         )
@@ -621,7 +800,7 @@ def judge_top_preset(preset_ref: str, body: dict[str, object], state: ClosureSta
     """Judge one top-context preset body against rules 3a–3f and return its `extends` list."""
     check_nested_directives(body, preset_ref, allow_rule_extends=True)
     check_top_prohibited_keys(preset_ref, body, state)
-    judge_top_release_age(preset_ref, body, state.repo)
+    judge_top_release_age(preset_ref, body, state)
     judge_top_subobjects(preset_ref, body, state.repo)
     if "ignorePaths" in body:
         judge_ignore_paths(preset_ref, body["ignorePaths"], state.repo)
@@ -651,3 +830,7 @@ def run_self_test() -> None:
     for value in ([], ["/docker/"], ["__proto__"], [3]):
         if literal_matcher_values({"matchManagers": value}, {}, "matchManagers") is not None:
             raise AssertionError("nonliteral matcher allowed an exclusion")
+    for accepted in ACCEPTED_DISABLE_MATCHERS:
+        for file_name in accepted.get("matchFileNames", []):
+            if LITERAL_PATH_RE.fullmatch(file_name) is None:
+                raise AssertionError(f"accepted file name {file_name!r} is no literal path")
