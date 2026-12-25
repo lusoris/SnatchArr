@@ -45,16 +45,38 @@ pathlib.Path(sys.argv[1], "renovate.json").write_text(json.dumps(cfg), encoding=
   (cd "$dir" && git add renovate.json)
 }
 
+# The disabling rules of the shared preset that pass when their listed names are complete.
+declare -A accepted_rules=(
+  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","github.com/tekmora/praetor","github.com/tekmora/praetor/**","github.com/tekmora/praetor/cmd/standardsctl","tekmora/praetor","tekmora/praetor/**"]}'
+  [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
+  [managed]='{"matchRepositories":["!tekmora/praetor"],"matchFileNames":[".devcontainer/Dockerfile.praetor",".devcontainer/devcontainer.json",".github/workflows/praetor-api.yml",".github/workflows/praetor-docs.yml","tools/apicompat/gate/main.go","tools/figures/player.lock.json","tools/markdownlint/package-lock.json","tools/markdownlint/package.json"]}'
+  [reuse]='{"matchRepositories":["!plurano/*","!tekmora/praetor"],"matchFileNames":[".github/workflows/reuse.yml"]}'
+  [reserved]='{"matchDatasources":["docker"],"matchPackageNames":["/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i","/^localhost(:[0-9]+)?\\//i","/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"]}'
+)
+# required_rules [KEY...]: print a JSON list of the disabling rules named by KEY of accepted_rules.
+required_rules() {
+  local key sep=''
+  printf '['
+  for key in "$@"; do
+    printf '%s%s,"enabled":false}' "$sep" "${accepted_rules[$key]%\}}"
+    sep=,
+  done
+  printf ']'
+}
+# Disabling rules that write_stub_fixtures adds after the planted ones, as the live preset holds them.
+STUB_REQUIRED="$(required_rules engine files reserved)"
+
 # write_stub_fixtures DUMP_PATH HORISTES_PATH [GROUPS_PATCH_JSON] [HORISTES_JSON]
 # [EMITTERS_JSON] [RENAMES_JSON]:
-# emit a valid stub dump JSON and horistes JSON with optional overrides.
+# emit a valid stub dump JSON and horistes JSON with optional overrides; STUB_REQUIRED is appended to
+# the horistes packageRules unless a case plants something other than a list there.
 write_stub_fixtures() {
   local dump_path="$1" horistes_path="$2"
   local groups_patch="${3:-"{}"}" horistes_json="${4:-}" emitters_json="${5:-}"
   local renames_json="${6:-}"
   python3 -I -c '
 import json, pathlib, sys
-dump_p, hor_p, g_patch, h_raw, e_raw, r_raw = sys.argv[1:7]
+dump_p, hor_p, g_patch, h_raw, e_raw, r_raw, required = sys.argv[1:8]
 groups = {
     "default": {
         "semanticCommits": {"semanticCommits": "enabled"},
@@ -97,9 +119,12 @@ dump = {
     "managerRenames": renames,
 }
 horistes = json.loads(h_raw) if h_raw else {"extends": ["config:recommended"]}
+if isinstance(horistes, dict) and isinstance(horistes.get("packageRules", []), list):
+    horistes["packageRules"] = [*horistes.get("packageRules", []), *json.loads(required)]
 pathlib.Path(dump_p).write_text(json.dumps(dump), encoding="utf-8")
 pathlib.Path(hor_p).write_text(json.dumps(horistes), encoding="utf-8")
-' "$dump_path" "$horistes_path" "$groups_patch" "$horistes_json" "$emitters_json" "$renames_json"
+' "$dump_path" "$horistes_path" "$groups_patch" "$horistes_json" "$emitters_json" "$renames_json" \
+    "$STUB_REQUIRED"
 }
 
 # expect_preset_case NAME WANT_RC NEEDLE HORISTES_JSON [GROUPS_PATCH_JSON] [REPO_DIR]
@@ -451,16 +476,16 @@ expect_preset_case "disable-deptype-with-templated-repo-mgr" 3 \
   "{}" "$REPO_DYN_DEPTYPE"
 
 # 4. Exit 0 exclusion boundaries.
-expect_preset_case "exclude-disabled-maven-manager" 0 "excluded=1 (manager=1)" \
+expect_preset_case "exclude-disabled-maven-manager" 0 "excluded=4 (accepted=3, manager=1)" \
   '{"packageRules":[{"matchManagers":["maven"],"enabled":false}]}'
-expect_preset_case "exclude-github-runner-deptype" 0 "excluded=1 (depType=1)" \
+expect_preset_case "exclude-github-runner-deptype" 0 "excluded=4 (accepted=3, depType=1)" \
   '{"packageRules":[{"matchDepTypes":["github-runner"],"matchManagers":["github-actions"],"enabled":false}]}'
-expect_preset_case "exclude-maven-datasource" 0 "excluded=1 (datasource=1)" \
+expect_preset_case "exclude-maven-datasource" 0 "excluded=4 (accepted=3, datasource=1)" \
   '{"packageRules":[{"matchDatasources":["maven"],"enabled":false}]}'
 expect_preset_case "renamed-regex-manager-refused" 3 \
   "key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"matchManagers":["regex"],"enabled":false}]}'
-expect_preset_case "unrenamed-npm-manager-excluded" 0 "excluded=1 (manager=1)" \
+expect_preset_case "unrenamed-npm-manager-excluded" 0 "excluded=4 (accepted=3, manager=1)" \
   '{"packageRules":[{"matchManagers":["npm"],"enabled":false}]}'
 
 REPO_RENAMED_ENABLED="$work/repo-renamed-enabled"
@@ -569,57 +594,100 @@ expect_preset_case "rule-key-match-file-names" 0 "renovate_presets: ok" \
   '{"packageRules":[{"matchFileNames":["docs/x.json"],"automerge":false}]}'
 expect_preset_case "match-file-names-disable" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"matchFileNames":["docs/x.json"],"enabled":false}]}'
-# The disabling rules of the shared preset pass by exact match of their matchers; one added,
-# removed or changed entry, another matcher or another key is refused again.
-declare -A accepted_rules=(
-  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","github.com/tekmora/praetor","github.com/tekmora/praetor/**","github.com/tekmora/praetor/cmd/standardsctl","tekmora/praetor","tekmora/praetor/**"]}'
-  [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
-  [managed]='{"matchRepositories":["!tekmora/praetor"],"matchFileNames":[".devcontainer/Dockerfile.praetor",".devcontainer/devcontainer.json",".github/workflows/praetor-api.yml",".github/workflows/praetor-docs.yml","tools/apicompat/gate/main.go","tools/figures/player.lock.json","tools/markdownlint/package-lock.json","tools/markdownlint/package.json"]}'
-  [reuse]='{"matchRepositories":["!plurano/*","!tekmora/praetor"],"matchFileNames":[".github/workflows/reuse.yml"]}'
-  [reserved]='{"matchDatasources":["docker"],"matchPackageNames":["/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i","/^localhost(:[0-9]+)?\\//i","/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"]}'
-)
-# disable_variants MATCHERS_JSON: print NAME and packageRules JSON per line, the accepted rule first, then its changed forms.
+# A disabling rule of the shared preset passes with every listed name and the exact scope. The preset
+# may add plain names and reorder the list; a removed or changed name, a pattern as added name,
+# another scope, another matcher or another key is refused.
+# disable_variants MATCHERS_JSON: print VERDICT, NAME and packageRules JSON per line, the listed rule first.
 disable_variants() {
   python3 -I -c '
 import json, sys
 base = json.loads(sys.argv[1])
-def emit(name, matchers, **extra):
+def emit(verdict, name, matchers, **extra):
     rule = {"description": "x", **matchers, **{"enabled": False, **extra}}
-    print(name, json.dumps({"packageRules": [rule]}, separators=(",", ":")))
-emit("exact", base)
-emit("enabled", base, enabled=True)
+    print(verdict, name, json.dumps({"packageRules": [rule]}, separators=(",", ":")))
+emit("pass", "exact", base)
+emit("enabled", "enabled", base, enabled=True)
+names_key = "matchPackageNames" if "matchPackageNames" in base else "matchFileNames"
+added = {
+    "matchPackageNames": ["renovate", "@scope/name", "mirror.gcr.io/library/postgres", "quay.io/owner/repo/**",
+                          "postgres", "Docker.io/library/**"],
+    "matchFileNames": ["Dockerfile", "deploy/other/Dockerfile"],
+}
+wide = {
+    "matchPackageNames": ["", "*", "**", "/**", "/./", "/x/i", "!postgres", "postgres*", "library/*",
+                          "library/**", "a/**/b", "a/b/***", "a/b/", "a/b\n"],
+    "matchFileNames": ["", "*", "**", "**/Dockerfile", "deploy/**", "/x/", "!Dockerfile", "deploy/", "Dockerfile\n"],
+}
+names = base[names_key]
+for index, entry in enumerate(added[names_key]):
+    emit("pass", f"plus-{index}", {**base, names_key: [*names, entry]})
+emit("pass", "plus-all", {**base, names_key: [*added[names_key], *names]})
+emit("pass", "reordered", {**base, names_key: names[::-1]})
+# The grammar of added names depends on the key alone: the two rules without a scope cover both keys.
+for index, entry in enumerate(wide[names_key] if len(base) == 1 else []):
+    emit("refused", f"wide-{index}", {**base, names_key: [*names, entry]})
+emit("refused", "not-text", {**base, names_key: [*names, 3]})
+for index in range(len(names)):
+    rest = [*names[:index], *names[index + 1 :]]
+    emit("refused", f"lacks-{index}", {**base, names_key: rest})
+emit("refused", "swapped", {**base, names_key: [*names[1:], added[names_key][0]]})
+two_files = {".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"}
 for key in base:
-    emit("added-" + key, {**base, key: [*base[key], "mirror.gcr.io/library/postgres"]})
-    emit("removed-" + key, {**base, key: base[key][:-1]})
-    emit("changed-" + key, {**base, key: ["*", *base[key][1:]]})
-    if len(base[key]) > 1:
-        emit("reordered-" + key, {**base, key: base[key][::-1]})
-    emit("without-" + key, {k: v for k, v in base.items() if k != key})
-emit("other-matcher", {**base, "matchDepNames": ["postgres"]})
-emit("redirect", base, overridePackageName="x")
-emit("extends", base, extends=["monorepo:clean"])
+    # Without its scope the longer file list is the two-file rule with added names.
+    verdict = "pass" if key == "matchRepositories" and two_files.issubset(names) else "refused"
+    emit(verdict, "without-" + key, {k: v for k, v in base.items() if k != key})
+    if key != names_key:
+        emit("refused", "scope-added-" + key, {**base, key: [*base[key], "npm"]})
+        emit("refused", "scope-removed-" + key, {**base, key: base[key][:-1]})
+        emit("refused", "scope-changed-" + key, {**base, key: ["*", *base[key][1:]]})
+emit("refused", "scope-repositories", {**base, "matchRepositories": ["!x/y"]})
+emit("refused", "other-matcher", {**base, "matchDepNames": ["postgres"]})
+emit("refused", "redirect", base, overridePackageName="x")
+emit("refused", "extends", base, extends=["monorepo:clean"])
 ' "$1"
 }
-# matchRepositories is accepted only inside its exact sets: every other rule with it has an unknown key.
+# The planted rule stands in for the live rule of its kind; the other required rules stay in place.
+# The scoped file list replaces the two-file rule, and the reuse rule is not required.
+declare -A other_rules=(
+  [engine]='files reserved' [files]='engine reserved' [managed]='engine reserved'
+  [reuse]='engine files reserved' [reserved]='engine files'
+)
+declare -A provides=([engine]='engine packages' [files]='engine files' [reserved]='reserved registries')
 for accepted in engine files managed reuse reserved; do
+  read -r -a others <<<"${other_rules[$accepted]}"
+  count=$((${#others[@]} + 1))
   variants=$(disable_variants "${accepted_rules[$accepted]}")
-  while read -r variant rules <&3; do
-    if [ "$variant" != exact ] && [[ "$rules" == *'"matchRepositories"'* ]]; then
-      expect_preset_case "accepted-disable-$accepted-$variant" 3 \
-        "packageRules[0]: unknown rule key 'matchRepositories'" "$rules"
-    elif [ "$variant" = exact ]; then
-      expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=1 (accepted=1)" "$rules"
-    elif [ "$variant" = enabled ]; then
-      expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=0" "$rules"
-    else
-      expect_preset_case "accepted-disable-$accepted-$variant" 3 \
-        "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" "$rules"
+  while read -r verdict variant rules <&3; do
+    want=3 needle="packageRules[0]: key 'enabled' is false on a Docker-reachable rule"
+    if [ "$verdict" = pass ]; then
+      want=0 needle="rules=$count, excluded=$count (accepted=$count)"
+    elif [[ "$rules" == *'"matchRepositories"'* ]]; then
+      # matchRepositories passes only inside an accepted scope: any other rule with it has an unknown key.
+      needle="packageRules[0]: unknown rule key 'matchRepositories'"
+    elif [ "$verdict" = enabled ]; then
+      needle="required disabling rule for ${provides[$accepted]} is missing"
     fi
+    STUB_REQUIRED="$(required_rules "${others[@]}")" \
+      expect_preset_case "accepted-disable-$accepted-$variant" "$want" "$needle" "$rules"
   done 3<<<"$variants"
 done
+# Each required rule has to be there. The message names the first one that is missing.
+while IFS='|' read -r name missing present; do
+  read -r -a others <<<"$present"
+  STUB_REQUIRED="$(required_rules "${others[@]}")" expect_preset_case "required-$name" 3 \
+    "refused: github>plurano/horistes: required disabling rule for $missing is missing" '{}'
+done <<'EOF'
+no-engine|engine packages|files managed reuse reserved
+no-files|engine files|engine reuse reserved
+no-reserved|reserved registries|engine files managed reuse
+none|engine packages|
+EOF
+STUB_REQUIRED="$(required_rules engine files managed reuse reserved)" expect_preset_case "required-all" 0 \
+  "rules=5, excluded=5 (accepted=5)" '{}'
 # An accepted set is refused while the repository pins an image it would disable: a package list by the
 # image name, a set without one by the file that holds the pin, never as an empty list that passes.
-# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER [FILE]]: judge that rule with IMAGE_NAME
+# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER [FILE [VARIANT]]]: judge that rule,
+# or its passing VARIANT of disable_variants instead of the exact one, with IMAGE_NAME
 # pinned in FILE between two images no accepted list names, so every pin has to be read.
 expect_pinned_case() {
   local repo="$work/repo-pinned-$1" rule file="${7:-Dockerfile}"
@@ -630,7 +698,7 @@ expect_pinned_case() {
     printf "FROM %s:1@sha256:$DIGEST\n" quay.io/first/app "$5" quay.io/last/app
   } > "$repo/$file"
   (cd "$repo" && git add -- "$file")
-  rule="$(disable_variants "${accepted_rules[$4]}" | sed -n 's/^exact //p')"
+  rule="$(disable_variants "${accepted_rules[$4]}" | sed -n "s/^pass ${8:-exact} //p")"
   expect_preset_case "pinned-$1" "$2" "$3" "$rule" '{}' "$repo"
 }
 while read -r name accepted image; do
@@ -648,15 +716,15 @@ reserved-upper-case reserved Registry.INVALID/app
 reserved-example reserved registry.example.com/app
 EOF
 while read -r name accepted image; do
-  expect_pinned_case "$name" 0 "excluded=1 (accepted=1)" "$accepted" "$image"
+  expect_pinned_case "$name" 0 "excluded=4 (accepted=4)" "$accepted" "$image"
 done <<'EOF'
 engine-longer-name engine tekmora/praetor-tools
 engine-other-host engine ghcr.io/tekmora/praetor
 reserved-real-host reserved ghcr.io/example.com/app
 reserved-similar-host reserved localhost.lan:5000/app
-files-other-path files tekmora/praetor
-managed-other-path managed tekmora/praetor
-reuse-other-path reuse tekmora/praetor
+files-other-path files quay.io/middle/app
+managed-other-path managed quay.io/middle/app
+reuse-other-path reuse quay.io/middle/app
 EOF
 while read -r name accepted file; do
   expect_pinned_case "$name" 3 "for image pin 'quay.io/first/app' in '$file'" "$accepted" quay.io/middle/app '' "$file"
@@ -669,12 +737,33 @@ managed-last-name managed tools/markdownlint/package.json
 reuse-workflow reuse .github/workflows/reuse.yml
 EOF
 while read -r name accepted file; do
-  expect_pinned_case "$name" 0 "excluded=1 (accepted=1)" "$accepted" quay.io/middle/app '' "$file"
+  expect_pinned_case "$name" 0 "excluded=4 (accepted=4)" "$accepted" quay.io/middle/app '' "$file"
 done <<'EOF'
 managed-longer-path managed sub/.devcontainer/Dockerfile.praetor
 reuse-similar-name reuse .github/workflows/reuse.yaml
 EOF
-expect_pinned_case "record-file" 0 "excluded=1 (accepted=1)" reserved localhost:5000/app $'# image-pin-check: record\n'
+# A name the preset adds is judged against the pins as well.
+# Plain names count in every spelling of a Docker Hub image.
+while read -r name image variant; do
+  expect_pinned_case "added-$name" 3 "packageRules[0]: key 'enabled' is false for image pin" \
+    engine "$image" '' Dockerfile "$variant"
+done <<'EOF'
+mirror-name mirror.gcr.io/library/postgres plus-2
+mirror-name-bare-pin postgres plus-2
+bare-name postgres plus-4
+bare-name-hub-pin docker.io/library/postgres plus-4
+subtree quay.io/owner/repo/app plus-3
+hub-subtree postgres plus-5
+EOF
+while read -r name image variant; do
+  expect_pinned_case "added-$name" 0 "excluded=4 (accepted=4)" engine "$image" '' Dockerfile "$variant"
+done <<'EOF'
+longer-name quay.io/owner/repository plus-3
+other-owner bitnami/postgres plus-5
+EOF
+expect_pinned_case "added-file" 3 "for image pin 'quay.io/first/app' in 'deploy/other/Dockerfile'" \
+  files quay.io/middle/app '' deploy/other/Dockerfile plus-1
+expect_pinned_case "record-file" 0 "excluded=4 (accepted=4)" reserved localhost:5000/app $'# image-pin-check: record\n'
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
   '{"dockerfile":{"enabled":false}}'
 expect_preset_case "top-enabled-managers" 3 "top-level key 'enabledManagers' is not allowed" \
@@ -755,7 +844,7 @@ expect_preset_case "chained-rule-preset-extends-refused" 3 \
   '{"packageRules":[{"extends":["grp:a"]}]}' \
   '{"grp":{"a":{"extends":["grp:b"]},"b":{"matchDatasources":["docker"],"enabled":false}}}'
 expect_preset_case "chained-rule-preset-extends-pass" 0 \
-  "excluded=1 (datasource=1)" \
+  "excluded=4 (accepted=3, datasource=1)" \
   '{"packageRules":[{"extends":["grp:a"]}]}' \
   '{"grp":{"a":{"extends":["grp:b"]},"b":{"matchDatasources":["maven"],"enabled":false}}}'
 expect_preset_case "rule-union-keeps-docker" 3 \
@@ -763,7 +852,7 @@ expect_preset_case "rule-union-keeps-docker" 3 \
   '{"packageRules":[{"extends":["grp:d"],"matchDatasources":["npm"],"enabled":false}]}' \
   '{"grp":{"d":{"matchDatasources":["docker"]}}}'
 expect_preset_case "rule-union-non-docker-pass" 0 \
-  "excluded=1 (datasource=1)" \
+  "excluded=4 (accepted=3, datasource=1)" \
   '{"packageRules":[{"extends":["grp:n"],"matchDatasources":["npm"],"enabled":false}]}' \
   '{"grp":{"n":{"matchDatasources":["maven"]}}}'
 expect_preset_case "nested-extends-outside-rules" 3 "key 'extends' at vulnerabilityAlerts.extends is outside allowed contexts" \
@@ -788,7 +877,7 @@ expect_preset_case "repo-rule-extends-pass" 0 \
 REPO_RULE_EXTENDS_EXCLUDED="$work/repo-rule-extends-excluded"
 write_base_repo "$REPO_RULE_EXTENDS_EXCLUDED" '{"packageRules":[{"matchPackageNames":["x"],"extends":["grp:non-docker"]}]}'
 expect_preset_case "repo-rule-extends-excluded" 0 \
-  "excluded=1 (datasource=1)" \
+  "excluded=4 (accepted=3, datasource=1)" \
   '{"extends":["config:recommended"]}' \
   '{"grp":{"non-docker":{"matchDatasources":["maven"],"enabled":false}}}' \
   "$REPO_RULE_EXTENDS_EXCLUDED"

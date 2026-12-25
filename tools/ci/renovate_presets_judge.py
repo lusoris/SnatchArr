@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 
+from image_pin_check import canonical_name
 from renovate_managers import (
     is_exact_file_pattern,
     is_non_docker_manager,
@@ -143,16 +144,40 @@ AUTOMERGE_UPDATE_TYPES = frozenset({"minor", "patch", "digest", "pin", "pinDiges
 # Top-level preset keys that Renovate types as boolean, besides `enabled`.
 BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
 
-# Disabling rules of the shared preset that may reach Docker images: engine packages, engine-managed
-# files and registry names reserved by RFC 2606. Only these exact matchers pass; a changed list in the
-# preset needs a change here first. A set also passes only while it covers no image pin of the
-# repository: a package list is compared with the image names, since a private registry or a mirrored
-# engine image may use such a name, and a file list with the files that hold the pins.
-# `matchRepositories` is no known rule key: it passes only inside these sets, and the pins are judged
-# as if the rule applied here.
-ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
-    {
-        "matchPackageNames": [
+# Names the shared preset may add to a list of `ACCEPTED_DISABLES`: a package `a/b` or a subtree
+# `a/b/**`, and a literal file path. A pattern, a negation or a whole owner (`a/**`) is refused.
+ADDED_NAME_RES: dict[str, re.Pattern[str]] = {
+    "matchPackageNames": re.compile(
+        r"@?[A-Za-z0-9][A-Za-z0-9._-]*((/[A-Za-z0-9._-]+)+(/\*\*)?)?"
+    ),
+    "matchFileNames": LITERAL_PATH_RE,
+}
+
+
+@dataclass(frozen=True)
+class AcceptedDisable:
+    """One disabling rule of the shared preset that may reach Docker images."""
+
+    provides: str
+    """Protection the rule gives; `REQUIRED_DISABLES` lists the ones the preset must hold."""
+    key: str
+    """Matcher whose list must hold every entry of `names` and may hold added names."""
+    names: tuple[str, ...]
+    scope: dict[str, list[str]] = field(default_factory=dict)
+    """Every other matcher of the rule, compared as a whole."""
+
+
+# The rules cover engine packages, engine-managed files and registry names reserved by RFC 2606.
+# A rule passes with all listed names, the exact scope and only plain added names, and only while it
+# covers no image pin of the repository: a package list is compared with the image names, since a
+# private registry or a mirrored engine image may use such a name, and a file list with the files
+# that hold the pins. `matchRepositories` is no known rule key: it passes only inside these scopes,
+# and the pins are judged as if the rule applied here.
+ACCEPTED_DISABLES: tuple[AcceptedDisable, ...] = (
+    AcceptedDisable(
+        provides="engine packages",
+        key="matchPackageNames",
+        names=(
             "github.com/cordanaLLM/praetor",
             "github.com/cordanaLLM/praetor/**",
             "github.com/cordanaLLM/praetor/cmd/standardsctl",
@@ -163,14 +188,18 @@ ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
             "github.com/tekmora/praetor/cmd/standardsctl",
             "tekmora/praetor",
             "tekmora/praetor/**",
-        ],
-    },
-    {
-        "matchFileNames": [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"],
-    },
-    {
-        "matchRepositories": ["!tekmora/praetor"],
-        "matchFileNames": [
+        ),
+    ),
+    AcceptedDisable(
+        provides="engine files",
+        key="matchFileNames",
+        names=(".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"),
+    ),
+    # The wider list with a repository scope replaces the two-file rule above, so either is enough.
+    AcceptedDisable(
+        provides="engine files",
+        key="matchFileNames",
+        names=(
             ".devcontainer/Dockerfile.praetor",
             ".devcontainer/devcontainer.json",
             ".github/workflows/praetor-api.yml",
@@ -179,21 +208,29 @@ ACCEPTED_DISABLE_MATCHERS: tuple[dict[str, list[str]], ...] = (
             "tools/figures/player.lock.json",
             "tools/markdownlint/package-lock.json",
             "tools/markdownlint/package.json",
-        ],
-    },
-    {
-        "matchRepositories": ["!plurano/*", "!tekmora/praetor"],
-        "matchFileNames": [".github/workflows/reuse.yml"],
-    },
-    {
-        "matchDatasources": ["docker"],
-        "matchPackageNames": [
+        ),
+        scope={"matchRepositories": ["!tekmora/praetor"]},
+    ),
+    AcceptedDisable(
+        provides="reuse workflow",
+        key="matchFileNames",
+        names=(".github/workflows/reuse.yml",),
+        scope={"matchRepositories": ["!plurano/*", "!tekmora/praetor"]},
+    ),
+    AcceptedDisable(
+        provides="reserved registries",
+        key="matchPackageNames",
+        names=(
             r"/^[^\/]+\.(example|invalid|test|localhost)(:[0-9]+)?\//i",
             r"/^localhost(:[0-9]+)?\//i",
             r"/^([^\/]+\.)?example\.(com|net|org)(:[0-9]+)?\//i",
-        ],
-    },
+        ),
+        scope={"matchDatasources": ["docker"]},
+    ),
 )
+
+# The reuse workflow rule is accepted but not required: the shared preset does not hold it yet.
+REQUIRED_DISABLES: tuple[str, ...] = ("engine packages", "engine files", "reserved registries")
 
 SKIP_WALK_KEYS = frozenset({"content", "onboardingConfig"})
 
@@ -246,6 +283,7 @@ class ClosureState:
     inherited_ages: list[object] = field(default_factory=list)
     rules_judged: int = 0
     excluded_reasons: Counter[str] = field(default_factory=Counter)
+    provided_disables: set[str] = field(default_factory=set)
 
 
 def is_str_list(value: object) -> bool:
@@ -520,28 +558,51 @@ def rule_exclusion_reason(
     return None
 
 
-def is_accepted_disable(rule: dict[str, object]) -> bool:
-    """Accept only `enabled: false` with exactly one matcher set of `ACCEPTED_DISABLE_MATCHERS`."""
+def accepted_disable(rule: dict[str, object]) -> AcceptedDisable | None:
+    """Return the entry of `ACCEPTED_DISABLES` that RULE holds in full, or `None`."""
     matchers = {key: value for key, value in rule.items() if key.startswith("match")}
-    if set(rule) - set(matchers) - {"description"} != {"enabled"}:
-        return False
-    return rule["enabled"] is False and matchers in ACCEPTED_DISABLE_MATCHERS
+    if set(rule) - set(matchers) - {"description"} != {"enabled"} or rule["enabled"] is not False:
+        return None
+    for accepted in ACCEPTED_DISABLES:
+        names = matchers.get(accepted.key)
+        scope = {key: value for key, value in matchers.items() if key != accepted.key}
+        if scope != accepted.scope or not is_str_list(names):
+            continue
+        added = set(names).difference(accepted.names)
+        if set(names).issuperset(accepted.names) and all(
+            ADDED_NAME_RES[accepted.key].fullmatch(name) for name in added
+        ):
+            return accepted
+    return None
+
+
+def check_required_disables(state: ClosureState) -> None:
+    """Refuse a closure whose judged rules lack one of `REQUIRED_DISABLES`."""
+    for required in REQUIRED_DISABLES:
+        if required not in state.provided_disables:
+            raise RefusedError(f"{HORISTES_REF}: required disabling rule for {required} is missing")
 
 
 def package_entry_re(entry: str) -> re.Pattern[str]:
-    """Translate one `matchPackageNames` entry of `ACCEPTED_DISABLE_MATCHERS` (`/re/i`, `x/**`, `x`)."""
+    """Translate one accepted `matchPackageNames` entry (`/re/i`, `x/**`, `x`).
+
+    The pins hold canonical names, so a plain entry loses its Docker Hub host the same way.
+    """
     if entry.startswith("/"):
         return re.compile(entry.removeprefix("/").removesuffix("/i"), re.IGNORECASE)
-    stem = entry.removesuffix("/**")
-    tail = "/" if stem != entry else r"\Z"
-    return re.compile(rf"\A{re.escape(stem)}{tail}", re.IGNORECASE)
+    name = ascii_lower(entry)
+    if name.endswith("/**"):
+        subtree = canonical_name(name.removesuffix("**") + "x").removesuffix("x")
+        return re.compile(rf"\A{re.escape(subtree)}", re.IGNORECASE)
+    return re.compile(rf"\A{re.escape(canonical_name(name))}\Z", re.IGNORECASE)
 
 
 def disabled_pin_entry(rule: dict[str, object], path: str, name: str) -> str | None:
     """Return the entry by which accepted RULE disables image NAME in PATH, or `None`.
 
     Renovate combines matchers with AND and compares file names without case. The file names of the
-    accepted sets are literal paths, which `run_self_test` checks.
+    accepted rules are literal paths: `run_self_test` checks the listed ones, `ADDED_NAME_RES` the
+    added ones.
     """
     entry: str | None = None
     files = rule.get("matchFileNames")
@@ -585,8 +646,10 @@ def judge_preset_rule(
     where = f"{preset_ref} packageRules[{rule_index}]"
     if not isinstance(raw_rule, dict):
         raise ConfigError(f"{where}: rule must be an object")
-    if is_accepted_disable(raw_rule):
+    accepted = accepted_disable(raw_rule)
+    if accepted is not None:
         refuse_disabled_pins(where, raw_rule, state.repo)
+        state.provided_disables.add(accepted.provides)
         state.rules_judged += 1
         state.excluded_reasons["accepted"] += 1
         return
@@ -830,7 +893,7 @@ def run_self_test() -> None:
     for value in ([], ["/docker/"], ["__proto__"], [3]):
         if literal_matcher_values({"matchManagers": value}, {}, "matchManagers") is not None:
             raise AssertionError("nonliteral matcher allowed an exclusion")
-    for accepted in ACCEPTED_DISABLE_MATCHERS:
-        for file_name in accepted.get("matchFileNames", []):
+    for accepted in ACCEPTED_DISABLES:
+        for file_name in accepted.names if accepted.key == "matchFileNames" else ():
             if LITERAL_PATH_RE.fullmatch(file_name) is None:
                 raise AssertionError(f"accepted file name {file_name!r} is no literal path")
