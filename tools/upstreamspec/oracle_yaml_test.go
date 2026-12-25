@@ -203,8 +203,39 @@ func (d *yamlDecoder) expandSequence(n *yaml.Node, put func(any)) ([]yamlStep, e
 	return steps, nil
 }
 
-// expandMapping reserves keys and values, decodes scalar keys via yaml.Node.Decode, and rejects
-// merge, non-scalar, explicitly null-tagged keys, or keys whose decoded spelling differs from Value.
+// yamlKey is a decoded mapping key; null marks a plain null key, which yaml.v3 drops.
+type yamlKey struct {
+	name string
+	null bool
+}
+
+// decodeYAMLKey decodes a scalar key via yaml.Node.Decode and rejects merge, non-scalar and explicitly
+// null-tagged keys, and keys whose decoded spelling differs from Value.
+func decodeYAMLKey(n *yaml.Node) (yamlKey, error) {
+	if n.Kind != yaml.ScalarNode || isMergeKey(n) {
+		return yamlKey{}, errOutsideOracle
+	}
+	if n.ShortTag() == "!!null" {
+		// yaml.v3 decode.go drops plain null keys from map[string]T, but the builder
+		// reads explicitly tagged schema keyword names from Value, so refuse those.
+		if n.Style&yaml.TaggedStyle != 0 {
+			return yamlKey{}, errOutsideOracle
+		}
+		return yamlKey{null: true}, nil
+	}
+	var name string
+	if err := n.Decode(&name); err != nil {
+		return yamlKey{}, fmt.Errorf("decode key: %w: %w", errOutsideOracle, err)
+	}
+	// The builder reads keyword names from Value; yaml.v3 decodes a !!binary key from base64.
+	if name != n.Value {
+		return yamlKey{}, errOutsideOracle
+	}
+	return yamlKey{name: name}, nil
+}
+
+// expandMapping reserves keys and values, drops plain null keys, and rejects repeated keys, which are
+// invalid YAML and would let the last value win.
 func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, error) {
 	if err := d.reserve(len(n.Content)); err != nil {
 		return nil, err
@@ -215,28 +246,19 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 		val *yaml.Node
 	}
 	entries := make([]entry, 0, pairs)
+	seen := make(map[yamlKey]bool, pairs)
 	for i := 0; i+1 < len(n.Content); i += 2 {
-		keyNode, valNode := n.Content[i], n.Content[i+1]
-		if keyNode.Kind != yaml.ScalarNode || isMergeKey(keyNode) {
+		key, err := decodeYAMLKey(n.Content[i])
+		if err != nil {
+			return nil, err
+		}
+		if seen[key] {
 			return nil, errOutsideOracle
 		}
-		if keyNode.ShortTag() == "!!null" {
-			// yaml.v3 decode.go drops plain null keys from map[string]T, but the builder
-			// reads explicitly tagged schema keyword names from Value, so refuse those.
-			if keyNode.Style&yaml.TaggedStyle != 0 {
-				return nil, errOutsideOracle
-			}
-			continue
+		seen[key] = true
+		if !key.null {
+			entries = append(entries, entry{key: key.name, val: n.Content[i+1]})
 		}
-		var key string
-		if err := keyNode.Decode(&key); err != nil {
-			return nil, fmt.Errorf("decode key: %w: %w", errOutsideOracle, err)
-		}
-		// The builder reads keyword names from Value; yaml.v3 decodes a !!binary key from base64.
-		if key != keyNode.Value {
-			return nil, errOutsideOracle
-		}
-		entries = append(entries, entry{key: key, val: valNode})
 	}
 	out := make(map[string]any, len(entries))
 	put(out)

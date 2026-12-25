@@ -238,14 +238,36 @@ func isString(val any) bool {
 	return ok
 }
 
-// isValidPattern reports whether val is a string holding a valid RE2 regular expression.
-func isValidPattern(val any) bool {
-	s, ok := val.(string)
-	if !ok {
+// Parts of sharedPattern: an escape of one character, an escape of a character set, and the
+// characters that stand for themselves outside and inside a bracketed class.
+const (
+	patternEscape    = `\\[fnrtv^$\\.*+?()\[\]{}|/]`
+	patternSetEscape = `\\[dDwW]`
+	patternLiteral   = " !\"#%&',/0-9:;<=>@A-Z_`a-z~"
+	patternMember    = `(?:[` + patternLiteral + `$()*+.?{|}]|` + patternEscape + `|\\-)`
+	patternClass     = `\[\^?(?:-|-?(?:` + patternMember + `(?:-` + patternMember + `)?|` + patternSetEscape + `)+-?)\]`
+	patternRepeat    = `(?:[*+?]|\{(?:0|[1-9][0-9]*)(?:,(?:0|[1-9][0-9]*)?)?\})\??`
+)
+
+// sharedPattern matches the expressions that Go and ECMA-262 (flag u, the dialect of JSON Schema)
+// read the same way. It is an allow-list: `.`, `\s` and `\b` stand for other characters in Go, inline
+// flags and POSIX classes exist only in Go, and lookaround exists only in ECMA-262.
+var sharedPattern = regexp.MustCompile(`^(?:[\^$|]|\((?:\?:)?|(?:[` + patternLiteral + `-]|` +
+	patternEscape + `|` + patternSetEscape + `|` + patternClass + `|\))(?:` + patternRepeat + `)?)*$`)
+
+// isSharedPattern reports whether pattern compiles in Go and means the same in ECMA-262.
+func isSharedPattern(pattern string) bool {
+	if !sharedPattern.MatchString(pattern) {
 		return false
 	}
-	_, err := regexp.Compile(s)
+	_, err := regexp.Compile(pattern)
 	return err == nil
+}
+
+// isValidPattern reports whether val is a string holding a pattern of the shared dialect.
+func isValidPattern(val any) bool {
+	s, ok := val.(string)
+	return ok && isSharedPattern(s)
 }
 
 // isBool reports whether val is a boolean.
@@ -407,17 +429,14 @@ func isSchemaMap(val any) bool {
 	return true
 }
 
-// isPatternSchemaMap reports whether val is a schema map whose keys are valid RE2 expressions.
+// isPatternSchemaMap reports whether val is a schema map whose keys are patterns of the shared dialect.
 func isPatternSchemaMap(val any) bool {
 	m, ok := val.(map[string]any)
 	if !ok {
 		return false
 	}
 	for pat, entry := range m {
-		if !isSchemaOrBool(entry) {
-			return false
-		}
-		if _, err := regexp.Compile(pat); err != nil {
+		if !isSchemaOrBool(entry) || !isSharedPattern(pat) {
 			return false
 		}
 	}
@@ -719,4 +738,52 @@ func TestOracleDraft07Keywords(t *testing.T) {
 		{"boundary false items empty array", "{type: array, items: false}", "{}", `[]`, true},
 		{"negative false items non-empty array", "{type: array, items: false}", "{}", `[1]`, false},
 	})
+}
+
+// patternSpec builds a sample document whose response is a string with the given pattern.
+func patternSpec(pattern string) string {
+	return fmt.Sprintf(schemaDocument("{type: string, pattern: '"+strings.ReplaceAll(pattern, "'", "''")+"'}", "{}"), "")
+}
+
+// TestOraclePatternDialect checks that patterns read the same by Go and ECMA-262 keep validating and
+// that every other pattern falls outside the oracle's domain, as a property key too.
+func TestOraclePatternDialect(t *testing.T) {
+	t.Parallel()
+	shared := []struct{ pattern, good, bad string }{
+		{`^[a-z0-9_-]{2,4}$`, `"a-1"`, `"A-1"`},
+		{`^\d+\.\d+$`, `"1.2"`, `"1x2"`},
+		{`^(?:ab|c)*?\/$`, `"abc/"`, `"abd/"`},
+		{`^[^-a]$`, `"\r"`, `"-"`},
+		{`^[$.\-\]]\W$`, `"]\u00a0"`, `"]a"`},
+		{`^(a|){0,2}[-]$`, `"aa-"`, `"aaa-"`},
+	}
+	for _, tc := range shared {
+		t.Run("positive "+tc.pattern, func(t *testing.T) {
+			t.Parallel()
+			resolved, err := exampleSchema(patternSpec(tc.pattern))
+			if err != nil {
+				t.Fatalf("exampleSchema: %v", err)
+			}
+			if err = validateExample(resolved, []byte(tc.good)); err != nil {
+				t.Errorf("validateExample(%s) = %v, want nil", tc.good, err)
+			}
+			if err = validateExample(resolved, []byte(tc.bad)); err == nil {
+				t.Errorf("validateExample(%s) = nil, want error", tc.bad)
+			}
+		})
+	}
+	outside := []string{
+		`^\s$`, `^\S$`, `^.$`, `\ba`, `\Aa`, `a\z`, `(?i)^a$`, `(?i:a)`, `(?P<n>a)`, `(?=a)`, `(a)\1`, `\pL`, `\x41`,
+		`[[:alpha:]]`, `[[:alpha:][b]`, `[]a]`, `[]a[b]`, `[^]`, `[\s]`, `[\w-a]`, `[+--]`, `^*`, `a{,2}`, `a{01}`, `a{`, `a}`, `a]`, `a**`,
+		`\-`, `\Qa\E`, `a{1001}`, `(a`, "\u00e9",
+	}
+	cases := make([]outsideSpecCase, 0, len(outside)+1)
+	for _, pattern := range outside {
+		cases = append(cases, outsideSpecCase{"negative " + pattern, patternSpec(pattern)})
+	}
+	cases = append(cases, outsideSpecCase{
+		"negative patternProperties key",
+		fmt.Sprintf(schemaDocument(`{type: object, patternProperties: {'^\s$': {type: string}}}`, "{}"), ""),
+	})
+	runOutsideOracleCases(t, cases)
 }

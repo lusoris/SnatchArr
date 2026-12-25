@@ -473,11 +473,15 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 		name, spec string
 	}{
 		{"negative merge key", "x-base: &base {type: integer}\n" + fmt.Sprintf(schemaDocument("{<<: *base}", "{}"), "")},
+		{"negative merge key in an enum value", fmt.Sprintf(schemaDocument("{enum: [{<<: {a: 1}}]}", "{}"), "")},
 		{"negative sequence key", "x-bad: {[a]: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative null-tagged keyword name in oneOf", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [~]}, {!!null type: integer}]}", "{}"), "")},
 		{"negative null-tagged key in an ignored field", "x-bad: {!!null type: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative binary-tagged keyword name in oneOf", fmt.Sprintf(schemaDocument("{oneOf: [{enum: [~]}, {!!binary dHlwZQ==: integer}]}", "{}"), "")},
 		{"negative binary-tagged key in an ignored field", "x-bad: {!!binary dHlwZQ==: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative repeated keyword", fmt.Sprintf(schemaDocument("{type: string, type: integer}", "{}"), "")},
+		{"negative repeated key in another spelling", fmt.Sprintf(schemaDocument("{enum: [{1: a, '1': b}]}", "{}"), "")},
+		{"negative repeated null key", "x-bad: {~: 1, null: 2}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative unknown keyword", fmt.Sprintf(schemaDocument("{type: string, foo: 1}", "{}"), "")},
 		{"negative nested unknown keyword", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: string, foo: 1}}}", "{}"), "")},
