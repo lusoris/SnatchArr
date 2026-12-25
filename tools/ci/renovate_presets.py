@@ -422,23 +422,23 @@ def extract_repo_rule_extends(
     return tuple(collected)
 
 
-def load_non_record_pin_paths(repo_root: Path) -> tuple[str, ...]:
-    """Return sorted relative file paths holding non-record literal image pins in REPO_ROOT."""
+def load_non_record_pins(repo_root: Path) -> tuple[tuple[str, str], ...]:
+    """Return sorted `(relative path, canonical name)` of non-record literal image pins in REPO_ROOT."""
     pins_by_key = image_pin_check.load_pins(repo_root)
-    paths: set[str] = set()
-    for (_canonical, _tag, is_record), digests in pins_by_key.items():
+    pins: set[tuple[str, str]] = set()
+    for (canonical, _tag, is_record), digests in pins_by_key.items():
         if is_record:
             continue
         for locs in digests.values():
             for loc in locs:
-                paths.add(loc.rsplit(":", 1)[0])
-    return tuple(sorted(paths))
+                pins.add((loc.rsplit(":", 1)[0], canonical))
+    return tuple(sorted(pins))
 
 
 def load_repo_context(
     repo_root: Path, manager_renames: dict[str, dict[str, str]]
 ) -> RepoContext:
-    """Load `renovate.json` and tracked non-record image pin paths from REPO_ROOT."""
+    """Load `renovate.json` and tracked non-record image pins from REPO_ROOT."""
     cfg_path = repo_root / "renovate.json"
     repo_cfg = load_json_object(
         read_bounded_file(cfg_path, MAX_HTTP_BYTES, str(cfg_path)), str(cfg_path)
@@ -454,7 +454,6 @@ def load_repo_context(
         else frozenset(ascii_lower(enabled_renames.get(m, m)) for m in raw_enabled)
     )
     deptypes, dynamic_dt, mgr_patterns = inspect_repo_custom_managers(repo_cfg)
-    pin_paths = load_non_record_pin_paths(repo_root)
     return RepoContext(
         top_extends=top_extends,
         repo_rule_extends=rule_extends,
@@ -464,7 +463,7 @@ def load_repo_context(
         repo_docker_deptypes=deptypes,
         repo_has_dynamic_docker_deptype=dynamic_dt,
         repo_docker_manager_patterns=mgr_patterns,
-        pin_paths=pin_paths,
+        pins=load_non_record_pins(repo_root),
     )
 
 
