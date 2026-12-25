@@ -32,7 +32,9 @@ MAX_RULE_STEPS = MAX_PRESETS * 8
 
 LITERAL_MATCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-LITERAL_PATH_RE = re.compile(r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
+# Renovate resolves `.` and `..` segments of a pattern, so `x/../Dockerfile` names `Dockerfile`.
+NO_DOT_SEGMENT = r"(?!(?:.*/)?\.{1,2}(?:/|\Z))"
+LITERAL_PATH_RE = re.compile(NO_DOT_SEGMENT + r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
 IGNORE_SEGMENT_RE = re.compile(r"^\*\*/([A-Za-z0-9._-]+)/\*\*$")
 
@@ -145,13 +147,13 @@ AUTOMERGE_UPDATE_TYPES = frozenset({"minor", "patch", "digest", "pin", "pinDiges
 BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
 
 # Names the shared preset may add to a list of `ACCEPTED_DISABLES`: a package `a/b` or a subtree
-# `a/b/**`, and a literal file path. A pattern, a negation or a whole owner (`a/**`, or
-# `host/a/**` where the first part is a registry or forge host) is refused.
+# `a/b/**`, and a literal file path. A pattern, a negation, a `.` or `..` segment or a whole owner
+# (`a/**`, or `host/a/**` where the first part is a registry or forge host) is refused.
 ADDED_NAME_RES: dict[str, re.Pattern[str]] = {
     "matchPackageNames": re.compile(
-        r"@?[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*"
+        NO_DOT_SEGMENT + r"(?:@?[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*"
         r"|(?!(?i:localhost)/)@?[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9._-]+)+/\*\*"
-        r"|[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+){2,}/\*\*"
+        r"|[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+){2,}/\*\*)"
     ),
     "matchFileNames": LITERAL_PATH_RE,
 }

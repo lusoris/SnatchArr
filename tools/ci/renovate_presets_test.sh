@@ -616,8 +616,10 @@ added = {
 wide = {
     "matchPackageNames": ["", "*", "**", "/**", "/./", "/x/i", "!postgres", "postgres*", "library/*",
                           "library/**", "a/**/b", "a/b/***", "a/b/", "a/b\n", "ghcr.io/owner/**",
-                          "docker.io/library/**", "Localhost/app/**"],
-    "matchFileNames": ["", "*", "**", "**/Dockerfile", "deploy/**", "/x/", "!Dockerfile", "deploy/", "Dockerfile\n"],
+                          "docker.io/library/**", "Localhost/app/**", "a/b/../**", "a/b/../../**", "a/./b",
+                          "x/../postgres", "a/b/..", "a/b/."],
+    "matchFileNames": ["", "*", "**", "**/Dockerfile", "deploy/**", "/x/", "!Dockerfile", "deploy/", "Dockerfile\n",
+                       "x/../Dockerfile", "./Dockerfile", "deploy/./Dockerfile", ".", "..", "deploy/.."],
 }
 names = base[names_key]
 for index, entry in enumerate(added[names_key]):
