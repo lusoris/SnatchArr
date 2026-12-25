@@ -545,6 +545,10 @@ expect_preset_case "top-automerge-true" 3 "top-level key 'automerge' is true for
 beyond="packageRules[0]: key 'automerge' is true beyond the non-major update types"
 expect_preset_case "rule-automerge-major" 3 "$beyond" \
   '{"packageRules":[{"matchUpdateTypes":["minor","major"],"automerge":true}]}'
+for update_type in replacement rollback bump lockFileMaintenance; do
+  expect_preset_case "rule-automerge-$update_type" 3 "$beyond" \
+    "{\"packageRules\":[{\"matchUpdateTypes\":[\"minor\",\"$update_type\"],\"automerge\":true}]}"
+done
 expect_preset_case "rule-automerge-every-type" 3 "$beyond" \
   '{"packageRules":[{"matchManagers":["npm"],"automerge":true}]}'
 expect_preset_case "rule-automerge-inherited-major" 3 "$beyond" \
@@ -586,6 +590,8 @@ for key in base:
     emit("added-" + key, {**base, key: [*base[key], "mirror.gcr.io/library/postgres"]})
     emit("removed-" + key, {**base, key: base[key][:-1]})
     emit("changed-" + key, {**base, key: ["*", *base[key][1:]]})
+    if len(base[key]) > 1:
+        emit("reordered-" + key, {**base, key: base[key][::-1]})
     emit("without-" + key, {k: v for k, v in base.items() if k != key})
 emit("other-matcher", {**base, "matchDepNames": ["postgres"]})
 emit("redirect", base, overridePackageName="x")
@@ -606,11 +612,15 @@ for accepted in engine files reserved; do
   done 3<<<"$variants"
 done
 # An accepted package list is refused while the repository pins an image it would disable.
-# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER]: judge that rule with IMAGE_NAME pinned.
+# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER]: judge that rule with IMAGE_NAME pinned
+# between two images no accepted list names, so every pin has to be read.
 expect_pinned_case() {
   local repo="$work/repo-pinned-$1" rule
   write_base_repo "$repo"
-  printf '%sFROM %s:1@sha256:%s\n' "${6:-}" "$5" "$DIGEST" > "$repo/Dockerfile"
+  {
+    printf '%s' "${6:-}"
+    printf "FROM %s:1@sha256:$DIGEST\n" quay.io/first/app "$5" quay.io/last/app
+  } > "$repo/Dockerfile"
   (cd "$repo" && git add Dockerfile)
   rule="$(disable_variants "${accepted_rules[$4]}" | sed -n 's/^exact //p')"
   expect_preset_case "pinned-$1" "$2" "$3" "$rule" '{}' "$repo"
