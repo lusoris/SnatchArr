@@ -610,12 +610,13 @@ emit("enabled", "enabled", base, enabled=True)
 names_key = "matchPackageNames" if "matchPackageNames" in base else "matchFileNames"
 added = {
     "matchPackageNames": ["renovate", "@scope/name", "mirror.gcr.io/library/postgres", "quay.io/owner/repo/**",
-                          "postgres", "Docker.io/library/**"],
+                          "postgres", "Docker.io/owner/repo/**", "owner/repo/**"],
     "matchFileNames": ["Dockerfile", "deploy/other/Dockerfile"],
 }
 wide = {
     "matchPackageNames": ["", "*", "**", "/**", "/./", "/x/i", "!postgres", "postgres*", "library/*",
-                          "library/**", "a/**/b", "a/b/***", "a/b/", "a/b\n"],
+                          "library/**", "a/**/b", "a/b/***", "a/b/", "a/b\n", "ghcr.io/owner/**",
+                          "docker.io/library/**", "Localhost/app/**"],
     "matchFileNames": ["", "*", "**", "**/Dockerfile", "deploy/**", "/x/", "!Dockerfile", "deploy/", "Dockerfile\n"],
 }
 names = base[names_key]
@@ -753,13 +754,13 @@ mirror-name-bare-pin postgres plus-2
 bare-name postgres plus-4
 bare-name-hub-pin docker.io/library/postgres plus-4
 subtree quay.io/owner/repo/app plus-3
-hub-subtree postgres plus-5
+hub-subtree owner/repo/app plus-5
 EOF
 while read -r name image variant; do
   expect_pinned_case "added-$name" 0 "excluded=4 (accepted=4)" engine "$image" '' Dockerfile "$variant"
 done <<'EOF'
 longer-name quay.io/owner/repository plus-3
-other-owner bitnami/postgres plus-5
+other-owner bitnami/repo/app plus-5
 EOF
 expect_pinned_case "added-file" 3 "for image pin 'quay.io/first/app' in 'deploy/other/Dockerfile'" \
   files quay.io/middle/app '' deploy/other/Dockerfile plus-1

@@ -145,10 +145,13 @@ AUTOMERGE_UPDATE_TYPES = frozenset({"minor", "patch", "digest", "pin", "pinDiges
 BOOLEAN_TOP_KEYS: tuple[str, ...] = ("automerge", "platformAutomerge")
 
 # Names the shared preset may add to a list of `ACCEPTED_DISABLES`: a package `a/b` or a subtree
-# `a/b/**`, and a literal file path. A pattern, a negation or a whole owner (`a/**`) is refused.
+# `a/b/**`, and a literal file path. A pattern, a negation or a whole owner (`a/**`, or
+# `host/a/**` where the first part is a registry or forge host) is refused.
 ADDED_NAME_RES: dict[str, re.Pattern[str]] = {
     "matchPackageNames": re.compile(
-        r"@?[A-Za-z0-9][A-Za-z0-9._-]*((/[A-Za-z0-9._-]+)+(/\*\*)?)?"
+        r"@?[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)*"
+        r"|(?!(?i:localhost)/)@?[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9._-]+)+/\*\*"
+        r"|[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+){2,}/\*\*"
     ),
     "matchFileNames": LITERAL_PATH_RE,
 }
