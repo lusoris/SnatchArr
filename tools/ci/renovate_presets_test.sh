@@ -569,11 +569,13 @@ expect_preset_case "rule-key-match-file-names" 0 "renovate_presets: ok" \
   '{"packageRules":[{"matchFileNames":["docs/x.json"],"automerge":false}]}'
 expect_preset_case "match-file-names-disable" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
   '{"packageRules":[{"matchFileNames":["docs/x.json"],"enabled":false}]}'
-# The three disabling rules of the shared preset pass by exact match of their matchers; one added,
+# The disabling rules of the shared preset pass by exact match of their matchers; one added,
 # removed or changed entry, another matcher or another key is refused again.
 declare -A accepted_rules=(
   [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","tekmora/praetor","tekmora/praetor/**"]}'
   [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
+  [managed]='{"matchRepositories":["!tekmora/praetor"],"matchFileNames":[".devcontainer/Dockerfile.praetor",".devcontainer/devcontainer.json",".github/workflows/praetor-api.yml",".github/workflows/praetor-docs.yml","tools/apicompat/gate/main.go","tools/figures/player.lock.json","tools/markdownlint/package-lock.json","tools/markdownlint/package.json"]}'
+  [reuse]='{"matchRepositories":["!plurano/*","!tekmora/praetor"],"matchFileNames":[".github/workflows/reuse.yml"]}'
   [reserved]='{"matchDatasources":["docker"],"matchPackageNames":["/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i","/^localhost(:[0-9]+)?\\//i","/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"]}'
 )
 # disable_variants MATCHERS_JSON: print NAME and packageRules JSON per line, the accepted rule first, then its changed forms.
@@ -598,10 +600,14 @@ emit("redirect", base, overridePackageName="x")
 emit("extends", base, extends=["monorepo:clean"])
 ' "$1"
 }
-for accepted in engine files reserved; do
+# matchRepositories is accepted only inside its exact sets: every other rule with it has an unknown key.
+for accepted in engine files managed reuse reserved; do
   variants=$(disable_variants "${accepted_rules[$accepted]}")
   while read -r variant rules <&3; do
-    if [ "$variant" = exact ]; then
+    if [ "$variant" != exact ] && [[ "$rules" == *'"matchRepositories"'* ]]; then
+      expect_preset_case "accepted-disable-$accepted-$variant" 3 \
+        "packageRules[0]: unknown rule key 'matchRepositories'" "$rules"
+    elif [ "$variant" = exact ]; then
       expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=1 (accepted=1)" "$rules"
     elif [ "$variant" = enabled ]; then
       expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=0" "$rules"
@@ -611,17 +617,19 @@ for accepted in engine files reserved; do
     fi
   done 3<<<"$variants"
 done
-# An accepted package list is refused while the repository pins an image it would disable.
-# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER]: judge that rule with IMAGE_NAME pinned
-# between two images no accepted list names, so every pin has to be read.
+# An accepted set is refused while the repository pins an image it would disable: a package list by the
+# image name, a set without one by the file that holds the pin, never as an empty list that passes.
+# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER [FILE]]: judge that rule with IMAGE_NAME
+# pinned in FILE between two images no accepted list names, so every pin has to be read.
 expect_pinned_case() {
-  local repo="$work/repo-pinned-$1" rule
+  local repo="$work/repo-pinned-$1" rule file="${7:-Dockerfile}"
   write_base_repo "$repo"
+  mkdir -p "$repo/$(dirname "$file")"
   {
     printf '%s' "${6:-}"
     printf "FROM %s:1@sha256:$DIGEST\n" quay.io/first/app "$5" quay.io/last/app
-  } > "$repo/Dockerfile"
-  (cd "$repo" && git add Dockerfile)
+  } > "$repo/$file"
+  (cd "$repo" && git add -- "$file")
   rule="$(disable_variants "${accepted_rules[$4]}" | sed -n 's/^exact //p')"
   expect_preset_case "pinned-$1" "$2" "$3" "$rule" '{}' "$repo"
 }
@@ -646,6 +654,24 @@ engine-other-host engine ghcr.io/tekmora/praetor
 reserved-real-host reserved ghcr.io/example.com/app
 reserved-similar-host reserved localhost.lan:5000/app
 files-other-path files tekmora/praetor
+managed-other-path managed tekmora/praetor
+reuse-other-path reuse tekmora/praetor
+EOF
+while read -r name accepted file; do
+  expect_pinned_case "$name" 3 "for image pin 'quay.io/first/app' in '$file'" "$accepted" quay.io/middle/app '' "$file"
+done <<'EOF'
+files-dockerfile files .devcontainer/Dockerfile.praetor
+files-upper-case files .devcontainer/DOCKERFILE.praetor
+managed-dockerfile managed .devcontainer/Dockerfile.praetor
+managed-workflow managed .github/workflows/praetor-docs.yml
+managed-last-name managed tools/markdownlint/package.json
+reuse-workflow reuse .github/workflows/reuse.yml
+EOF
+while read -r name accepted file; do
+  expect_pinned_case "$name" 0 "excluded=1 (accepted=1)" "$accepted" quay.io/middle/app '' "$file"
+done <<'EOF'
+managed-longer-path managed sub/.devcontainer/Dockerfile.praetor
+reuse-similar-name reuse .github/workflows/reuse.yaml
 EOF
 expect_pinned_case "record-file" 0 "excluded=1 (accepted=1)" reserved localhost:5000/app $'# image-pin-check: record\n'
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
