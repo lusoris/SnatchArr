@@ -53,9 +53,9 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 160
+MAX_CASES = 200
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 32
+MAX_TIMING_CASES = 36
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
@@ -83,6 +83,13 @@ F6_TIMING_UNIT = " /gmake"
 # The separator make-line pattern before its assignment values and options had a length bound:
 # every ";" restarted a scan of the rest of the brief.
 OLD_SEPARATOR_PATTERN = r"(?m)(?:&&|\|\|?|;|\()[ \t]*+(?:(?:\w++=\S*+|env|sudo|exec|time|timeout|nice|-\S++|\d++\w?+)[ \t]++){0,9}+(?:[\w./-]*/)?g?make(?![ \t]+(?:sure|the|an?|it|each|every|this|that|all)\b)(?=[ \t)]|$)"
+
+# The value of an assignment, from its "=": the one form every pattern with an assignment shares.
+ASSIGNMENT_VALUE = r'''=(?:[^\s&|;()"'=]|"[^"\n]*"|'[^'\n]*'|\((?:[^()\n]|\([^()\n]*\))*+\))*+'''
+# The same value while an unpaired ")" was a plain character: every "=" restarted a scan of the rest.
+OLD_VALUE_PATTERN = (
+    r"\S" + ASSIGNMENT_VALUE.replace("|;()", "|;(") + r"\s++(?:[\w./-]*/)?g?make"
+)
 
 
 class ConfigError(ValueError):
@@ -113,7 +120,7 @@ REFUSE_CASES = (
     ),
     ("bare make span", "`make`", 1),
     ("make directory flag and lint target", "`cd api && make -C api lint`", None),
-    ("make after assignment", "`FOO=1 make test`", 1),
+    ("make after assignment", "`FOO=1 make test`", None),
     ("make after timeout", "`timeout 60 make test`", 1),
     ("gmake span", "`gmake`", 1),
     ("absolute make path", "`/usr/bin/make check`", 1),
@@ -124,7 +131,7 @@ REFUSE_CASES = (
     ("lefthook run", "lefthook run pre-push", 3),
     ("pre-commit run", "pre-commit run --all-files", 3),
     ("shell fenced make line", "```sh\nmake lint\n```", 4),
-    ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", 4),
+    ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", None),
     ("indented make line", "    make lint", 4),
     ("console prompted py-lint line", "```console\n$ make py-lint\n```", 4),
     (
@@ -195,9 +202,9 @@ REFUSE_CASES = (
     ("make after go build and", "go build ./... && make lint", 7),
     ("make after or", "false || make lint", 7),
     ("env make line", "env make lint", 4),
-    ("env assignment make line", "env VAR=value make lint", 4),
+    ("env assignment make line", "env VAR=value make lint", 13),
     ("timeout env make line", "timeout 5s env make lint", 4),
-    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 7),
+    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 14),
     ("sudo flag make after pipe", "a | sudo -E make lint", 7),
     (
         "return file condition on next line",
@@ -205,18 +212,18 @@ REFUSE_CASES = (
         11,
     ),
     ("env unset make line", "env -u HOME make lint", 4),
-    ("env unset make after and", "cd api && env -u HOME make lint", 13),
+    ("env unset make after and", "cd api && env -u HOME make lint", 7),
     ("env directory make line", "env -C api make lint", 4),
-    ("env directory make after semicolon", "cd x; env -C api make lint", 13),
+    ("env directory make after semicolon", "cd x; env -C api make lint", 7),
     ("sudo user make line", "sudo -u root make lint", 4),
-    ("sudo user make after or", "a || sudo -u root make lint", 13),
+    ("sudo user make after or", "a || sudo -u root make lint", 7),
     ("nohup make line", "nohup make lint", 4),
-    ("nohup make after and", "a && nohup make lint", 13),
+    ("nohup make after and", "a && nohup make lint", 7),
     ("command make line", "command make lint", 4),
-    ("command make after pipe", "a | command make lint", 13),
-    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 14),
-    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 14),
-    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 13),
+    ("command make after pipe", "a | command make lint", 7),
+    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 13),
+    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 13),
+    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 7),
     ("nice flag make line", "nice -n 5 make lint", 4),
     ("absolute make line", "/usr/bin/make lint", 4),
     ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 4),
@@ -239,31 +246,62 @@ REFUSE_CASES = (
     ("pnpm format script", "pnpm format", 9),
     ("pnpm run silent format", "pnpm run --silent format", 9),
     ("pnpm dir run format line", "pnpm --dir web run format", 9),
-    ("nohup env assignment make line", "nohup env X=1 make lint", 4),
+    ("nohup env assignment make line", "nohup env X=1 make lint", 13),
     ("nohup env assignment make after and", "cd x && nohup env X=1 make lint", 13),
-    ("env unset assignment make line", "env -u HOME X=1 make lint", 4),
+    ("env unset assignment make line", "env -u HOME X=1 make lint", 13),
     ("env unset assignment make after and", "cd x && env -u HOME X=1 make lint", 13),
     ("sudo user assignment make after pipe", "a | sudo -u root X=1 make lint", 13),
-    ("assignment make after and", "cd x && X=1 make lint", None),
-    ("long value 99 make line", "X=" + "a" * 99 + " make lint", 4),
-    ("long value 99 make after and", "cd x && X=" + "a" * 99 + " make lint", None),
-    ("long value 100 make line", "X=" + "a" * 100 + " make lint", 4),
-    ("long value 100 make after and", "cd x && X=" + "a" * 100 + " make lint", None),
-    ("long value 5000 make after and", "cd x && X=" + "a" * 5000 + " make lint", None),
-    ("long quoted value make line", 'X="' + "b;" * 150 + '" make lint', 4),
-    ("long quoted value make after and", 'cd x && X="' + "b;" * 150 + '" make lint', 14),
-    ("long substitution value make line", "X=$(" + "b" * 150 + ") make lint", 4),
+    ("assignment make after and", "cd x && X=1 make lint", 13),
+    ("long value 99 make line", "X=" + "a" * 99 + " make lint", 13),
+    ("long value 99 make after and", "cd x && X=" + "a" * 99 + " make lint", 13),
+    ("long value 100 make line", "X=" + "a" * 100 + " make lint", 13),
+    ("long value 100 make after and", "cd x && X=" + "a" * 100 + " make lint", 13),
+    ("long value 5000 make after and", "cd x && X=" + "a" * 5000 + " make lint", 13),
+    ("long quoted value make line", 'X="' + "b;" * 150 + '" make lint', 13),
+    ("long quoted value make after and", 'cd x && X="' + "b;" * 150 + '" make lint', 13),
+    ("long substitution value make line", "X=$(" + "b" * 150 + ") make lint", 13),
     (
         "long substitution value make after and",
         "cd x && X=$(" + "b" * 150 + ") make lint",
-        14,
+        13,
     ),
     (
         "long value env unset make after and",
         "cd x && env -u HOME X=" + "a" * 150 + " make lint",
         13,
     ),
-    ("long value nohup env make line", "nohup env X=" + "a" * 150 + " make lint", 4),
+    ("long value nohup env make line", "nohup env X=" + "a" * 150 + " make lint", 13),
+    ("wrapped substitution value", "cd x && env X=$(pwd) make lint", 13),
+    ("sudo user substitution value", "cd x && sudo -u u X=$(pwd) make lint", 13),
+    ("env unset substitution value", "cd x && env -u HOME X=$(pwd) make lint", 13),
+    (
+        "nohup double-quoted parenthesis value",
+        'cd x && nohup X="a(b)" make lint',
+        13,
+    ),
+    (
+        "command single-quoted parenthesis value",
+        "cd x && command X='a(b)' make lint",
+        13,
+    ),
+    ("double-quoted parenthesis value", 'cd x && X="a(b)" make lint', 13),
+    ("single-quoted parenthesis value", "cd x && X='a(b)' make lint", 13),
+    ("nested substitution value", "cd x && X=$(dirname $(pwd)) make lint", 13),
+    ("quoted value with a space on a line", 'X="a b" make lint', 13),
+    ("substitution value with a space on a line", "X=$(git log -1) make lint", 13),
+    ("quote inside the other quotes", "cd x && X='a \"b' make lint", 13),
+    ("quotes in the middle of a value", 'cd x && X=a"b c"d make lint', 13),
+    ("empty value", "X= make lint", 13),
+    ("assignment then make all", "X=1 make all", 13),
+    ("assignment then make all after and", "cd x && X=1 make all", 13),
+    ("equals sign in a value", "GOFLAGS=-mod=mod make lint", 13),
+    ("assignment without a separator", "then run X=1 make lint", 13),
+    ("assignment before env unset", "cd x && X=1 env -u HOME make lint", 14),
+    (
+        "substitution value before wrappers",
+        "X=$(pwd) nohup env -C api make lint",
+        14,
+    ),
 )
 ACCEPT_CASES = (
     (
@@ -372,6 +410,11 @@ ACCEPT_CASES = (
     ("long value make sure after and", "cd x && X=" + "a" * 100 + " make sure it works"),
     ("env unset assignment echo after and", "cd x && env -u HOME X=1 echo hi"),
     ("nohup env assignment make sure after and", "cd x && nohup env X=1 make sure of it"),
+    ("quoted value echo", 'cd x && X="a(b)" echo make'),
+    ("substitution value echo", "cd x && env X=$(pwd) echo hi"),
+    ("quoted value make sure", 'X="a(b)" make sure it works'),
+    ("make named inside a value", 'X="run make" go test ./...'),
+    ("makefile after a value", "X=$(pwd) makefile"),
 )
 TIMING_UNITS = (
     "`",
@@ -406,6 +449,10 @@ TIMING_UNITS = (
     ";-X",
     ';X="',
     "(X=(",
+    "(X=)",
+    "=((a)",
+    "'\"(X=",
+    "X='X=-u -u ",
 )
 TIMING_LENGTHS = (16384, 65536)
 
@@ -905,6 +952,44 @@ def replay_task(config: str) -> int:
     return CHILD_FAILED if replay_cases(compiled) else CHILD_OK
 
 
+def value_form_failure(patterns: list[str]) -> str | None:
+    """Return why the patterns hold no single assignment-value form, or None when they share one."""
+    if len(patterns) > CASE_MAX_PATTERNS:
+        raise ValueError("pattern list exceeds bound")
+    holders = [index for index, pattern in enumerate(patterns) if "=" in _bare(pattern)]
+    if holders:
+        return f"patterns {holders} hold an assignment value other than ASSIGNMENT_VALUE"
+    if not any(ASSIGNMENT_VALUE in pattern for pattern in patterns):
+        return "no pattern holds ASSIGNMENT_VALUE"
+    return None
+
+
+def _bare(pattern: str) -> str:
+    """Return the pattern without the shared value, lookarounds and character classes."""
+    rest = pattern.replace(ASSIGNMENT_VALUE, "")
+    return re.sub(r"\(\?<?[=!]|\[(?:\\.|[^\]\\])*\]", "", rest)
+
+
+def value_form_checks(patterns: list[str]) -> int:
+    """Assert the repository patterns share one value form and that a second or missing form is refused."""
+    second = [*patterns[:-1], patterns[-1].replace(ASSIGNMENT_VALUE, r"=\S*+")]
+    without = [pattern for pattern in patterns if ASSIGNMENT_VALUE not in pattern]
+    cases = (
+        ("repository patterns share it", patterns, None),
+        ("second form refused", second, "other than"),
+        ("missing form refused", without, "no pattern holds"),
+    )
+    failed = 0
+    for name, candidate, expected in cases:
+        reason = value_form_failure(candidate)
+        passed = reason is None if expected is None else expected in (reason or "")
+        print(f"{'ok   ' if passed else 'FAIL '} assignment value: {name}")
+        if not passed:
+            print(f"     got {reason}")
+            failed += 1
+    return failed
+
+
 def repository_replay_task() -> int:
     """Child task: replay the current repository patterns against all planted cases."""
     baseline = load_validated(DEFAULT_CONFIG, require_all=True)
@@ -918,7 +1003,9 @@ def repository_replay_task() -> int:
 
 def mutation_task() -> int:
     """Child task: run planted pattern mutations against the current repository config."""
-    return CHILD_FAILED if replay_mutation_checks(repository_patterns()) else CHILD_OK
+    patterns = repository_patterns()
+    failed = value_form_checks(patterns) + replay_mutation_checks(patterns)
+    return CHILD_FAILED if failed else CHILD_OK
 
 
 def timing_task(config: str) -> int:
@@ -1082,6 +1169,7 @@ def self_test() -> int:
         failed += timing_regression_witness(
             f"separator {unit}", OLD_SEPARATOR_PATTERN, unit
         )
+    failed += timing_regression_witness("unpaired parenthesis", OLD_VALUE_PATTERN, "(X=)")
     failed += unexpected_failure_check()
     failed += deadline_witness("timing", CATASTROPHIC_PATTERN)
     failed += deadline_witness("replay", REPLAY_CATASTROPHIC_PATTERN)
