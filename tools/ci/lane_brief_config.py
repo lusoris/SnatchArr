@@ -415,6 +415,8 @@ ACCEPT_CASES = (
     ("quoted value make sure", 'X="a(b)" make sure it works'),
     ("make named inside a value", 'X="run make" go test ./...'),
     ("makefile after a value", "X=$(pwd) makefile"),
+    ("makeinfo after a value and wrapper", "X=1 env makeinfo doc.texi"),
+    ("unset variable named make", "X=1 env -u make printenv"),
 )
 TIMING_UNITS = (
     "`",
