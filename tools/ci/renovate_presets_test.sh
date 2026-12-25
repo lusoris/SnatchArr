@@ -515,6 +515,139 @@ expect_preset_case "update-not-scheduled-not-boolean" 1 "packageRules[0]: key 'u
   '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":"false"}]}'
 expect_preset_case "update-not-scheduled-forbidden-docker-key" 3 "packageRules[0]: key 'overridePackageName' is not allowed on a Docker-reachable rule" \
   '{"packageRules":[{"updateNotScheduled":false,"overridePackageName":"x"}]}'
+# Keys of the shared automerge preset. A file name is no proof that a rule spares Docker images, and
+# only the strict filter keeps a release that still waits out of the proposals.
+expect_preset_case "top-key-platform-automerge" 0 "renovate_presets: ok" \
+  '{"platformAutomerge":false}'
+expect_preset_case "top-key-internal-checks-filter" 0 "renovate_presets: ok" \
+  '{"internalChecksFilter":"strict"}'
+for filter in '"none"' '"flexible"' 'null'; do
+  expect_preset_case "internal-checks-filter-${filter//\"/}" 3 "github>plurano/horistes: key 'internalChecksFilter' at internalChecksFilter must be 'strict'" \
+    "{\"internalChecksFilter\":$filter}"
+done
+# renovate.json and its rules merge after the presets, so a looser filter there would win.
+i=0
+for extra in '{"internalChecksFilter":"none"}' '{"packageRules":[{"matchManagers":["npm"],"internalChecksFilter":"flexible"}]}' \
+  '{"npm":{"internalChecksFilter":null}}'; do
+  i=$((i + 1))
+  write_base_repo "$work/repo-filter-$i" "$extra"
+  expect_preset_case "repo-internal-checks-filter-$i" 3 "renovate.json: key 'internalChecksFilter' at" \
+    '{"internalChecksFilter":"strict"}' '{}' "$work/repo-filter-$i"
+done
+write_base_repo "$work/repo-filter-strict" '{"internalChecksFilter":"strict"}'
+expect_preset_case "repo-internal-checks-filter-strict" 0 "renovate_presets: ok" '{}' '{}' "$work/repo-filter-strict"
+for key in automerge platformAutomerge; do
+  expect_preset_case "top-$key-not-boolean" 1 "key '$key' must be a boolean" "{\"$key\":\"false\"}"
+done
+# Majors stay manual: a preset may grant automerge only to listed non-major update types.
+expect_preset_case "top-automerge-false" 0 "renovate_presets: ok" '{"automerge":false}'
+expect_preset_case "top-automerge-true" 3 "top-level key 'automerge' is true for major updates too" '{"automerge":true}'
+beyond="packageRules[0]: key 'automerge' is true beyond the non-major update types"
+expect_preset_case "rule-automerge-major" 3 "$beyond" \
+  '{"packageRules":[{"matchUpdateTypes":["minor","major"],"automerge":true}]}'
+for update_type in replacement rollback bump lockFileMaintenance; do
+  expect_preset_case "rule-automerge-$update_type" 3 "$beyond" \
+    "{\"packageRules\":[{\"matchUpdateTypes\":[\"minor\",\"$update_type\"],\"automerge\":true}]}"
+done
+expect_preset_case "rule-automerge-every-type" 3 "$beyond" \
+  '{"packageRules":[{"matchManagers":["npm"],"automerge":true}]}'
+expect_preset_case "rule-automerge-inherited-major" 3 "$beyond" \
+  '{"packageRules":[{"extends":["monorepo:major"],"matchUpdateTypes":["minor"],"automerge":true}]}' \
+  '{"monorepo":{"major":{"matchUpdateTypes":["major"]}}}'
+expect_preset_case "rule-automerge-inherited-grant" 3 "$beyond" \
+  '{"packageRules":[{"extends":["monorepo:merge"],"matchManagers":["npm"]}]}' \
+  '{"monorepo":{"merge":{"automerge":true}}}'
+expect_preset_case "rule-automerge-major-false" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchUpdateTypes":["major"],"automerge":false}]}'
+expect_preset_case "rule-automerge-non-major" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchUpdateTypes":["minor","patch","digest","pin","pinDigest"],"automerge":true}]}'
+expect_preset_case "rule-key-automerge" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchUpdateTypes":["minor"],"automerge":true}]}'
+expect_preset_case "rule-automerge-not-boolean" 1 "packageRules[0]: key 'automerge' must be a boolean" \
+  '{"packageRules":[{"matchUpdateTypes":["minor"],"automerge":"true"}]}'
+expect_preset_case "rule-key-match-file-names" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchFileNames":["docs/x.json"],"automerge":false}]}'
+expect_preset_case "match-file-names-disable" 3 "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" \
+  '{"packageRules":[{"matchFileNames":["docs/x.json"],"enabled":false}]}'
+# The three disabling rules of the shared preset pass by exact match of their matchers; one added,
+# removed or changed entry, another matcher or another key is refused again.
+declare -A accepted_rules=(
+  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","tekmora/praetor","tekmora/praetor/**"]}'
+  [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
+  [reserved]='{"matchDatasources":["docker"],"matchPackageNames":["/^[^\\/]+\\.(example|invalid|test|localhost)(:[0-9]+)?\\//i","/^localhost(:[0-9]+)?\\//i","/^([^\\/]+\\.)?example\\.(com|net|org)(:[0-9]+)?\\//i"]}'
+)
+# disable_variants MATCHERS_JSON: print NAME and packageRules JSON per line, the accepted rule first, then its changed forms.
+disable_variants() {
+  python3 -I -c '
+import json, sys
+base = json.loads(sys.argv[1])
+def emit(name, matchers, **extra):
+    rule = {"description": "x", **matchers, **{"enabled": False, **extra}}
+    print(name, json.dumps({"packageRules": [rule]}, separators=(",", ":")))
+emit("exact", base)
+emit("enabled", base, enabled=True)
+for key in base:
+    emit("added-" + key, {**base, key: [*base[key], "mirror.gcr.io/library/postgres"]})
+    emit("removed-" + key, {**base, key: base[key][:-1]})
+    emit("changed-" + key, {**base, key: ["*", *base[key][1:]]})
+    if len(base[key]) > 1:
+        emit("reordered-" + key, {**base, key: base[key][::-1]})
+    emit("without-" + key, {k: v for k, v in base.items() if k != key})
+emit("other-matcher", {**base, "matchDepNames": ["postgres"]})
+emit("redirect", base, overridePackageName="x")
+emit("extends", base, extends=["monorepo:clean"])
+' "$1"
+}
+for accepted in engine files reserved; do
+  variants=$(disable_variants "${accepted_rules[$accepted]}")
+  while read -r variant rules <&3; do
+    if [ "$variant" = exact ]; then
+      expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=1 (accepted=1)" "$rules"
+    elif [ "$variant" = enabled ]; then
+      expect_preset_case "accepted-disable-$accepted-$variant" 0 "rules=1, excluded=0" "$rules"
+    else
+      expect_preset_case "accepted-disable-$accepted-$variant" 3 \
+        "packageRules[0]: key 'enabled' is false on a Docker-reachable rule" "$rules"
+    fi
+  done 3<<<"$variants"
+done
+# An accepted package list is refused while the repository pins an image it would disable.
+# expect_pinned_case NAME WANT_RC NEEDLE ACCEPTED_KEY IMAGE_NAME [MARKER]: judge that rule with IMAGE_NAME pinned
+# between two images no accepted list names, so every pin has to be read.
+expect_pinned_case() {
+  local repo="$work/repo-pinned-$1" rule
+  write_base_repo "$repo"
+  {
+    printf '%s' "${6:-}"
+    printf "FROM %s:1@sha256:$DIGEST\n" quay.io/first/app "$5" quay.io/last/app
+  } > "$repo/Dockerfile"
+  (cd "$repo" && git add Dockerfile)
+  rule="$(disable_variants "${accepted_rules[$4]}" | sed -n 's/^exact //p')"
+  expect_preset_case "pinned-$1" "$2" "$3" "$rule" '{}' "$repo"
+}
+while read -r name accepted image; do
+  expect_pinned_case "$name" 3 "packageRules[0]: key 'enabled' is false for image pin" "$accepted" "$image"
+done <<'EOF'
+engine-name engine tekmora/praetor
+engine-hub-host engine docker.io/tekmora/praetor
+engine-path engine tekmora/praetor/cli
+engine-old-owner engine cordanallm/praetor
+reserved-localhost reserved localhost:5000/team/app
+reserved-localhost-no-port reserved localhost/app
+reserved-suffix reserved registry.test:5000/app
+reserved-upper-case reserved Registry.INVALID/app
+reserved-example reserved registry.example.com/app
+EOF
+while read -r name accepted image; do
+  expect_pinned_case "$name" 0 "excluded=1 (accepted=1)" "$accepted" "$image"
+done <<'EOF'
+engine-longer-name engine tekmora/praetor-tools
+engine-other-host engine ghcr.io/tekmora/praetor
+reserved-real-host reserved ghcr.io/example.com/app
+reserved-similar-host reserved localhost.lan:5000/app
+files-other-path files tekmora/praetor
+EOF
+expect_pinned_case "record-file" 0 "excluded=1 (accepted=1)" reserved localhost:5000/app $'# image-pin-check: record\n'
 expect_preset_case "top-docker-manager-block" 3 "top-level Docker-capable manager block 'dockerfile' is not allowed" \
   '{"dockerfile":{"enabled":false}}'
 expect_preset_case "top-enabled-managers" 3 "top-level key 'enabledManagers' is not allowed" \
