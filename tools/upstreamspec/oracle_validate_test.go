@@ -257,7 +257,8 @@ func oracleInPlaceVisits(s *jsonschema.Schema, n *oracleInstance, defs map[strin
 }
 
 // oracleVisitChildren bounds schema applications and instance expansion under shared allowances. It
-// checks multipleOf only for the pair it visits, so a divisor never meets a number of another branch.
+// checks multipleOf only for the pair it visits. The walk is wider than validation: it applies item
+// and property schemas to every child and visits untaken branches, which can refuse, never misjudge.
 func oracleVisitChildren(v oracleVisit, defs map[string]*jsonschema.Schema, remaining int, nodes *int) ([]oracleVisit, error) {
 	s, n := v.schema, v.instance
 	if err := exactOracleMultiple(s, n.value); err != nil {
@@ -317,7 +318,7 @@ func countOracleVisits(root *jsonschema.Schema, instance any, budget int) (int, 
 			continue
 		}
 		if active[frame.visit] {
-			return 0, errOutsideOracle
+			return 0, errOracleCycle
 		}
 		children, err := oracleVisitChildren(frame.visit, root.Defs, budget-pushed, &nodes)
 		if err != nil {
@@ -574,7 +575,8 @@ func oraclePatternProduct(t *testing.T, properties, patterns int) (*jsonschema.S
 	return &schema, instance
 }
 
-// checkOracleMultipleVisits checks that a divisor meets exactly the numbers its schema applies to.
+// checkOracleMultipleVisits checks that a divisor meets the numbers its schema applies to and no
+// number under a sibling property or a prefix index the array lacks.
 func checkOracleMultipleVisits(t *testing.T) {
 	t.Helper()
 	for _, tc := range []struct {
@@ -617,7 +619,7 @@ func checkOracleVisitCases(t *testing.T) {
 		{"positive object keywords and string names counted", `{"properties":{"a":{},"absent":{}},"patternProperties":{"x":{},"y":{}},"additionalProperties":{},"unevaluatedProperties":{},"propertyNames":{"properties":{"x":{}}}}`, `{"a":{"x":1},"b":2}`, 12, nil},
 		{"positive array keywords and prefix indices counted", `{"prefixItems":[{},{},{}],"items":{},"contains":{},"unevaluatedItems":{}}`, `[1,2]`, 9, nil},
 		{"positive descending reference cycle terminates", `{"$ref":"#/$defs/A","$defs":{"A":{"properties":{"next":{"$ref":"#/$defs/A"}}}}}`, `{"next":{"next":null}}`, 6, nil},
-		{"negative in-place reference cycle", `{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}`, `1`, 0, errOutsideOracle},
+		{"negative in-place reference cycle", `{"$ref":"#/$defs/A","$defs":{"A":{"$ref":"#/$defs/A"}}}`, `1`, 0, errOracleCycle},
 		{"negative reference outside defs", `{"$ref":"#/else/A"}`, `1`, 0, errOutsideOracle},
 		{"negative missing reference target", `{"$ref":"#/$defs/absent"}`, `1`, 0, errOutsideOracle},
 	} {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -122,18 +123,40 @@ func (d *yamlDecoder) expandSingle(target *yaml.Node, put func(any)) ([]yamlStep
 	return []yamlStep{{node: target, put: put}}, nil
 }
 
-// decodeYAMLScalar decodes a YAML scalar node into any and rejects numbers float64 cannot hold
-// at their exact value, returning errOutsideOracle on decode or precision failure.
+// jsonNumber matches the JSON number spellings, which YAML 1.2 and yaml.v3 read as the same value.
+// They differ on others: yaml.v3 reads 010 as 8 and 1_000 as a number, YAML 1.2 as 10 and a string.
+var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][-+]?[0-9]+)?$`)
+
+// decodeYAMLScalar decodes a YAML scalar node into any. It accepts only null, booleans, strings and
+// numbers in a JSON spelling whose exact value float64 holds. Everything else, such as an unquoted
+// date that yaml.v3 turns into a timestamp, returns errOutsideOracle.
 func decodeYAMLScalar(n *yaml.Node, put func(any)) error {
 	var val any
 	if err := n.Decode(&val); err != nil {
 		return fmt.Errorf("decode scalar: %w: %w", errOutsideOracle, err)
 	}
-	if !exactYAMLNumber(n, val) {
+	if !jsonYAMLScalar(n, val) {
 		return errOutsideOracle
 	}
 	put(val)
 	return nil
+}
+
+// jsonYAMLScalar reports whether a decoded scalar has a JSON type and a tag and spelling that
+// YAML 1.2 and yaml.v3 read alike.
+func jsonYAMLScalar(n *yaml.Node, val any) bool {
+	switch val.(type) {
+	case nil:
+		return n.ShortTag() == "!!null"
+	case bool:
+		return n.ShortTag() == "!!bool"
+	case string:
+		return n.ShortTag() == "!!str"
+	case int, int64, uint64, float64:
+		return jsonNumber.MatchString(n.Value) && exactYAMLNumber(n, val)
+	default:
+		return false
+	}
 }
 
 // exactYAMLNumber reports whether a YAML number passes: only when float64, the form jsonschema-go
@@ -149,14 +172,14 @@ func exactYAMLNumber(n *yaml.Node, val any) bool {
 	case uint64:
 		r = new(big.Rat).SetInt(new(big.Int).SetUint64(v))
 	case float64:
-		parsed, ok := new(big.Rat).SetString(strings.ReplaceAll(n.Value, "_", ""))
+		parsed, ok := new(big.Rat).SetString(n.Value)
 		if !ok {
 			return false
 		}
 		f, exact := parsed.Float64()
 		return exact && f == v
 	default:
-		return true
+		return false
 	}
 	_, exact := r.Float64()
 	return exact

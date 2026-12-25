@@ -32,6 +32,9 @@ var errNoSchema = errors.New("no 2xx JSON response schema mapping on GET /x")
 // errOutsideOracle reports a YAML feature or document size outside the domain of the oracle.
 var errOutsideOracle = errors.New("spec uses YAML features or exceeds the bound of the oracle")
 
+// errOracleCycle is the errOutsideOracle case of a schema that applies to one instance in a cycle.
+var errOracleCycle = fmt.Errorf("in-place schema cycle: %w", errOutsideOracle)
+
 // exampleSchema reads the response schema of GET /x as a resolved JSON Schema 2020-12 document.
 // It decodes the YAML tree itself and builds path-sensitive $defs variants so the builder and the
 // oracle never share a parser or accept null where openapi.go resolve does not cut a cycle;
@@ -555,6 +558,7 @@ func TestExampleOracleNumericExactness(t *testing.T) {
 		{"negative inexact integer const 2^53+1", fmt.Sprintf(schemaDocument("{const: 9007199254740993}", "{}"), "")},
 		{"negative inexact integer in x-unused", "x-unused: 9007199254740993\n" + intDoc},
 	})
+	runOutsideOracleCases(t, scalarOutsideCases())
 	evenPair := "{oneOf: [{enum: [9007199254740992]}, {enum: [9007199254740994]}]}"
 	runOracleCases(t, []oracleCase{
 		{"positive control oneOf first enum", "{oneOf: [{enum: [1]}, {enum: [2]}]}", "{}", `1`, true},
@@ -563,10 +567,23 @@ func TestExampleOracleNumericExactness(t *testing.T) {
 		{"boundary exact 2^53 in oneOf", evenPair, "{}", `9007199254740992`, true},
 		{"boundary exact 2^53+2 in oneOf", evenPair, "{}", `9007199254740994`, true},
 		{"boundary exact 2^64 integer enum", "{type: integer, enum: [18446744073709551616]}", "{}", `18446744073709551616`, true},
-		{"boundary underscored float enum", "{enum: [1_000.5]}", "{}", `1000.5`, true},
+		{"positive quoted date", "{enum: ['2020-01-01']}", "{}", `"2020-01-01"`, true},
+		{"positive exponent number enum", "{enum: [-1.5e3]}", "{}", `-1500`, true},
 		{"positive exact binary fraction enum", "{type: number, enum: [0.5]}", "{}", `0.5`, true},
 	})
 	checkNumberExampleExactness(t)
+}
+
+// scalarOutsideCases lists scalars that yaml.v3 may read differently from YAML 1.2 or that JSON has no
+// type for.
+func scalarOutsideCases() []outsideSpecCase {
+	scalars := []string{"2020-01-01", "2020-01-01T00:00:00Z", "010", "0o10", "0x10", "0b10", "1_000", "1_000.5", "+1", "!!binary YQ==", "!custom a"}
+	cases := make([]outsideSpecCase, 0, len(scalars)+1)
+	cases = append(cases, outsideSpecCase{"negative unquoted date in an ignored field", "x-date: 2020-01-01\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")})
+	for _, scalar := range scalars {
+		cases = append(cases, outsideSpecCase{"negative scalar " + scalar, fmt.Sprintf(schemaDocument("{enum: ["+scalar+"]}", "{}"), "")})
+	}
+	return cases
 }
 
 // compilerChainLinks is the longest component chain C0 -> ... -> C<n> the compiler accepts: each

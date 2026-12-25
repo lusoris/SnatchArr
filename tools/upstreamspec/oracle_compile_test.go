@@ -14,6 +14,16 @@ import (
 	"testing"
 )
 
+const (
+	// maxCompiledBytes bounds the keyword and value bytes all compiled mappings hold together, so a
+	// large component copied for many paths ends the compile before it is encoded.
+	maxCompiledBytes = maxOracleBytes << 2
+	// maxPathKeyBytes bounds the component path keys, which grow with the open names of a path.
+	maxPathKeyBytes = maxOracleBytes << 5
+	// compiledValueBytes is the fixed charge for one value, member or element.
+	compiledValueBytes = 8
+)
+
 // schemaCompiler rewrites OpenAPI schema mappings into JSON Schema 2020-12 with synthetic $defs.
 type schemaCompiler struct {
 	components map[string]map[string]any
@@ -24,6 +34,10 @@ type schemaCompiler struct {
 	converted  int
 	// walkAllowance bounds popped cut-walk and followed oneOf $ref steps across one compile.
 	walkAllowance int
+	// dataAllowance bounds the bytes of keywords and values copied into the compiled schema.
+	dataAllowance int
+	// pathAllowance bounds the bytes of the path keys built for component copies and cut walks.
+	pathAllowance int
 }
 
 // compileJob is one schema mapping conversion task on the explicit compiler queue.
@@ -49,7 +63,8 @@ type compileJob struct {
 // exactly because the builder follows the $ref alone.
 // A oneOf is refused when entry 0 can reach a cut and its relaxed types overlap a later entry.
 // Queued jobs count against maxOracleNodes before they are converted. Cut-reachability walks and
-// oneOf $ref lookups share one maxOracleNodes step allowance across the compile.
+// oneOf $ref lookups share one maxOracleNodes step allowance across the compile. Copied bytes count
+// against maxCompiledBytes and path keys against maxPathKeyBytes.
 func compileSchema(response map[string]any, components map[string]map[string]any) (map[string]any, error) {
 	return newSchemaCompiler(components).compile(response)
 }
@@ -62,10 +77,12 @@ func newSchemaCompiler(components map[string]map[string]any) *schemaCompiler {
 		exact:         make(map[string]string, len(components)),
 		variants:      make(map[string]string, len(components)),
 		walkAllowance: maxOracleNodes,
+		dataAllowance: maxCompiledBytes,
+		pathAllowance: maxPathKeyBytes,
 	}
 }
 
-// compile rewrites response and every reachable component schema within the maxOracleNodes budget.
+// compile rewrites response and every reachable component schema within the job and byte budgets.
 func (c *schemaCompiler) compile(response map[string]any) (map[string]any, error) {
 	root := make(map[string]any, len(response)+2)
 	c.queue = append(c.queue, compileJob{src: response, dst: root})
@@ -78,6 +95,9 @@ func (c *schemaCompiler) compile(response map[string]any) (map[string]any, error
 		c.queue = c.queue[1:]
 		if err := c.convertOne(job); err != nil {
 			return nil, err
+		}
+		if c.pathAllowance < 0 {
+			return nil, errOutsideOracle
 		}
 	}
 	root["$schema"] = draft202012
@@ -122,6 +142,9 @@ func (c *schemaCompiler) convertOne(job compileJob) error {
 		if err := copyKeywords(target, job.src); err != nil {
 			return err
 		}
+		if err := c.chargeKeywords(target); err != nil {
+			return err
+		}
 		if !job.exactMode {
 			if err := c.checkOneOfCut(job); err != nil {
 				return err
@@ -138,10 +161,110 @@ func (c *schemaCompiler) convertOne(job compileJob) error {
 	if err != nil {
 		return err
 	}
+	if err := c.chargeKeywords(target); err != nil {
+		return err
+	}
 	if hasCompositionSibling(job.src) {
 		c.enqueueChildren(job.src, target, job.open, job.unguarded, true)
 	}
 	return nil
+}
+
+// chargeKeywords deducts the size of the keywords copied into dst from dataAllowance. Child schema
+// mappings are left out: each is charged by its own job.
+func (c *schemaCompiler) chargeKeywords(dst map[string]any) error {
+	var stack []any
+	for key, val := range dst {
+		c.dataAllowance -= len(key) + compiledValueBytes
+		var children []any
+		switch oracleChildForms[key] {
+		case formData:
+			children = []any{val}
+		case formSingle:
+			children = appendNonMapping(nil, val)
+		case formMany:
+			children = c.chargeContainer(val)
+		}
+		stack = append(stack, children...)
+	}
+	return c.chargeValues(stack)
+}
+
+// chargeContainer deducts the members of a map or list of schemas and returns those that are no
+// schema mapping.
+func (c *schemaCompiler) chargeContainer(val any) []any {
+	var rest []any
+	switch val := val.(type) {
+	case map[string]any:
+		for name, member := range val {
+			c.dataAllowance -= len(name) + compiledValueBytes
+			rest = appendNonMapping(rest, member)
+		}
+	case []any:
+		c.dataAllowance -= len(val) * compiledValueBytes
+		for _, entry := range val {
+			rest = appendNonMapping(rest, entry)
+		}
+	default:
+		rest = append(rest, val)
+	}
+	return rest
+}
+
+// appendNonMapping appends val unless it is a mapping, which the compiler treats as a child schema.
+func appendNonMapping(dst []any, val any) []any {
+	if _, isMapping := val.(map[string]any); isMapping {
+		return dst
+	}
+	return append(dst, val)
+}
+
+// chargeValues deducts whole data values. Every step costs at least compiledValueBytes, so the loop
+// ends within dataAllowance.
+func (c *schemaCompiler) chargeValues(stack []any) error {
+	for len(stack) > 0 && c.dataAllowance >= 0 {
+		val := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		c.dataAllowance -= compiledValueBytes
+		switch val := val.(type) {
+		case string:
+			c.dataAllowance -= len(val)
+		case []any:
+			stack = append(stack, val...)
+		case map[string]any:
+			for name, member := range val {
+				c.dataAllowance -= len(name)
+				stack = append(stack, member)
+			}
+		}
+	}
+	if c.dataAllowance < 0 {
+		return errOutsideOracle
+	}
+	return nil
+}
+
+// oracleChildForm states where the value of a keyword holds child schemas.
+type oracleChildForm uint8
+
+const (
+	// formData marks a keyword whose whole value is data.
+	formData oracleChildForm = iota
+	// formSingle marks a keyword whose value is one schema.
+	formSingle
+	// formMany marks a keyword whose value is a map or list of schemas.
+	formMany
+)
+
+// oracleChildForms lists the keywords enqueueChildren reads. A keyword missing here is charged as
+// data, which costs more and never less.
+var oracleChildForms = map[string]oracleChildForm{
+	"properties": formMany, "patternProperties": formMany, "dependentSchemas": formMany,
+	"definitions": formMany, "$defs": formMany, "allOf": formMany, "anyOf": formMany,
+	"oneOf": formMany, "prefixItems": formMany,
+	"items": formSingle, "additionalProperties": formSingle, "contains": formSingle,
+	"propertyNames": formSingle, "unevaluatedItems": formSingle, "unevaluatedProperties": formSingle,
+	"then": formSingle, "else": formSingle, "contentSchema": formSingle, "if": formSingle, "not": formSingle,
 }
 
 // checkOneOfCut refuses a first entry that can reach a cut and overlap a later entry.
@@ -187,7 +310,7 @@ func (c *schemaCompiler) oracleReachesCut(schema map[string]any, open []string) 
 		if len(stack) == 0 {
 			return false, nil
 		}
-		if c.walkAllowance <= 0 {
+		if c.walkAllowance <= 0 || c.pathAllowance < 0 {
 			return false, errOutsideOracle
 		}
 		c.walkAllowance--
@@ -205,7 +328,7 @@ func (c *schemaCompiler) oracleReachesCut(schema map[string]any, open []string) 
 		if slices.Contains(step.open, name) {
 			return true, nil
 		}
-		id := variantID(name, step.open, nil)
+		id := c.pathID(name, step.open, nil)
 		if !seen[id] {
 			seen[id] = true
 			stack = append(stack, oracleCutStep{target, insertSorted(step.open, name)})
@@ -404,7 +527,7 @@ func (c *schemaCompiler) convertComponentRef(job compileJob, name string) (map[s
 		return job.dst, nil
 	}
 	if slices.Contains(job.open, name) {
-		inner := make(map[string]any, len(job.src))
+		inner := make(map[string]any)
 		if hasCompositionSibling(job.src) {
 			if err := copyKeywords(inner, job.src); err != nil {
 				return nil, err
@@ -440,13 +563,13 @@ func hasCompositionSibling(src map[string]any) bool {
 // exactKey returns the synthetic $defs key for the exact copy of name for one unguarded set,
 // enqueuing its build once.
 func (c *schemaCompiler) exactKey(name string, unguarded []string) string {
-	id := variantID(name, nil, unguarded)
+	id := c.pathID(name, nil, unguarded)
 	if key, exists := c.exact[id]; exists {
 		return key
 	}
 	key := "e" + strconv.Itoa(len(c.exact))
 	c.exact[id] = key
-	dst := make(map[string]any, len(c.components[name]))
+	dst := make(map[string]any)
 	c.defs[key] = dst
 	c.queue = append(c.queue, compileJob{
 		src:       c.components[name],
@@ -459,13 +582,13 @@ func (c *schemaCompiler) exactKey(name string, unguarded []string) string {
 
 // variantKey returns the synthetic $defs key for (name, open, unguarded), enqueuing its build once.
 func (c *schemaCompiler) variantKey(name string, open, unguarded []string) string {
-	id := variantID(name, open, unguarded)
+	id := c.pathID(name, open, unguarded)
 	if key, exists := c.variants[id]; exists {
 		return key
 	}
 	key := "v" + strconv.Itoa(len(c.variants))
 	c.variants[id] = key
-	dst := make(map[string]any, len(c.components[name]))
+	dst := make(map[string]any)
 	c.defs[key] = dst
 	c.queue = append(c.queue, compileJob{
 		src:       c.components[name],
@@ -474,6 +597,14 @@ func (c *schemaCompiler) variantKey(name string, open, unguarded []string) strin
 		unguarded: unguarded,
 	})
 	return key
+}
+
+// pathID builds the variantID of a component copy and charges its bytes to pathAllowance. Its
+// callers stop once the allowance is negative.
+func (c *schemaCompiler) pathID(name string, open, unguarded []string) string {
+	id := variantID(name, open, unguarded)
+	c.pathAllowance -= len(id)
+	return id
 }
 
 // variantID builds a collision-free key from name, sorted open names and sorted unguarded names.
@@ -557,7 +688,7 @@ func (c *schemaCompiler) enqueueMap(src, dst map[string]any, key string, open, u
 			copied[prop] = val
 			continue
 		}
-		childDst := make(map[string]any, len(childSrc))
+		childDst := make(map[string]any)
 		copied[prop] = childDst
 		c.queue = append(c.queue, compileJob{
 			src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
@@ -572,7 +703,7 @@ func (c *schemaCompiler) enqueueSingle(src, dst map[string]any, key string, open
 	if !ok {
 		return
 	}
-	childDst := make(map[string]any, len(childSrc))
+	childDst := make(map[string]any)
 	dst[key] = childDst
 	c.queue = append(c.queue, compileJob{
 		src: childSrc, dst: childDst, open: open, unguarded: unguarded, exactMode: exact,
@@ -593,7 +724,7 @@ func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open,
 			copied[i] = entry
 			continue
 		}
-		childDst := make(map[string]any, len(childSrc))
+		childDst := make(map[string]any)
 		copied[i] = childDst
 		c.queue = append(c.queue, compileJob{
 			src:       childSrc,
@@ -604,6 +735,75 @@ func (c *schemaCompiler) enqueueSlice(src, dst map[string]any, key string, open,
 		})
 	}
 	dst[key] = copied
+}
+
+// TestSchemaCompilerDataBudget checks the byte budgets for copied keywords and path keys.
+func TestSchemaCompilerDataBudget(t *testing.T) {
+	t.Parallel()
+	const refs = 600
+	for _, tc := range []struct {
+		name string
+		size int
+		want error
+	}{
+		{"positive small component copied per path", 100, nil},
+		{"negative large component copied per path", 300_000, errOutsideOracle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parts := make([]string, 0, refs+1)
+			parts = append(parts, "Big: {const: "+strings.Repeat("a", tc.size)+"}")
+			props := make([]string, 0, refs)
+			for i := range refs {
+				id := strconv.Itoa(i)
+				parts = append(parts, "R"+id+": {type: object, properties: {b: {$ref: '#/components/schemas/Big'}}}")
+				props = append(props, "p"+id+": {$ref: '#/components/schemas/R"+id+"'}")
+			}
+			spec := fmt.Sprintf(schemaDocument("{type: object, properties: {"+strings.Join(props, ", ")+"}}", "{"+strings.Join(parts, ", ")+"}"), "")
+			if _, err := exampleSchema(spec); !errors.Is(err, tc.want) {
+				t.Errorf("exampleSchema error = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	checkCompilerDataCharge(t)
+	t.Run("negative path keys past their budget", func(t *testing.T) {
+		t.Parallel()
+		c := newSchemaCompiler(map[string]map[string]any{"A": {"type": "integer"}})
+		c.pathAllowance = 0
+		if _, err := c.compile(map[string]any{"$ref": schemaPrefix + "A"}); !errors.Is(err, errOutsideOracle) {
+			t.Errorf("compile error = %v, want %v", err, errOutsideOracle)
+		}
+	})
+}
+
+// checkCompilerDataCharge checks the exact charge of each keyword form, one byte short and exact.
+func checkCompilerDataCharge(t *testing.T) {
+	t.Helper()
+	for _, tc := range []struct {
+		name   string
+		schema map[string]any
+		cost   int
+	}{
+		// const: 5 + 8 for the member; the value costs 8, its string 8 + 3, its map 8 + 1 + 8.
+		{"boundary data keyword", map[string]any{"const": []any{"abc", map[string]any{"k": nil}}}, 49},
+		// items: 5 + 8, then the child job: type 4 + 8 and the string 8 + 6.
+		{"boundary single child charged once", map[string]any{"items": map[string]any{"type": "string"}}, 39},
+		// properties: 10 + 8, member a 1 + 8, then the child job 26.
+		{"boundary child map charged once", map[string]any{"properties": map[string]any{"a": map[string]any{"type": "string"}}}, 53},
+		// allOf: 5 + 8, two entries 16, two child jobs 52.
+		{"boundary child list charged once", map[string]any{"allOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "string"}}}, 81},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			for allowance, want := range map[int]error{tc.cost: nil, tc.cost - 1: errOutsideOracle} {
+				c := newSchemaCompiler(nil)
+				c.dataAllowance = allowance
+				if _, err := c.compile(tc.schema); !errors.Is(err, want) {
+					t.Errorf("compile with %d bytes = %v, want %v", allowance, err, want)
+				}
+			}
+		})
+	}
 }
 
 // objectWithIntProperties builds an object schema mapping in Go with count integer properties.
