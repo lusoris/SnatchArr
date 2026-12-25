@@ -572,7 +572,7 @@ expect_preset_case "match-file-names-disable" 3 "packageRules[0]: key 'enabled' 
 # The disabling rules of the shared preset pass by exact match of their matchers; one added,
 # removed or changed entry, another matcher or another key is refused again.
 declare -A accepted_rules=(
-  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","tekmora/praetor","tekmora/praetor/**"]}'
+  [engine]='{"matchPackageNames":["github.com/cordanaLLM/praetor","github.com/cordanaLLM/praetor/**","github.com/cordanaLLM/praetor/cmd/standardsctl","cordanaLLM/praetor","cordanaLLM/praetor/**","github.com/tekmora/praetor","github.com/tekmora/praetor/**","github.com/tekmora/praetor/cmd/standardsctl","tekmora/praetor","tekmora/praetor/**"]}'
   [files]='{"matchFileNames":[".devcontainer/devcontainer.json",".devcontainer/Dockerfile.praetor"]}'
   [managed]='{"matchRepositories":["!tekmora/praetor"],"matchFileNames":[".devcontainer/Dockerfile.praetor",".devcontainer/devcontainer.json",".github/workflows/praetor-api.yml",".github/workflows/praetor-docs.yml","tools/apicompat/gate/main.go","tools/figures/player.lock.json","tools/markdownlint/package-lock.json","tools/markdownlint/package.json"]}'
   [reuse]='{"matchRepositories":["!plurano/*","!tekmora/praetor"],"matchFileNames":[".github/workflows/reuse.yml"]}'
@@ -640,6 +640,7 @@ engine-name engine tekmora/praetor
 engine-hub-host engine docker.io/tekmora/praetor
 engine-path engine tekmora/praetor/cli
 engine-old-owner engine cordanallm/praetor
+engine-module-path engine github.com/tekmora/praetor
 reserved-localhost reserved localhost:5000/team/app
 reserved-localhost-no-port reserved localhost/app
 reserved-suffix reserved registry.test:5000/app
