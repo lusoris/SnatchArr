@@ -26,9 +26,14 @@ type yamlStep struct {
 // maxOracleBytes bounds YAML and JSON source allocation before their parsers build value trees.
 const maxOracleBytes = 1 << 20
 
+// bareTag finds a lone "!", the non-specific tag. It makes a string of ! 12 in YAML 1.2, but
+// yaml.v3 reads the number 12 and keeps no trace of the tag in the node. Text with a lone "!" is
+// refused as well.
+var bareTag = regexp.MustCompile(`(?m)(^|[\s\[{,])!(\s|$)`)
+
 // decodeSpec parses spec into a yaml.Node and converts the document mapping with decodeYAMLNode.
 func decodeSpec(spec string) (map[string]any, error) {
-	if len(spec) > maxOracleBytes {
+	if len(spec) > maxOracleBytes || bareTag.MatchString(spec) {
 		return nil, errOutsideOracle
 	}
 	var doc yaml.Node
@@ -107,8 +112,14 @@ func (d *yamlDecoder) expand(step yamlStep) ([]yamlStep, error) {
 	case yaml.ScalarNode:
 		return nil, decodeYAMLScalar(n, step.put)
 	case yaml.SequenceNode:
+		if n.ShortTag() != "!!seq" {
+			return nil, errOutsideOracle
+		}
 		return d.expandSequence(n, step.put)
 	case yaml.MappingNode:
+		if n.ShortTag() != "!!map" {
+			return nil, errOutsideOracle
+		}
 		return d.expandMapping(n, step.put)
 	default:
 		return nil, errOutsideOracle
@@ -203,39 +214,26 @@ func (d *yamlDecoder) expandSequence(n *yaml.Node, put func(any)) ([]yamlStep, e
 	return steps, nil
 }
 
-// yamlKey is a decoded mapping key; null marks a plain null key, which yaml.v3 drops.
-type yamlKey struct {
-	name string
-	null bool
-}
-
-// decodeYAMLKey decodes a scalar key via yaml.Node.Decode and rejects merge, non-scalar and explicitly
-// null-tagged keys, and keys whose decoded spelling differs from Value.
-func decodeYAMLKey(n *yaml.Node) (yamlKey, error) {
-	if n.Kind != yaml.ScalarNode || isMergeKey(n) {
-		return yamlKey{}, errOutsideOracle
+// decodeYAMLKey returns the name of a mapping key. JSON names are strings, so it accepts a string or
+// an integer in decimal spelling, such as an unquoted 200. Any other key, for example null, a
+// merge key, a boolean or 010, has no single reading as a name and returns errOutsideOracle.
+func decodeYAMLKey(n *yaml.Node) (string, error) {
+	if n.Kind != yaml.ScalarNode {
+		return "", errOutsideOracle
 	}
-	if n.ShortTag() == "!!null" {
-		// yaml.v3 decode.go drops plain null keys from map[string]T, but the builder
-		// reads explicitly tagged schema keyword names from Value, so refuse those.
-		if n.Style&yaml.TaggedStyle != 0 {
-			return yamlKey{}, errOutsideOracle
+	switch n.ShortTag() {
+	case "!!str":
+		return n.Value, nil
+	case "!!int":
+		if num, err := strconv.Atoi(n.Value); err == nil && strconv.Itoa(num) == n.Value {
+			return n.Value, nil
 		}
-		return yamlKey{null: true}, nil
 	}
-	var name string
-	if err := n.Decode(&name); err != nil {
-		return yamlKey{}, fmt.Errorf("decode key: %w: %w", errOutsideOracle, err)
-	}
-	// The builder reads keyword names from Value; yaml.v3 decodes a !!binary key from base64.
-	if name != n.Value {
-		return yamlKey{}, errOutsideOracle
-	}
-	return yamlKey{name: name}, nil
+	return "", errOutsideOracle
 }
 
-// expandMapping reserves keys and values, drops plain null keys, and rejects repeated keys, which are
-// invalid YAML and would let the last value win.
+// expandMapping reserves keys and values and rejects repeated keys, which are invalid YAML and would
+// let the last value win.
 func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, error) {
 	if err := d.reserve(len(n.Content)); err != nil {
 		return nil, err
@@ -246,7 +244,7 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 		val *yaml.Node
 	}
 	entries := make([]entry, 0, pairs)
-	seen := make(map[yamlKey]bool, pairs)
+	seen := make(map[string]bool, pairs)
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key, err := decodeYAMLKey(n.Content[i])
 		if err != nil {
@@ -256,9 +254,7 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 			return nil, errOutsideOracle
 		}
 		seen[key] = true
-		if !key.null {
-			entries = append(entries, entry{key: key.name, val: n.Content[i+1]})
-		}
+		entries = append(entries, entry{key: key, val: n.Content[i+1]})
 	}
 	out := make(map[string]any, len(entries))
 	put(out)
@@ -270,11 +266,6 @@ func (d *yamlDecoder) expandMapping(n *yaml.Node, put func(any)) ([]yamlStep, er
 		})
 	}
 	return steps, nil
-}
-
-// isMergeKey reports whether n is a YAML merge key (<<), matching gopkg.in/yaml.v3 isMerge.
-func isMergeKey(n *yaml.Node) bool {
-	return n.Value == "<<" && (n.Tag == "" || n.Tag == "!" || n.ShortTag() == "!!merge")
 }
 
 // decodeRootYAML parses src with yaml.Unmarshal and runs decodeYAMLNode on the document content node.

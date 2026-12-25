@@ -417,7 +417,7 @@ func TestExampleOracleEntryModes(t *testing.T) {
 	})
 }
 
-// TestExampleOracleKeyReading checks unquoted numeric keys, tilde null keys, and schema aliases.
+// TestExampleOracleKeyReading checks unquoted numeric keys and schema aliases.
 func TestExampleOracleKeyReading(t *testing.T) {
 	t.Parallel()
 	t.Run("positive unquoted 200 and numeric property", func(t *testing.T) {
@@ -429,28 +429,6 @@ func TestExampleOracleKeyReading(t *testing.T) {
 		resolved, err := exampleSchema(spec)
 		if err != nil || validateExample(resolved, []byte(`{"1":"bad"}`)) == nil {
 			t.Errorf("expected string property 1 to fail integer schema (err=%v)", err)
-		}
-	})
-	t.Run("boundary tilde property key", func(t *testing.T) {
-		t.Parallel()
-		spec := fmt.Sprintf(schemaDocument(
-			"{type: object, required: [''], additionalProperties: false, properties: {'': {type: string}, ~: {type: integer}}}", "{}"), "")
-		got := buildGETXExample(t, spec)
-		if string(got) != `{"":"string"}` {
-			t.Fatalf("response = %s, want {\"\":\"string\"}", got)
-		}
-		checkExampleValid(t, spec, got)
-	})
-	t.Run("boundary plain null keyword key is dropped", func(t *testing.T) {
-		t.Parallel()
-		spec := fmt.Sprintf(schemaDocument("{type: integer, null: 1}", "{}"), "")
-		if _, err := exampleSchema(spec); err != nil {
-			t.Fatalf("exampleSchema: %v", err)
-		}
-		// The builder reads the plain key's Value and refuses unknown keyword "null".
-		_, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
-		if err == nil || !strings.Contains(err.Error(), `schema keyword "null" is not supported`) {
-			t.Errorf("contractOf error = %v, want unsupported null keyword", err)
 		}
 	})
 	t.Run("positive alias to schema", func(t *testing.T) {
@@ -481,7 +459,17 @@ func TestExampleOracleKeyReadingOutsideDomain(t *testing.T) {
 		{"negative binary-tagged key in an ignored field", "x-bad: {!!binary dHlwZQ==: 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative repeated keyword", fmt.Sprintf(schemaDocument("{type: string, type: integer}", "{}"), "")},
 		{"negative repeated key in another spelling", fmt.Sprintf(schemaDocument("{enum: [{1: a, '1': b}]}", "{}"), "")},
-		{"negative repeated null key", "x-bad: {~: 1, null: 2}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative null key in a const", fmt.Sprintf(schemaDocument("{const: {~: 1}}", "{}"), "")},
+		{"negative null property name", fmt.Sprintf(schemaDocument("{type: object, properties: {null: {type: integer}}}", "{}"), "")},
+		{"negative null keyword", fmt.Sprintf(schemaDocument("{type: integer, null: 1}", "{}"), "")},
+		{"negative boolean key in an enum value", fmt.Sprintf(schemaDocument("{enum: [{true: a}]}", "{}"), "")},
+		{"negative octal key in an enum value", fmt.Sprintf(schemaDocument("{enum: [{010: a}]}", "{}"), "")},
+		{"negative number key in an enum value", fmt.Sprintf(schemaDocument("{enum: [{1.0: a}]}", "{}"), "")},
+		{"negative custom tag on a key", fmt.Sprintf(schemaDocument("{!name type: integer}", "{}"), "")},
+		{"negative alias key", "x-a: &k foo\nx-bad: {*k : 1}\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
+		{"negative custom tag on a schema", fmt.Sprintf(schemaDocument("!!set {type: integer}", "{}"), "")},
+		{"negative custom tag on a list", fmt.Sprintf(schemaDocument("{enum: !!omap [a]}", "{}"), "")},
+		{"negative non-specific tag on a number", fmt.Sprintf(schemaDocument("{enum: [! 12]}", "{}"), "")},
 		{"negative nan scalar", "x-nan: .nan\n" + fmt.Sprintf(schemaDocument("{type: integer}", "{}"), "")},
 		{"negative unknown keyword", fmt.Sprintf(schemaDocument("{type: string, foo: 1}", "{}"), "")},
 		{"negative nested unknown keyword", fmt.Sprintf(schemaDocument("{type: object, properties: {a: {type: string, foo: 1}}}", "{}"), "")},
@@ -538,6 +526,8 @@ func checkNumberExampleExactness(t *testing.T) {
 		{"negative example decimal fraction 0.1", `0.1`, errOutsideOracle},
 		{"negative example integer above 2^53", `9007199254740993`, errOutsideOracle},
 		{"negative example exponent overflow 1e400", `1e400`, errOutsideOracle},
+		{"negative example lone surrogates", `["\ud800","\ud801"]`, errOutsideOracle},
+		{"negative example repeated name", `{"a":1,"a":2}`, errOutsideOracle},
 		{"positive example exact binary fraction 0.5", `0.5`, nil},
 		{"boundary example integer at 2^53", `9007199254740992`, nil},
 	}

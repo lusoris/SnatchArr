@@ -7,6 +7,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -349,6 +350,10 @@ func validateExample(resolved *jsonschema.Resolved, example []byte) error {
 	var instance any
 	if err := json.Unmarshal(example, &instance); err != nil {
 		return fmt.Errorf("decode example: %w", err)
+	}
+	// encoding/json keeps the last of two equal names and reads each lone surrogate as U+FFFD.
+	if !jsontext.Value(example).IsValid() {
+		return errOutsideOracle
 	}
 	if _, err := countOracleVisits(resolved.Schema(), instance, maxOracleVisits); err != nil {
 		return err
