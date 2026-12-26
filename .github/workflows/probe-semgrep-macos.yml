@@ -1,0 +1,37 @@
+name: Probe Semgrep scan test on macOS
+
+# One-off probe for pull request 1256. The branch is deleted after the run and never merged.
+on:
+  push:
+    branches: [probe/1256-semgrep-macos]
+
+permissions:
+  contents: read
+
+jobs:
+  semgrep-scan-test:
+    name: semgrep_scan_test.sh (${{ matrix.shell }})
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [/bin/sh, /bin/bash]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Show the host tools
+        run: |
+          sw_vers
+          uname -a
+          /bin/bash --version
+          command -v sed python3
+          python3 --version
+      - name: Run the scan test
+        env:
+          TEST_SHELL: ${{ matrix.shell }}
+        run: '"$TEST_SHELL" tools/ci/semgrep_scan_test.sh'
