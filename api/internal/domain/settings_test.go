@@ -5,9 +5,13 @@
 package domain_test
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
@@ -207,4 +211,57 @@ func TestSettingsUserAgent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSettingsUserAgentMatchesHTTPHeaderRules(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	client := srv.Client()
+	if !oracleAccepts(t, client, srv.URL, "Snatch\tArr") {
+		t.Fatalf("net/http rejected tab (U+0009)")
+	}
+	if oracleAccepts(t, client, srv.URL, "Snatch\vArr") {
+		t.Fatalf("net/http accepted vertical tab (U+000B)")
+	}
+	if oracleAccepts(t, client, srv.URL, "Snatch\x7fArr") {
+		t.Fatalf("net/http accepted DEL (U+007F)")
+	}
+	for r := rune(0); r <= 0x7f; r++ {
+		ua := "Snatch" + string(r) + "Arr"
+		oracleAccepted := oracleAccepts(t, client, srv.URL, ua)
+		settingsAccepted := settingsAccept(ua)
+		if oracleAccepted != settingsAccepted {
+			t.Errorf("rune %U: net/http accepted=%t, Settings.Validate accepted=%t", r, oracleAccepted, settingsAccepted)
+		}
+	}
+}
+
+func oracleAccepts(t *testing.T, client *http.Client, url, ua string) bool {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := client.Do(req)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+	return err == nil
+}
+
+func settingsAccept(ua string) bool {
+	preset := domain.MediaFirstPreset()
+	s := domain.Settings{
+		HistoryRetentionDays:   90,
+		UserAgent:              ua,
+		SearchPriorityPreset:   preset,
+		DownloadPriorityPreset: preset,
+	}
+	return s.Validate() == nil
 }
