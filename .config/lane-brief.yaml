@@ -5,15 +5,18 @@
 # "make" counts as a command by what follows it, wherever it stands: an option, a variable in capitals (V=1), or
 # words that are all target names up to a line end, a sign, a number, "and" or "then". A target name is one of
 # the single words listed in the pattern or a hyphenated word that does not end in -only, -free or -side. The
-# checker reads the Makefile and fails when one of its targets is not recognised. Any other word after "make"
-# is prose ("make tests deterministic").
+# checker reads the Makefile and fails when one of its targets is not recognised. Target names also count before
+# "to", "in", "on", "or", "with", "for", "before", "after", "first" and "locally" ("make lint
+# before returning"). Any other word after "make" or after a target name is prose ("make tests deterministic").
 # "make" with nothing after it counts at the start of a line and after "&&", "||", ";", "(" or an assignment,
 # also behind env, sudo, exec, time, timeout, nice, nohup or command. A wrapped line that ends in "; make" is
-# therefore refused as well. Between backticks every make command counts.
+# therefore refused as well. Between two backticks on one line every make command counts.
 # The value of an assignment is plain characters, a quoted string, or a parenthesis with one nested level, such
-# as $(dirname $(pwd)). The checker refuses a second form of it (ASSIGNMENT_VALUE).
+# as $(dirname $(pwd)). The checker refuses another form after a plain "="
+# (ASSIGNMENT_VALUE); "[=]" marks a pattern that ends at the sign and holds no value.
 # A brief may not make the launcher return file .tmp/lane-return.md conditional ("if", "when", "unless",
-# "whether"), also when the condition sits on the neighbouring line. A condition counts only inside the sentence
+# "whether", "in case", "optional"), also when the condition sits on the neighbouring line, unless the second of the two
+# lines starts a list item, a heading, a table row or a code fence. A condition counts only inside the sentence
 # or clause that names the file: ". ", ": " and "; " end it. A colon at the end of a condition line does not:
 # "If you changed code:" governs the line below it.
 # The timing cases of the checker measure at the runner's size cap that a longer brief costs proportionally
@@ -22,20 +25,21 @@
 forbidden_by_stage:
   audit: &brief_refusal_patterns
     - '\.config/lefthook/engine\.sh'
-    - '(?m)^(?:(?>[^`\n]*+`[^`\n]*+`))*[^`\n]*+`(?=(?:g?make(?=[ \t`])|[^`\n]*?[ \t(;|&/]g?make(?=[ \t`])))[^`\n]*+`'
+    - '(?m)^(?:(?>[^`\n]*+`[^`\n]*+`))*[^`\n]*+`(?=(?:[^`\n]*?[ \t(;|&/"''])?g?make(?=[\s`;|&<>)"'']))[^`\n]*+`'
     - '\bmake(?:[ \t]+-[^\s`]+){0,8}+[ \t]+\b(?:verify-all|[\w-]+-verify)\b'
     - '\b(?:praetorctl[ \t]+(?:audit|gate)|lefthook[ \t]+run|pre-commit[ \t]+run)\b'
     - '(?m)(?:^[ \t]*+(?:\$ )?+|(?:&&|\|\||[;(])\s*+)(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S{1,99}|\d+\w?)[ \t]+){0,9}+(?:[\w./-]*/)?g?make[ \t]*+(?:$|[);&]|\|\||(?:and|then)\b)'
-    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}?\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b|\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b(?:[^\n.:;]|[.:;]\S){0,40}?lane-return\.md'
-    - '\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b'
+    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}?\b(?i:if|when|unless|whether|in case|optional\w*)\b|\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,40}?lane-return\.md'
+    - '(?<!\.)\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b(?![.-]\w)'
     - '(?m)(?<![\w.-])g?make(?:[ \t]++(?:(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test)|(?!\w+-(?:only|free|side)\b)\w+(?:-\w+)+)(?![\w-]))++[ \t]*+(?:$|[^\w\s]|\d|(?:and|then)\b)'
-    - '\bprettier\b[^\n`]{0,80}?[ \t]-|\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
+    - '\bprettier\b[^\n`]{0,80}?[ \t]-\S|(?<!\.)\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b(?![.-]\w)|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
     - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++(?!(?:run|format)\b)[^\s`-]\S*+)?+){0,8}+[ \t]++(?:run[ \t]++(?:-[\w-]++[ \t]++){0,4}+)?+format\b'
     - '\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*(?:/|\.(?:[cm]?[jt]sx?|svelte|css|json|md|ya?ml|html)\b))|-m[ \t]++black\b'
-    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}(?<![.:;])\n[ \t]*+(?![-*#|\d`])(?:[^\n.:;]|[.:;]\S){0,20}?\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b'
-    - '\b(?i:if|when|unless|whether|in case|optional(?:ly)?)\b(?:[^\n.:;]|[.:;]\S){0,80}:?\n[ \t]*+(?![-*#|\d`])(?:[^\n.:;]|[.:;]\S){0,40}?lane-return\.md'
+    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}(?<![.:;])\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,20}?\b(?i:if|when|unless|whether|in case|optional\w*)\b'
+    - '\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,80}:?\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,40}?lane-return\.md'
     - '(?m)\S=(?:[^\s&|;()"''=]|"[^"\n]*"|''[^''\n]*''|\((?:[^()\n]|\([^()\n]*\))*+\))*+\s++(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S+|\d+\w?)\s+){0,9}+(?:\S*/)?g?make[ \t]*+(?:$|[);&])'
-    - '(?<![\w.-])g?make[ \t]+(?:-{1,2}\w|[A-Z_]+[=])'
+    - '(?<![\w.-])g?make[ \t]+(?:-{1,2}\w|[A-Z_][A-Z\d_]*+[=])'
+    - '(?<![\w.-])g?make(?:[ \t]++(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test|\w+(?:-\w+)+(?<!only|free|side)))++[ \t]++(?:to|in|on|or|with|for|before|after|first|locally)\b'
   fix: *brief_refusal_patterns
   impl: *brief_refusal_patterns
   research: *brief_refusal_patterns

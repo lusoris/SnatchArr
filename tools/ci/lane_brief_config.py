@@ -55,7 +55,7 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 280
+MAX_CASES = 320
 # Targets read from the Makefile for the target cases.
 MAX_MAKE_TARGETS = 200
 MAX_PATTERN_LENGTH = 200
@@ -85,7 +85,6 @@ CATASTROPHIC_PATTERN = r"(?:a+)+b"
 REPLAY_CATASTROPHIC_PATTERN = r"(?:.*)+NEVER_MATCH_THIS"
 # The make-line pattern before its prefix words got one path each: exponential on repeated env words.
 OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smhd]?[ \t]+|env(?:[ \t]+\S+)*[ \t]+)*g?make(?=[ \t]|$)"
-MAKE_LINE_INDEX = 4
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
 # The make-target pattern before its options had a count bound: every "make" restarted a scan of the rest.
@@ -366,6 +365,29 @@ REFUSE_CASES = (
     ("assignment before command", "X=1 command make", 13),
     ("assignment before exec", "X=1 exec make", 13),
     ("assignment before sudo", "X=1 sudo make", 13),
+    ("target before to", "Run make lint to it.", 15),
+    ("target before in", "Run make lint in it.", 15),
+    ("target before on", "Run make lint on it.", 15),
+    ("target before or", "Run make lint or it.", 15),
+    ("target before with", "Run make lint with it.", 15),
+    ("target before for", "Run make lint for it.", 15),
+    ("target before before", "Run make lint before it.", 15),
+    ("target before after", "Run make lint after it.", 15),
+    ("target before first", "Run make lint first it.", 15),
+    ("target before locally", "Run make lint locally it.", 15),
+    ("hyphenated target before a word", "Run make py-lint to check your work.", 15),
+    ("variable with a digit", "Run make E2E=1 e2e-smoke.", 14),
+    ("version variable", "make K8S_VERSION=1.35 e2e-chart-install", 14),
+    ("span `make; echo $?`", "Run `make; echo $?`", 1),
+    ("span `make|tee log`", "Run `make|tee log`", 1),
+    ("span `make>log`", "Run `make>log`", 1),
+    ("span `make<in`", "Run `make<in`", 1),
+    ("span `make&`", "Run `make&`", 1),
+    ("span `bash -c 'make'`", "Run `bash -c 'make'`", 1),
+    ("span `sh -c \"make\"`", "Run `sh -c \"make\"`", 1),
+    ("file name in backticks on the next line", "If you changed code, write\n`.tmp/lane-return.md`.", 12),
+    ("digit on the next line", "Write .tmp/lane-return.md\n2 rows, only if you changed code.", 11),
+    ("backtick condition on the next line", "Write `.tmp/lane-return.md`\n`only` if blocked", 11),
 )
 ACCEPT_CASES = (
     (
@@ -530,6 +552,17 @@ ACCEPT_CASES = (
     ("prose: make docs-only.", "make docs-only."),
     ("prose: make it warning-free, then make lint-free.", "make it warning-free, then make lint-free."),
     ("prose: make client-side.", "make client-side."),
+    ("accepted: Keep the files gofmt-clean.", "Keep the files gofmt-clean."),
+    ("accepted: keep the layout of rustfmt.toml", "keep the layout of rustfmt.toml"),
+    ("accepted: the .clang-format file stays", "the .clang-format file stays"),
+    ("accepted: web: eslint, prettier - both run on the ", "web: eslint, prettier - both run on the host"),
+    ("accepted: make follow-up commits small", "make follow-up commits small"),
+    ("numbered item after a condition line", "If the apply fails, stop\n1. write .tmp/lane-return.md"),
+    ("code fence after a condition line", "If the apply fails, stop\n```text\n.tmp/lane-return.md"),
+    ("heading after a condition line", "If the apply fails, stop\n# .tmp/lane-return.md"),
+    ("accepted: make read-only for now", "make read-only for now"),
+    ("accepted: make lint-free first", "make lint-free first"),
+    ("accepted: make client-side in web", "make client-side in web"),
 )
 TIMING_UNITS = (
     "`",
@@ -681,7 +714,7 @@ def load_validated(path: Path, require_all: bool) -> dict[str, list[re.Pattern[s
     except yaml.YAMLError as err:
         detail = "duplicate key" if "duplicate key" in str(err) else "invalid YAML"
         raise ConfigError(f"{path}: {detail}: {err}") from err
-    except OSError as err:
+    except (OSError, UnicodeDecodeError) as err:
         raise ConfigError(f"{path}: cannot read configuration: {err}") from err
     return validate_raw(raw, path, require_all)
 
@@ -1000,13 +1033,17 @@ def compiled_patterns(patterns: list[str]) -> dict[str, list[re.Pattern[str]]]:
 
 def replay_mutation_checks(patterns: list[str]) -> int:
     """Assert pattern removal, broadening, overlap and unwitnessed mutants fail."""
-    if len(patterns) > CASE_MAX_PATTERNS or len(patterns) <= MAKE_LINE_INDEX:
+    if len(patterns) > CASE_MAX_PATTERNS or not patterns:
         raise ValueError("replay mutation patterns exceed bounds")
+    never = r"(?!)"
     mutations = (
-        (
-            "removed make line pattern",
-            patterns[:MAKE_LINE_INDEX],
-            "no matching pattern",
+        *(
+            (
+                f"removed pattern {index}",
+                [*patterns[:index], never, *patterns[index + 1 :]],
+                "no matching pattern",
+            )
+            for index in range(len(patterns))
         ),
         (
             "broadened make pattern",
@@ -1020,12 +1057,10 @@ def replay_mutation_checks(patterns: list[str]) -> int:
         ),
         (
             "unwitnessed appended pattern",
-            [*patterns, r"(?!)"],
+            [*patterns, never],
             "pattern witness coverage",
         ),
     )
-    if len(mutations) > MAX_CASES:
-        raise ValueError("replay mutation table exceeds bound")
     failed = 0
     for name, altered, expected in mutations:
         compiled = compiled_patterns(altered)
@@ -1174,7 +1209,7 @@ def _bare(pattern: str) -> str:
 
 
 def value_form_checks(patterns: list[str]) -> int:
-    """Assert the repository patterns share one value form and that a second or missing form is refused."""
+    """Assert the repository patterns share one value form; a second one after "=" or a missing one is refused."""
     second = [*patterns, r"\S=\S*+\s++make"]
     without = [pattern for pattern in patterns if ASSIGNMENT_VALUE not in pattern]
     cases = (
@@ -1318,7 +1353,7 @@ def timing_regression_witness(name: str, pattern: str, unit: str) -> int:
 
 
 def unexpected_failure_check() -> int:
-    """Prove a child that dies without a measurement is no caught regression: the witness must fail."""
+    """Prove a child that ends in an error is no caught regression: the witness must fail."""
     with contextlib.redirect_stdout(io.StringIO()):
         verdict = timing_regression_witness("broken child", "a", "x" * 33)
     print(
@@ -1355,11 +1390,16 @@ def red_run_check() -> int:
     failed = 0
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "lane-brief.yaml"
-        for name, pattern, expected in (
-            ("invalid pattern", "[", 2),
-            ("no pattern refuses the planted briefs", "never matched", 1),
+        for name, content, expected in (
+            ("invalid pattern", yaml_config(STAGES, ["["]).encode(), 2),
+            ("file is not UTF-8", b"\xff", 2),
+            (
+                "no pattern refuses the planted briefs",
+                yaml_config(STAGES, ["never matched"]).encode(),
+                1,
+            ),
         ):
-            path.write_text(yaml_config(STAGES, [pattern]), encoding="utf-8")
+            path.write_bytes(content)
             command = [sys.executable, "-I", __file__, "--config", str(path)]
             run = subprocess.run(
                 command, capture_output=True, timeout=RUN_DEADLINE_S, check=False
