@@ -11087,9 +11087,14 @@ func (s *SessionHeaders) SetResponse(val Session) {
 // Ref: #/components/schemas/Settings
 type Settings struct {
 	HistoryRetentionDays int `json:"history_retention_days"`
-	// Empty sends the built-in default SnatchArr/<version>. The server is stricter than this schema: it
-	// trims surrounding white space and refuses a value holding an ASCII control character other than
-	// tab, or DEL, with 422.
+	// Empty sends SnatchArr/<build version> (+https://github.com/lusoris/SnatchArr), using dev when the
+	// build version is unset. The server is stricter than this schema: it refuses a submitted value with
+	// 422 if it contains an ASCII control character other than tab, or DEL. It accepts only HTTP
+	// field-value bytes (RFC 9110 section 5.5: HTAB, SP, VCHAR, obs-text); this check happens before
+	// trimming, so a trailing newline is refused too. It then trims surrounding white space and limits
+	// an override to 200 UTF-8 bytes. Other replicas can serve the previous value for up to 30 seconds
+	// after an update, plus the time a settings read already in flight takes to finish (at most 5
+	// seconds).
 	UserAgent string `json:"user_agent"`
 	// Shared stamina across every instance for setups where several *arr apps hit the same indexers (0 =
 	// off).

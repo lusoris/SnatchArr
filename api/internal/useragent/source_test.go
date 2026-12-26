@@ -197,6 +197,7 @@ func TestDefault(t *testing.T) {
 	}
 }
 
+// TestEffective checks stored overrides before they become outbound identities.
 func TestEffective(t *testing.T) {
 	t.Parallel()
 	info := buildinfo.Info{Version: "2.3.4"}
@@ -205,6 +206,14 @@ func TestEffective(t *testing.T) {
 		{"empty", "", Default(info)},
 		{"whitespace", "  ", Default(info)},
 		{"boundary", strings.Repeat("a", 200), strings.Repeat("a", 200)},
+		{"negative NUL", "bad\x00value", Default(info)},
+		{"negative CR", "bad\rvalue", Default(info)},
+		{"negative LF", "bad\nvalue", Default(info)},
+		{"negative trailing LF", "bad\n", Default(info)},
+		{"negative DEL", "bad\x7fvalue", Default(info)},
+		{"positive HTAB", "good\tvalue", "good\tvalue"},
+		{"positive obs-text", "good\x80\xff", "good\x80\xff"},
+		{"negative stored value over limit", strings.Repeat("a", 201), Default(info)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -241,6 +250,32 @@ func TestSourceCache(t *testing.T) {
 		if got := s.Current(t.Context()); got != tc.want || r.count() != tc.calls {
 			t.Errorf("Current = %q, reads=%d; want %q, %d", got, r.count(), tc.want, tc.calls)
 		}
+	}
+}
+
+// TestSourceReplicaCacheExpiresAfterSettingsChange records the bounded peer delay.
+func TestSourceReplicaCacheExpiresAfterSettingsChange(t *testing.T) {
+	t.Parallel()
+	clk := clock.NewFake()
+	r := &reader{value: "before"}
+	info := buildinfo.Info{Version: "2"}
+	writer := New(r, info, clk, slog.New(slog.DiscardHandler))
+	peer := New(r, info, clk, slog.New(slog.DiscardHandler))
+	if got := peer.Current(t.Context()); got != "before" {
+		t.Fatalf("peer initial = %q, want before", got)
+	}
+	r.set("after", nil)
+	writer.Invalidate()
+	if got := writer.Current(t.Context()); got != "after" {
+		t.Fatalf("writer after invalidation = %q, want after", got)
+	}
+	clk.Advance(cacheTTL - time.Nanosecond)
+	if got := peer.Current(t.Context()); got != "before" {
+		t.Errorf("peer before expiry = %q, want before", got)
+	}
+	clk.Advance(time.Nanosecond)
+	if got := peer.Current(t.Context()); got != "after" {
+		t.Errorf("peer at expiry = %q, want after", got)
 	}
 }
 

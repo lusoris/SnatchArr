@@ -55,7 +55,11 @@ func (s *Service) Get(ctx context.Context) (domain.Settings, error) {
 	return out, nil
 }
 
+// buildUpdateParams validates the editable values before they reach the settings row.
 func buildUpdateParams(in domain.Settings, now time.Time) (sqlcgen.UpdateSettingsParams, error) {
+	if !useragent.ValidFieldValue(in.UserAgent) {
+		return sqlcgen.UpdateSettingsParams{}, fmt.Errorf("%w: user_agent contains an invalid HTTP field-value byte", domain.ErrInvalid)
+	}
 	if in.BrandMark == "" {
 		in.BrandMark = domain.DefaultBrandMark
 	}
