@@ -664,6 +664,62 @@ PY
 check_regression "Git descendant holding stderr is stopped at the deadline" 0 "$got" \
   "stderr holder stopped" "$out"
 
+# macOS answers EPERM, not ESRCH, for a process group of exited, unreaped processes. The planted
+# os.killpg does the same on every host: such a group counts as stopped, while a refusal for a
+# running process is raised.
+got=0
+out="$(run_bounded 30 python3 -I - "$HERE" 2>&1 <<'PY'
+import os
+import subprocess
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import run_bounded
+
+real_killpg = os.killpg
+
+
+def killpg(pgid, signum):
+    """Refuse a group whose leader has exited and still waits for its reaper, as macOS does."""
+    try:
+        exited = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+    except ChildProcessError:
+        exited = None
+    if exited is not None:
+        raise PermissionError(1, "Operation not permitted")
+    real_killpg(pgid, signum)
+
+
+def refuse(_pgid, _signum):
+    """Refuse every signal, as for a process of another user."""
+    raise PermissionError(1, "Operation not permitted")
+
+
+ended = subprocess.Popen(["true"], start_new_session=True)  # noqa: S603, S607 -- fixed argv
+os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)
+os.killpg = killpg
+run_bounded.stop(ended, 9)
+if ended.returncode != 0:
+    sys.exit(f"exited leader not reaped: {ended.returncode}")
+print("exited group counts as stopped")
+running = subprocess.Popen(["sleep", "25"], start_new_session=True)  # noqa: S603, S607 -- fixed argv
+os.killpg = refuse
+try:
+    run_bounded.stop(running, 9)
+except PermissionError:
+    print("refusal for a running process raised")
+else:
+    sys.exit("a refused signal to a running process was hidden")
+finally:
+    real_killpg(running.pid, 9)
+    running.wait(timeout=5)
+PY
+)" || got=$?
+check_regression "exited process group that refuses the signal counts as stopped" 0 "$got" \
+  "exited group counts as stopped" "$out"
+check_regression "refused signal to a running process group is raised" 0 "$got" \
+  "refusal for a running process raised" "$out"
+
 # A batch the host refuses with E2BIG is split in two and retried, within the batch cap.
 got=0
 out="$(run_bounded 60 python3 -I - "$SCAN" 2>&1 <<'PY'
