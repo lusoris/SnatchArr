@@ -610,6 +610,41 @@ rules:
           ...
       - pattern: $CTX
 
+  # A live test (function or method name holding Live, or starting with live)
+  # that sends a queue write itself skips the dispatch of queue.Service. The
+  # recording wrappers named RemoveQueueItem or ForceImport are allowed; a
+  # helper without live in its name is not checked.
+  - id: test-live-queue-write-direct
+    languages: [go]
+    severity: ERROR
+    paths:
+      include:
+        - "*_test.go"
+    message: >-
+      a live test sends a queue write (RemoveQueueItem or ForceImport) itself.
+      A live test must drive queue.Service.SweepAll, so the dispatch and the
+      arguments of the service are covered.
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              func $F(...) { ... }
+          - pattern-inside: |
+              func ($RECV $TYPE) $F(...) { ... }
+          - pattern-inside: |
+              func ($RECV $TYPE) $F(...) $RET { ... }
+          - pattern-inside: |
+              func $F(...) $RET { ... }
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(.*Live|live)
+      - pattern-not-inside: |
+          func ($W $WT) RemoveQueueItem(...) $WR { ... }
+      - pattern-not-inside: |
+          func ($W $WT) ForceImport(...) $WR { ... }
+      - pattern-either:
+          - pattern: $X.RemoveQueueItem(...)
+          - pattern: $X.ForceImport(...)
+
   # ── HISS-10 · no io/ioutil ─────────────────────────────────────────────────
   # Deprecated since Go 1.16; its functions moved to io and os.
   - id: no-io-ioutil
