@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Validate lane-brief refusal patterns and replay their planted cases.
 
-The parent process only parses arguments, starts child processes and adds up their status codes. Every
+Every target of the Makefile must be refused as well, so a new target cannot slip past the patterns. Every
 search with a configured or synthetic pattern (replay of the planted cases, replay mutations, timing
 cases and the witnesses) runs in a child process through run_child, which joins the child at a
 deadline and kills it when it outlives the deadline, so a catastrophic pattern fails the check instead
@@ -21,12 +21,14 @@ import contextlib
 import io
 import multiprocessing
 import re
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
 from multiprocessing.sharedctypes import Synchronized
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 import yaml
 
@@ -53,12 +55,17 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 200
+MAX_CASES = 280
+# Targets read from the Makefile for the target cases.
+MAX_MAKE_TARGETS = 200
 MAX_PATTERN_LENGTH = 200
 MAX_TIMING_CASES = 37
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
+# A breach of the timing bound counts only when this many separate measurements all show it: a busy machine
+# slows one measurement now and then, a slow pattern slows every one.
+TIMING_ATTEMPTS = 3
 # Every printable character of the patterns also becomes a single-character run input, at most this many.
 MAX_RUN_CHARACTERS = 96
 # Each child process is killed at its deadline, so a backtracking pattern fails the check instead of
@@ -66,6 +73,7 @@ MAX_RUN_CHARACTERS = 96
 TIMING_DEADLINE_S = 300
 REPLAY_DEADLINE_S = 60
 WITNESS_DEADLINE_S = 10
+RUN_DEADLINE_S = 120
 # Child status codes: the task passed, failed, found an invalid configuration, was killed at the deadline,
 # or measured a violation of the timing bound (a result, unlike CHILD_FAILED, where the child gave none).
 CHILD_OK = 0
@@ -124,21 +132,21 @@ REFUSE_CASES = (
     ("bare make line", "Then run\nmake\nand stop.", 4),
     ("make directory flag and lint target", "`cd api && make -C api lint`", None),
     ("make after assignment", "`FOO=1 make test`", None),
-    ("make after timeout", "`timeout 60 make test`", 1),
+    ("make after timeout", "`timeout 60 make test`", None),
     ("gmake span", "`gmake`", 1),
-    ("absolute make path", "`/usr/bin/make check`", 1),
+    ("absolute make path", "`/usr/bin/make check`", None),
     ("engine script in prose", "The path .config/lefthook/engine.sh is forbidden.", 0),
-    ("make verify prose", "The brief names make -n workflows-verify.", 2),
+    ("make verify prose", "The brief names make -n workflows-verify.", None),
     ("make verify-all in a sentence", "Run make verify-all at the end.", 2),
-    ("make verify-all with eight options", "Run make" + " -k" * 8 + " verify-all.", 2),
+    ("make verify-all with eight options", "Run make" + " -k" * 8 + " verify-all.", None),
     ("praetor audit", "praetorctl audit", 3),
     ("praetor gate", "praetorctl gate run", 3),
     ("lefthook run", "lefthook run pre-push", 3),
     ("pre-commit run", "pre-commit run --all-files", 3),
-    ("shell fenced make line", "```sh\nmake lint\n```", 4),
+    ("shell fenced make line", "```sh\nmake lint\n```", 7),
     ("assignment then fenced make line", "```\nFOO=1\nmake -C api lint\n```", None),
-    ("indented make line", "    make lint", 4),
-    ("console prompted py-lint line", "```console\n$ make py-lint\n```", 4),
+    ("indented make line", "    make lint", 7),
+    ("console prompted py-lint line", "```console\n$ make py-lint\n```", 7),
     (
         "launcher return file condition in list",
         (
@@ -181,7 +189,7 @@ REFUSE_CASES = (
     ),
     ("python module ruff format", "`python -m ruff format tools`", 6),
     ("make after cd and", "cd api && make lint", 7),
-    ("make after sudo", "sudo make check", 4),
+    ("make after sudo", "sudo make check", 7),
     ("fenced make after cd", "```sh\ncd api && make lint\n```", 7),
     ("subshell make", "(cd api; make test)", 7),
     (
@@ -206,32 +214,32 @@ REFUSE_CASES = (
     ("make after echo semicolon", "echo x; make lint", 7),
     ("make after go build and", "go build ./... && make lint", 7),
     ("make after or", "false || make lint", 7),
-    ("env make line", "env make lint", 4),
-    ("env assignment make line", "env VAR=value make lint", 13),
-    ("timeout env make line", "timeout 5s env make lint", 4),
-    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 14),
+    ("env make line", "env make", 4),
+    ("env assignment make line", "env VAR=value make lint", 7),
+    ("timeout env make line", "timeout 5s env make", 4),
+    ("env timeout make after and", "a && env X=1 timeout 60 make lint", 7),
     ("sudo flag make after pipe", "a | sudo -E make lint", 7),
     (
         "return file condition on next line",
         "Write .tmp/lane-return.md with the verdict\nwhen you are done.",
         11,
     ),
-    ("env unset make line", "env -u HOME make lint", 4),
-    ("env unset make after and", "cd api && env -u HOME make lint", 7),
-    ("env directory make line", "env -C api make lint", 4),
-    ("env directory make after semicolon", "cd x; env -C api make lint", 7),
-    ("sudo user make line", "sudo -u root make lint", 4),
-    ("sudo user make after or", "a || sudo -u root make lint", 7),
-    ("nohup make line", "nohup make lint", 4),
-    ("nohup make after and", "a && nohup make lint", 7),
-    ("command make line", "command make lint", 4),
+    ("env unset make line", "env -u HOME make", 4),
+    ("env unset make after and", "cd api && env -u HOME make", 4),
+    ("env directory make line", "env -C api make", 4),
+    ("env directory make after semicolon", "cd x; env -C api make", 4),
+    ("sudo user make line", "sudo -u root make", 4),
+    ("sudo user make after or", "a || sudo -u root make", 4),
+    ("nohup make line", "nohup make", 4),
+    ("nohup make after and", "a && nohup make", 4),
+    ("command make line", "command make", 4),
     ("command make after pipe", "a | command make lint", 7),
-    ("command substitution value make after and", "cd x && OUT=$(pwd) make lint", 13),
-    ("separator in value make after and", "cd x && A=\"b;c\" make lint", 13),
-    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make lint)", 7),
-    ("nice flag make line", "nice -n 5 make lint", 4),
-    ("absolute make line", "/usr/bin/make lint", 4),
-    ("sudo flag absolute make line", "sudo -E /usr/bin/make lint", 4),
+    ("command substitution value make after and", "cd x && OUT=$(pwd) make", 13),
+    ("separator in value make after and", "cd x && A=\"b;c\" make", 13),
+    ("nohup env unset make after subshell", "(nohup env -u HOME -C api make)", 4),
+    ("nice flag make line", "nice -n 5 make", 4),
+    ("absolute make line", "/usr/bin/make lint", 7),
+    ("sudo flag absolute make line", "sudo -E /usr/bin/make", 4),
     (
         "return file then condition on next line",
         "Write .tmp/lane-return.md\nonly if you changed any code in this round.",
@@ -251,62 +259,113 @@ REFUSE_CASES = (
     ("pnpm format script", "pnpm format", 9),
     ("pnpm run silent format", "pnpm run --silent format", 9),
     ("pnpm dir run format line", "pnpm --dir web run format", 9),
-    ("nohup env assignment make line", "nohup env X=1 make lint", 13),
-    ("nohup env assignment make after and", "cd x && nohup env X=1 make lint", 13),
-    ("env unset assignment make line", "env -u HOME X=1 make lint", 13),
-    ("env unset assignment make after and", "cd x && env -u HOME X=1 make lint", 13),
-    ("sudo user assignment make after pipe", "a | sudo -u root X=1 make lint", 13),
-    ("assignment make after and", "cd x && X=1 make lint", 13),
-    ("long value 99 make line", "X=" + "a" * 99 + " make lint", 13),
-    ("long value 99 make after and", "cd x && X=" + "a" * 99 + " make lint", 13),
-    ("long value 100 make line", "X=" + "a" * 100 + " make lint", 13),
-    ("long value 100 make after and", "cd x && X=" + "a" * 100 + " make lint", 13),
-    ("long value 5000 make after and", "cd x && X=" + "a" * 5000 + " make lint", 13),
-    ("long quoted value make line", 'X="' + "b;" * 150 + '" make lint', 13),
-    ("long quoted value make after and", 'cd x && X="' + "b;" * 150 + '" make lint', 13),
-    ("long substitution value make line", "X=$(" + "b" * 150 + ") make lint", 13),
+    ("nohup env assignment make line", "nohup env X=1 make", 13),
+    ("nohup env assignment make after and", "cd x && nohup env X=1 make", 13),
+    ("env unset assignment make line", "env -u HOME X=1 make", 13),
+    ("env unset assignment make after and", "cd x && env -u HOME X=1 make", 13),
+    ("sudo user assignment make after pipe", "a | sudo -u root X=1 make", 13),
+    ("assignment make after and", "cd x && X=1 make", 13),
+    ("long value 99 make line", "X=" + "a" * 99 + " make", 13),
+    ("long value 99 make after and", "cd x && X=" + "a" * 99 + " make", 13),
+    ("long value 100 make line", "X=" + "a" * 100 + " make", 13),
+    ("long value 100 make after and", "cd x && X=" + "a" * 100 + " make", 13),
+    ("long value 5000 make after and", "cd x && X=" + "a" * 5000 + " make", 13),
+    ("long quoted value make line", 'X="' + "b;" * 150 + '" make', 13),
+    ("long quoted value make after and", 'cd x && X="' + "b;" * 150 + '" make', 13),
+    ("long substitution value make line", "X=$(" + "b" * 150 + ") make", 13),
     (
         "long substitution value make after and",
-        "cd x && X=$(" + "b" * 150 + ") make lint",
+        "cd x && X=$(" + "b" * 150 + ") make",
         13,
     ),
     (
         "long value env unset make after and",
-        "cd x && env -u HOME X=" + "a" * 150 + " make lint",
+        "cd x && env -u HOME X=" + "a" * 150 + " make",
         13,
     ),
-    ("long value nohup env make line", "nohup env X=" + "a" * 150 + " make lint", 13),
-    ("wrapped substitution value", "cd x && env X=$(pwd) make lint", 13),
-    ("sudo user substitution value", "cd x && sudo -u u X=$(pwd) make lint", 13),
-    ("env unset substitution value", "cd x && env -u HOME X=$(pwd) make lint", 13),
+    ("long value nohup env make line", "nohup env X=" + "a" * 150 + " make", 13),
+    ("wrapped substitution value", "cd x && env X=$(pwd) make", 13),
+    ("sudo user substitution value", "cd x && sudo -u u X=$(pwd) make", 13),
+    ("env unset substitution value", "cd x && env -u HOME X=$(pwd) make", 13),
     (
         "nohup double-quoted parenthesis value",
-        'cd x && nohup X="a(b)" make lint',
+        'cd x && nohup X="a(b)" make',
         13,
     ),
     (
         "command single-quoted parenthesis value",
-        "cd x && command X='a(b)' make lint",
+        "cd x && command X='a(b)' make",
         13,
     ),
-    ("double-quoted parenthesis value", 'cd x && X="a(b)" make lint', 13),
-    ("single-quoted parenthesis value", "cd x && X='a(b)' make lint", 13),
-    ("nested substitution value", "cd x && X=$(dirname $(pwd)) make lint", 13),
-    ("quoted value with a space on a line", 'X="a b" make lint', 13),
-    ("substitution value with a space on a line", "X=$(git log -1) make lint", 13),
-    ("quote inside the other quotes", "cd x && X='a \"b' make lint", 13),
-    ("quotes in the middle of a value", 'cd x && X=a"b c"d make lint', 13),
-    ("empty value", "X= make lint", 13),
-    ("assignment then make all", "X=1 make all", 13),
-    ("assignment then make all after and", "cd x && X=1 make all", 13),
-    ("equals sign in a value", "GOFLAGS=-mod=mod make lint", 13),
-    ("assignment without a separator", "then run X=1 make lint", 13),
-    ("assignment before env unset", "cd x && X=1 env -u HOME make lint", 14),
+    ("double-quoted parenthesis value", 'cd x && X="a(b)" make', 13),
+    ("single-quoted parenthesis value", "cd x && X='a(b)' make", 13),
+    ("nested substitution value", "cd x && X=$(dirname $(pwd)) make", 13),
+    ("quoted value with a space on a line", 'X="a b" make', 13),
+    ("substitution value with a space on a line", "X=$(git log -1) make", 13),
+    ("quote inside the other quotes", "cd x && X='a \"b' make", 13),
+    ("quotes in the middle of a value", 'cd x && X=a"b c"d make', 13),
+    ("empty value", "X= make", 13),
+    ("assignment before timeout", "X=1 timeout 60 make", 13),
+    ("assignment before nice and time", "cd x && X=1 nice -n 5 time make", 13),
+    ("equals sign in a value", "GOFLAGS=-mod=mod make", 13),
+    ("assignment without a separator", "then run X=1 make", 13),
+    ("assignment before env unset", "cd x && X=1 env -u HOME make", 13),
     (
         "substitution value before wrappers",
-        "X=$(pwd) nohup env -C api make lint",
-        14,
+        "X=$(pwd) nohup env -C api make",
+        13,
     ),
+    ("make list item", "- make lint", 7),
+    ("make numbered item", "1. make lint", 7),
+    ("make quoted line", "> make lint", 7),
+    ("make in a sentence", "Run make lint.", 7),
+    ("make as an argument", "xargs make lint", 7),
+    ("make in a shell string", "bash -c 'make lint'", 7),
+    ("make all after and", "cd api && make all", 7),
+    ("make all in a subshell", "(make all)", 7),
+    ("make two targets", "make lint py-lint", 7),
+    ("make target then prose", "make lint and record its rc", 7),
+    ("make short option", "make -j4", 14),
+    ("make long option", "make --keep-going", 14),
+    ("make variable", "make V=1", 14),
+    ("bare make before a semicolon", "cd api && make; echo $?", 4),
+    ("bare make then prose", "cd api && make and record its rc", 4),
+    ("exec bare make", "exec make", 4),
+    ("time bare make", "time make", 4),
+    ("return file condition line with a colon", "If you changed code:\nwrite .tmp/lane-return.md", 12),
+    ("return file unless", "Write .tmp/lane-return.md unless the apply failed.", 5),
+    ("return file in case", "Write .tmp/lane-return.md in case of a finding.", 5),
+    ("return file optionally", "This is optional .tmp/lane-return.md", 5),
+    ("formatter go fmt ./...", "go fmt ./...", 6),
+    ("formatter golangci-lint fmt", "golangci-lint fmt", 6),
+    ("formatter gofumpt -l .", "gofumpt -l .", 6),
+    ("formatter rustfmt src/lib.rs", "rustfmt src/lib.rs", 6),
+    ("formatter autopep8 x.py", "autopep8 x.py", 8),
+    ("formatter clang-format x.c", "clang-format x.c", 8),
+    ("formatter stylua x.lua", "stylua x.lua", 8),
+    ("formatter dprint fmt", "dprint fmt", 8),
+    ("formatter deno fmt", "deno fmt", 8),
+    ("formatter biome format", "biome format", 8),
+    ("formatter yarn format", "yarn format", 9),
+    ("formatter bun run format", "bun run format", 9),
+    ("formatter black x.pyi", "black x.pyi", 8),
+    ("bare make then then", "make then push", 4),
+    ("make target then then", "make lint then push", 7),
+    ("prettier on a css file", "prettier a.css", 10),
+    ("prettier on a html file", "prettier a.html", 10),
+    ("prettier on a json file", "prettier a.json", 10),
+    ("prettier on a svelte file", "prettier a.svelte", 10),
+    ("prettier on a ts file", "prettier a.ts", 10),
+    ("return file then unless on next line", "Write .tmp/lane-return.md\nunless a gate fails.", 11),
+    ("return file then whether on next line", "Write .tmp/lane-return.md\nwhether a gate fails.", 11),
+    ("return file then in case on next line", "Write .tmp/lane-return.md\nin case a gate fails.", 11),
+    ("Unless on the line before the return file", "Unless a gate fails\nwrite .tmp/lane-return.md", 12),
+    ("When on the line before the return file", "When a gate fails\nwrite .tmp/lane-return.md", 12),
+    ("Whether on the line before the return file", "Whether a gate fails\nwrite .tmp/lane-return.md", 12),
+    ("In case on the line before the return file", "In case a gate fails\nwrite .tmp/lane-return.md", 12),
+    ("assignment before command", "X=1 command make", 13),
+    ("assignment before exec", "X=1 exec make", 13),
+    ("assignment before sudo", "X=1 sudo make", 13),
 )
 ACCEPT_CASES = (
     (
@@ -450,6 +509,27 @@ ACCEPT_CASES = (
     ("makefile after a value", "X=$(pwd) makefile"),
     ("makeinfo after a value and wrapper", "X=1 env makeinfo doc.texi"),
     ("unset variable named make", "X=1 env -u make printenv"),
+    ("prose: make all tests pass", "make all tests pass"),
+    ("prose: make both tests pass", "make both tests pass"),
+    ("prose: make them pass", "make them pass"),
+    ("prose: make those edits", "make those edits"),
+    ("prose: make changes to foo.go", "make changes to foo.go"),
+    ("prose: make any change needed", "make any change needed"),
+    ("prose: make only the listed edits", "make only the listed edits"),
+    ("prose: make your changes in api/", "make your changes in api/"),
+    ("prose: make tests deterministic", "make tests deterministic"),
+    ("prose: make Foo return an error", "make Foo return an error"),
+    ("prose: x=1 make no change", "x=1 make no change"),
+    ("prose: N=3 make three attempts", "N=3 make three attempts"),
+    ("prose: make test output shorter", "make test output shorter"),
+    ("prose: make docs-only changes, no others", "make docs-only changes, no others"),
+    ("prose: a | b | make", "a | b | make"),
+    ("condition clause ended by a colon", "If this fails: stop\nwrite .tmp/lane-return.md"),
+    ("return file then a colon clause", "Write .tmp/lane-return.md\nThen: if a check fails, stop."),
+    ("return file then a semicolon clause", "Write .tmp/lane-return.md\nThen; if a check fails, stop."),
+    ("prose: make docs-only.", "make docs-only."),
+    ("prose: make it warning-free, then make lint-free.", "make it warning-free, then make lint-free."),
+    ("prose: make client-side.", "make client-side."),
 )
 TIMING_UNITS = (
     "`",
@@ -615,6 +695,40 @@ def match_indexes(patterns: list[re.Pattern[str]], text: str) -> list[int]:
         if pattern.search(text):
             matches.append(index)
     return matches
+
+
+def makefile_targets(text: str) -> list[str]:
+    """Return the explicit target names of a Makefile."""
+    names = sorted(set(re.findall(r"(?m)^([A-Za-z0-9][\w-]*):(?!=)", text)))
+    if not 0 < len(names) <= MAX_MAKE_TARGETS:
+        raise ValueError(f"{len(names)} make targets, wanted 1 to {MAX_MAKE_TARGETS}")
+    return names
+
+
+def makefile_failures(
+    compiled: dict[str, list[re.Pattern[str]]], targets: list[str]
+) -> list[str]:
+    """Return one failure for every target form that a stage does not refuse."""
+    if len(targets) > MAX_MAKE_TARGETS or len(compiled) > MAX_STAGES:
+        raise ValueError("make target cases exceed bound")
+    failures: list[str] = []
+    for target in targets:
+        for text in (f"make {target}", f"Run make {target}.", f"x; make {target} 2>&1"):
+            reason = replay_reason(compiled, text, True, None)
+            if reason is not None:
+                failures.append(f"FAIL Makefile target {text!r}: {reason}")
+    return failures
+
+
+def makefile_replay(compiled: dict[str, list[re.Pattern[str]]]) -> list[str]:
+    """Replay the targets of the repository Makefile and print the outcome."""
+    targets = makefile_targets((ROOT / "Makefile").read_text(encoding="utf-8"))
+    failures = makefile_failures(compiled, targets)
+    for failure in failures:
+        print(failure)
+    if not failures:
+        print(f"ok   all {len(targets)} Makefile targets refused")
+    return failures
 
 
 def replay_reason(
@@ -958,6 +1072,40 @@ def fastest_search(patterns: list[re.Pattern[str]], text: str) -> float:
     return best
 
 
+def confirmed_timings(measure: Callable[[int], float]) -> list[float]:
+    """Return the first timings within the bound, or the last ones when all TIMING_ATTEMPTS exceed it."""
+    timings: list[float] = []
+    for _ in range(TIMING_ATTEMPTS):
+        timings = [measure(length) for length in TIMING_LENGTHS]
+        if not timing_exceeded(timings):
+            break
+    return timings
+
+
+def search_timings(patterns: list[re.Pattern[str]], unit: str) -> list[float]:
+    """Measure the patterns on an input of repeated units at every timing length."""
+    return confirmed_timings(
+        lambda length: fastest_search(patterns, adversarial_text(unit, length))
+    )
+
+
+def confirmed_timings_check() -> int:
+    """Prove a slow moment is no breach and a breach in every measurement is one, on planted times."""
+    within, over = [0.006, 0.024], [0.006, 0.096]
+    failed = 0
+    for name, attempts, expected in (
+        ("one slow measurement is no breach", [over, within, over], False),
+        ("two slow measurements are no breach", [over, over, within], False),
+        ("a breach in every measurement is refused", [over, over, over], True),
+    ):
+        planted = iter([seconds for attempt in attempts for seconds in attempt])
+        timings = confirmed_timings(lambda _length, source=planted: next(source))
+        matched = timing_exceeded(timings) == expected
+        print(f"{'ok   ' if matched else 'FAIL '} timing measurement: {name}")
+        failed += int(not matched)
+    return failed
+
+
 def timing_units(patterns: list[re.Pattern[str]]) -> list[str]:
     """Return the fixed timing units plus one run unit per printable pattern character."""
     if len(TIMING_UNITS) != MAX_TIMING_CASES:
@@ -987,10 +1135,7 @@ def timing_cases(compiled: dict[str, list[re.Pattern[str]]]) -> int:
             continue
         measured.add(key)
         for case_number, unit in enumerate(timing_units(patterns)):
-            timings = [
-                fastest_search(patterns, adversarial_text(unit, length))
-                for length in TIMING_LENGTHS
-            ]
+            timings = search_timings(patterns, unit)
             ratio = timings[1] / max(timings[0], 0.000001)
             over_limit = timing_exceeded(timings)
             label = f"timing {stage} {case_number + 1} {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s ratio={ratio:.2f}"
@@ -1006,7 +1151,8 @@ def replay_task(config: str) -> int:
     except ConfigError as err:
         print(f"FAIL configuration: {err}")
         return CHILD_CONFIG
-    return CHILD_FAILED if replay_cases(compiled) else CHILD_OK
+    failures = [*replay_cases(compiled), *makefile_replay(compiled)]
+    return CHILD_FAILED if failures else CHILD_OK
 
 
 def value_form_failure(patterns: list[str]) -> str | None:
@@ -1029,7 +1175,7 @@ def _bare(pattern: str) -> str:
 
 def value_form_checks(patterns: list[str]) -> int:
     """Assert the repository patterns share one value form and that a second or missing form is refused."""
-    second = [*patterns[:-1], patterns[-1].replace(ASSIGNMENT_VALUE, r"=\S*+")]
+    second = [*patterns, r"\S=\S*+\s++make"]
     without = [pattern for pattern in patterns if ASSIGNMENT_VALUE not in pattern]
     cases = (
         ("repository patterns share it", patterns, None),
@@ -1047,10 +1193,23 @@ def value_form_checks(patterns: list[str]) -> int:
     return failed
 
 
+def makefile_target_check(patterns: list[str]) -> int:
+    """Prove a Makefile target that no pattern knows is reported, and a known one is not."""
+    targets = makefile_targets("lint: api-lint\nfrobnicate:\nVALUE := x\n")
+    failures = makefile_failures(compiled_patterns(patterns), targets)
+    passed = targets == ["frobnicate", "lint"] and bool(failures)
+    passed = passed and all("frobnicate" in failure for failure in failures)
+    print(f"{'ok   ' if passed else 'FAIL '} unknown Makefile target reported")
+    return 0 if passed else 1
+
+
 def repository_replay_task() -> int:
     """Child task: replay the current repository patterns against all planted cases."""
     baseline = load_validated(DEFAULT_CONFIG, require_all=True)
-    baseline_failures = replay_cases(baseline, emit=False)
+    baseline_failures = [
+        *replay_cases(baseline, emit=False),
+        *makefile_replay(baseline),
+    ]
     if baseline_failures:
         print(f"FAIL repository replay: {baseline_failures[0]}")
         return CHILD_FAILED
@@ -1062,6 +1221,7 @@ def mutation_task() -> int:
     """Child task: run planted pattern mutations against the current repository config."""
     patterns = repository_patterns()
     failed = value_form_checks(patterns) + replay_mutation_checks(patterns)
+    failed += makefile_target_check(patterns)
     return CHILD_FAILED if failed else CHILD_OK
 
 
@@ -1078,10 +1238,7 @@ def timing_task(config: str) -> int:
 def regression_task(pattern: str, unit: str) -> int:
     """Child task: time one pattern on one unit; CHILD_VIOLATION when the growth exceeds the bound."""
     compiled = re.compile(pattern)
-    timings = [
-        fastest_search([compiled], adversarial_text(unit, length))
-        for length in TIMING_LENGTHS
-    ]
+    timings = search_timings([compiled], unit)
     print(f"     measured {unit!r}: {timings[0]:.6f}s -> {timings[1]:.6f}s")
     return CHILD_VIOLATION if timing_exceeded(timings) else CHILD_OK
 
@@ -1183,6 +1340,38 @@ def deadline_witness(task: str, pattern: str) -> int:
     return 0 if caught else 1
 
 
+def slow_timing_check(path: Path) -> int:
+    """Prove the timing task reports a breach: planted search times grow 16x between the two sizes."""
+    times = {"fastest_search": lambda _patterns, text: (len(text) / 65536) ** 2}
+    with patch.dict(globals(), times), contextlib.redirect_stdout(io.StringIO()):
+        status = timing_task(str(path))
+    passed = status == CHILD_FAILED
+    print(f"{'ok   ' if passed else 'FAIL '} slow timings fail the timing task")
+    return 0 if passed else 1
+
+
+def red_run_check() -> int:
+    """Prove a whole run of this script exits 1 when planted briefs pass and 2 on an invalid file."""
+    failed = 0
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "lane-brief.yaml"
+        for name, pattern, expected in (
+            ("invalid pattern", "[", 2),
+            ("no pattern refuses the planted briefs", "never matched", 1),
+        ):
+            path.write_text(yaml_config(STAGES, [pattern]), encoding="utf-8")
+            command = [sys.executable, "-I", __file__, "--config", str(path)]
+            run = subprocess.run(
+                command, capture_output=True, timeout=RUN_DEADLINE_S, check=False
+            )
+            passed = run.returncode == expected
+            verdict = "ok   " if passed else "FAIL "
+            print(f"{verdict} run exits {expected}: {name} (got {run.returncode})")
+            failed += int(not passed)
+        failed += slow_timing_check(path)
+    return failed
+
+
 def repository_replay_check() -> int:
     """Replay the current repository patterns in a child process, under the replay deadline."""
     return failure_count(
@@ -1219,6 +1408,8 @@ def self_test() -> int:
     failed += guarded_section("required stages", required_stage_check)
     failed += repository_replay_check()
     failed += repository_mutation_check()
+    failed += guarded_section("timing measurement", confirmed_timings_check)
+    failed += guarded_section("red run", red_run_check)
     failed += timing_regression_witness(
         "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
     )
@@ -1237,7 +1428,7 @@ def self_test() -> int:
 
 
 def main() -> int:
-    """Run self-tests or replay the configured refusal cases; the parent only starts children."""
+    """Run the self-test, or replay and time the configured patterns in child processes."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config")
     parser.add_argument("--self-test", action="store_true")
