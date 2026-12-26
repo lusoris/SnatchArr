@@ -88,7 +88,7 @@ for (const path of ['/', '/instances']) {
 		await page.goto(path);
 		await page.waitForLoadState('networkidle');
 
-		const problems = await page.evaluate(targetProblems);
+		const problems = await page.evaluate(targetProblems, undefined);
 		expect(problems).toEqual([]);
 
 		const totalTargets = await page.locator('.target:visible').count();
@@ -119,7 +119,7 @@ test('authenticated: planted negative target without target-link reports problem
 		document.body.appendChild(orphan);
 	});
 
-	const problems = await page.evaluate(targetProblems);
+	const problems = await page.evaluate(targetProblems, undefined);
 	expect(problems.length).toBe(1);
 	expect(problems[0]).toContain('found 0');
 });
@@ -181,7 +181,7 @@ test('authenticated: admin on /connections/download-clients opens edit form on r
 	await page.goto('/connections/download-clients');
 	await page.waitForLoadState('networkidle');
 
-	const problems = await page.evaluate(targetProblems);
+	const problems = await page.evaluate(targetProblems, undefined);
 	expect(problems).toEqual([]);
 
 	const row = page.locator('tr.target').first();
@@ -217,7 +217,7 @@ test('authenticated: admin on /automation opens edit form on row click and has n
 	await page.goto('/automation');
 	await page.waitForLoadState('networkidle');
 
-	const problems = await page.evaluate(targetProblems);
+	const problems = await page.evaluate(targetProblems, undefined);
 	expect(problems).toEqual([]);
 
 	const row = page.locator('tr.target').first();
@@ -260,7 +260,7 @@ test('authenticated: a configarr row is no target and does not cover the editabl
 	await expect(page.locator('tbody tr')).toHaveCount(2);
 
 	await expect(page.locator('tbody tr').nth(1)).not.toHaveClass(/\btarget\b/);
-	expect(await page.evaluate(targetProblems)).toEqual([]);
+	expect(await page.evaluate(targetProblems, undefined)).toEqual([]);
 
 	await page
 		.locator('tbody tr')

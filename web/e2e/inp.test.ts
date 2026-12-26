@@ -14,6 +14,10 @@ interface EventTimingEntry {
 }
 
 declare global {
+	interface PerformanceObserverInit {
+		durationThreshold?: number;
+	}
+
 	interface Window {
 		__eventDurations?: EventTimingEntry[];
 	}

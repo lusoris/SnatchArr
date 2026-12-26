@@ -7,6 +7,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { VIEWPORTS, assertScrollBudget, assertTableFits } from '../layout.js';
 import { createRow, deleteRows, signIn, uniqueSuffix } from './layout-fixtures.js';
 
+const REQUEST_TIMEOUT_MS = 10_000;
 const ROUTE = '/connections/download-clients';
 // A name far longer than the 88px the name cell may take, so the cell truncates it.
 const LONG_NAME = 'e2e-dlclient-898-transmission-with-a-long-name';
@@ -18,12 +19,6 @@ async function seedClient(page: Page, csrf: string, name: string): Promise<strin
 		base_url: `http://127.0.0.1:9091/${name}`,
 		enabled: true
 	});
-}
-
-async function boxOf(page: Page, selector: string): Promise<{ x: number; y: number }> {
-	const box = await page.locator(selector).boundingBox();
-	expect(box, `${selector} has no box`).not.toBeNull();
-	return { x: box!.x, y: box!.y };
 }
 
 // Height of the table rows that other tests left in the shared database: the scroll budget
@@ -79,10 +74,28 @@ test('917: the download clients page keeps its scroll budget with the add form i
 		await expect(page.locator('#dlclient-name')).toBeVisible();
 
 		// From md the add form puts its fields in two columns: kind and name share one row.
-		const kind = await boxOf(page, '#dlclient-kind');
-		const field = await boxOf(page, '#dlclient-name');
-		expect(Math.abs(kind.y - field.y), 'kind and name sit in one row').toBeLessThanOrEqual(4);
-		expect(field.x - kind.x, 'name sits in the second column').toBeGreaterThan(100);
+		await expect
+			.poll(
+				async () => {
+					const boxes = await page
+						.locator('#dlclient-kind, #dlclient-name')
+						.evaluateAll((elements) =>
+							elements.map((element) => {
+								const box = element.getBoundingClientRect();
+								return { x: box.x, y: box.y };
+							})
+						);
+					if (boxes.length !== 2) return false;
+					const [kind, field] = boxes;
+					return Math.abs(kind.y - field.y) <= 4 && field.x - kind.x > 100;
+				},
+				{
+					message: 'kind and name share one row, name in the second column',
+					timeout: REQUEST_TIMEOUT_MS,
+					intervals: [100, 250, 500]
+				}
+			)
+			.toBe(true);
 
 		await expect(page.locator('tbody > tr').filter({ hasText: name })).toBeVisible();
 		const rows = await foreignRowsHeight(page, name);

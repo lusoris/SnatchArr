@@ -10,7 +10,7 @@
 		"prepare": "svelte-kit sync || echo ''",
 		"gen:api": "openapi-typescript ../api/openapi/openapi.yaml -o src/lib/api/schema.d.ts",
 		"gen:theme": "tsx scripts/gen-theme.ts",
-		"typecheck": "pnpm gen:i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
+		"typecheck": "pnpm gen:i18n && svelte-kit sync && svelte-check --tsconfig ./tsconfig.json && tsc -p tsconfig.e2e.json",
 		"lint": "prettier --check . && node --import=tsx ./node_modules/eslint/bin/eslint.js .",
 		"format": "prettier --write .",
 		"test": "pnpm gen:i18n && vitest run --coverage",

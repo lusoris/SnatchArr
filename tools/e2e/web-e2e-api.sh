@@ -8,9 +8,27 @@
 # binaries and provides Postgres. Needs curl.
 set -euo pipefail
 
-: "${SMOKE_DSN:?set SMOKE_DSN to a Postgres DSN}"
 : "${SMOKE_API_BIN:?path to the snatcharr binary}"
 : "${SMOKE_FAKEARR_BIN:?path to the fakearr binary}"
+script_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+script_path="$script_dir/$(basename -- "$0")"
+
+# The Jellyfin test needs an isolated database and API process. Re-enter through postgres.sh so
+# both the caller-owned and this process-owned containers are removed by their owning wrapper.
+if [ -z "${SNATCHARR_E2E_SECOND_API:-}" ]; then
+    : "${SMOKE_DSN:?set SMOKE_DSN to a Postgres DSN}"
+    primary_dsn="$SMOKE_DSN"
+    SNATCHARR_E2E_PRIMARY_DSN="$primary_dsn" \
+    SNATCHARR_E2E_SECOND_API=1 \
+    SMOKE_DSN='' \
+    bash "$script_dir/postgres.sh" "$script_path" "$@"
+    exit $?
+fi
+
+: "${SNATCHARR_E2E_PRIMARY_DSN:?primary Postgres DSN was not passed through the re-exec}"
+: "${SMOKE_DSN:?set SMOKE_DSN to the isolated Jellyfin Postgres DSN}"
+PRIMARY_DSN="$SNATCHARR_E2E_PRIMARY_DSN"
+SECONDARY_DSN="$SMOKE_DSN"
 SMOKE_FAKEWORKER_BIN="${SMOKE_FAKEWORKER_BIN:-}"
 # Playwright runs in web/, so a relative fakeworker path must be made absolute here.
 case "$SMOKE_FAKEWORKER_BIN" in
@@ -29,8 +47,12 @@ default_whisparr_port=$((SONARR_FLOW_PORT >= 18991 ? SONARR_FLOW_PORT + 1 : 1899
 WHISPARR_PORT=$(free_port "${SMOKE_WHISPARR_PORT:-$default_whisparr_port}")
 default_fixable_port=$((WHISPARR_PORT >= 18992 ? WHISPARR_PORT + 1 : 18992))
 FIXABLE_PORT=$(free_port "${SMOKE_FIXABLE_PORT:-$default_fixable_port}")
+default_jellyfin_port=$((FIXABLE_PORT >= 18993 ? FIXABLE_PORT + 1 : 18993))
+JELLYFIN_PORT=$(free_port "${SMOKE_JELLYFIN_PORT:-$default_jellyfin_port}")
 API_PORT=$(free_port "${SMOKE_API_PORT:-18080}")
 GRPC_PORT=$(free_port "${SMOKE_GRPC_PORT:-19090}")
+JELLYFIN_API_PORT=$(free_port "${SMOKE_JELLYFIN_API_PORT:-18081}")
+JELLYFIN_GRPC_PORT=$(free_port "${SMOKE_JELLYFIN_GRPC_PORT:-19091}")
 TOKEN=smoke-worker-token
 FAKE_KEY=fake-api-key-0123456789
 
@@ -80,10 +102,11 @@ PROXY_SECRET=$(openssl rand -hex 32 2>/dev/null || od -vN 32 -An -tx1 /dev/urand
 PROXY_HEADER="${SNATCHARR_E2E_PROXY_HEADER:-Remote-User}"
 PROXY_GROUPS_HEADER="${SNATCHARR_E2E_PROXY_GROUPS_HEADER:-X-authentik-groups}"
 PROXY_SECRET_HEADER="${SNATCHARR_E2E_PROXY_SECRET_HEADER:-X-SnatchArr-Proxy-Secret}"
+JELLYFIN_KEY=$(openssl rand -hex 16 2>/dev/null || od -vN 16 -An -tx1 /dev/urandom | tr -d ' \n')
 
 # The dev profile keeps the Secure flag on the session cookie, and Playwright's request client drops Secure cookies over plain http://127.0.0.1.
 start api env APP_SNATCHARR_SESSION_SECURE=false \
-    APP_SNATCHARR_PROFILE=dev APP_DB_DSN="$SMOKE_DSN" APP_SNATCHARR_WORKER_TOKEN="$TOKEN" \
+    APP_SNATCHARR_PROFILE=dev APP_DB_DSN="$PRIMARY_DSN" APP_SNATCHARR_WORKER_TOKEN="$TOKEN" \
     APP_SNATCHARR_DOWNLOAD_PRIORITY_INTERVAL_SECONDS=15 \
     APP_SNATCHARR_PROXY_AUTH_ENABLED=true \
     APP_SNATCHARR_PROXY_AUTH_SECRET="$PROXY_SECRET" \
@@ -95,11 +118,20 @@ start api env APP_SNATCHARR_SESSION_SECURE=false \
     APP_SNATCHARR_PROXY_AUTH_VIEWER_GROUPS="e2e-viewers" \
     APP_HTTP_ADDR="127.0.0.1:$API_PORT" APP_GRPC_LISTEN="127.0.0.1:$GRPC_PORT" "$SMOKE_API_BIN"
 
+start api_jellyfin env APP_SNATCHARR_SESSION_SECURE=false \
+    APP_SNATCHARR_PROFILE=dev APP_DB_DSN="$SECONDARY_DSN" APP_SNATCHARR_WORKER_TOKEN="$TOKEN" \
+    APP_SNATCHARR_DOWNLOAD_PRIORITY_INTERVAL_SECONDS=15 \
+    APP_SNATCHARR_JELLYFIN_ENABLED=true \
+    APP_SNATCHARR_JELLYFIN_URL="http://127.0.0.1:$JELLYFIN_PORT" \
+    APP_SNATCHARR_JELLYFIN_API_KEY="$JELLYFIN_KEY" \
+    APP_HTTP_ADDR="127.0.0.1:$JELLYFIN_API_PORT" APP_GRPC_LISTEN="127.0.0.1:$JELLYFIN_GRPC_PORT" "$SMOKE_API_BIN"
+
 wait_http "http://127.0.0.1:$SONARR_PORT/healthz"
 wait_http "http://127.0.0.1:$SONARR_FLOW_PORT/healthz"
 wait_http "http://127.0.0.1:$WHISPARR_PORT/healthz"
 wait_http "http://127.0.0.1:$FIXABLE_PORT/healthz"
 wait_http "http://127.0.0.1:$API_PORT/api/v1/system/status"
+wait_http "http://127.0.0.1:$JELLYFIN_API_PORT/api/v1/system/status"
 
 cd web
 export SNATCHARR_E2E_PROXY_SECRET="$PROXY_SECRET"
@@ -107,10 +139,12 @@ export SNATCHARR_E2E_PROXY_HEADER="$PROXY_HEADER"
 export SNATCHARR_E2E_PROXY_GROUPS_HEADER="$PROXY_GROUPS_HEADER"
 export SNATCHARR_E2E_PROXY_SECRET_HEADER="$PROXY_SECRET_HEADER"
 SNATCHARR_E2E_API="http://127.0.0.1:$API_PORT" \
+SNATCHARR_E2E_API_JELLYFIN="http://127.0.0.1:$JELLYFIN_API_PORT" \
 SNATCHARR_E2E_FAKEARR="http://127.0.0.1:$SONARR_PORT" \
 SNATCHARR_E2E_FAKEARR_FLOW="http://127.0.0.1:$SONARR_FLOW_PORT" \
 SNATCHARR_E2E_FAKEARR_WHISPARR="http://127.0.0.1:$WHISPARR_PORT" \
 SNATCHARR_E2E_FAKEARR_FIXABLE="http://127.0.0.1:$FIXABLE_PORT" \
+SNATCHARR_E2E_JELLYFIN_PORT="$JELLYFIN_PORT" \
 SNATCHARR_E2E_FAKEWORKER="$SMOKE_FAKEWORKER_BIN" \
 SNATCHARR_E2E_GRPC="127.0.0.1:$GRPC_PORT" \
 pnpm exec playwright test "$@"
