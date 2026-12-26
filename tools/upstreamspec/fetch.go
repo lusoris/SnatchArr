@@ -31,7 +31,13 @@ const (
 	maxSpecBytes = 4 << 20
 	// maxAttempts bounds the requests for one file; the waits between them add up to 31 s at most.
 	maxAttempts = 6
+	// attemptTimeout bounds one request with its whole reply, so a server that never answers is
+	// asked again. All attempts and waits for one file fit into the deadline of a run.
+	attemptTimeout = 10 * time.Second
 )
+
+// newClient returns the client of a run; its timeout bounds each attempt, not the run.
+func newClient() *http.Client { return &http.Client{Timeout: attemptTimeout} }
 
 // fetcher fills the cache directory: the pinned spec files and the contracts built from them.
 type fetcher struct {

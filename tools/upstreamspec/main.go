@@ -26,7 +26,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"time"
 
@@ -67,7 +66,7 @@ func run(ctx context.Context, args []string, out io.Writer, base string) error {
 	default:
 		return errUsage
 	}
-	client := &http.Client{Timeout: deadline}
+	client := newClient()
 	clk := clockwork.NewRealClock()
 	pins, err := readManifest(ctx, *manifest, *cache, base, client, clk)
 	if err != nil {

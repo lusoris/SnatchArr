@@ -20,15 +20,21 @@ import (
 	"github.com/golusoris/golusoris/core/retry"
 )
 
-// brokenReply makes the scripted upstream announce more bytes than it sends.
-const brokenReply = -1
+const (
+	// brokenReply makes the scripted upstream announce more bytes than it sends.
+	brokenReply = -1
+	// closedConnection makes it close the connection without a reply.
+	closedConnection = -2
+	// silence makes it keep the connection open without a reply until the client gives up.
+	silence = -3
+)
 
 // scripted answers the first requests with the given statuses and every later one with the last
 // of them. A 200 carries body.
 func scripted(t *testing.T, body []byte, statuses ...int) *mockServer {
 	t.Helper()
 	var ms mockServer
-	ms.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	ms.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		answered := int(ms.requests.Add(1))
 		switch status := statuses[min(answered, len(statuses))-1]; status {
 		case http.StatusOK:
@@ -36,6 +42,10 @@ func scripted(t *testing.T, body []byte, statuses ...int) *mockServer {
 		case brokenReply:
 			w.Header().Set("Content-Length", "1000")
 			_, _ = w.Write([]byte("cut"))
+		case closedConnection:
+			panic(http.ErrAbortHandler)
+		case silence:
+			<-r.Context().Done()
 		default:
 			w.WriteHeader(status)
 		}
@@ -82,6 +92,7 @@ func TestFetchRetries(t *testing.T) {
 		{"503 then 200", []int{503, 200}, body, 2, "", nil},
 		{"429 then 200", []int{429, 200}, body, 2, "", nil},
 		{"a cut reply then 200", []int{brokenReply, 200}, body, 2, "", nil},
+		{"a closed connection then 200", []int{closedConnection, 200}, body, 2, "", nil},
 		{"200 on the last attempt", []int{500, 502, 503, 504, 429, 200}, body, maxAttempts, "", nil},
 		{"an endless 503", []int{503}, body, maxAttempts, "HTTP 503", retry.ErrExhausted},
 		{"404 is final", []int{404, 200}, body, 1, "HTTP 404", retry.ErrPermanent},
@@ -221,6 +232,25 @@ func TestRequestEndsWithContext(t *testing.T) {
 	}
 }
 
+// A server that takes the request and never replies uses up one attempt, not the whole run.
+func TestSilentServerIsAskedAgain(t *testing.T) {
+	t.Parallel()
+	up := scripted(t, []byte("late"), silence, http.StatusOK)
+	client := up.Client()
+	client.Timeout = time.Second
+	clk, _ := skipWaits(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	data, err := get(ctx, client, clk, up.URL)
+	if err != nil || string(data) != "late" {
+		t.Fatalf("get = %q, %v, want the second reply", data, err)
+	}
+	// A busy machine may let a later attempt run into its timeout too.
+	if got := up.requests.Load(); got < 2 {
+		t.Errorf("requests = %d, want at least 2", got)
+	}
+}
+
 // wantCanceled fails the test unless context.Canceled arrives on ended before limit is done.
 func wantCanceled(limit context.Context, t *testing.T, ended <-chan error) {
 	t.Helper()
@@ -234,7 +264,8 @@ func wantCanceled(limit context.Context, t *testing.T, ended <-chan error) {
 	}
 }
 
-// The longest waits for one file leave most of the deadline of a run to the downloads.
+// The longest waits for one file leave most of the deadline of a run to the downloads, and even a
+// server that never replies cannot keep one file past the deadline.
 func TestRetryBudgetFitsDeadline(t *testing.T) {
 	t.Parallel()
 	policy := downloadPolicy()
@@ -249,5 +280,8 @@ func TestRetryBudgetFitsDeadline(t *testing.T) {
 	}
 	if want := 31 * time.Second; total != want || total > deadline/3 {
 		t.Errorf("the waits add up to %s, want %s and at most a third of %s", total, want, deadline)
+	}
+	if perAttempt := newClient().Timeout; perAttempt <= 0 || total+time.Duration(policy.MaxAttempts)*perAttempt > deadline {
+		t.Errorf("%d attempts of %s and waits of %s do not fit into %s", policy.MaxAttempts, perAttempt, total, deadline)
 	}
 }

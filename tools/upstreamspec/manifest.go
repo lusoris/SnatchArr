@@ -16,7 +16,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -145,7 +144,7 @@ type manifestReader struct {
 // pins. A nil client or an empty base take the defaults of fetch.
 func readManifest(ctx context.Context, file, cache, base string, client *http.Client, clk clock.Clock) ([]pin, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = newClient()
 	}
 	if base == "" {
 		base = rawBase
