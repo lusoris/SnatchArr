@@ -86,6 +86,7 @@ func TestFetchRetries(t *testing.T) {
 		{"an endless 503", []int{503}, body, maxAttempts, "HTTP 503", retry.ErrExhausted},
 		{"404 is final", []int{404, 200}, body, 1, "HTTP 404", retry.ErrPermanent},
 		{"wrong content is final", []int{200}, []byte("other"), 1, "the manifest pins " + digest(body), nil},
+		{"a file above the size bound is final", []int{200}, bytes.Repeat([]byte("#"), maxSpecBytes+1), 1, "is larger than", nil},
 		{"wrong content after a 503", []int{503, 200}, []byte("other"), 2, "the manifest pins " + digest(body), nil},
 	}
 	for _, test := range tests {
@@ -181,11 +182,55 @@ func TestRetryWaitEndsWithContext(t *testing.T) {
 		t.Fatalf("no wait began: %v", err)
 	}
 	cancel()
-	if err := <-ended; !errors.Is(err, context.Canceled) {
-		t.Errorf("get = %v, want context.Canceled", err)
-	}
+	wantCanceled(limit, t, ended)
 	if got := up.requests.Load(); got != 1 {
 		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+// A request whose reply never comes ends with the context and is not sent again.
+func TestRequestEndsWithContext(t *testing.T) {
+	t.Parallel()
+	var requests atomic.Int32
+	arrived, release := make(chan struct{}, maxAttempts), make(chan struct{})
+	up := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requests.Add(1)
+		arrived <- struct{}{}
+		<-release
+	}))
+	t.Cleanup(up.Close)
+	t.Cleanup(func() { close(release) })
+	limit, stop := context.WithTimeout(context.Background(), 20*time.Second)
+	defer stop()
+	ctx, cancel := context.WithCancel(limit)
+	defer cancel()
+	ended := make(chan error, 1)
+	go func() {
+		_, err := get(ctx, up.Client(), clock.NewFake(), up.URL)
+		ended <- err
+	}()
+	select {
+	case <-arrived:
+	case <-limit.Done():
+		t.Fatal("no request arrived")
+	}
+	cancel()
+	wantCanceled(limit, t, ended)
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1", got)
+	}
+}
+
+// wantCanceled fails the test unless context.Canceled arrives on ended before limit is done.
+func wantCanceled(limit context.Context, t *testing.T, ended <-chan error) {
+	t.Helper()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("get = %v, want context.Canceled", err)
+		}
+	case <-limit.Done():
+		t.Fatal("get did not end with its context")
 	}
 }
 
