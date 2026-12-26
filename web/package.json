@@ -55,7 +55,7 @@
 	},
 	"dependencies": {
 		"@inlang/paraglide-js": "^3.0.0",
-		"@lucide/svelte": "1.95.0",
+		"@lucide/svelte": "1.96.0",
 		"@sveltesentio/api": "0.6.2",
 		"@sveltesentio/core": "0.7.0",
 		"@sveltesentio/query": "0.6.0",
