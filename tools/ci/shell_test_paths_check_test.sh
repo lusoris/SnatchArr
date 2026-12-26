@@ -749,6 +749,11 @@ status=0
 got=$(cd "$abs_dir" && abs_command cd) || status=$?
 abs_case abs-builtin 1 "" "$got" "$status"
 
+# A command that ran before is a file, not a builtin (bash 3.2 answered 1 here).
+status=0
+got=$(cat </dev/null && abs_command cat) || status=$?
+abs_case abs-used-before 0 "/cat" "$got" "$status"
+
 status=0
 got=$(cd "$abs_dir" && abs_command no-such-tool-shellcmdv) || status=$?
 abs_case abs-missing 127 "" "$got" "$status"

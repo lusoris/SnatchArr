@@ -24,11 +24,14 @@ import os
 import signal
 import subprocess  # nosec B404  # runs the caller's argument list, never a shell
 import sys
+import time
 from types import FrameType
 
 GROUP = hasattr(os, "killpg")
 FORWARDED = ("SIGINT", "SIGTERM", "SIGHUP")
 REAP_SECONDS = 10.0
+REFUSED_TRIES = 20
+REFUSED_PAUSE_SECONDS = 0.05
 
 
 def parse(argv: list[str]) -> tuple[float, list[str]] | None:
@@ -44,18 +47,38 @@ def parse(argv: list[str]) -> tuple[float, list[str]] | None:
     return seconds, argv[1:]
 
 
+def signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
+    """Send signum to the group proc leads; a group without a running process is no error.
+
+    macOS answers EPERM, not ESRCH, while the group holds only exited processes that nobody
+    has reaped. So EPERM reaps proc and tries again for about a second. A refusal that lasts
+    can mean a running process this user may not signal, and is raised.
+    """
+    if not isinstance(proc.pid, int) or isinstance(proc.pid, bool) or proc.pid <= 1 or proc.pid == os.getpgrp():
+        proc.kill()  # proc leads no group of its own: never signal init or this process's group
+        return
+    refused = None
+    for _ in range(REFUSED_TRIES):
+        try:
+            os.killpg(proc.pid, signum)
+        except ProcessLookupError:
+            return  # every process of the group has been reaped already
+        except PermissionError as err:
+            refused = err
+        else:
+            return
+        proc.poll()
+        time.sleep(REFUSED_PAUSE_SECONDS)
+    if refused is not None:
+        raise refused
+
+
 def stop(proc: subprocess.Popen[bytes], signum: int) -> None:
     """Send signum to the process group of proc, or kill proc itself where groups are absent."""
     if not GROUP:
         proc.kill()
         return
-    if not isinstance(proc.pid, int) or isinstance(proc.pid, bool) or proc.pid <= 1 or proc.pid == os.getpgrp():
-        proc.kill()  # proc leads no group of its own: never signal init or this process's group
-        return
-    try:
-        os.killpg(proc.pid, signum)
-    except ProcessLookupError:
-        pass  # every process of the group has been reaped already
+    signal_group(proc, signum)
 
 
 def status(rc: int) -> int:
