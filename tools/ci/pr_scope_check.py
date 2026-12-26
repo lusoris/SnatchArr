@@ -13,7 +13,7 @@ trailing slash (docs/ or docs/**). A name that starts with / or ./ is read from 
 A written name is one code span, or outside code spans the text between two spaces, each without
 the quotes, brackets and punctuation around it and without a line number; it is also read with
 brackets before it and with up to eight marks after it, which can belong to the path, as in
-(app)/+page.svelte and docs/(old). An image is no text and ends a name. It is compared for
+(app)/+page.svelte and docs/(old). A Markdown image is no text and ends a name. It is compared for
 equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
 web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
 its own. A test file is also covered by a file in the same directory that is itself changed, not

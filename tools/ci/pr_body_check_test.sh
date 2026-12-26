@@ -416,7 +416,7 @@ job() {
 # step JOB NAME: one step of a job without comment lines; a key behind a comment still belongs to it.
 step() {
     job "$1" | awk -v name="      - name: $2" \
-        '/^ *#/ { next } $0 == name { on = 1; print; next } on && /^      - / { exit } on'
+        '/^ *#/ { next } $0 == name { on = 1; print; next } /^      - / { on = 0 } on'
 }
 # job_keys NAME: the job without its steps and comment lines, keys after the steps included.
 job_keys() {
@@ -440,6 +440,17 @@ wired() {
 # continue-on-error or a masked exit status fails.
 same_step() { diff -u - <(step "$1" "$2"); }
 
+# A job larger than a pipe holds, with the wanted step first: step must read it to its end, or job dies of
+# a broken pipe.
+long_job() {
+    local i policy=$work/long.yml
+    {
+        printf '  long:\n    steps:\n      - name: first\n        run: true\n'
+        for ((i = 0; i < 4000; i++)); do printf '      - name: later step number %s\n        run: true\n' "$i"; done
+    } >"$policy"
+    step long first >"$work/long-step"
+}
+wired 'a step at the start of a long job' long_job
 wired 'hooks-verify runs these cases' \
     grep -qE '^\s+bash tools/ci/pr_body_check_test.sh$' "$HERE/../../Makefile"
 wired 'trigger types' \
@@ -465,7 +476,7 @@ EOF
 wired 'description job keys' same_keys description <<'EOF'
   description:
     name: Pull request description
-    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
+    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -499,6 +510,7 @@ wired 'commits job: current description, base template' same_step commits "$body
 EOF
 wired 'description job: event description, base template' same_step description "$body_step" <<'EOF'
       - name: Check the pull request description against the template
+        if: github.event.pull_request.user.type != 'Bot'
         env:
           BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha }}
