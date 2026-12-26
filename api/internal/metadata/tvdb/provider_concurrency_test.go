@@ -8,41 +8,109 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
 
-func TestConcurrentCallsShareOneLookup(t *testing.T) {
-	t.Parallel()
+// pipeListener serves in-memory connections, so a synctest bubble sees every wait of a request.
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	client, server := net.Pipe()
+	select {
+	case l.conns <- server:
+		return client, nil
+	case <-l.closed:
+		return nil, errors.Join(net.ErrClosed, client.Close(), server.Close())
+	case <-ctx.Done():
+		return nil, errors.Join(ctx.Err(), client.Close(), server.Close())
+	}
+}
+
+// sharedLookupRequests runs callers concurrent lookups of one item inside a synctest bubble and
+// returns the logins and requests the origin saw. The origin answers after a delay on the bubble
+// clock, which moves only while every goroutine waits: each request is still running when the last
+// caller joins it, on a loaded host too. A caller that arrives after a request ended and before its
+// response is stored may send its own; that case is not part of this check.
+func sharedLookupRequests(t *testing.T, callers int) (logins, requests int64) {
+	t.Helper()
+	// The stub's own server waits on the network and the pool's cleanup goroutine never ends: both
+	// stay outside the bubble, which needs waits it can see and no goroutine left behind.
 	s := newStub(t)
 	s.delay = 20 * time.Millisecond
-	p := s.provider(t, plantedKey, plantedPIN, nil)
-	var wg sync.WaitGroup
-	errs := make(chan error, 10)
-	for range 10 {
-		wg.Go(func() {
-			got, err := p.TitlesFor(context.Background(), sonarrRef(), "de")
-			if err == nil && len(got) != 2 {
-				err = fmt.Errorf("got %d titles", len(got))
-			}
-			errs <- err
-		})
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
+	pool := testPool(t)
+	synctest.Test(t, func(t *testing.T) {
+		p := s.providerWith(t, plantedKey, plantedPIN, nil, pool)
+		listener := newPipeListener()
+		p.transport.DialContext = listener.dial
+		srv := &http.Server{Handler: http.HandlerFunc(s.serve), ReadHeaderTimeout: time.Minute}
+		served := make(chan error, 1)
+		go func() { served <- srv.Serve(listener) }()
+
+		errs := make(chan error, callers)
+		for range callers {
+			go func() {
+				got, err := p.TitlesFor(t.Context(), sonarrRef(), "de")
+				if err == nil && len(got) != 2 {
+					err = fmt.Errorf("got %d titles", len(got))
+				}
+				errs <- err
+			}()
 		}
+		for range callers {
+			if err := <-errs; err != nil {
+				t.Error(err)
+			}
+		}
+		logins, requests = s.logins.Load(), s.total.Load()
+		if err := errors.Join(p.Close(), srv.Close()); err != nil {
+			t.Errorf("close: %v", err)
+		}
+		if err := <-served; !errors.Is(err, http.ErrServerClosed) {
+			t.Errorf("Serve() error = %v, want %v", err, http.ErrServerClosed)
+		}
+	})
+	return logins, requests
+}
+
+func TestConcurrentCallsShareOneLookup(t *testing.T) {
+	t.Parallel()
+	logins, requests := sharedLookupRequests(t, 10)
+	if want := int64(1); logins != want {
+		t.Fatalf("logins = %d, want %d", logins, want)
 	}
-	if n, want := s.logins.Load(), int64(1); n != want {
-		t.Fatalf("logins = %d, want %d", n, want)
-	}
-	if n, want := s.total.Load(), int64(3); n != want {
-		t.Fatalf("requests = %d, want %d (one lookup)", n, want)
+	if want := int64(3); requests != want {
+		t.Fatalf("requests = %d, want %d (one lookup)", requests, want)
 	}
 }
 
