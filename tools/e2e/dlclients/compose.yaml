@@ -14,7 +14,7 @@ x-linuxserver: &linuxserver
 services:
   qbittorrent:
     <<: *linuxserver
-    image: docker.io/linuxserver/qbittorrent:5.3.1@sha256:af8cc154ff9011302b023e3e9b62366e6c5abaadacb9cbb18b8c346a2802835e
+    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:9bcd82a33cb07a1e22b132f3cc68bb3ac999442da8bed17728d5cf1f4b3eb5af
     # The WebUI refuses a Host header whose port is not its own (HTTP 401), so it listens on
     # the published port.
     environment:
@@ -47,7 +47,7 @@ services:
 
   nzbget:
     <<: *linuxserver
-    image: lscr.io/linuxserver/nzbget:26.3.20261218@sha256:e9e77ee1f651ed67d1b05dac6dbbac0e07ef59d0fde0a18b82f11ca5475bcd47
+    image: lscr.io/linuxserver/nzbget:26.3.20261225@sha256:481dd915f49ab3f83cc3b139d3b5f9e2464fcac0f20f82fe947263b73b0e9c97
     environment:
       <<: *env
       NZBGET_USER: snatch
