@@ -34,10 +34,10 @@ const maxOracleBytes = 1 << 20
 var readableBang = regexp.MustCompile(`[A-Za-z0-9]!|!!?[A-Za-z]`)
 
 // gluedMark matches punctuation of flow collections that lacks the space YAML 1.2 asks for. yaml.v3
-// reads [?a] as a key and [a:] as a string, YAML 1.2 the other way round. It also accepts a
-// lone - entry and {#x, which are invalid in YAML 1.2.
+// reads [?a] and [!!str :a] as mappings and [a:] as a string, YAML 1.2 the other way round. It also
+// accepts a lone - entry and {#x, which are invalid in YAML 1.2, and ends the anchor &a:b before the colon.
 var gluedMark = regexp.MustCompile(
-	`(?:^|[\s\[{,:])\?\S|[\s,]-[,\[\]{}]|:[,\]}]|[^"'\s]:[\[{]|[\[\]{},:]#`)
+	`(?:^|[\s\[{,:])[?:]\S|[\s,]-[,\[\]{}]|:[,\]}]|[^"'\s]:[\[{]|[\[\]{},:]#|[&*][\w-]+[:?%@\x60]`)
 
 // lineBreaks11 are the characters that yaml.v3 treats as line breaks or skips and YAML 1.2 does not.
 const lineBreaks11 = "\u0085\u2028\u2029\ufeff"
@@ -374,6 +374,7 @@ func TestOracleYAMLText(t *testing.T) {
 		{"positive JSON punctuation", `{"a":[1,{"b":[-1]}],"c":{"d":"#e"}}`, nil},
 		{"negative list entry that ends in a colon", "a: [b:]", errOutsideOracle},
 		{"negative name that ends in two colons", "{a::}", errOutsideOracle},
+		{"negative name that ends in a colon before a brace", "a: {b:}", errOutsideOracle},
 		{"negative name that ends in a colon before a comma", "a: [b:, c]", errOutsideOracle},
 		{"negative list glued to a plain name", "{a:[1]}", errOutsideOracle},
 		{"negative mapping glued to a plain name", "{a:{}}", errOutsideOracle},
@@ -381,6 +382,15 @@ func TestOracleYAMLText(t *testing.T) {
 		{"negative lone dash before a comma", "a: [1, -, 2]", errOutsideOracle},
 		{"negative comment glued to a brace", "a: {#b\n  c: 1}", errOutsideOracle},
 		{"negative comment glued to a comma", "a: [1,#b\n  2]", errOutsideOracle},
+		{"negative lone dash before a closing brace", "a: {b: 1, -}", errOutsideOracle},
+		{"negative comment glued to a list start", "a: [#b\n  1]", errOutsideOracle},
+		{"negative comment glued to a list end", "a: [1]#b", errOutsideOracle},
+		{"negative comment glued to a mapping end", "a: {b: 1}#c", errOutsideOracle},
+		{"negative comment glued to a colon", "{\"a\":#b\n  1}", errOutsideOracle},
+		{"negative colon glued to a name after a tag", "a: [!!str :b]", errOutsideOracle},
+		{"negative colon glued to a name in a list", "a: [:b]", errOutsideOracle},
+		{"negative colon in an anchor name", "a: &b:c", errOutsideOracle},
+		{"negative question mark in an anchor name", "a: &b?c 1", errOutsideOracle},
 		{"negative second document", "a: 1\n---\nb: 2", errOutsideOracle},
 		{"negative less indented text after the mapping", "  a: 1\nb: 2", errOutsideOracle},
 		{"negative key mark glued to a list entry", "a: [?b]", errOutsideOracle},
