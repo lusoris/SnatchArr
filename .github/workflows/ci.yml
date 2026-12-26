@@ -1116,7 +1116,7 @@ jobs:
       - name: Install praetorctl
         id: pinned_engine
         env:
-          PRAETOR_REF: 4e6c6d9cbf9cc8e634f2c9e4751706496278cd52
+          PRAETOR_REF: 1715f4ebef1baa3d015fa55c1f0a00b0432483c7
         shell: bash
         run: |
           bin="$RUNNER_TEMP/praetor-bin"
