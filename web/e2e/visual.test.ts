@@ -8,6 +8,7 @@
 // image (tools/e2e/web_visual.sh), so the pixels never depend on the host's fonts or GPU.
 // The API is mocked: the pages show the state of a fresh install and of a signed-out visitor.
 import { expect, test, type Page } from '@playwright/test';
+import { prepCapture } from './capture.js';
 import { mockInstancePolicyApi, mockSettingsApi, mockSignedInApi } from './mocks.js';
 
 const PAGES = [
@@ -52,13 +53,7 @@ async function mockPublicApi(page: Page, setupComplete: boolean): Promise<void> 
 }
 
 async function prep(page: Page, path: string): Promise<void> {
-	await page.goto(path);
-	await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
-	await page.evaluate(() => document.fonts.ready);
-	await page.addStyleTag({
-		content:
-			'*, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; }'
-	});
+	await prepCapture(page, path);
 	const plant = process.env.SNATCHARR_VISUAL_PLANT;
 	if (plant) {
 		const css = PLANTS[plant];

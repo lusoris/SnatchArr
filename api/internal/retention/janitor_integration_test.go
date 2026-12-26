@@ -18,6 +18,7 @@ import (
 	"github.com/golusoris/golusoris/core/id"
 	"github.com/golusoris/golusoris/leader"
 	"github.com/golusoris/golusoris/leader/gate"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/auth"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -65,14 +66,14 @@ func newFixture(t *testing.T) fixture {
 
 func (f fixture) exec(t *testing.T, sql string, args ...any) {
 	t.Helper()
-	if _, err := f.st.Pool().Exec(t.Context(), sql, args...); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), sql, args...); err != nil {
 		t.Fatalf("seed %q: %v", sql, err)
 	}
 }
 
 func (f fixture) event(t *testing.T, ts time.Time) {
 	t.Helper()
-	_, err := f.st.Q().InsertEvent(t.Context(), sqlcgen.InsertEventParams{InstanceID: f.instance, Ts: ts, Level: "info", Type: "run_queued"})
+	_, err := f.st.Q().InsertEvent(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.InsertEventParams{InstanceID: f.instance, Ts: ts, Level: "info", Type: "run_queued"})
 	if err != nil {
 		t.Fatalf("seed event: %v", err)
 	}
@@ -94,7 +95,7 @@ func (f fixture) lockout(t *testing.T, key string, fails int32, firstFailAt time
 func (f fixture) remaining(t *testing.T) Counts {
 	t.Helper()
 	var c Counts
-	err := f.st.Pool().QueryRow(t.Context(), `SELECT
+	err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT
 		(SELECT count(*) FROM snatch_events), (SELECT count(*) FROM snatch_runs), (SELECT count(*) FROM processed_items),
 		(SELECT count(*) FROM rate_buckets) + (SELECT count(*) FROM global_rate_buckets), (SELECT count(*) FROM sessions), (SELECT count(*) FROM workers),
 		(SELECT count(*) FROM login_lockouts)`,
@@ -110,7 +111,6 @@ func (f fixture) remaining(t *testing.T) Counts {
 // sessions, matching the queries.
 func (f fixture) seed(t *testing.T) {
 	t.Helper()
-	ctx := t.Context()
 	now := f.clk.Now()
 	cutoff := now.Add(-defaultRetention)
 	f.event(t, cutoff.Add(-time.Second)) // purged
@@ -125,15 +125,15 @@ func (f fixture) seed(t *testing.T) {
 		($1, 'missing', 'episode', 1, $2), ($1, 'missing', 'episode', 2, $3)`, f.instance, grace, grace.Add(time.Second))
 	bucket := snatch.Minute(now).Add(-snatch.BucketKeep)
 	for _, w := range []time.Time{bucket.Add(-time.Minute), bucket} { // first purged, second kept
-		if err := f.st.Q().AddBucketUsed(ctx, sqlcgen.AddBucketUsedParams{InstanceID: f.instance, WindowStart: w, Used: 1}); err != nil {
+		if err := f.st.Q().AddBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddBucketUsedParams{InstanceID: f.instance, WindowStart: w, Used: 1}); err != nil {
 			t.Fatalf("seed bucket: %v", err)
 		}
-		if err := f.st.Q().AddGlobalBucketUsed(ctx, sqlcgen.AddGlobalBucketUsedParams{WindowStart: w, Used: 1}); err != nil {
+		if err := f.st.Q().AddGlobalBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddGlobalBucketUsedParams{WindowStart: w, Used: 1}); err != nil {
 			t.Fatalf("seed global bucket: %v", err)
 		}
 	}
 	for i, exp := range []time.Time{now, now.Add(time.Second)} { // first purged, second kept
-		err := f.st.Q().SaveSession(ctx, sqlcgen.SaveSessionParams{ID: uuid.NewString(), Data: []byte(`{}`), ExpiresAt: exp})
+		err := f.st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{ID: uuid.NewString(), Data: []byte(`{}`), ExpiresAt: exp})
 		if err != nil {
 			t.Fatalf("seed session %d: %v", i, err)
 		}
@@ -290,7 +290,7 @@ func TestJanitorCountsAFailedPass(t *testing.T) {
 	startJanitor(t, f)
 	metricstest.Await(t, f.reg, "snatcharr_loop_failures_total", "loop", "retention", 1)
 	var sessions int
-	if err := f.st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM sessions`).Scan(&sessions); err != nil {
+	if err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM sessions`).Scan(&sessions); err != nil {
 		t.Fatalf("count sessions: %v", err)
 	}
 	if sessions != 1 {
@@ -360,7 +360,7 @@ func TestPassPrunesStaleLoginLockouts(t *testing.T) {
 	}
 	for _, key := range surviving {
 		var count int
-		err := f.st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM login_lockouts WHERE key = $1`, key).Scan(&count)
+		err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM login_lockouts WHERE key = $1`, key).Scan(&count)
 		if err != nil || count != 1 {
 			t.Errorf("expected row %q to survive, count=%d, err=%v", key, count, err)
 		}
@@ -374,7 +374,7 @@ func TestPassPrunesStaleLoginLockouts(t *testing.T) {
 	}
 	for _, key := range purged {
 		var count int
-		err := f.st.Pool().QueryRow(t.Context(), `SELECT count(*) FROM login_lockouts WHERE key = $1`, key).Scan(&count)
+		err := f.st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), `SELECT count(*) FROM login_lockouts WHERE key = $1`, key).Scan(&count)
 		if err != nil || count != 0 {
 			t.Errorf("expected row %q to be purged, count=%d, err=%v", key, count, err)
 		}

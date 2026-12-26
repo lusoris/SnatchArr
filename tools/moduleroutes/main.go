@@ -22,7 +22,7 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) (int, error) {
-	if len(args) == 0 {
+	if len(args) < 1 {
 		return 2, errors.New("expected subcommand 'gen' or 'check'")
 	}
 	switch args[0] {

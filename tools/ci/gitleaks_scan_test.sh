@@ -114,7 +114,7 @@ else
   bad 'initial scanner setup'
 fi
 
-real_tar="$(command -v tar)"
+real_tar="$(abs_command tar)"
 cat > "$stub/tar" << 'EOF'
 #!/bin/sh
 set -eu

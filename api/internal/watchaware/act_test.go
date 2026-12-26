@@ -21,11 +21,14 @@ import (
 	"github.com/golusoris/goenvoy/arr/sonarr"
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/instances"
 	"github.com/lusoris/SnatchArr/api/internal/store"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/watchaware"
 )
 
@@ -417,7 +420,7 @@ func TestActPending_Negative_ObserveMode(t *testing.T) {
 	// Pre-seed a series that already has a pending decision with would_act=true
 	// (e.g. leftover from prior act mode run).
 	now := env.clk.Now()
-	if err := env.st.Q().UpsertGateSeries(ctx, sqlcgen.UpsertGateSeriesParams{
+	if err := env.st.Q().UpsertGateSeries(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateSeriesParams{
 		InstanceID:      instID,
 		SeriesID:        99,
 		TvdbID:          1099,
@@ -431,7 +434,7 @@ func TestActPending_Negative_ObserveMode(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGateSeries: %v", err)
 	}
-	if err := env.st.Q().UpsertGateDecision(ctx, sqlcgen.UpsertGateDecisionParams{
+	if err := env.st.Q().UpsertGateDecision(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateDecisionParams{
 		ID:           uuid.New(),
 		InstanceID:   instID,
 		SeriesID:     99,
@@ -547,7 +550,7 @@ func TestActPending_Negative_ReleasedSeriesNeverNarrowed(t *testing.T) {
 
 	// Plant an unmonitor decision with would_act=true and applied_at=nil for series 42
 	uID := uuid.New()
-	_ = env.st.Q().UpsertGateDecision(ctx, sqlcgen.UpsertGateDecisionParams{
+	if err := env.st.Q().UpsertGateDecision(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateDecisionParams{
 		ID:           uID,
 		InstanceID:   instID,
 		SeriesID:     42,
@@ -556,7 +559,9 @@ func TestActPending_Negative_ReleasedSeriesNeverNarrowed(t *testing.T) {
 		WouldAct:     true,
 		Reason:       "planted unmonitor",
 		DecidedAt:    now,
-	})
+	}); err != nil {
+		t.Fatalf("plant unmonitor gate decision: %v", err)
+	}
 
 	// Reset writer calls
 	writer.mu.Lock()
@@ -676,7 +681,7 @@ func TestReleaseGateSeries(t *testing.T) {
 	now := env.clk.Now()
 
 	// Seed gated series with held seasons [2, 3]
-	if err := env.st.Q().UpsertGateSeries(ctx, sqlcgen.UpsertGateSeriesParams{
+	if err := env.st.Q().UpsertGateSeries(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateSeriesParams{
 		InstanceID:      instID,
 		SeriesID:        42,
 		TvdbID:          1042,
@@ -734,7 +739,7 @@ func TestReleaseGateSeries(t *testing.T) {
 	}
 
 	// 3. Conflict: call ReleaseGateSeries on series with state 'exempt_tag'
-	err = env.st.Q().UpsertGateSeries(ctx, sqlcgen.UpsertGateSeriesParams{
+	err = env.st.Q().UpsertGateSeries(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateSeriesParams{
 		InstanceID:      instID,
 		SeriesID:        43,
 		TvdbID:          1043,

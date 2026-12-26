@@ -3,7 +3,7 @@
 #
 # snatcharr-worker: Rust snatch data-plane. Static musl build via cargo-zigbuild → distroless static.
 
-FROM --platform=$BUILDPLATFORM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS build
+FROM --platform=$BUILDPLATFORM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d AS build
 ARG TARGETARCH
 RUN apt-get update && apt-get install -y --no-install-recommends xz-utils curl ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -25,7 +25,7 @@ WORKDIR /src
 # install` installs that toolchain before the sources land so the layer caches.
 COPY rust-toolchain.toml ./
 RUN rustup toolchain install
-RUN cargo install cargo-zigbuild@0.24.0 --locked
+RUN cargo install cargo-zigbuild@0.25.0 --locked
 COPY proto/ ./proto/
 COPY Cargo.toml Cargo.lock ./
 COPY worker/ ./worker/

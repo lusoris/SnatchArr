@@ -15,6 +15,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -95,7 +96,7 @@ func TestAcquireBudgetGrantsPerItem(t *testing.T) {
 			if !slices.Equal(resp.GetGrantedItems(), tc.want) || resp.GetGranted() != tc.granted || resp.GetRemainingInWindow() != 15-tc.granted {
 				t.Fatalf("AcquireBudget() = %v; want items %v, granted %d", resp, tc.want, tc.granted)
 			}
-			if used, _, usedErr := srv.budget.Used(t.Context(), instanceID); usedErr != nil || used != int(tc.granted) {
+			if used, _, usedErr := srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), instanceID); usedErr != nil || used != int(tc.granted) {
 				t.Fatalf("Used() = %d, %v; want %d", used, usedErr, tc.granted)
 			}
 		})
@@ -118,7 +119,7 @@ func TestAcquireBudgetBoundsItems(t *testing.T) {
 	if err != nil || len(resp.GetGrantedItems()) != maxBudgetItems {
 		t.Fatalf("AcquireBudget(%d items) = %d grants, %v", maxBudgetItems, len(resp.GetGrantedItems()), err)
 	}
-	if used, _, usedErr := srv.budget.Used(t.Context(), instanceID); usedErr != nil || used != 0 {
+	if used, _, usedErr := srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), instanceID); usedErr != nil || used != 0 {
 		t.Fatalf("Used() = %d, %v; want 0", used, usedErr)
 	}
 }
@@ -128,7 +129,7 @@ func TestAcquireBudgetBoundsItems(t *testing.T) {
 func TestAcquireBudgetFailsClosedOnAnUnreadableSchedule(t *testing.T) {
 	t.Parallel()
 	srv, st, instanceID, runID := budgetServerOn(t)
-	_, err := st.Pool().Exec(t.Context(), `INSERT INTO schedules
+	_, err := st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), `INSERT INTO schedules
 		(id, instance_id, name, days_mask, start_time, end_time, tz, action, cap_value, enabled, created_at, updated_at)
 		VALUES ($1, $2, 'cap', 127, '00:00', '24:00', 'Mars/Olympus_Mons', 'cap_override', 5, TRUE, now(), now())`,
 		uuid.New(), instanceID)
@@ -139,7 +140,7 @@ func TestAcquireBudgetFailsClosedOnAnUnreadableSchedule(t *testing.T) {
 	if status.Code(err) != codes.Internal || resp.GetGranted() != 0 {
 		t.Fatalf("AcquireBudget() = %v, %v; want Internal and nothing granted", resp, err)
 	}
-	if used, _, usedErr := srv.budget.Used(t.Context(), instanceID); usedErr != nil || used != 0 {
+	if used, _, usedErr := srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), instanceID); usedErr != nil || used != 0 {
 		t.Fatalf("Used() = %d, %v; want 0", used, usedErr)
 	}
 }
@@ -169,7 +170,7 @@ func TestAcquireBudgetStaminaExhaustedRecordedOnceAtTransition(t *testing.T) {
 	}
 
 	var count int
-	row := st.Pool().QueryRow(ctx, "SELECT COUNT(*) FROM snatch_events WHERE instance_id = $1 AND type = 'stamina_exhausted'", instanceID)
+	row := st.Pool().QueryRow(testctx.Deadline(t, storetest.DBTimeout), "SELECT COUNT(*) FROM snatch_events WHERE instance_id = $1 AND type = 'stamina_exhausted'", instanceID)
 	if err := row.Scan(&count); err != nil {
 		t.Fatalf("count events: %v", err)
 	}
