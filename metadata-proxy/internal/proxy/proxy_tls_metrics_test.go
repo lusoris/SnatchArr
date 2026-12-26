@@ -74,6 +74,23 @@ func startTLSEchoServer(t *testing.T) (int, *x509.CertPool, func()) {
 	return port, pool, serveEcho(tlsLn)
 }
 
+// closeTLSAfterDrain sends the TLS close message, reads the close message of the server to EOF and
+// then closes the connection. A close with that message still unread makes the kernel send a reset
+// in place of a FIN, and the proxy counts a reset as a transfer error.
+func closeTLSAfterDrain(t *testing.T, conn *tls.Conn) {
+	t.Helper()
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatalf("set TLS close deadline: %v", err)
+	}
+	if err := conn.CloseWrite(); err != nil {
+		t.Fatalf("send TLS close message: %v", err)
+	}
+	if n, err := io.Copy(io.Discard, conn); err != nil || n != 0 {
+		t.Fatalf("drain TLS connection: %d bytes, err %v; want 0 bytes and EOF", n, err)
+	}
+}
+
 func TestTLSEchoTunnelAndMetrics(t *testing.T) {
 	t.Parallel()
 
@@ -122,7 +139,7 @@ func TestTLSEchoTunnelAndMetrics(t *testing.T) {
 		_ = tlsClient.Close()
 		t.Fatalf("TLS echo = %q, want %q", string(reply), payload)
 	}
-	_ = tlsClient.Close()
+	closeTLSAfterDrain(t, tlsClient)
 
 	waitForTunnelCount(t, h.reg, 1)
 
