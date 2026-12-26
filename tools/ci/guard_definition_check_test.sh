@@ -14,17 +14,19 @@
 #
 # Positive: pull request 7 edits README only (unchanged) and passes with GUARD_DEFINITION_HEAD at
 # the pull/7 head (head-match), a '#' comment line before the subject is skipped (comment-subject),
-# on a task branch a subject without (#N) passes silently (no-pr-number), so do (#0)
+# on a task branch a subject without (#N) passes silently (no-pr-number), also with no recorded
+# origin/HEAD (task-no-origin-head), so do (#0)
 # (pr-number-zero), (#N) inside the subject (pr-number-mid-subject), an eight-digit number
-# (pr-number-eight-digits) and a detached HEAD (no-pr-number-detached) and main while
-# origin/HEAD names another branch (main-is-task-branch), pull
-# request 8 drops a guard step and carries a valid GUARD_DEFINITION_ACK (ack-valid),
+# (pr-number-eight-digits), a detached HEAD (no-pr-number-detached) and main while origin/HEAD
+# names another branch (main-is-task-branch), pull request 8 drops a guard step and carries a valid GUARD_DEFINITION_ACK (ack-valid),
 # GUARD_DEFINITION_FETCH_SECONDS at its bounds 1 and 9999 (deadline-env-1, deadline-env-9999).
 # Negative: no MSGFILE or two arguments (usage, usage-two-args), a MSGFILE that does not exist
 # (unreadable-msgfile), the four subjects without a readable (#N) on the default branch
 # (main-no-pr-number, main-pr-number-zero, main-pr-number-mid-subject,
 # main-pr-number-eight-digits), the same with no recorded origin/HEAD (main-no-origin-head) and
-# on a default branch named trunk (trunk-no-pr-number), a clone without origin (no-origin), pull request 8 drops a guard step
+# on a default branch named trunk (trunk-no-pr-number), there a git that fails or hangs on
+# reading HEAD or origin/HEAD (branch-unread-*), a clone without origin (no-origin), pull request
+# 8 drops a guard step
 # (step-removed), refs/pull/9/merge is a plain commit (not-a-merge), refs/pull/10/merge does
 # not exist (merge-ref-missing), GUARD_DEFINITION_HEAD at another 40-hex commit (head-mismatch) and
 # a planted entry script without the head check turning that case red (planted-no-head-check),
@@ -257,6 +259,20 @@ head_env_cases() {
   expect head-env-empty 2 "$prefix ''" 'fix: x (#7)' "GUARD_DEFINITION_HEAD="
 }
 
+# unread_branch_case NAME REF ACTION WANT: put a git first on PATH that runs ACTION in place of
+# reading REF, and require a subject without (#N) to be refused with exit status WANT named.
+unread_branch_case() {
+  local bin="$WORK/$1-git"
+  mkdir -p "$bin"
+  {
+    printf '#!/usr/bin/env bash\nreal=%q\n' "$(abs_command git)"
+    printf 'if [ "$*" = "symbolic-ref --quiet %s" ]; then %s; fi\n' "$2" "$3"
+    printf '%s\n' "exec \"\$real\" \"\$@\""
+  } > "$bin/git"
+  chmod +x "$bin/git"
+  expect "$1" 1 "cannot read $2 (exit $4)" 'fix: x' "PATH=$bin:$PATH"
+}
+
 # unnumbered_cases: hold a subject without a readable (#N) to a refusal while the default branch
 # is checked out, where a merge script judges a squash message, and to a silent pass on a task
 # branch and on a detached HEAD. Leaves the clone on main with origin/HEAD at main.
@@ -273,12 +289,19 @@ unnumbered_cases() {
   expect_silent main-is-task-branch 'fix: x'
   g -C "$clone" checkout -q -b trunk
   expect trunk-no-pr-number 1 "$refused" 'fix: x'
+  unread_branch_case branch-unread-head HEAD 'exit 128' 128
+  unread_branch_case branch-unread-origin-head refs/remotes/origin/HEAD 'exit 128' 128
+  unread_branch_case branch-unread-head-deadline HEAD 'exec sleep 30' 124
+  unread_branch_case branch-unread-origin-head-deadline refs/remotes/origin/HEAD 'exec sleep 30' 124
   g -C "$clone" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   g -C "$clone" checkout -q -b fix/task
   expect_silent no-pr-number 'fix: x'
   expect_silent pr-number-zero 'fix: x (#0)'
   expect_silent pr-number-mid-subject 'fix: (#7) x'
   expect_silent pr-number-eight-digits 'fix: x (#12345678)'
+  g -C "$clone" symbolic-ref --delete refs/remotes/origin/HEAD
+  expect_silent task-no-origin-head 'fix: x'
+  g -C "$clone" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
   g -C "$clone" checkout -q --detach
   expect_silent no-pr-number-detached 'fix: x'
   g -C "$clone" checkout -q main
