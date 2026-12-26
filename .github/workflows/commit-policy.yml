@@ -114,9 +114,10 @@ jobs:
 
   description:
     name: Pull request description
-    # A draft waits for ready_for_review and a bot pull request carries no template; a job skipped
-    # by its condition reports success to a required status.
-    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && github.event.pull_request.user.type != 'Bot' }}
+    # A draft waits for ready_for_review. The pull requests exempt from the scope check above are
+    # exempt here too; every other bot's runs it. A job skipped by its condition reports success to
+    # a required status.
+    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
@@ -124,11 +125,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The same check as the commits job step above. An edit starts a run of its own, whose event
-      # holds the new body; a rerun of an older run judges the older body again.
+      # The same checks as in the commits job above, with the same exceptions. An edit starts a run
+      # of its own, whose event holds the new body; a rerun of an older run judges the older body
+      # again.
       - name: markdown-it-py for the description parser (pinned by hash)
         run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the pull request description against the template
+        if: github.event.pull_request.user.type != 'Bot'
         env:
           BODY: ${{ github.event.pull_request.body }}
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -136,7 +139,6 @@ jobs:
           printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
-      # The commits job judges the description a bot writes; this job reruns for a person's edits.
       - name: PyYAML for the scope check (pinned by hash)
         run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check that the description names every changed file

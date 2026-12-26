@@ -15,6 +15,7 @@ import argparse
 import re
 import subprocess  # nosec B404  # runs only git with a fixed argument list, never a shell
 import sys
+from collections.abc import Hashable
 from pathlib import Path
 
 import yaml
@@ -30,13 +31,17 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class UniqueKeyLoader(yaml.SafeLoader):
-    """SafeLoader that refuses a duplicate mapping key instead of keeping the last one."""
+    """SafeLoader that refuses a duplicate mapping key, and a key such as a list, as a YAML error."""
 
     def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict:
-        """Build the mapping, raising on a key that appears twice."""
+        """Build the mapping, raising on a key that appears twice or cannot be a key."""
         seen: set = set()
         for key_node, _ in node.value:
             key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, Hashable):
+                raise yaml.constructor.ConstructorError(
+                    None, None, f"unhashable key {key!r}", key_node.start_mark
+                )
             if key in seen:
                 raise yaml.constructor.ConstructorError(
                     None, None, f"duplicate key {key!r}", key_node.start_mark
@@ -133,6 +138,7 @@ def self_test() -> int:
         ("missing document start", good[4:], {}, 1),
         # The valid copy comes last, so only the duplicate-key refusal can fail these.
         ("duplicate engines key refused", "---\nengines:\n  other: {}\n" + good[4:], {}, 1),
+        ("list as a key refused", "---\n? [a, b]\n: 1\n" + good[4:], {}, 1),
         ("duplicate exclude_paths key refused", "---\nexclude_paths: []\n" + good[4:], {"gen/x.go": gen}, 1),
     ]
     failed = 0

@@ -11,8 +11,9 @@ as a whole written name: its full path, its file name alone, the end of its path
 name on (snatch/runs.go), or one of its parent directories written from the repository root with a
 trailing slash (docs/ or docs/**). A name that starts with / or ./ is read from the repository root.
 A written name is one code span, or outside code spans the text between two spaces, each without
-the quotes, brackets and punctuation around it and without a line number; it is also read with the
-brackets before it, which can belong to the path, as in (app)/+page.svelte. It is compared for
+the quotes, brackets and punctuation around it and without a line number; it is also read with
+brackets before it and with up to eight marks after it, which can belong to the path, as in
+(app)/+page.svelte and docs/(old). An image is no text and ends a name. It is compared for
 equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
 web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
 its own. A test file is also covered by a file in the same directory that is itself changed, not
@@ -65,16 +66,29 @@ OPENING = "([{<\"'\u201c\u201e\u2018\u00ab"
 CLOSING = ")]}>\"'\u201c\u201d\u2019\u00bb.,;:!?\u2026"
 # What may follow a name: a line reference (:12, :12-20, #L12-L20) or a possessive s.
 TAIL = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L\d+)?|['\u2019]s)$")
-# Stands where a code span or an image was, so the text on both sides never becomes one name.
+# How many marks after a name are taken off one by one; more come off only all at once.
+MAX_MARKS = 8
+# Stands where a code span was, so the text on both sides never becomes one name.
 GAP = "\ufffc"
 
 
-def bare(name: str) -> str:
-    """Return the written NAME without the marks after it, a line reference and a ** after a slash."""
-    name = TAIL.sub("", name.rstrip(CLOSING)).rstrip(CLOSING)
-    if name.endswith("/**"):
-        name = name[:-2]
-    return name[1:] if name.startswith("./") else name
+def cuts(name: str) -> set[str]:
+    """Return NAME without all marks after it, and without none to MAX_MARKS of them."""
+    core = name.rstrip(CLOSING)
+    shortest = max(len(core), len(name) - MAX_MARKS)
+    return {core, *(name[:end] for end in range(shortest, len(name) + 1))}
+
+
+def bare(name: str) -> set[str]:
+    """Return the written NAME without marks after it, a line reference and a ** after a slash.
+
+    A mark can belong to the path: docs/(old). and docs/(old):12 both hold docs/(old).
+    """
+    names = cuts(name)
+    for tail in [cut for cut in names if TAIL.search(cut)]:
+        names |= cuts(TAIL.sub("", tail))
+    names = {short[:-2] if short.endswith("/**") else short for short in names}
+    return {short.removeprefix(".") if short.startswith("./") else short for short in names}
 
 
 def forms(word: str) -> set[str]:
@@ -83,7 +97,7 @@ def forms(word: str) -> set[str]:
     A bracket can belong to the path: (app)/x.svelte and ((app)/x.svelte both hold (app)/x.svelte.
     """
     starts = {word, word.lstrip(OPENING), word[1:] if word[:1] in OPENING else word}
-    return {word, *map(bare, starts)}
+    return {word}.union(*map(bare, starts))
 
 
 def written_names(text: str) -> set[str]:
@@ -99,9 +113,7 @@ def inline_names(children: list[Token]) -> set[str]:
         if child.type == "code_inline":
             names |= forms(child.content)
             parts.append(GAP)
-        elif child.type == "image":
-            parts.append(GAP)
-        elif child.type in ("softbreak", "hardbreak"):
+        elif child.type in ("image", "softbreak", "hardbreak"):
             parts.append("\n")
         elif child.type == "html_inline":
             parts.append("\n" if child.content.lower().startswith("<br") else "")

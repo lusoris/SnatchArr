@@ -141,7 +141,7 @@ for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts'
     expect "code span below the directory: $deeper" 1 "not named" "$work/deeper.md" "$work/server.txt"
 done
 # shellcheck disable=SC2016 # literal characters of a path or of Markdown, nothing to expand
-for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts' '`x`.ts' '<b>x</b>.ts' '![x](y)'; do
+for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts' '`x`.ts' '<b>x</b>.ts'; do
     body "$work/deeper.md" "Only api/internal/workergrpc/$deeper changes."
     expect "plain text below the directory: $deeper" 1 "not named" "$work/deeper.md" "$work/server.txt"
 done
@@ -181,6 +181,19 @@ paths "$work/bracket.txt" 'docs/notes (old)'
 body "$work/bracket.md" 'Drops `docs/notes (old)`.'
 expect "a closing bracket is part of the name" 0 "ok (1 changed paths" "$work/bracket.md" "$work/bracket.txt"
 
+# The path itself can end with a mark that also closes a phrase or a sentence.
+paths "$work/closing.txt" 'docs/(old)'
+for ending in '' '.' '),' ':12.' "'s case"; do
+    body "$work/closing.md" "Drops docs/(old)$ending"
+    expect "docs/(old) before '$ending'" 0 "ok (1 changed paths" "$work/closing.md" "$work/closing.txt"
+done
+body "$work/closing.md" 'Drops docs/(old.'
+expect "a missing closing bracket is not added" 1 "not named" "$work/closing.md" "$work/closing.txt"
+body "$work/closing.md" 'Drops docs/(old)........'
+expect "eight marks after the name" 0 "ok (1 changed paths" "$work/closing.md" "$work/closing.txt"
+body "$work/closing.md" 'Drops docs/(old).........'
+expect "nine marks after the name" 1 "not named" "$work/closing.md" "$work/closing.txt"
+
 body "$work/details.md" '<details>' "The handler in server.go changes." '</details>'
 expect "name in the text of an HTML block" 0 "ok (1 changed paths" "$work/details.md" "$work/server.txt"
 # shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
@@ -195,6 +208,14 @@ body "$work/alt.md" 'Fixes the handler. ![api/internal/workergrpc/server.go](x.p
 expect "name only in an image's alt text" 1 "not named" "$work/alt.md" "$work/server.txt"
 body "$work/afterimage.md" 'See ![a drawing](x.png) for server.go.'
 expect "name beside an image" 0 "ok (1 changed paths" "$work/afterimage.md" "$work/server.txt"
+
+# An image is no text, so a name ends where it stands.
+for text in 'server.go![a drawing](x.png)' '![a drawing](x.png)server.go' 'api/internal/![a drawing](x.png)'; do
+    body "$work/touching.md" "Fixes $text here."
+    expect "name that touches an image: $text" 0 "ok (1 changed paths" "$work/touching.md" "$work/server.txt"
+done
+body "$work/touching.md" 'Fixes xserver![a drawing](x.png).go and x![a drawing](x.png)/server.go.'
+expect "an image does not join two parts to a name" 1 "not named" "$work/touching.md" "$work/server.txt"
 
 # A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
@@ -278,6 +299,9 @@ expect "configuration with a duplicate key" 2 "duplicate key 'exclude_paths'" "$
 expect "exclude_paths not a list" 2 "has no exclude_paths list of strings" "$work/plain.md" "$work/server.txt" "$work/str.yml"
 expect "exclude_paths entries not strings" 2 "has no exclude_paths list of strings" "$work/plain.md" "$work/server.txt" "$work/int.yml"
 expect "configuration that is no YAML" 2 "cannot read" "$work/plain.md" "$work/server.txt" "$work/broken.yml"
+
+printf '%s\n' '? [a, b]' ': 1' 'exclude_paths:' '  - gen/**' >"$work/listkey.yml"
+expect "configuration with a list as a key" 2 "unhashable key" "$work/plain.md" "$work/server.txt" "$work/listkey.yml"
 
 # covered() reads exact paths and dir/** only, so any other pattern stops the check.
 for pattern in '**/*.go' 'api/*.go' 'api/**/gen' '!api/**' 'web/[id].ts' '/**' ''; do
@@ -363,6 +387,17 @@ wired 'description job: event description, base exemptions, NUL paths' same_step
           git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
           git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
+EOF
+
+# The condition of the job and of its two checks: only the pull requests whose description a tool
+# writes skip the job, and any other bot account skips the template check alone.
+wired 'description job: every other bot runs the scope check' \
+    diff -u - <(job description | grep -E '^    if: ') <<EOF
+    if: \${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && !($automation) }}
+EOF
+wired 'description job: the template check is for people' \
+    diff -u - <(step description 'Check the pull request description against the template' | grep -E '^        if: ') <<'EOF'
+        if: github.event.pull_request.user.type != 'Bot'
 EOF
 
 # Run the description job's step as the runner does (bash -e) in a repository whose change adds a

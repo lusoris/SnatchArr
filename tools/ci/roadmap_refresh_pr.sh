@@ -22,7 +22,9 @@
 #
 # The pull request body is rendered from .github/pull_request_template.md with the commit-msg
 # item ticked and bot notes appended; when the bot's open pull request lacks the `## Description`
-# heading, the run updates its body from the rendered template.
+# heading, the run updates its body from the rendered template. When it has the heading but not the
+# summary line, the run adds that line under it and keeps the rest: the line names $doc, which the
+# changed-file check of commit-policy.yml (tools/ci/pr_scope_check.py) asks for.
 #
 #   REPO=owner/name BASE_SHA=<sha> BASE_BRANCH=<default branch> APP_SLUG=<app slug> \
 #     [RUN_ID=<id>] [DOC=docs/roadmap.md] [BRANCH=bot/roadmap-refresh] [DRY_RUN=1] \
@@ -43,6 +45,7 @@ base="${BASE_SHA:-}"
 base_branch="${BASE_BRANCH:-}"
 slug="${APP_SLUG:-}"
 tmp="$branch-tmp-${RUN_ID:-$$}"
+summary="The scheduled Roadmap refresh workflow re-rendered the milestone table in $doc from the open GitHub milestones (tools/ci/roadmap_render.py --write). The table mirrors the forge milestones, so a moved open count or scope arrives here instead of as a hand edit."
 # Same 60 seconds as roadmap_render.py.
 gh_timeout="${ROADMAP_GH_TIMEOUT:-60}"
 
@@ -83,11 +86,11 @@ need_template() {
 # pr_body writes the pull request body for $doc from .github/pull_request_template.md to $1.
 pr_body() {
   need_template
-  DOC_PATH="$doc" awk '
+  DOC_PATH="$doc" SUMMARY="$summary" awk '
     BEGIN { doc = ENVIRON["DOC_PATH"] }
     /^## / { in_desc = ($0 == "## Description") }
     in_desc && /^<!-- Provide/ {
-      print "The scheduled Roadmap refresh workflow re-rendered the milestone table in " doc " from the open GitHub milestones (tools/ci/roadmap_render.py --write). The table mirrors the forge milestones, so a moved open count or scope arrives here instead of as a hand edit."
+      print ENVIRON["SUMMARY"]
       next
     }
     /^- \[ \].*Conventional Commits/ { sub(/^- \[ \]/, "- [x]") }
@@ -172,7 +175,19 @@ drop_tmp || exit 1
 
 if [ -n "$open" ]; then
   open_body="$(run_gh pr view "$open" --repo "$repo" --json body --jq .body)" || exit 1
-  if ! printf '%s\n' "$open_body" | tr -d '\r' | grep -qxF '## Description'; then
+  open_body="$(printf '%s\n' "$open_body" | tr -d '\r')"
+  edit=1
+  if printf '%s\n' "$open_body" | grep -qxF '## Description'; then
+    if printf '%s\n' "$open_body" | grep -qxF "$summary"; then
+      edit=
+    else
+      printf '%s\n' "$open_body" | SUMMARY="$summary" awk '
+        { print }
+        $0 == "## Description" && !done { print ""; print ENVIRON["SUMMARY"]; done = 1 }
+      ' >"$bodyfile" || exit 1
+    fi
+  fi
+  if [ -n "$edit" ]; then
     send pr edit "$open" --repo "$repo" --body-file "$bodyfile" >/dev/null || exit 1
   fi
   echo "roadmap_refresh: branch $branch updated, pull request #$open already open"
