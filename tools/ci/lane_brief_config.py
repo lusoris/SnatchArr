@@ -27,7 +27,7 @@ import tempfile
 from collections.abc import Callable
 from multiprocessing.sharedctypes import Synchronized
 from pathlib import Path
-from time import perf_counter
+from time import process_time
 from unittest.mock import patch
 
 import yaml
@@ -61,11 +61,12 @@ MAX_MAKE_TARGETS = 200
 MAX_PATTERN_LENGTH = 200
 MAX_TIMING_CASES = 37
 MAX_TIMING_LENGTHS = 2
-# Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
+# Times are processor time of this process, so waiting for a busy machine does not count. Each size is measured
+# TIMING_REPEATS times and the fastest run counts: a disturbance only adds time.
 TIMING_REPEATS = 5
-# A breach of the timing bound counts only when this many separate measurements all show it: a busy machine
-# slows one measurement now and then, a slow pattern slows every one.
-TIMING_ATTEMPTS = 3
+# A breach of the timing bound counts only when it is still there after this many separate measurements, each
+# size judged by its fastest time so far: a disturbed measurement is replaced, a slow pattern stays slow.
+TIMING_ATTEMPTS = 5
 # Every printable character of the patterns also becomes a single-character run input, at most this many.
 MAX_RUN_CHARACTERS = 96
 # Each child process is killed at its deadline, so a backtracking pattern fails the check instead of
@@ -1111,18 +1112,21 @@ def fastest_search(patterns: list[re.Pattern[str]], text: str) -> float:
     """Return the fastest of TIMING_REPEATS searches of text with every pattern."""
     best = float("inf")
     for _ in range(TIMING_REPEATS):
-        started = perf_counter()
+        started = process_time()
         for pattern in patterns:
             pattern.search(text)
-        best = min(best, perf_counter() - started)
+        best = min(best, process_time() - started)
     return best
 
 
 def confirmed_timings(measure: Callable[[int], float]) -> list[float]:
-    """Return the first timings within the bound, or the last ones when all TIMING_ATTEMPTS exceed it."""
-    timings: list[float] = []
+    """Return the fastest time per size, measured until it is within the bound, at most TIMING_ATTEMPTS times."""
+    timings = [float("inf")] * len(TIMING_LENGTHS)
     for _ in range(TIMING_ATTEMPTS):
-        timings = [measure(length) for length in TIMING_LENGTHS]
+        timings = [
+            min(best, measure(length))
+            for best, length in zip(timings, TIMING_LENGTHS, strict=True)
+        ]
         if not timing_exceeded(timings):
             break
     return timings
@@ -1138,11 +1142,22 @@ def search_timings(patterns: list[re.Pattern[str]], unit: str) -> list[float]:
 def confirmed_timings_check() -> int:
     """Prove a slow moment is no breach and a breach in every measurement is one, on planted times."""
     within, over = [0.006, 0.024], [0.006, 0.096]
+    slow_large, slow_both = [0.012, 0.100], [0.020, 0.200]
     failed = 0
     for name, attempts, expected in (
-        ("one slow measurement is no breach", [over, within, over], False),
-        ("two slow measurements are no breach", [over, over, within], False),
-        ("a breach in every measurement is refused", [over, over, over], True),
+        ("one slow measurement is no breach", [over, within], False),
+        ("four slow measurements are no breach", [over] * 4 + [within], False),
+        (
+            "the fastest time of each size counts, from different measurements",
+            [slow_large, [0.011, 0.090], [0.012, 0.085]],
+            False,
+        ),
+        ("a breach in every measurement is refused", [over] * 5, True),
+        (
+            "a breach hidden by one slow small size is refused",
+            [slow_both, over, slow_both, over, slow_both],
+            True,
+        ),
     ):
         planted = iter([seconds for attempt in attempts for seconds in attempt])
         timings = confirmed_timings(lambda _length, source=planted: next(source))
