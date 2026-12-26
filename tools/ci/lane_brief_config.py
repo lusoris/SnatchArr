@@ -9,7 +9,7 @@ cases and the witnesses) runs in a child process through run_child, which joins 
 deadline and kills it when it outlives the deadline, so a catastrophic pattern fails the check instead
 of stalling it. A child that dies without a result counts as a failure. The self-test also proves
 the deadline for both the replay and the timing phase, and that the timing bound or the deadline
-catches two patterns that were once too slow.
+catches every OLD_*_PATTERN and SLOW_SPAN_PATTERN below, which were once too slow.
 """
 # Platform (HISS-21): Linux, macOS and Windows; requires python3 with PyYAML. The CI job runs it on Linux
 # only, where the host lane runner that applies these patterns runs (.github/workflows/ci.yml).
@@ -55,7 +55,7 @@ CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
 MAX_CASES = 200
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 36
+MAX_TIMING_CASES = 37
 MAX_TIMING_LENGTHS = 2
 # Each size is measured TIMING_REPEATS times and the fastest run counts: a scheduler pause only adds time.
 TIMING_REPEATS = 5
@@ -80,6 +80,8 @@ OLD_ENV_PATTERN = r"(?m)^[ \t]*(?:\$ )?(?:\w+=\S+[ \t]+)*(?:timeout[ \t]+\d+[smh
 MAKE_LINE_INDEX = 4
 SLOW_SPAN_PATTERN = r"(?m)^(?:[^`\n]*+`[^`\n]*+`)*[^`\n]*`(?:g?make(?=[ \t`])|[^`\n]*[ \t(;|&/]g?make(?=[ \t`]))[^`\n]*`"
 F6_TIMING_UNIT = " /gmake"
+# The make-target pattern before its options had a count bound: every "make" restarted a scan of the rest.
+OLD_TARGET_PATTERN = r"\bmake(?:[ \t]+-[^\s`]+)*[ \t]+\b(?:verify-all|[\w-]+-verify)\b"
 # The separator make-line pattern before its assignment values and options had a length bound:
 # every ";" restarted a scan of the rest of the brief.
 OLD_SEPARATOR_PATTERN = r"(?m)(?:&&|\|\|?|;|\()[ \t]*+(?:(?:\w++=\S*+|env|sudo|exec|time|timeout|nice|-\S++|\d++\w?+)[ \t]++){0,9}+(?:[\w./-]*/)?g?make(?![ \t]+(?:sure|the|an?|it|each|every|this|that|all)\b)(?=[ \t)]|$)"
@@ -119,6 +121,7 @@ REFUSE_CASES = (
         None,
     ),
     ("bare make span", "`make`", 1),
+    ("bare make line", "Then run\nmake\nand stop.", 4),
     ("make directory flag and lint target", "`cd api && make -C api lint`", None),
     ("make after assignment", "`FOO=1 make test`", None),
     ("make after timeout", "`timeout 60 make test`", 1),
@@ -126,6 +129,8 @@ REFUSE_CASES = (
     ("absolute make path", "`/usr/bin/make check`", 1),
     ("engine script in prose", "The path .config/lefthook/engine.sh is forbidden.", 0),
     ("make verify prose", "The brief names make -n workflows-verify.", 2),
+    ("make verify-all in a sentence", "Run make verify-all at the end.", 2),
+    ("make verify-all with eight options", "Run make" + " -k" * 8 + " verify-all.", 2),
     ("praetor audit", "praetorctl audit", 3),
     ("praetor gate", "praetorctl gate run", 3),
     ("lefthook run", "lefthook run pre-push", 3),
@@ -403,6 +408,34 @@ ACCEPT_CASES = (
     ("env unset without make after and", "cd api && env -u HOME echo hi"),
     ("redirect before make word", "the log of cmd 2>&1 make is empty"),
     ("nohup prose after semicolon", "run it; nohup make sure it works"),
+    ("make sure on a wrapped line", "Run the planted case first and\nmake sure it fails."),
+    ("make the case fail on an indented line", "  make the planted case fail first."),
+    ("make no change on its own line", "make no other change."),
+    ("make no change after semicolon", "fix the test; make no other change."),
+    (
+        "return file sentence then a condition sentence",
+        "Write .tmp/lane-return.md. If the apply fails, stop.",
+    ),
+    (
+        "return file colon list with whether",
+        "Write .tmp/lane-return.md: verdict, rc of each check, and whether the tree is clean.",
+    ),
+    (
+        "return file semicolon then a condition",
+        "Also write .tmp/lane-return.md; if a check fails, record its rc there.",
+    ),
+    (
+        "condition sentence then return file sentence",
+        "Say when there are none. Return .tmp/lane-return.md with findings.",
+    ),
+    (
+        "return file sentence then a condition on the next line",
+        "Write .tmp/lane-return.md. Then stop\nif the apply fails.",
+    ),
+    (
+        "condition on one line then a return file sentence on the next",
+        "If the apply fails, stop\nand say so. Write .tmp/lane-return.md",
+    ),
     ("command make sure after and", "a && command make sure of it"),
     ("pnpm silent lint script", "pnpm --silent run lint"),
     ("assignment make sure after and", "cd x && X=1 make sure it works"),
@@ -425,6 +458,7 @@ TIMING_UNITS = (
     "`a make",
     F6_TIMING_UNIT,
     "make --flag ",
+    "-make ",
     "make ",
     "if ",
     ".tmp/lane-return.md ",
@@ -693,6 +727,12 @@ def stage_validator_cases() -> list[tuple[str, str, bool, str | None]]:
         ("eight keys refused as unknown", unknown_eight, False, "unknown stage"),
         ("nine keys refused for count", nine, False, "more than 8 stages"),
         ("five stages accepted", yaml_config(STAGES, ["a"]), True, None),
+        (
+            "nine top-level keys refused for count",
+            "".join(f"extra{index}: 1\n" for index in range(MAX_TOP_LEVEL_KEYS)) + valid,
+            False,
+            "more than 8 top-level keys",
+        ),
     ]
 
 
@@ -805,6 +845,21 @@ def run_validator_cases() -> int:
     return failed
 
 
+def required_stage_check() -> int:
+    """Prove a configuration without every required stage is refused when all stages are required."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "lane-brief.yaml"
+        path.write_text(yaml_config(STAGES[:-1], ["a"]), encoding="utf-8")
+        try:
+            load_validated(path, require_all=True)
+            reason = "no refusal"
+        except ConfigError as err:
+            reason = str(err)
+    passed = f"missing required stage {STAGES[-1]!r}" in reason
+    print(f"{'ok   ' if passed else 'FAIL '} missing required stage refused: {reason}")
+    return 0 if passed else 1
+
+
 def repository_patterns() -> list[str]:
     """Read the default pattern list for synthetic replay mutations."""
     raw = load_unique(DEFAULT_CONFIG.read_text(encoding="utf-8"))
@@ -842,7 +897,7 @@ def replay_mutation_checks(patterns: list[str]) -> int:
         (
             "broadened make pattern",
             [*patterns[:1], r"\bmake\b", *patterns[2:]],
-            "matched",
+            f"FAIL {ACCEPT_CASES[0][0]}: {STAGES[0]} matched pattern 1",
         ),
         (
             "duplicate witnessed pattern",
@@ -1161,11 +1216,13 @@ def guarded_section(section: str, operation: Callable[[], int]) -> int:
 def self_test() -> int:
     """Run validator, replay, mutation and timing self-checks; every pattern search is in a child."""
     failed = guarded_section("validator", run_validator_cases)
+    failed += guarded_section("required stages", required_stage_check)
     failed += repository_replay_check()
     failed += repository_mutation_check()
     failed += timing_regression_witness(
         "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
     )
+    failed += timing_regression_witness("make target", OLD_TARGET_PATTERN, "-make ")
     failed += timing_regression_witness("env words", OLD_ENV_PATTERN, "env ")
     for unit in (";X=", ";-X"):
         failed += timing_regression_witness(
