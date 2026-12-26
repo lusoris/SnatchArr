@@ -60,12 +60,13 @@ func (l *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) 
 }
 
 // sharedLookupRequests runs callers concurrent lookups of one item inside a synctest bubble, spread
-// over providers with a cache each, and returns the logins and requests the origin saw. The origin
-// answers after a delay on the bubble clock, which moves only while every goroutine waits: each
-// request is still running when the last caller joins it, on a loaded host too. A caller that
-// arrives after a request ended and before its response is stored may send its own; that case is not
-// part of this check.
-func sharedLookupRequests(t *testing.T, callers, providers int) (logins, requests int64) {
+// over providers with a cache each, and returns the logins and requests the origin saw. The last
+// caller starts late by the given time. The origin answers after a delay on the bubble clock, which
+// moves only while every goroutine waits: with no late caller, each request is still running when
+// the last caller joins it, on a loaded host too. The caches are made outside the bubble and serve
+// no stored response inside it: a caller that arrives after an item request ended sends its own. The
+// login is not repeated, because the provider keeps its token.
+func sharedLookupRequests(t *testing.T, callers, providers int, late time.Duration) (logins, requests int64) {
 	t.Helper()
 	// The stub's own server waits on the network and a pool's cleanup goroutine never ends: both
 	// stay outside the bubble, which needs waits it can see and no goroutine left behind.
@@ -89,6 +90,9 @@ func sharedLookupRequests(t *testing.T, callers, providers int) (logins, request
 		errs := make(chan error, callers)
 		for i := range callers {
 			go func() {
+				if i == callers-1 {
+					time.Sleep(late)
+				}
 				got, err := ps[i%providers].TitlesFor(t.Context(), sonarrRef(), "de")
 				if err == nil && len(got) != 2 {
 					err = fmt.Errorf("got %d titles", len(got))
@@ -123,15 +127,19 @@ func TestConcurrentCallsShareOneLookup(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string
 		providers                int
+		late                     time.Duration
 		wantLogins, wantRequests int64
 	}{
 		{name: "one provider shares the lookup", providers: 1, wantLogins: 1, wantRequests: 3},
 		// Planted: nothing is shared between providers, so the counts must show every lookup.
 		{name: "planted: a provider per caller", providers: callers, wantLogins: callers, wantRequests: 3 * callers},
+		// Planted: the last caller has no request to join and, in the bubble, no stored response, so
+		// its two item requests must show.
+		{name: "planted: a caller after the lookup", providers: 1, late: time.Second, wantLogins: 1, wantRequests: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			logins, requests := sharedLookupRequests(t, callers, tc.providers)
+			logins, requests := sharedLookupRequests(t, callers, tc.providers, tc.late)
 			if logins != tc.wantLogins {
 				t.Errorf("logins = %d, want %d", logins, tc.wantLogins)
 			}
