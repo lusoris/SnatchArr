@@ -701,7 +701,7 @@ def refuse(_pgid, _signum):
 ended = subprocess.Popen(  # noqa: S603, S607 -- fixed argv
     ["true"], start_new_session=True, stdout=subprocess.PIPE
 )
-ended.stdout.read()  # end of file: the process has exited, and nobody has reaped it
+_ = ended.stdout.read()  # end of file: the process has exited, and nobody has reaped it
 os.killpg = killpg
 run_bounded.stop(ended, 9)
 if ended.returncode != 0:
