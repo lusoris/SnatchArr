@@ -346,6 +346,8 @@ assert_scanned_set() {
 
 # expect WANT NAME MODE CALLED NEEDLE [SH EDIT]: after EDIT runs in a fresh repository, the scan
 # must exit WANT, print NEEDLE, and call the stub (CALLED yes) or never call it (CALLED no).
+# Settings such as NATIVE are written before the call (NATIVE=x expect ...). bash 3.2 as sh (macOS)
+# keeps them set after a function returns, so expect ends them itself and no case inherits them.
 expect() {
   want="$1" name="$2" mode="$3" called="$4" needle="$5" edit="${6:-:}"
   image="${IMAGE_OVERRIDE:-$IMAGE}" docker_arg="${DOCKER_OVERRIDE-$STUB}"
@@ -376,6 +378,8 @@ expect() {
     exit 1
   fi
   if [ "$want" -eq 0 ]; then accepted=$((accepted + 1)); else refused=$((refused + 1)); fi
+  unset CALLER_DIR DOCKER_OVERRIDE EXPECT_PATH FRESH_FN IMAGE_OVERRIDE NATIVE NATIVE_CWD ROOT_OVERRIDE
+  XDG_CONFIG_HOME="$WORK/xdg-empty"
   echo "ok   $name"
 }
 
@@ -1094,6 +1098,17 @@ NATIVE="$STUB" FRESH_FN=fresh_go_and_py expect 0 "native binary, clean Go plus P
   clean yes "Semgrep: 2 files scanned (snapshot sha256:"
 
 # Defects refused before any docker call.
+# Plain assignments stand in for a shell that keeps `VAR=x expect` set after the call.
+CALLER_DIR="$WORK" DOCKER_OVERRIDE="$STUB" EXPECT_PATH="$PATH" FRESH_FN=fresh_go_and_py
+IMAGE_OVERRIDE="$IMAGE" NATIVE="$STUB" NATIVE_CWD="$WORK" ROOT_OVERRIDE="$WORK/root"
+XDG_CONFIG_HOME="$WORK/xdg-kept"
+expect 0 "settings of one case end with it" clean yes "Semgrep: 2 files scanned (snapshot sha256:"
+kept="${CALLER_DIR-}${DOCKER_OVERRIDE-}${EXPECT_PATH-}${FRESH_FN-}${IMAGE_OVERRIDE-}${NATIVE-}"
+kept="$kept${NATIVE_CWD-}${ROOT_OVERRIDE-}"
+if [ -n "$kept" ] || [ "$XDG_CONFIG_HOME" != "$WORK/xdg-empty" ]; then
+  printf "FAIL settings of one case end with it: still set: %s, XDG_CONFIG_HOME=%s\n" "$kept" "$XDG_CONFIG_HOME" >&2
+  exit 1
+fi
 IMAGE_OVERRIDE="${IMAGE%@*}" expect 1 "image pinned by tag only" clean no "is not pinned"
 IMAGE_OVERRIDE="${IMAGE%%:*}@${IMAGE#*@}" \
   expect 1 "image pinned by digest without a tag" clean no "is not pinned"
