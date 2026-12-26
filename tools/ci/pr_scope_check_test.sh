@@ -30,6 +30,16 @@ if [ -z "${PYTHON_BIN:-}" ]; then
     fi
 fi
 
+# verdict NAME WANT_STATUS WANT_TEXT STATUS OUTPUT: compare one finished run with what it must be.
+verdict() {
+    if [ "$4" -ne "$2" ] || ! grep -qF -- "$3" <<<"$5"; then
+        echo "FAIL $1: status $4 (want $2), output: $5"
+        failed=1
+    else
+        echo "ok   $1"
+    fi
+}
+
 # expect NAME WANT_STATUS WANT_TEXT BODYFILE PATHSFILE [CONFIG]: run the check (against CONFIG
 # instead of the real .codacy.yml when given) and compare status and output.
 expect() {
@@ -39,12 +49,7 @@ expect() {
     out=$("$PYTHON_BIN" -I "$check" "${args[@]}" 2>&1)
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! grep -qF -- "$text" <<<"$out"; then
-        echo "FAIL $name: status $status (want $want), output: $out"
-        failed=1
-    else
-        echo "ok   $name"
-    fi
+    verdict "$name" "$want" "$text" "$status" "$out"
 }
 
 # body FILE LINE...: a description with a Description heading and the given lines.
@@ -139,6 +144,14 @@ done
 for deeper in '+page.svelte' '(app)/x.svelte' '[id]/x.svelte' '@x.ts' '{a,b}.ts' '`x`.ts' '<b>x</b>.ts' '![x](y)'; do
     body "$work/deeper.md" "Only api/internal/workergrpc/$deeper changes."
     expect "plain text below the directory: $deeper" 1 "not named" "$work/deeper.md" "$work/server.txt"
+done
+# A leading bracket can be part of a route path or a mark around it.
+for route in '(app)/+page.svelte' '[id]/+page.svelte'; do
+    paths "$work/route.txt" "web/src/routes/$route"
+    for text in "$route" "($route)" "\"$route\"" "\`$route\`"; do
+        body "$work/route.md" "Changes $text, as asked."
+        expect "route named as $text" 0 "ok (1 changed paths" "$work/route.md" "$work/route.txt"
+    done
 done
 body "$work/aftercode.md" "Only \`web\`/api/internal/workergrpc/server.go changes."
 expect "path that starts with a code span" 1 "not named" "$work/aftercode.md" "$work/server.txt"
@@ -237,6 +250,15 @@ expect "newline-separated paths refused" 2 "does not end with NUL" "$work/plain.
 : >"$work/empty.txt"
 expect "no changed path" 0 "ok (0 changed paths" "$work/plain.md" "$work/empty.txt"
 
+# A Python without PyYAML must end with 2 like every other check that cannot run, not with 1.
+set +e
+out=$("$PYTHON_BIN" -I -c 'import runpy, sys
+sys.modules["yaml"] = None
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$check" --body-file "$work/plain.md" --paths-file "$work/server.txt" --config "$config" 2>&1)
+status=$?
+set -e
+verdict "Python without PyYAML" 2 "cannot run" "$status" "$out"
 expect "missing paths file" 2 "cannot run" "$work/plain.md" "$work/absent.txt"
 
 # Boundary: exactly MAX_PATHS (2000) paths run; one more refuses to run.

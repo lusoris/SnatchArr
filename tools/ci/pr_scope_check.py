@@ -11,7 +11,8 @@ as a whole written name: its full path, its file name alone, the end of its path
 name on (snatch/runs.go), or one of its parent directories written from the repository root with a
 trailing slash (docs/ or docs/**). A name that starts with / or ./ is read from the repository root.
 A written name is one code span, or outside code spans the text between two spaces, each without
-the quotes, brackets and punctuation around it and without a line number. It is compared for
+the quotes, brackets and punctuation around it and without a line number; it is also read with the
+brackets before it, which can belong to the path, as in (app)/+page.svelte. It is compared for
 equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
 web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
 its own. A test file is also covered by a file in the same directory that is itself changed, not
@@ -36,10 +37,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from codacy_config import covered, load_unique
 from func_headers_check import CheckError
 from pr_body_check import (
     _bot_stop,
@@ -47,6 +45,14 @@ from pr_body_check import (
     load_parser,
     read_lines,
 )
+
+# main() reports a missing PyYAML with exit 2; a traceback would end with 1, which means findings.
+missing_module: ImportError | None = None
+try:
+    import yaml
+    from codacy_config import covered, load_unique
+except ImportError as exc:
+    missing_module = exc
 
 if TYPE_CHECKING:
     from markdown_it.token import Token
@@ -64,17 +70,25 @@ GAP = "\ufffc"
 
 
 def bare(name: str) -> str:
-    """Return the written NAME without the marks around it, a line reference and a ** after a slash."""
-    name = TAIL.sub("", name.lstrip(OPENING).rstrip(CLOSING)).rstrip(CLOSING)
+    """Return the written NAME without the marks after it, a line reference and a ** after a slash."""
+    name = TAIL.sub("", name.rstrip(CLOSING)).rstrip(CLOSING)
     if name.endswith("/**"):
         name = name[:-2]
     return name[1:] if name.startswith("./") else name
 
 
+def forms(word: str) -> set[str]:
+    """Return WORD as written, and bare with all, one and none of the opening marks before it.
+
+    A bracket can belong to the path: (app)/x.svelte and ((app)/x.svelte both hold (app)/x.svelte.
+    """
+    starts = {word, word.lstrip(OPENING), word[1:] if word[:1] in OPENING else word}
+    return {word, *map(bare, starts)}
+
+
 def written_names(text: str) -> set[str]:
     """Return the names in TEXT: each run of characters without a space, as written and bare."""
-    words = text.split()
-    return {*words, *map(bare, words)}
+    return {name for word in text.split() for name in forms(word)}
 
 
 def inline_names(children: list[Token]) -> set[str]:
@@ -83,7 +97,7 @@ def inline_names(children: list[Token]) -> set[str]:
     parts: list[str] = []
     for child in children:
         if child.type == "code_inline":
-            names |= {child.content, bare(child.content)}
+            names |= forms(child.content)
             parts.append(GAP)
         elif child.type == "image":
             parts.append(GAP)
@@ -213,6 +227,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     try:
+        if missing_module is not None:
+            raise CheckError(f"{missing_module}; see tools/ci/pyyaml_venv.sh")
         names = human_names(read_lines(Path(args.body_file)))
         paths = read_paths(Path(args.paths_file))
         found = findings(paths, names, exempt_patterns(Path(args.config)))
@@ -228,7 +244,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"pr_scope_check: ok ({len(paths)} changed paths named or exempt)")
+    print(f"pr_scope_check: ok ({len(paths)} changed paths named, exempt or a test beside a named file)")
     return 0
 
 
