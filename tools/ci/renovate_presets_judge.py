@@ -617,7 +617,9 @@ def disabled_pin_entry(rule: dict[str, object], path: str, name: str) -> str | N
             return None
     packages = rule.get("matchPackageNames")
     if isinstance(packages, list):
-        entry = next((item for item in packages if package_entry_re(item).search(name)), None)
+        # A pin keeps a mixed-case Docker Hub host such as `Docker.io`, which Renovate matches too.
+        pinned = canonical_name(ascii_lower(name))
+        entry = next((item for item in packages if package_entry_re(item).search(pinned)), None)
     return entry
 
 

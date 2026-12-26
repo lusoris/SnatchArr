@@ -709,6 +709,7 @@ while read -r name accepted image; do
 done <<'EOF'
 engine-name engine tekmora/praetor
 engine-hub-host engine docker.io/tekmora/praetor
+engine-mixed-case-hub-host engine Docker.io/tekmora/praetor
 engine-path engine tekmora/praetor/cli
 engine-old-owner engine cordanallm/praetor
 engine-module-path engine github.com/tekmora/praetor
@@ -757,6 +758,9 @@ bare-name postgres plus-4
 bare-name-hub-pin docker.io/library/postgres plus-4
 subtree quay.io/owner/repo/app plus-3
 hub-subtree owner/repo/app plus-5
+mixed-case-hub-host Docker.io/library/postgres plus-4
+mixed-case-mirror-host Mirror.GCR.io/library/postgres plus-2
+mixed-case-hub-subtree DOCKER.IO/owner/repo/app plus-5
 EOF
 while read -r name image variant; do
   expect_pinned_case "added-$name" 0 "excluded=4 (accepted=4)" engine "$image" '' Dockerfile "$variant"
