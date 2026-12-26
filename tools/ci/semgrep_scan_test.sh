@@ -34,6 +34,9 @@ SCAN="$HERE/semgrep_scan.py"
 ROOT="${SEMGREP_WIRING_ROOT:-$(cd "$HERE/../.." && pwd)}"
 unset SEMGREP_WIRING_ROOT
 WORK="$(mktemp -d)"
+# The physical path: the temporary directory of macOS is behind a symlink, and the scan prints
+# resolved paths. A separate step, so a failed mktemp ends the test before the trap is set.
+WORK="$(cd "$WORK" && pwd -P)"
 trap 'rm -rf "$WORK"' EXIT
 # Refuse accidental host Docker execution while cases select their own stubs.
 export WORK
