@@ -388,6 +388,15 @@ REFUSE_CASES = (
     ("file name in backticks on the next line", "If you changed code, write\n`.tmp/lane-return.md`.", 12),
     ("digit on the next line", "Write .tmp/lane-return.md\n2 rows, only if you changed code.", 11),
     ("backtick condition on the next line", "Write `.tmp/lane-return.md`\n`only` if blocked", 11),
+    ("distant condition before the file", "If you changed any code or test file during this round, write .tmp/lane-return.md.", 5),
+    ("distant condition after the file", "Write .tmp/lane-return.md with the verdict, the rc of every check, the changed paths and open points, but only if you changed code.", 5),
+    ("distant condition on the next line", "Write .tmp/lane-return.md\nand list each changed path there if you changed any.", 11),
+    ("distant condition on the line before", "If you changed any code or test file during this round or left one of the findings open,\nwrite the rows of the self-review to .tmp/lane-return.md.", 12),
+    ("bare make before a pipe", "make | tee build.log", 4),
+    ("bare make before a redirect", "cd api && make > build.log", 4),
+    ("bare make before 2>", "make 2>&1", 4),
+    ("clang-format with a version", "clang-format-18 -i x.c", 8),
+    ("target with a middle -side", "make server-side-check", 7),
 )
 ACCEPT_CASES = (
     (
@@ -563,6 +572,8 @@ ACCEPT_CASES = (
     ("accepted: make read-only for now", "make read-only for now"),
     ("accepted: make lint-free first", "make lint-free first"),
     ("accepted: make client-side in web", "make client-side in web"),
+    ("git option before the return file", "git --no-optional-locks status lists .tmp/lane-return.md"),
+    ("adjective with two hyphens", "make docs-read-only."),
 )
 TIMING_UNITS = (
     "`",
