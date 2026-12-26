@@ -55,6 +55,9 @@ run_bounded() {
 # containing `/` with 1 (resolves command names, never paths), returns 127 when
 # NAME is not found, and rejects builtins, functions and aliases with 1 by
 # re-probing `command -v` under `PATH=/dev/null` before path normalization.
+# `hash -r` comes first: bash 3.2 (/bin/bash on macOS) keeps its table of used
+# commands for that lookup, so a file that had run before was still found and
+# rejected as a builtin.
 # `command -v` prints a PATH entry as given: bash prints ./tool for an empty
 # entry and b/tool for the entry b, zsh prints a bare tool for an empty entry;
 # each resolves against PWD here, and returns 0 only for an executable file.
@@ -63,7 +66,7 @@ abs_command() {
     */*) return 1 ;;
   esac
   abs_command_found="$(command -v "$1")" || return 127
-  if (PATH=/dev/null command -v "$1") >/dev/null 2>&1; then return 1; fi
+  if (hash -r; PATH=/dev/null command -v "$1") >/dev/null 2>&1; then return 1; fi
   case "$abs_command_found" in
     /*) ;;
     ./*) abs_command_found="$PWD/${abs_command_found#./}" ;;
