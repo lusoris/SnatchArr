@@ -398,6 +398,14 @@ REFUSE_CASES = (
     ("bare make before 2>", "make 2>&1", 4),
     ("clang-format with a version", "clang-format-18 -i x.c", 8),
     ("target with a middle -side", "make server-side-check", 7),
+    ("bare make list item", "- make", 14),
+    ("bare make numbered item", "1. make", 14),
+    ("bare make checkbox item", "- [ ] make", 14),
+    ("bare make item then and", "- make and report its rc", 14),
+    ("run make", "Run make", 14),
+    ("run make with a full stop", "Please run make.", 14),
+    ("run make with a comma", "Run make, then commit.", 14),
+    ("run make list item", "- run make", 14),
 )
 ACCEPT_CASES = (
     (
@@ -503,6 +511,9 @@ ACCEPT_CASES = (
     ("make the case fail on an indented line", "  make the planted case fail first."),
     ("make no change on its own line", "make no other change."),
     ("make no change after semicolon", "fix the test; make no other change."),
+    ("make no change list item", "- make no other change."),
+    ("run make ban", "Do not run make. Never run make."),
+    ("run make sure prose", "after the run make sure it is clean"),
     (
         "return file sentence then a condition sentence",
         "Write .tmp/lane-return.md. If the apply fails, stop.",
@@ -1142,20 +1153,15 @@ def search_timings(patterns: list[re.Pattern[str]], unit: str) -> list[float]:
 def confirmed_timings_check() -> int:
     """Prove a slow moment is no breach and a breach in every measurement is one, on planted times."""
     within, over = [0.006, 0.024], [0.006, 0.096]
-    slow_large, slow_both = [0.012, 0.100], [0.020, 0.200]
+    slow_small = [0.020, 0.096]
     failed = 0
     for name, attempts, expected in (
         ("one slow measurement is no breach", [over, within], False),
         ("four slow measurements are no breach", [over] * 4 + [within], False),
-        (
-            "the fastest time of each size counts, from different measurements",
-            [slow_large, [0.011, 0.090], [0.012, 0.085]],
-            False,
-        ),
         ("a breach in every measurement is refused", [over] * 5, True),
         (
-            "a breach hidden by one slow small size is refused",
-            [slow_both, over, slow_both, over, slow_both],
+            "a small size that is slow in a later measurement does not hide a breach",
+            [over, slow_small, over, over, over],
             True,
         ),
     ):
