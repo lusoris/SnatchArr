@@ -486,6 +486,7 @@ def walk_closure(state: ClosureState) -> None:
             queue.append((child_ref, f"{canon} extends"))
 
     renovate_presets_judge.check_sync_wait(state)
+    renovate_presets_judge.check_required_disables(state)
     for rule_idx, rule_exts in state.repo.repo_rule_extends:
         stub_rule: dict[str, object] = {"extends": list(rule_exts)}
         judge_preset_rule("renovate.json", rule_idx, stub_rule, state)
