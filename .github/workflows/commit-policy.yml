@@ -63,8 +63,8 @@ jobs:
           timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
-      # A changed file the description does not name is where out-of-scope changes hide (PRs 1267,
-      # 1293). The exempt generated paths come from the base commit's .codacy.yml, so a pull request
+      # Every changed file must be named, so that a change nobody asked for is easier to see (PRs
+      # 1267, 1293). The exempt paths come from the base commit's .codacy.yml, so a pull request
       # cannot exempt its own files; -z keeps every path as it is, without git's quoting, and
       # --no-renames lists the old path of a moved file too.
       - name: PyYAML for the scope check (pinned by hash)

@@ -3,8 +3,8 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Refuse a pull request that changes a file its description does not name.
 
-The local form of CodeRabbit's pre-merge Out of Scope Changes check (PRs 1267, 1293): the files
-a description leaves out are where changes the linked issue did not ask for hide. A changed
+The local form of CodeRabbit's pre-merge Out of Scope Changes check. That check reported PRs 1267
+and 1293, and part of the changes it listed was in files their descriptions did not name. A changed
 path counts as named when the visible text of the description (before the first bot section and
 without HTML comments and image alt text, parsed as pr_body_check.py parses it) holds one of these
 as a whole written name: its full path, its file name alone, the end of its path from a directory
@@ -14,11 +14,12 @@ A written name is one code span, or outside code spans the text between two spac
 the quotes, brackets and punctuation around it and without a line number. It is compared for
 equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
 web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
-its own. A test file is also covered by a
-file in the same directory that is itself changed, not exempt, no test file and named; naming an
-unchanged or exempt file there covers nothing. Paths the Codacy configuration excludes from
-analysis are exempt: that list holds the generated outputs, and codacy_config.py keeps it
-complete. Only exact paths and "dir/**" entries are understood; any other pattern stops the check.
+its own. A test file is also covered by a file in the same directory that is itself changed, not
+exempt, no test file and named; naming an unchanged or exempt file there covers nothing. Every file
+under a testdata or tests directory counts as a test file, so there each one needs its own name or
+that of a parent directory. Paths the Codacy configuration excludes from analysis are exempt, which
+covers most generated outputs, not all of them. Only exact paths and "dir/**" entries are
+understood; any other pattern stops the check.
 
 CI passes the configuration of the pull request's base commit, so a pull request cannot exempt its
 own files. The checker and the workflow come from the pull request's merge commit: a change to

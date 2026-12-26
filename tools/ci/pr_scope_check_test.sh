@@ -4,8 +4,8 @@
 #
 # Cases for pr_scope_check.py: each writes one pull request description and one list of changed
 # paths into a throwaway directory, runs the check against the real .codacy.yml, and compares the
-# exit status and the output. Cases 1 to 3 replay PRs 1293 and 1267, whose descriptions left out
-# the files that carried the changes their linked issues did not ask for.
+# exit status and the output. Cases 1 to 3 use the changed files of PRs 1293
+# and 1267 with short descriptions that leave out the same files as the real ones did.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
