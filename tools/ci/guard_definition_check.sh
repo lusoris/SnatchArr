@@ -10,15 +10,20 @@
 #
 #   tools/ci/guard_definition_check.sh MSGFILE
 #
-# The subject is the first line of MSGFILE that is neither empty nor a '#' comment; one without
-# (#N) passes silently. GUARD_DEFINITION_FETCH_SECONDS (default 60, whole seconds from 1 to
-# 9999) bounds the fetch; every other git call gets 10 s and the comparison 60 s.
+# The subject is the first line of MSGFILE that is neither empty nor a '#' comment. One without
+# (#N) passes silently on a task branch, where every ordinary commit runs this check. While the
+# default branch of origin is checked out it is refused: a merge script judges the squash message
+# there, and without the number the guard change of the pull request stays unread. A commit made
+# directly on that branch is refused as well.
+# GUARD_DEFINITION_FETCH_SECONDS (default 60, whole seconds from 1 to 9999) bounds the fetch;
+# every other git call gets 10 s and the comparison 60 s.
 # GUARD_DEFINITION_HEAD (optional, 40 lower-case hex digits; unset from commit-msg) requires
 # refs/pull/N/merge to merge that exact pull-request head. PYTHON_BIN (default python3) runs
 # guard_definition_check.py; GUARD_DEFINITION_ACK passes through to it. The GIT_* variables git
 # exports to hooks are dropped after origin is read, so nothing is fetched into the calling
 # repository.
-# Exit status: 0 no (#N), guard unchanged or change acknowledged; 1 change refused, head
+# Exit status: 0 no (#N) on a task branch, guard unchanged or change acknowledged; 1 change
+# refused, no (#N) on the default branch, checked-out or default branch unreadable, head
 # mismatch, no origin, fetch or comparison failed, or a deadline passed; 2 usage, unreadable
 # MSGFILE, a bad GUARD_DEFINITION_FETCH_SECONDS, GUARD_DEFINITION_HEAD or PYTHON_BIN, or PyYAML
 # missing.
@@ -67,8 +72,35 @@ subject_of() {
   done < "$1"
 }
 
+# symbolic_ref NAME: set TARGET to the ref that NAME points at, or to nothing when NAME is no
+# symbolic ref (git exit 1: a detached HEAD, no recorded origin/HEAD). Any other failure and a
+# passed deadline exit 1, so an unread branch never counts as a task branch.
+symbolic_ref() {
+  local rc=0
+  TARGET="$(bounded 10 git symbolic-ref --quiet "$1")" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    echo "guard-definition: cannot read $1 (exit $rc), so the checked-out branch is unknown"
+    exit 1
+  fi
+}
+
+# on_default_branch: succeed when the default branch of origin is checked out; without a recorded
+# origin/HEAD the default branch is main.
+on_default_branch() {
+  local branch
+  symbolic_ref HEAD
+  branch="${TARGET#refs/heads/}"
+  symbolic_ref refs/remotes/origin/HEAD
+  TARGET="${TARGET:-refs/remotes/origin/main}"
+  [ -n "$branch" ] && [ "$branch" = "${TARGET#refs/remotes/origin/}" ]
+}
+
 subject="$(subject_of "$MSGFILE")"
 if ! [[ "$subject" =~ $PR_SUBJECT_RE ]]; then
+  if on_default_branch; then
+    echo "guard-definition: the subject does not end in (#N), so the pull request cannot be checked; a squash message for the default branch must name it"
+    exit 1
+  fi
   exit 0
 fi
 PR="${BASH_REMATCH[1]}"
