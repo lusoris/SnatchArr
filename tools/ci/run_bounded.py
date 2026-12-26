@@ -52,7 +52,7 @@ def signal_group(proc: subprocess.Popen[bytes], signum: int) -> None:
 
     macOS answers EPERM, not ESRCH, while the group holds only exited processes that nobody
     has reaped. So EPERM reaps proc and tries again for about a second. A refusal that lasts
-    means a running process this user may not signal, and is raised.
+    can mean a running process this user may not signal, and is raised.
     """
     if not isinstance(proc.pid, int) or isinstance(proc.pid, bool) or proc.pid <= 1 or proc.pid == os.getpgrp():
         proc.kill()  # proc leads no group of its own: never signal init or this process's group

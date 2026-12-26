@@ -687,12 +687,8 @@ real_killpg = os.killpg
 
 
 def killpg(pgid, signum):
-    """Refuse a group whose leader has exited and still waits for its reaper, as macOS does."""
-    try:
-        exited = os.waitid(os.P_PID, pgid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
-    except ChildProcessError:
-        exited = None
-    if exited is not None:
+    """Refuse the exited leader until it has been reaped, as macOS does."""
+    if ended.returncode is None:
         raise PermissionError(1, "Operation not permitted")
     real_killpg(pgid, signum)
 
@@ -702,8 +698,10 @@ def refuse(_pgid, _signum):
     raise PermissionError(1, "Operation not permitted")
 
 
-ended = subprocess.Popen(["true"], start_new_session=True)  # noqa: S603, S607 -- fixed argv
-os.waitid(os.P_PID, ended.pid, os.WEXITED | os.WNOWAIT)
+ended = subprocess.Popen(  # noqa: S603, S607 -- fixed argv
+    ["true"], start_new_session=True, stdout=subprocess.PIPE
+)
+ended.stdout.read()  # end of file: the process has exited, and nobody has reaped it
 os.killpg = killpg
 run_bounded.stop(ended, 9)
 if ended.returncode != 0:
