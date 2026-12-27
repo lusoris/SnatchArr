@@ -51,7 +51,7 @@ from pr_body_check import (
 missing_module: ImportError | None = None
 try:
     import yaml
-    from codacy_config import covered, load_unique
+    from codacy_config import covered, load_unique, supported
 except ImportError as exc:
     missing_module = exc
 
@@ -61,7 +61,6 @@ if TYPE_CHECKING:
 MAX_PATHS = 2000
 TEST_SUFFIXES = ("_test.go", "_test.py", "_test.sh", ".test.ts", ".spec.ts")
 TEST_DIRS = frozenset({"testdata", "tests"})
-GLOB_CHARS = frozenset("*?[]{}!\\")
 OPENING = "([{<\"'\u201c\u201e\u2018\u00ab"
 CLOSING = ")]}>\"'\u201c\u201d\u2019\u00bb.,;:!?\u2026"
 # What may follow a name: a line reference (:12, :12-20, #L12-L20) or a possessive s.
@@ -158,12 +157,6 @@ def read_paths(path: Path) -> list[str]:
 def shown(path: str) -> str:
     """Return PATH for a one-line message, escaped when it holds a character that does not print."""
     return path if path.isprintable() else ascii(path)
-
-
-def supported(pattern: str) -> bool:
-    """Report whether PATTERN is an exact path or "dir/**", the two forms covered() understands."""
-    base = pattern.removesuffix("/**")
-    return bool(base) and GLOB_CHARS.isdisjoint(base)
 
 
 def exempt_patterns(config: Path) -> list[str]:

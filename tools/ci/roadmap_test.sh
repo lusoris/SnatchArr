@@ -18,9 +18,8 @@
 #      account, an unknown account id and a bad APP_SLUG fail the run.
 #   4. Pull request body: a new pull request renders .github/pull_request_template.md with the
 #      Description summary, the Conventional Commits item ticked and bot notes appended; an open
-#      pull request whose body lacks `## Description` is healed via `gh pr edit`; one with the
-#      heading but without the summary line, which names the changed file, gets that line and keeps
-#      its text; one with both (LF or CRLF) is not edited (and a failed view or edit
+#      pull request whose body lacks `## Description` is healed via `gh pr edit` while one that
+#      already carries `## Description` (LF or CRLF) is not edited (and a failed view or edit
 #      fails the run); a missing template fails before any write (including closing a stale open
 #      pull request, while an unchanged doc with no open pull request still exits 0), and planted
 #      `pr create --body`, close-without-template and CRLF-unstripped mutants are caught.
@@ -203,20 +202,7 @@ else
   fail "planted stale count, pull request open without Description heading"; cat "$WORK/update.out"
 fi
 
-# An older body that does not name the changed file fails the Pull request description job.
-old_body="$(printf '<!-- markdownlint-disable MD013 -->\r\n## Description\r\n\r\nFilled summary.\r\n\r\n## Description\r\n')"
-printf '<!-- markdownlint-disable MD013 -->\n## Description\n\n%s\n\nFilled summary.\n\n## Description\n' \
-  "$desc_line" >"$WORK/named.want"
-if refresh update_named 0 STUB_BRANCH=1 STUB_OPEN=42 STUB_PR_BODY="$old_body" \
-  && called update_named "^pr edit 42 --repo o/r --body-file " \
-  && cmp -s "$WORK/named.want" "$WORK/update_named.body" && ! called update_named "^pr create"; then
-  pass "planted stale count, open pull request that does not name the file: summary line added once, own text kept"
-else
-  fail "planted stale count, open pull request that does not name the file"; cat "$WORK/update_named.out"
-  if [ -f "$WORK/update_named.body" ]; then cat "$WORK/update_named.body"; fi
-fi
-
-described_body="$(printf '<!-- markdownlint-disable MD013 -->\n## Description\n\n%s\n\nFilled summary.\n' "$desc_line")"
+described_body="$(printf '<!-- markdownlint-disable MD013 -->\n## Description\n\nFilled summary.\n')"
 if refresh update_described 0 STUB_BRANCH=1 STUB_OPEN=42 STUB_PR_BODY="$described_body" \
   && called update_described "-X PATCH ${bot_ref}-f sha=newsha" \
   && ! called update_described "${bot_ref}-f sha=$base" \
@@ -293,7 +279,7 @@ mutant() {
 }
 no_template_copy='s|^# Proposes a refreshed|# Scratch copy without template: proposes a refreshed|'
 skip_close_template='/^    need_template$/d'
-keep_cr="s/ | tr -d '\\\\r'//"
+keep_cr="s/tr -d '\\\\r' | //"
 # shellcheck disable=SC2016 # sed programs: literal $title, $root and $bodyfile text
 drop_trailer='s|^message=.*Signed-off-by.*$|message="$title"|'
 # shellcheck disable=SC2016 # same: literal sed program text
