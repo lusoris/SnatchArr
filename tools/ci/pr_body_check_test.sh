@@ -422,7 +422,9 @@ step() {
 job_keys() {
     job "$1" | awk '/^ *(#|$)/ { next } /^    [^ ]/ { skip = 0 } !skip; /^    steps:$/ { skip = 1 }'
 }
+read_step='Read the current pull request description'
 body_step='Check the pull request description against the template'
+scope_step='Check that the description names every changed file'
 venv_step='markdown-it-py for the description parser (pinned by hash)'
 
 # wired NAME CMD...: CMD must succeed.
@@ -470,7 +472,7 @@ wired 'commits job keys' same_keys commits <<'EOF'
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read # the description step reads the current description
+      pull-requests: read # one step reads the current description
     steps:
 EOF
 wired 'description job keys' same_keys description <<'EOF'
@@ -496,15 +498,26 @@ wired 'commits job: runs these cases' same_step commits 'Check the description c
       - name: Check the description checker against its cases
         run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
 EOF
-wired 'commits job: current description, base template' same_step commits "$body_step" <<'EOF'
-      - name: Check the pull request description against the template
-        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+wired 'commits job: current description' same_step commits "$read_step" <<'EOF'
+      - name: Read the current pull request description
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+EOF
+# A second read could see a later revision, so that no single one passed both checks.
+wired 'commits job: one read of the description for both checks' \
+    [ "$(job commits | grep -c -e 'gh api' -e 'pull_request\.body')" = 1 ]
+wired 'commits job: the read comes before both checks' \
+    [ "$(job commits | grep -xF -e "      - name: $read_step" -e "      - name: $body_step" -e "      - name: $scope_step" | sed -n 1p)" = "      - name: $read_step" ]
+wired 'commits job: base template' same_step commits "$body_step" <<'EOF'
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
 EOF
@@ -520,7 +533,7 @@ wired 'description job: event description, base template' same_step description 
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
 EOF
 
-# Run the commits job's step as the runner does (bash -e), with gh and git replaced by stubs that
+# Run the commits job's read and check as the runner does (bash -e), with gh and git replaced by stubs that
 # accept only the expected request: gh prints $BODY_FILE or fails, git prints the real template.
 stubs=$work/stubs
 mkdir -p "$stubs" "$work/runner/markdown/bin"
@@ -537,8 +550,10 @@ cat .github/pull_request_template.md
 EOF
 printf '#!/bin/sh\nexec "%s" "$@"\n' "$md_python" >"$work/runner/markdown/bin/python"
 chmod +x "$stubs/gh" "$stubs/git" "$work/runner/markdown/bin/python"
-step commits "$body_step" | sed -n '/^        run: |$/,$p' | sed -e 1d -e 's/^          //' >"$work/step.sh"
-# run_step BODY_FILE: the step with that current description; an empty name is a failed read.
+for name in "$read_step" "$body_step"; do
+    step commits "$name" | sed -n '/^        run: |$/,$p' | sed -e 1d -e 's/^          //'
+done >"$work/step.sh"
+# run_step BODY_FILE: both steps with that current description; an empty name is a failed read.
 run_step() {
     (cd "$HERE/../.." && env PATH="$stubs:$PATH" BODY_FILE="$1" GITHUB_REPOSITORY=o/r NUMBER=7 \
         BASE=base1 RUNNER_TEMP="$work/runner" bash -e "$work/step.sh")

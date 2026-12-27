@@ -391,15 +391,12 @@ wired 'commits job: every other pull request, base exemptions, NUL paths' same_s
       - name: Check that the description names every changed file
         if: \${{ github.event_name == 'pull_request' && !($automation) }}
         env:
-          GH_TOKEN: \${{ github.token }}
-          NUMBER: \${{ github.event.pull_request.number }}
           BASE: \${{ github.event.pull_request.base.sha }}
           HEAD: \${{ github.event.pull_request.head.sha }}
         run: |
-          timeout 60 gh api "repos/\$GITHUB_REPOSITORY/pulls/\$NUMBER" --jq '.body // ""' > "\$RUNNER_TEMP/scope-body.md"
           git show "\$BASE:.codacy.yml" > "\$RUNNER_TEMP/scope-codacy.yml"
           git diff -z --no-renames --name-only "\$BASE...\$HEAD" > "\$RUNNER_TEMP/scope-paths"
-          "\$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "\$RUNNER_TEMP/scope-body.md" --paths-file "\$RUNNER_TEMP/scope-paths" --config "\$RUNNER_TEMP/scope-codacy.yml"
+          "\$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "\$RUNNER_TEMP/body.md" --paths-file "\$RUNNER_TEMP/scope-paths" --config "\$RUNNER_TEMP/scope-codacy.yml"
 EOF
 wired 'description job: event description, base exemptions, NUL paths' same_step description "$scope_step" <<'EOF'
       - name: Check that the description names every changed file

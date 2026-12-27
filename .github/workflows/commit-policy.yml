@@ -24,7 +24,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read # the description step reads the current description
+      pull-requests: read # one step reads the current description
     steps:
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
@@ -48,19 +48,25 @@ jobs:
         run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
       - name: Check the description checker against its cases
         run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
-      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
-      # through a file, never the shell line. The template comes from the base commit, so a pull
-      # request that edits it is still judged by the one it would change. A rerun replays the event
-      # payload of the first attempt, so the step reads the description from the API: rerunning the
-      # failed job after a correction clears it. A failed read fails the step (bash -e).
-      - name: Check the pull request description against the template
-        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+      # A rerun replays the event payload of the first attempt, so the description comes from the
+      # API: rerunning the failed job after a correction clears it. It is read once, for the template
+      # check and the scope check below, so one revision must pass both. A failed read fails the step
+      # (bash -e).
+      - name: Read the current pull request description
+        if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
-          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
+      # through a file, never the shell line. The template comes from the base commit, so a pull
+      # request that edits it is still judged by the one it would change.
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
           git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
           "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
       # The description must name the changed files, so that a change nobody asked for is easier to
@@ -87,15 +93,12 @@ jobs:
       - name: Check that the description names every changed file
         if: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
         env:
-          GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/scope-body.md"
           git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
           git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
-          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
