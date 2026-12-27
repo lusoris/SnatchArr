@@ -20,8 +20,9 @@ import argparse
 import contextlib
 import io
 import multiprocessing
+import os
 import re
-import subprocess
+import runpy
 import sys
 import tempfile
 from collections.abc import Callable
@@ -1417,6 +1418,31 @@ def slow_timing_check(path: Path) -> int:
     return 0 if passed else 1
 
 
+def whole_run(config: str) -> None:
+    """Run this file as a program with --config config and end the process with its exit status.
+
+    Standard output goes to the null device, for the child processes of the run too: the run is
+    expected to fail and its FAIL lines would read as failures of the self-test.
+    """
+    with open(os.devnull, "w", encoding="utf-8") as sink:
+        os.dup2(sink.fileno(), 1)
+    with patch.object(sys, "argv", [__file__, "--config", config]):
+        runpy.run_path(__file__, run_name="__main__")
+
+
+def whole_run_status(config: str) -> int | None:
+    """Return the exit status of whole_run(config) in a child process, None past RUN_DEADLINE_S."""
+    sys.stdout.flush()
+    child = multiprocessing.Process(target=whole_run, args=(config,))
+    child.start()
+    child.join(RUN_DEADLINE_S)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        return None
+    return child.exitcode
+
+
 def red_run_check() -> int:
     """Prove a whole run of this script exits 1 when planted briefs pass and 2 on an invalid file."""
     failed = 0
@@ -1432,13 +1458,10 @@ def red_run_check() -> int:
             ),
         ):
             path.write_bytes(content)
-            command = [sys.executable, "-I", __file__, "--config", str(path)]
-            run = subprocess.run(
-                command, capture_output=True, timeout=RUN_DEADLINE_S, check=False
-            )
-            passed = run.returncode == expected
+            status = whole_run_status(str(path))
+            passed = status == expected
             verdict = "ok   " if passed else "FAIL "
-            print(f"{verdict} run exits {expected}: {name} (got {run.returncode})")
+            print(f"{verdict} run exits {expected}: {name} (got {status})")
             failed += int(not passed)
         failed += slow_timing_check(path)
     return failed
