@@ -44,7 +44,7 @@ def unchanged(count: int) -> str:
     return f"guard-definition: pull request {PR} leaves the workflow-refs guard unchanged ({count} files compared)"
 
 
-UNCHANGED = unchanged(27)
+UNCHANGED = unchanged(28)
 WORKFLOW = """name: Workflow refs
 on:
   pull_request:
@@ -327,7 +327,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         {},
         [],
         0,
-        [unchanged(21)],
+        [unchanged(22)],
     ),
     "ack-valid": (
         {},
@@ -586,7 +586,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         1,
         ["guard-definition: validator file set passed MAX_FILES (64)"],
     ),
-    "max-files-boundary": (many_refs(60, True), {}, {}, [], 0, [unchanged(85)]),
+    "max-files-boundary": (many_refs(60, True), {}, {}, [], 0, [unchanged(86)]),
     "max-candidates": (
         many_refs(508, False),
         {},
@@ -595,7 +595,7 @@ CASES: dict[str, tuple[dict, dict, dict, list[str], int, list[str]]] = {
         1,
         ["guard-definition: validator candidates passed MAX_CANDIDATES (512)"],
     ),
-    "max-candidates-boundary": (many_refs(507, False), {}, {}, [], 0, [unchanged(25)]),
+    "max-candidates-boundary": (many_refs(507, False), {}, {}, [], 0, [unchanged(26)]),
     "self-in-workflow": (
         {WF: WORKFLOW + "      - run: bash tools/ci/guard_definition_check.sh\n"},
         {"tools/ci/guard_definition_check.sh": "exit 0\n"},

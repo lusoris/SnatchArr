@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Planted cases for the merge-time workflow-refs guard check. First runs
+# Planted cases for the merge-time and pull-request workflow-refs guard checks. First runs
 # tools/ci/guard_definition_check_test.py (the comparison cases for
-# guard_definition_check.py), then holds tools/ci/guard_definition_check.sh, the commit-msg
+# guard_definition_check.py) and tools/ci/guard_definition_comment_test.py (the pull-request
+# comment and workflow-step cases for guard_definition_comment.py), then holds
+# tools/ci/guard_definition_check.sh, the commit-msg
 # entry, to these cases against a bare file:// origin whose refs/pull/<N>/merge refs are real
 # merge commits of a pull-request branch into main. Every case runs from a single-branch clone
 # of that origin, the way the merge script runs commit-msg from a default-branch clone.
@@ -307,9 +309,10 @@ unnumbered_cases() {
   g -C "$clone" checkout -q main
 }
 
-# main: run the comparison cases, build the origin, then every entry case in the header order.
+# main: run the comparison and comment cases, build the origin, then every entry case in the header order.
 main() {
   run_bounded 300 "$PYTHON_BIN" -I "$HERE/guard_definition_check_test.py" "$HERE/guard_definition_check.py"
+  run_bounded 300 "$PYTHON_BIN" -I "$HERE/guard_definition_comment_test.py" "$HERE/guard_definition_comment.py"
   build_origin
   local same="leaves the workflow-refs guard unchanged"
   expect unchanged 0 "$same" 'fix: x (#7)'
