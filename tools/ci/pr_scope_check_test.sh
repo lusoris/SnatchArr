@@ -217,6 +217,31 @@ done
 body "$work/touching.md" 'Fixes xserver![a drawing](x.png).go and x![a drawing](x.png)/server.go.'
 expect "an image does not join two parts to a name" 1 "not named" "$work/touching.md" "$work/server.txt"
 
+# A tag that shows a break ends a name, so two table cells or list entries are never one name.
+for text in '<table><tr><td>server</td><td>.go</td></tr></table>' '<ul><li>server</li><li>.go</li></ul>' \
+    '<div>server</div><div>.go</div>' '<p>server<img src="x.png">.go</p>' 'Fixes <div>server</div><div>.go</div>'; do
+    body "$work/cells.md" "$text"
+    expect "a tag does not join two parts to a name: $text" 1 "not named" "$work/cells.md" "$work/server.txt"
+done
+for text in '<table><tr><td>server.go</td><td>handler</td></tr></table>' '<ul><li>handler</li><li>server.go</li></ul>' \
+    '<div>server<b>.go</b></div>' '<div><CODE>server</CODE>.go</div>' '<div>server<!-- x -->.go</div>' 'Fixes server<EM>.go</EM>.'; do
+    body "$work/cells.md" "$text"
+    expect "name in HTML as the reader sees it: $text" 0 "ok (1 changed paths" "$work/cells.md" "$work/server.txt"
+done
+# A placeholder in a path is no break: it frees neither the directory before it nor the name after it.
+paths "$work/deep.txt" api/internal/workergrpc/server.go
+for text in 'Adds api/internal/<pkg>/handler.go per package.' 'See api/<name>.go.' 'See api/<x-y>.go.' 'See old_<name>server.go.' \
+    '<div>api/<pkg>/handler.go</div>' 'See api/<table>/handler.go.' '<div>api/<b></b><TABLE>/handler.go</div>' \
+    'See old_<font color="red">server.go</font>.'; do
+    body "$work/holder.md" "$text"
+    expect "a placeholder names nothing: $text" 1 "not named" "$work/holder.md" "$work/deep.txt"
+done
+for text in '<table><tr><td>api/</td><td>x</td></tr></table>' 'Moves api/<br>and docs/.' '<ul><li>x<li>server.go<li>y</ul>' \
+    '<p><time>server</time>.go</p>'; do
+    body "$work/holder.md" "$text"
+    expect "a name beside a break counts: $text" 0 "ok (1 changed paths" "$work/holder.md" "$work/deep.txt"
+done
+
 # A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
 body "$work/pytest.md" "Fixes \`status.py\`."

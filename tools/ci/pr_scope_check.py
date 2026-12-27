@@ -13,9 +13,11 @@ trailing slash (docs/ or docs/**). A name that starts with / or ./ is read from 
 A written name is one code span, or outside code spans the text between two spaces, each without
 the quotes, brackets and punctuation around it and without a line number; it is also read with
 brackets before it and with up to eight marks after it, which can belong to the path, as in
-(app)/+page.svelte and docs/(old). A Markdown image is no text and ends a name. It is compared for
-equality, so a longer path names nothing else: web/src/lib/api/ is not api/, and
-web/src/routes/+page.svelte is not web/src/routes/. A path that holds a space needs a code span of
+(app)/+page.svelte and docs/(old). A Markdown image is no text and ends a name; so does an HTML tag
+that GitHub shows as a break, such as a table cell. A placeholder is neither: api/<pkg>/x.go names
+nothing. A written name is compared for equality, so a
+longer path names nothing else: web/src/lib/api/ is not api/, and web/src/routes/+page.svelte is not
+web/src/routes/. A path that holds a space needs a code span of
 its own. A test file is also covered by a file in the same directory that is itself changed, not
 exempt, no test file and named; naming an unchanged or exempt file there covers nothing. Every file
 under a testdata or tests directory counts as a test file, so there each one needs its own name or
@@ -43,6 +45,7 @@ from func_headers_check import CheckError
 from pr_body_check import (
     _bot_stop,
     _html_block_text,
+    _HTMLText,
     load_parser,
     read_lines,
 )
@@ -67,8 +70,49 @@ CLOSING = ")]}>\"'\u201c\u201d\u2019\u00bb.,;:!?\u2026"
 TAIL = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L\d+)?|['\u2019]s)$")
 # How many marks after a name are taken off one by one; more come off only all at once.
 MAX_MARKS = 8
-# Stands where a code span was, so the text on both sides never becomes one name.
+# Stands where a code span or an unknown tag was, so the text on both sides never becomes a name.
 GAP = "\ufffc"
+# HTML tags that only format text, so the text on both sides reads as one.
+JOINING_TAGS = frozenset({
+    "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "ins",
+    "kbd", "mark", "q", "s", "samp", "small", "span", "strike", "strong", "sub", "sup", "time",
+    "tt", "u", "var", "wbr",
+})
+# HTML tags without content that show a break or an image.
+VOID_TAGS = frozenset({"br", "hr", "img"})
+# The tags GitHub shows as a break (html-pipeline sanitization list); any other tag leaves a GAP.
+BREAKING_TAGS = VOID_TAGS | frozenset({
+    "blockquote", "caption", "dd", "details", "div", "dl", "dt", "figcaption", "figure", "h1", "h2",
+    "h3", "h4", "h5", "h6", "li", "ol", "p", "picture", "pre", "summary", "table", "tbody", "td",
+    "tfoot", "th", "thead", "tr", "ul",
+})
+TAG = re.compile(r"</?([a-z][^\s/>]*)", re.IGNORECASE)
+
+
+def tag_text(tag: str, before: list[str], *, opening: bool) -> str:
+    """Return what the HTML tag named TAG leaves between the texts BEFORE it and after it.
+
+    A word such as <table> can be a placeholder in a path: api/<table>/x.go does not name api/.
+    """
+    tag = tag.lower()
+    if tag in JOINING_TAGS:
+        return ""
+    if tag not in BREAKING_TAGS:
+        return GAP
+    last = next((part for part in reversed(before) if part), "")
+    return GAP + "\n" if opening and tag not in VOID_TAGS and last.endswith("/") else "\n"
+
+
+class _NameText(_HTMLText):
+    """Collect HTML text in which tag_text decides what each tag leaves."""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Record what an opening or a self-closing tag leaves."""
+        self.parts.append(tag_text(tag, self.parts, opening=True))
+
+    def handle_endtag(self, tag: str) -> None:
+        """Record what a closing tag leaves."""
+        self.parts.append(tag_text(tag, self.parts, opening=False))
 
 
 def cuts(name: str) -> set[str]:
@@ -115,7 +159,9 @@ def inline_names(children: list[Token]) -> set[str]:
         elif child.type in ("image", "softbreak", "hardbreak"):
             parts.append("\n")
         elif child.type == "html_inline":
-            parts.append("\n" if child.content.lower().startswith("<br") else "")
+            tag = TAG.match(child.content)
+            opening = not child.content.startswith("</")
+            parts.append(tag_text(tag[1], parts, opening=opening) if tag else "")
         else:
             parts.append(child.content)
     return names | written_names("".join(parts))
@@ -129,7 +175,7 @@ def human_names(lines: list[str]) -> set[str]:
         if _bot_stop(tokens, idx):
             break
         if tok.type == "html_block":
-            names |= written_names(_html_block_text(tok.content))
+            names |= written_names(_html_block_text(tok.content, _NameText()))
         elif tok.type in ("fence", "code_block"):
             names |= written_names(tok.content)
         elif tok.type == "inline":
