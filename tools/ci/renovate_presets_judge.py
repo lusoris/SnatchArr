@@ -36,7 +36,7 @@ LITERAL_MATCHER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 NO_DOT_SEGMENT = r"(?!(?:.*/)?\.{1,2}(?:/|\Z))"
 LITERAL_PATH_RE = re.compile(NO_DOT_SEGMENT + r"[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*")
 
-IGNORE_SEGMENT_RE = re.compile(r"^\*\*/([A-Za-z0-9._-]+)/\*\*$")
+IGNORE_SEGMENTS_RE = re.compile(r"\*\*/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)/\*\*")
 
 NON_DOCKER_DEP_TYPES = frozenset({"github-runner", "php2shell-runtime"})
 
@@ -701,22 +701,23 @@ def judge_preset_custom_managers(preset_ref: str, raw_managers: object) -> None:
             )
 
 
-def path_has_segment(rel_path: str, seg_lower: str) -> bool:
-    """Report whether `/`-delimited REL_PATH contains ASCII-lowercased segment SEG_LOWER."""
-    for part in rel_path.split("/"):
-        if ascii_lower(part) == seg_lower:
-            return True
-    return False
+def path_has_segments(rel_path: str, segs_lower: list[str]) -> bool:
+    """Report whether REL_PATH holds the ASCII-lowercased SEGS_LOWER as consecutive segments."""
+    parts = [ascii_lower(part) for part in rel_path.split("/")]
+    size = len(segs_lower)
+    return any(parts[at : at + size] == segs_lower for at in range(len(parts) - size + 1))
 
 
 def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
-    """Validate one `ignorePaths` entry against `**/<segment>/**` and repo paths."""
-    match = IGNORE_SEGMENT_RE.fullmatch(pat)
-    if match is None or match.group(1) in (".", ".."):
-        raise RefusedError(f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>/**'")
-    seg = ascii_lower(match.group(1))
+    """Validate one `ignorePaths` entry against `**/<segment>[/<segment>...]/**` and repo paths."""
+    match = IGNORE_SEGMENTS_RE.fullmatch(pat)
+    segs = ascii_lower(match.group(1)).split("/") if match is not None else []
+    if not segs or "." in segs or ".." in segs:
+        raise RefusedError(
+            f"{where}: key 'ignorePaths' entry {pat!r} is not '**/<segment>[/<segment>...]/**'"
+        )
     for pin_path, _name in repo.pins:
-        if path_has_segment(pin_path, seg):
+        if path_has_segments(pin_path, segs):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches image pin path {pin_path!r}"
             )
@@ -725,14 +726,14 @@ def judge_one_ignore_pattern(where: str, pat: str, repo: RepoContext) -> None:
             raise RefusedError(
                 f"{where}: repo Docker customManager pattern {mfp!r} is not an exact path"
             )
-        if path_has_segment(mfp, seg):
+        if path_has_segments(mfp, segs):
             raise RefusedError(
                 f"{where}: key 'ignorePaths' entry {pat!r} matches manager path {mfp!r}"
             )
 
 
 def judge_ignore_paths(preset_ref: str, raw_paths: object, repo: RepoContext) -> None:
-    """Enforce `**/<literal-segment>/**` form and check pin / manager path segments (rule 3f)."""
+    """Enforce the literal `ignorePaths` form and check pin and manager paths (rule 3f)."""
     if not is_str_list(raw_paths):
         raise ConfigError(f"{preset_ref}: ignorePaths must be a list of strings")
     for idx, pat in enumerate(raw_paths):  # type: ignore[arg-type]

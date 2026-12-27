@@ -934,6 +934,12 @@ echo "ok   over-max-presets"
 # 10. ignorePaths shape & segment collision with tracked pins / Docker customManagers.
 expect_preset_case "ignorepaths-bad-shape" 3 "ignorePaths[0]: key 'ignorePaths' entry 'src/**'" \
   '{"ignorePaths":["src/**"]}'
+n=0
+for shape in '**/a/../**' '**/./a/**' '**/a//b/**' '**/a/*/**' '**/a/**/b/**' '**/a/b' '**//**' '**/**'; do
+  n=$((n + 1))
+  expect_preset_case "ignorepaths-bad-shape-$n" 3 "ignorePaths[0]: key 'ignorePaths' entry '$shape' is not" \
+    "{\"ignorePaths\":[\"$shape\"]}"
+done
 
 REPO_TEST_PIN="$work/repo-test-pin"
 write_base_repo "$REPO_TEST_PIN"
@@ -955,6 +961,41 @@ write_base_repo "$REPO_TEST_MGR" '{
 }'
 expect_preset_case "ignorepaths-hides-manager-file" 3 "matches manager path 'tests/versions.env'" \
   '{"ignorePaths":["**/tests/**"]}' "{}" "$REPO_TEST_MGR"
+
+# Several segments count only as one consecutive run, compared without case.
+REPO_LOCKS_PIN="$work/repo-locks-pin"
+write_base_repo "$REPO_LOCKS_PIN"
+(
+  cd "$REPO_LOCKS_PIN"
+  track "sub/.mise/Locks/image.yaml" "image: alpine:3.20@sha256:${DIGEST}"
+)
+n=0
+for hidden in '**/.mise/locks/**' '**/.MISE/Locks/**' '**/sub/.mise/**' '**/sub/.mise/locks/**' \
+  '**/locks/image.yaml/**'; do
+  n=$((n + 1))
+  expect_preset_case "ignorepaths-segments-hide-pin-$n" 3 \
+    "matches image pin path 'sub/.mise/Locks/image.yaml'" \
+    "{\"ignorePaths\":[\"$hidden\"]}" "{}" "$REPO_LOCKS_PIN"
+done
+n=0
+for clear in '**/locks/.mise/**' '**/sub/locks/**' '**/.mise/lock/**' '**/.mise/locks/image.yaml/deeper/than/the/path/**'; do
+  n=$((n + 1))
+  expect_preset_case "ignorepaths-segments-clear-$n" 0 "" \
+    "{\"ignorePaths\":[\"$clear\"]}" "{}" "$REPO_LOCKS_PIN"
+done
+
+REPO_LOCKS_MGR="$work/repo-locks-mgr"
+write_base_repo "$REPO_LOCKS_MGR" '{
+  "customManagers": [{
+    "customType": "regex",
+    "managerFilePatterns": [".mise/locks/versions.env"],
+    "matchStrings": ["IMG=(?<depName>renovate/renovate):(?<currentValue>[^@\\s]+)\\n"],
+    "datasourceTemplate": "docker"
+  }]
+}'
+expect_preset_case "ignorepaths-segments-hide-manager-file" 3 \
+  "matches manager path '.mise/locks/versions.env'" \
+  '{"ignorePaths":["**/.mise/locks/**"]}' "{}" "$REPO_LOCKS_MGR"
 
 # 11. depTypeEmitters mismatch & unpinned RENOVATE_IMAGE.
 expect_preset_case "deptype-emitters-mismatch" 3 "depTypeEmitters['github-runner'] mismatch" \
