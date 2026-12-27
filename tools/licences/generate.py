@@ -11,12 +11,15 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 OWN_CRATES = {"snatch-worker", "snatch-core", "snatch-proto", "arr-client"}
 # Upper bound for one dependency tool run (cargo about, go-licenses, pnpm): with a cold
 # cache it fetches every crate and module licence over the network.
 CMD_TIMEOUT_SECONDS = 900
+ABOUT_TRIES = 3
+ABOUT_RETRY_DELAYS = (5, 15)
 
 
 class LicenceError(Exception):
@@ -27,8 +30,11 @@ class LicenceError(Exception):
         self.status = status
 
 
-def run_cmd(cmd, cwd=None, env=None, timeout=CMD_TIMEOUT_SECONDS):
-    """Run a command within timeout seconds, checking exit status; exit 2 on failure with stderr tail."""
+TERMINAL_CODES = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def run_process(cmd, cwd=None, env=None, timeout=CMD_TIMEOUT_SECONDS):
+    """Run a command and return its completed process, or raise on command failure."""
     try:
         res = subprocess.run(
             cmd,
@@ -44,7 +50,33 @@ def run_cmd(cmd, cwd=None, env=None, timeout=CMD_TIMEOUT_SECONDS):
     if res.returncode != 0:
         tail = "\n".join(res.stderr.strip().splitlines()[-20:])
         raise LicenceError(f"Error running {' '.join(cmd)} (exit {res.returncode}):\n{tail}", 2)
-    return res.stdout
+    return res
+
+
+def run_cmd(cmd, cwd=None, env=None, timeout=CMD_TIMEOUT_SECONDS):
+    """Run a command within timeout seconds and return its standard output."""
+    return run_process(cmd, cwd=cwd, env=env, timeout=timeout).stdout
+
+
+def run_cargo_about(repo_root):
+    """Run cargo-about and return JSON stdout after retrying pinned-file warnings."""
+    cmd = ["cargo", "about", "generate", "--format", "json"]
+    warnings = []
+    for attempt in range(ABOUT_TRIES):
+        result = run_process(cmd, cwd=repo_root)
+        clean_stderr = [TERMINAL_CODES.sub("", line) for line in result.stderr.splitlines()]
+        warning_lines = [line for line in clean_stderr if "failed to validate all files specified in clarification" in line]
+        if not warning_lines:
+            return result.stdout
+        warnings.extend(warning_lines)
+        if attempt + 1 == ABOUT_TRIES:
+            message = "\n".join(warnings)
+            raise LicenceError(
+                f"cargo about could not read a pinned licence file after {ABOUT_TRIES} runs: {message}", 2
+            )
+        next_try = attempt + 2
+        print(f"cargo about try {next_try}/{ABOUT_TRIES}: {' | '.join(warning_lines)}", file=sys.stderr)
+        time.sleep(ABOUT_RETRY_DELAYS[attempt])
 
 
 # Rust source lines that never occur in a licence text. cargo-about reads a file whose
@@ -92,7 +124,7 @@ def collect_rust(repo_root):
     if version_out != "cargo-about 0.9.2":
         raise LicenceError(f"Refusing cargo-about version: expected 'cargo-about 0.9.2', got '{version_out}'", 2)
 
-    raw_json = run_cmd(["cargo", "about", "generate", "--format", "json"], cwd=repo_root)
+    raw_json = run_cargo_about(repo_root)
     data = json.loads(raw_json)
     crate_texts = build_rust_license_map(data.get("licenses", []))
 

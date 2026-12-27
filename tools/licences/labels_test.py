@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -308,6 +309,134 @@ class RunCmd(unittest.TestCase):
         """The default deadline is a positive bound, so no call waits forever."""
         self.assertGreater(generate.CMD_TIMEOUT_SECONDS, 0)
         self.assertEqual(generate.run_cmd.__defaults__[-1], generate.CMD_TIMEOUT_SECONDS)
+
+
+def finished(stdout, stderr="", returncode=0):
+    """Return a namespace standing in for the result of a finished command."""
+    return types.SimpleNamespace(stdout=stdout, stderr=stderr, returncode=returncode)
+
+
+class CargoAboutClarification(unittest.TestCase):
+    """cargo-about clarification fetch failures retry before licence validation."""
+
+    WARNING = (
+        "2026-12-27 11:43:20 \x1b[33m[WARN]\x1b[0m failed to validate all files specified in clarification "
+        "for crate tonic-prost 0.14.11: unable to retrieve 'LICENSE' for crate 'tonic-prost 0.14.11' "
+        "from remote git host: failed to fetch contents of 'LICENSE' from repo 'https://github.com/grpc/grpc-rust'"
+    )
+    USED_BY_01411 = ({"crate": {"name": "tonic-prost", "version": "0.14.11"}},)
+
+    def cargo_json(self, text):
+        """Return cargo-about JSON containing one tonic-prost licence text."""
+        return json.dumps({
+            "licenses": [{"text": text, "used_by": self.USED_BY_01411}],
+            "crates": [{"package": {"name": "tonic-prost", "version": "0.14.11"}}],
+        })
+
+    def collect(self, processes):
+        """Return collect_rust output while replacing subprocess and sleep calls."""
+        with (
+            patch.object(generate, "run_cmd", return_value="cargo-about 0.9.2"),
+            patch("generate.subprocess.run", side_effect=processes) as run,
+            patch("generate.time.sleep") as sleep,
+        ):
+            result = generate.collect_rust(Path("/repo"))
+        return result, run, sleep
+
+    def test_warning_once_then_clean_uses_second_run(self):
+        """A first warning retries once and returns the second run output."""
+        processes = [
+            finished(self.cargo_json("harmless"), self.WARNING),
+            finished(self.cargo_json(MIT_TEXT), ""),
+        ]
+        result, run, sleep = self.collect(processes)
+        self.assertEqual(result[0]["text"], MIT_TEXT)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(5)
+
+    def test_warning_twice_then_clean_uses_third_run(self):
+        """Two warnings use the two bounded retry pauses before success."""
+        processes = [
+            finished(self.cargo_json("harmless"), self.WARNING),
+            finished(self.cargo_json("still harmless"), self.WARNING),
+            finished(self.cargo_json(MIT_TEXT), ""),
+        ]
+        result, run, sleep = self.collect(processes)
+        self.assertEqual(result[0]["text"], MIT_TEXT)
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(5), unittest.mock.call(15)])
+
+    def test_warning_every_run_raises_status_two_without_terminal_codes(self):
+        """Three warnings raise status 2 with the cleaned clarification message."""
+        processes = [
+            finished("harmless", self.WARNING),
+            finished("harmless", self.WARNING),
+            finished("harmless", self.WARNING),
+        ]
+        with (
+            patch.object(generate, "run_cmd", return_value="cargo-about 0.9.2"),
+            patch("generate.subprocess.run", side_effect=processes) as run,
+            patch("generate.time.sleep") as sleep,
+            self.assertRaises(generate.LicenceError) as ctx,
+        ):
+            generate.collect_rust(Path("/repo"))
+        self.assertEqual(ctx.exception.status, 2)
+        self.assertIn("tonic-prost 0.14.11", str(ctx.exception))
+        self.assertIn("after 3 runs", str(ctx.exception))
+        self.assertNotIn("\x1b[", str(ctx.exception))
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(5), unittest.mock.call(15)])
+
+    def test_warning_with_harmless_text_still_repeats(self):
+        """A warning forces retries even when its stdout contains no Rust source."""
+        processes = [
+            finished(self.cargo_json("harmless"), self.WARNING),
+            finished(self.cargo_json(MIT_TEXT), ""),
+        ]
+        result, run, sleep = self.collect(processes)
+        self.assertEqual(result[0]["text"], MIT_TEXT)
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once_with(5)
+
+    def test_rust_source_without_warning_keeps_status_one_error(self):
+        """Rust source without the warning keeps the existing status 1 failure."""
+        source = MIT_TEXT + "*/\n\nmod codec;\n"
+        processes = [finished(self.cargo_json(source), "")]
+        with (
+            patch.object(generate, "run_cmd", return_value="cargo-about 0.9.2"),
+            patch("generate.subprocess.run", side_effect=processes) as run,
+            patch("generate.time.sleep") as sleep,
+            self.assertRaises(generate.LicenceError) as ctx,
+        ):
+            generate.collect_rust(Path("/repo"))
+        self.assertEqual(ctx.exception.status, 1)
+        self.assertIn("contains Rust source", str(ctx.exception))
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_unrelated_warning_does_not_repeat(self):
+        """An unrelated warning does not trigger clarification retries."""
+        processes = [finished(
+            self.cargo_json(MIT_TEXT), "2026-12-27 11:43:20 [WARN] unused clarification"
+        )]
+        result, run, sleep = self.collect(processes)
+        self.assertEqual(result[0]["text"], MIT_TEXT)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_nonzero_exit_is_not_repeated(self):
+        """A non-zero cargo-about exit keeps status 2 without retrying."""
+        processes = [finished("", "failed", returncode=7)]
+        with (
+            patch.object(generate, "run_cmd", return_value="cargo-about 0.9.2"),
+            patch("generate.subprocess.run", side_effect=processes) as run,
+            patch("generate.time.sleep") as sleep,
+            self.assertRaises(generate.LicenceError) as ctx,
+        ):
+            generate.collect_rust(Path("/repo"))
+        self.assertEqual(ctx.exception.status, 2)
+        self.assertEqual(run.call_count, 1)
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":
