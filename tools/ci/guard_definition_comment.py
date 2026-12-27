@@ -2,20 +2,27 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Refuse a pull request that changes the workflow-refs guard without a write-access comment.
 
-Usage: python3 -I guard_definition_comment.py --git-dir DIR --merge REV --pr N --head SHA --repository OWNER/NAME
+Usage: python3 -I guard_definition_comment.py --git-dir DIR --base REV --merge REV --pr N --head SHA --repository OWNER/NAME
 
 Reads GITHUB_API_URL (https:// only) and GITHUB_TOKEN from the environment (sent only in the
 Authorization header, never printed). Verifies that --merge is a two-parent commit whose second
 parent equals --head (40 lower-case hex digits), strips GUARD_DEFINITION_ACK from the environment,
-and delegates the comparison between the first parent of --merge and --merge to
+and delegates the comparison between the commit of --base and --merge to
 guard_definition_check.main(). Exit 0 and 2 return without calling the forge. On exit 1, pages
 GET /repos/OWNER/NAME/issues/N/comments?per_page=100&page=P (P = 1..10, without following Link
-headers; a full tenth page fails) for an unedited comment (created_at == updated_at) containing
-one whole line `GUARD_DEFINITION_ACK <N> <40-hex head>: <reason>` (20 to 200 printable ASCII
-characters) whose author has `admin` or `write` permission from
+headers; a full tenth page fails) for an unedited comment (created_at == updated_at) holding
+only `GUARD_DEFINITION_ACK <N> <40-hex head>: <reason>` after trailing CR, LF, space and tab
+are removed. No remaining line break is allowed; the reason is 20 to 200 printable ASCII
+characters without < or >. The author must have `admin` or `write` permission from
 GET /repos/OWNER/NAME/collaborators/LOGIN/permission (cached per login, at most 20 calls;
-author_association is ignored). With a valid comment, sets GUARD_DEFINITION_ACK='<N>: <reason>'
-and re-runs guard_definition_check.main(), so a git read error stays 1.
+author_association is ignored). A permission HTTP 404 refuses that account and continues;
+other HTTP failures stop the search. Malformed JSON, including oversized integers, fails closed.
+With a valid comment, sets GUARD_DEFINITION_ACK='<N>: <reason>' and re-runs the same comparison,
+so a git read error stays 1. The workflow runs this script and isolated venv setup from an
+archived base tree, outside the PR checkout. It fetches and uses the default branch for both the
+archive and --base for every PR base; base edits also trigger the workflow. If the guard changed
+on the default branch after the tested merge commit was made, the workflow is red until the pull
+request branch is updated or the change is acknowledged.
 
 Exit status: 0 = guard unchanged, first introduction or acknowledged by a valid comment;
 1 = unacknowledged change, merge parent mismatch, git read failure, forge failure or bound
@@ -46,15 +53,18 @@ MAX_PERMISSION_CALLS = 20
 MAX_BODY_BYTES = 4 * 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
 MAX_READ_CALLS = MAX_BODY_BYTES + 2
-MAX_COMMENT_LINES = MAX_BODY_BYTES + 1
 MAX_DIAGNOSTIC_LINES = 4096
 MAX_TOKEN_CHARS = 1024
 REASON_MIN = 20
 REASON_MAX = 200
 REQUEST_TIMEOUT_SECONDS = 10.0
 MARKER = "GUARD_DEFINITION_ACK"
+COMMENT_FORM = (
+    "The whole comment must be one line: GUARD_DEFINITION_ACK <N> <40-hex head>: <reason>; "
+    "20 to 200 printable ASCII reason characters without < or >; trailing CR, LF, space and tab allowed."
+)
 ALLOWED_PERMISSIONS = frozenset({"admin", "write"})
-PERMISSION_DENIED_CODES = frozenset({401, 403, 404})
+PERMISSION_DENIED_CODES = frozenset({401, 403})
 PR_RE = re.compile(r"[1-9][0-9]{0,6}")
 HEAD_RE = re.compile(r"[0-9a-f]{40}")
 HEX40_ANY_CASE_RE = re.compile(r"[0-9a-fA-F]{40}")
@@ -66,7 +76,11 @@ Opener = Callable[[urllib.request.Request, float], object]
 
 
 class ForgeError(Exception):
-    """A forge HTTP call, JSON payload or pagination/lookup bound failed; main exits 1."""
+    """A forge request or bound failed; only the MissingAccount subtype permits search to continue."""
+
+
+class MissingAccount(ForgeError):
+    """A collaborator permission lookup returned HTTP 404; refuse this account and continue."""
 
 
 class RefuseRedirect(urllib.request.HTTPRedirectHandler):
@@ -119,9 +133,11 @@ def load_checker() -> ModuleType:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse and validate command-line arguments; return the parsed Namespace (exits 2 on error)."""
     parser = argparse.ArgumentParser(
-        description="Require a write-access pull-request comment acknowledging a workflow-refs guard change."
+        description="Require a write-access pull-request comment acknowledging a workflow-refs guard change. "
+        + COMMENT_FORM
     )
     parser.add_argument("--git-dir", required=True)
+    parser.add_argument("--base", required=True, help="comparison commit, selected from the default branch by the workflow")
     parser.add_argument("--merge", required=True)
     parser.add_argument("--pr", required=True)
     parser.add_argument("--head", required=True)
@@ -129,6 +145,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if not args.git_dir:
         parser.error("--git-dir must be non-empty")
+    if not args.base or args.base.startswith("-"):
+        parser.error("--base must be non-empty and not start with '-'")
     if not args.merge or args.merge.startswith("-"):
         parser.error(
             f"--merge must be non-empty and not start with '-', got {args.merge!r}"
@@ -221,6 +239,8 @@ def http_status_error(code: int, where: str, login: str | None) -> ForgeError:
     """Return the ForgeError for a non-200 HTTP status code."""
     if 300 <= code < 400:
         return ForgeError(f"{where}: HTTP redirect ({code}) refused")
+    if login is not None and code == 404:
+        return MissingAccount(f"{login}: no such account")
     if login is not None and code in PERMISSION_DENIED_CODES:
         return ForgeError(f"cannot read the permission of {login} (HTTP {code})")
     return ForgeError(f"{where}: forge returned HTTP {code}")
@@ -343,6 +363,8 @@ def get_json(
         ) from None
     except RecursionError:
         raise ForgeError(f"{where}: malformed JSON (nested too deeply)") from None
+    except ValueError:
+        raise ForgeError(f"{where}: malformed JSON (number out of range)") from None
 
 
 def record_refusal(notes: list[str], why: str) -> None:
@@ -352,9 +374,12 @@ def record_refusal(notes: list[str], why: str) -> None:
 
 
 def check_reason(sep: str, reason: str, notes: list[str]) -> str | None:
-    """Return reason when sep is ': ' and reason is 20..200 printable ASCII chars, else None."""
+    """Return reason for ': ' and 20..200 printable ASCII chars without < or >, else None."""
     if sep != ": " or not all(" " <= ch <= "~" for ch in reason):
         record_refusal(notes, "reason must be printable ASCII after ': '")
+        return None
+    if "<" in reason or ">" in reason:
+        record_refusal(notes, "reason must not hold < or >")
         return None
     if len(reason) < REASON_MIN:
         record_refusal(
@@ -441,18 +466,18 @@ def extract_author(item: dict[str, object], notes: list[str]) -> str | None:
 def comment_candidate(
     item: object, pr: str, head: str, notes: list[str]
 ) -> tuple[str, str] | None:
-    """Return (login, reason) when comment object item has a valid unedited line, else None."""
+    """Return (login, reason) for an unedited single-line acknowledgement, else None."""
     if not isinstance(item, dict) or not isinstance(item.get("body"), str):
         raise ForgeError(
             "pull-request comments: unexpected JSON shape (comment must be an object with string body)"
         )
-    reason: str | None = None
-    for _, raw_line in zip(
-        range(MAX_COMMENT_LINES), item["body"].split("\n"), strict=False
-    ):
-        reason = match_line(raw_line.removesuffix("\r"), pr, head, notes)
-        if reason is not None:
-            break
+    body = item["body"].rstrip("\r\n \t")
+    if MARKER not in body:
+        return None
+    if body.splitlines() != [body]:
+        record_refusal(notes, "the comment must hold only the acknowledgement line")
+        return None
+    reason = match_line(body, pr, head, notes)
     if reason is None:
         return None
     login = extract_author(item, notes)
@@ -460,9 +485,9 @@ def comment_candidate(
 
 
 def has_write_permission(
-    ctx: ForgeContext, login: str, cache: dict[str, str], notes: list[str]
+    ctx: ForgeContext, login: str, cache: dict[str, str | None], notes: list[str]
 ) -> bool:
-    """Return True when login has admin or write collaborator permission, caching per login."""
+    """Return True for admin/write; cache permissions and 404 refusals, raising other failures."""
     if login not in cache:
         if len(cache) >= MAX_PERMISSION_CALLS:
             raise ForgeError(
@@ -470,15 +495,21 @@ def has_write_permission(
             )
         quoted_login = urllib.parse.quote(login, safe="")
         url = f"{ctx.repo_api}/collaborators/{quoted_login}/permission"
-        doc = get_json(
-            ctx, url, f"collaborator permission for {login}", login=login
-        )
+        try:
+            doc = get_json(ctx, url, f"collaborator permission for {login}", login=login)
+        except MissingAccount:
+            cache[login] = None
+            record_refusal(notes, f"{login}: no such account")
+            return False
         if not isinstance(doc, dict) or not isinstance(doc.get("permission"), str):
             raise ForgeError(
                 f"collaborator permission for {login}: unexpected JSON shape (expected string permission)"
             )
         cache[login] = doc["permission"]
     perm = cache[login]
+    if perm is None:
+        record_refusal(notes, f"{login}: no such account")
+        return False
     if perm in ALLOWED_PERMISSIONS:
         return True
     detail = f" (permission '{perm}')" if SAFE_WORD_RE.fullmatch(perm) else ""
@@ -490,7 +521,7 @@ def find_acknowledgement(
     ctx: ForgeContext, pr: str, head: str, notes: list[str]
 ) -> str | None:
     """Page up to MAX_PAGES comment pages and return the first winning reason, or None."""
-    cache: dict[str, str] = {}
+    cache: dict[str, str | None] = {}
     for page in range(1, MAX_PAGES + 1):
         url = f"{ctx.repo_api}/issues/{pr}/comments?per_page={PAGE_SIZE}&page={page}"
         items = get_json(ctx, url, f"pull-request comments page {page}")
@@ -525,11 +556,12 @@ def print_no_comment(pr: str, head: str) -> None:
         f"from a collaborator with write or admin access acknowledges head {head}"
     )
     print(
-        "post a new pull-request comment containing this exact line, then run this job again:"
+        "post a new pull-request comment holding only this one line, then run this job again:"
     )
     print(
         f"{MARKER} {pr} {head}: <reason, {REASON_MIN} to {REASON_MAX} printable ASCII characters>"
     )
+    print("replace the placeholder with a reason without < or >; trailing CR, LF, space and tab are allowed")
     print(
         "limits: a pull request runs its own copy of this workflow and could delete this step "
         "(second barrier: label manual-land); a comment from a shared account proves the act, "
@@ -594,7 +626,8 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
     saved_ack = os.environ.pop("GUARD_DEFINITION_ACK", None)
     try:
         try:
-            base = merge_base(checker, args.git_dir, args.merge, args.head)
+            merge_base(checker, args.git_dir, args.merge, args.head)
+            base = checker.commit(args.git_dir, args.base)
         except checker.GuardError as exc:
             print(f"guard-definition: {redact(str(exc), token)}")
             return 1
@@ -612,6 +645,10 @@ def main(argv: list[str] | None = None, opener: Opener | None = None) -> int:
         if rc != 1:
             print_lines(first_lines, token)
             return rc
+        print(
+            f"guard-definition: compared with {args.base}; if the pull request did not touch these files, "
+            "update its branch"
+        )
         ctx = build_context(api_base, args.repository, token, opener)
         return verify_with_comments(
             checker, check_argv, first_lines, ctx, args.pr, args.head

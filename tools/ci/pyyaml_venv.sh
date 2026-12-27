@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
 # Installs PyYAML pinned by version and hashes into a virtual environment at DIR, then checks
-# that the environment's python imports yaml under -I.
+# that the environment's python imports yaml under -I. Venv creation also uses -I so modules
+# in the working directory or PYTHONPATH cannot replace venv or ensurepip.
 # Platform (HISS-21): runs on Linux in CI and on maintainer hosts; requires bash and python3 venv.
 #
 #   tools/ci/pyyaml_venv.sh DIR
@@ -54,7 +55,7 @@ run_step() {
   fi
 }
 
-run_step venv python3 -m venv "$DIR"
+run_step venv python3 -I -m venv "$DIR"
 run_step "pip install" "$DIR/bin/pip" install --quiet --disable-pip-version-check \
   --timeout 15 --retries 2 --require-hashes --no-deps --only-binary :all: -r "$PYYAML_REQ"
 run_step "import check" "$DIR/bin/python" -I -c 'import yaml'

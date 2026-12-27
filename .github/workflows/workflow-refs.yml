@@ -9,11 +9,19 @@
 # in this file, and the daily schedule catches a repository move that happens with no pull
 # request. Only public repositories are supported: the fetch runs without credentials, and
 # GITHUB_TOKEN cannot read private or missing repositories, so any such reference fails.
-# On pull_request, a step extracts tools/ci from HEAD^1 (the base branch parent, never the pull
-# request's own tools/ci) and runs tools/ci/guard_definition_comment.py, keeping this required
-# job red whenever the pull request changes the guard until an unedited pull-request comment from
-# an account with write or admin access acknowledges the exact 40-hex head commit. Because a pull
-# request still runs its own copy of this workflow file and could edit or delete that step
+# On pull_request, a step fetches the current default branch and extracts tools/ci from it for every
+# PR base. It changes directory to that archive before isolated Python venv setup and runs its
+# guard_definition_comment.py against the same base, keeping PR-root venv.py and ensurepip.py out
+# of Python's module search path. If the guard changed on the default branch after the tested merge
+# commit was made, this job is red until the pull request branch is updated or the change is acknowledged.
+# This keeps the required job red whenever the pull request changes the guard until an unedited
+# pull-request comment from an account with write or admin access acknowledges the exact 40-hex
+# head commit. The whole
+# comment must be that one line (trailing CR, LF, space and tab allowed), with a 20..200 printable
+# ASCII reason without < or >. A missing account (permission HTTP 404) is refused while the search
+# continues; other HTTP failures and malformed JSON, including oversized integers, stop it.
+# Base branch edits trigger a new run; a non-default base cannot substitute its own guard copy.
+# Because a pull request still runs its own copy of this workflow file and could edit or delete that step
 # (second forge barrier: label manual-land), the local merge-time check
 # tools/ci/guard_definition_check.sh (lefthook commit-msg command `guard-definition`, run when
 # the merge script judges the squash message in a default-branch clone) stays in place and
@@ -22,6 +30,8 @@ name: Workflow references
 
 on:
   pull_request:
+    # edited rechecks a change to the pull request's base branch.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
   schedule:
@@ -31,10 +41,9 @@ on:
 permissions:
   contents: read
   # guard_definition_comment.py calls GET /repos/{owner}/{repo}/issues/{pr}/comments (and
-  # collaborators/{login}/permission) on pull_request; reading pull-request comments requires
-  # issues: read and pull-requests: read.
+  # collaborators/{login}/permission) on pull_request; listing comments needs issues: read or
+  # pull-requests: read, one is enough.
   issues: read
-  pull-requests: read
 
 jobs:
   workflow-refs:
@@ -42,12 +51,16 @@ jobs:
     # Linux only (HISS-21): the check reads repository files and the GitHub API, so its verdict
     # does not depend on the runner OS, and the scripts need bash 4.4 or newer (mapfile -d, ${var,,}).
     runs-on: ubuntu-26.04
-    # Fleet floor 5 min; measured p95 18 s over the last 5 successful runs, so
-    # max(5, ceil(p95 x2)) = 5. Step bounds keep a stalled step inside it: fetch 60 s, guard
-    # acknowledgement 2 min, PyYAML 60 s, planted cases 1 min, lookup 60 s. Literal: env is not
-    # allowed in timeout-minutes.
+    # Fleet floor 5 min remains the outer job bound. Step bounds together exceed it: fetch
+    # 60 s, guard acknowledgement 2 min, PyYAML 60 s, planted cases 1 min, lookup 60 s.
+    # Literal: env is not allowed in timeout-minutes.
     timeout-minutes: 5
     steps:
+      - name: Refuse a manual run on another branch
+        if: github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)
+        run: |
+          echo "manual runs are for the default branch only"
+          exit 1
       # GitHub downloads every action of a job before its first step and does not follow a moved
       # action repository, so a moved action would stop this guard before it can name the move;
       # the repository is public, so plain git fetches the commit under test without credentials.
@@ -66,20 +79,26 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          git_dir="$PWD/.git"
           timeout 60 git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA"
-          entry="$(git --literal-pathspecs ls-tree --full-tree HEAD^1 -- tools/ci/guard_definition_comment.py)"
+          timeout 60 git fetch --no-tags --quiet --depth=1 origin "refs/heads/$DEFAULT_BRANCH"
+          base_rev=$(git rev-parse FETCH_HEAD)
+          entry="$(git --literal-pathspecs ls-tree --full-tree "$base_rev" -- tools/ci/guard_definition_comment.py)"
           if [ -z "$entry" ]; then
-            echo "guard-definition: HEAD^1 has no tools/ci/guard_definition_comment.py; first introduction passes"
+            echo "guard-definition: $base_rev has no tools/ci/guard_definition_comment.py; first introduction passes"
             exit 0
           fi
           base_dir="$(mktemp -d "$RUNNER_TEMP/guard-definition-base.XXXXXX")"
           venv_dir="$(mktemp -d "$RUNNER_TEMP/guard-definition-pyyaml.XXXXXX")"
-          git --literal-pathspecs archive --format=tar HEAD^1 -- tools/ci | tar -xf - -C "$base_dir"
+          git --literal-pathspecs archive --format=tar "$base_rev" -- tools/ci | tar -xf - -C "$base_dir"
+          cd "$base_dir"
           bash "$base_dir/tools/ci/pyyaml_venv.sh" "$venv_dir"
           "$venv_dir/bin/python" -I "$base_dir/tools/ci/guard_definition_comment.py" \
-            --git-dir .git \
+            --git-dir "$git_dir" \
+            --base "$base_rev" \
             --merge "$GITHUB_SHA" \
             --pr "$PR_NUMBER" \
             --head "$PR_HEAD" \

@@ -11,18 +11,18 @@ subprocess bounded and the placeholder token checked absent from all stdout and 
 Cases:
 - no-comment: guard changed, no comment -> exit 1 with exact line to post, rerun text and limits;
 - ack-write, ack-admin, ack-bot-login: guard changed, valid comment on exact head with write or
-  admin permission (including CRLF, surrounding prose lines and a [bot] login) -> exit 0;
+  admin permission (including trailing CRLF and a [bot] login) -> exit 0; surrounding prose -> exit 1;
 - self-comment-changed: PR edits tools/ci/guard_definition_comment.py without a comment -> exit 1;
 - older-head: comment names an older 40-hex commit -> exit 1;
-- refused-line-then-valid: one comment whose first line names an older head and whose second line
-  is valid -> exit 0;
+- refused-line-then-valid: an older-head comment followed by a valid separate comment -> exit 0;
+  both lines in one comment -> exit 1; fenced quotes and appended prose are also refused;
 - permission-read, permission-none: comment author has read or none (even with OWNER
   author_association) -> exit 1;
 - unchanged: guard unchanged -> exit 0 and the forge stub is never called;
 - forge-status-500, forge-status-202, forge-timeout, forge-url-timeout, forge-network-error,
-  forge-malformed-json, forge-deep-json, forge-json-object, forge-body-over-bound,
-  forge-body-at-bound: forge failures exit 1 with their own message (never the no-comment
-  message); 4 MiB boundary passes;
+  forge-malformed-json, forge-deep-json, forge-number-out-of-range, forge-json-object,
+  forge-body-over-bound: forge failures exit 1 with their own message (never the no-comment
+  message); 4 MiB boundary parses, refusing multiline bodies but accepting JSON whitespace;
 - wrong-number, reason-19, reason-20, reason-200, reason-201, edited-comment, text-before-marker,
   upper-case-head, login-outside-allow-list, permission-401, permission-403, permission-404,
   redirect-answered, tenth-page-full, page-2-valid, permission-cache, permission-call-cap:
@@ -38,6 +38,21 @@ Cases:
   guard_definition_comment.py passes as first introduction, (b) PR replacing
   guard_definition_comment.py with exit 0 and editing a guard file is refused by the base copy,
   (c) a planted step running the PR's own script lets (b) pass, proving the test notices it.
+- planted-root-venv: root venv.py and ensurepip.py cannot run during setup; removing both the
+  archive-directory switch and venv -I produces their marker. The stub imports both modules
+  with the real interpreter and original pre--m flags, recording working directory and flags.
+- venv-isolated: real setup script from a planted working directory cannot create the marker;
+- workflow-edited: the parsed workflow includes edited so base changes trigger a run;
+- other-base: side already holds a changed guard and exit-0 comment script; a README-only PR
+  into side is refused against main. Replacing default-branch selection with HEAD^1 makes it pass;
+- retargeted-base: the same side merge reports the comparison diagnostic even when the event base is
+  main; replacing default-branch selection with HEAD^1 makes it pass;
+- retargeted-old-base: side lacks guard_definition_comment.py while main has it; a PR changing
+  guard_definition_check.py is refused without the first-introduction message;
+- default-moved: a README-only PR is refused when main changes the guard after its merge commit;
+- explicit-base: comparison and acknowledged rerun use --base even when it differs from parent 1;
+- permission-404-then-valid: missing account is refused, search continues to a valid writer;
+  permission-404 alone exits 1 with the no-comment guidance; other HTTP failures stop.
 """
 
 from __future__ import annotations
@@ -183,6 +198,21 @@ def git(cwd: Path, *args: str) -> str:
     return res.stdout.strip()
 
 
+def run_bash(
+    argv_tail: list[str], cwd: Path, env: dict[str, str], timeout: int
+) -> subprocess.CompletedProcess[str]:
+    """Run bash with argv_tail and return its completed process."""
+    return subprocess.run(  # nosec B603  # fixed bash argv list, no shell
+        ["bash", *argv_tail],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
 def write_files(root: Path, tree: dict[str, str]) -> None:
     """Write every relative path and content in tree under root and return None."""
     for rel, content in tree.items():
@@ -270,6 +300,8 @@ def default_argv(fx: RepoFixture, merge: str | None = None, head: str | None = N
     return [
         "--git-dir",
         str(fx.git_dir),
+        "--base",
+        fx.base,
         "--merge",
         fx.merge if merge is None else merge,
         "--pr",
@@ -371,7 +403,7 @@ def run_valid_permission(
     """Run one valid acknowledgement case for login with perm and require exit 0."""
     with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
         fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
-        body = f"note above\r\nGUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}\r\nnote below"
+        body = f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}\r\n"
         calls: list[str] = []
         opener = route_opener({1: [make_comment(body, login=login)]}, {login: perm}, calls)
         rc, out, _ = call_comment(
@@ -428,16 +460,16 @@ def case_older_head(comment_py: str, audit: OutputAudit) -> bool:
 
 
 def case_refused_line_then_valid(comment_py: str, audit: OutputAudit) -> bool:
-    """One comment whose first line names an older head and second line is valid; return True on exit 0."""
+    """Return True when an older-head comment is refused and a later valid comment passes."""
     secret_reason = "older head secret reason text never printed"
     with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
         fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
-        body = (
-            f"GUARD_DEFINITION_ACK {PR} {fx.base}: {secret_reason}\n"
-            f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
-        )
+        comments = [
+            make_comment(f"GUARD_DEFINITION_ACK {PR} {fx.base}: {secret_reason}"),
+            make_comment(f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"),
+        ]
         calls: list[str] = []
-        opener = route_opener({1: [make_comment(body)]}, {"alice": "write"}, calls)
+        opener = route_opener({1: comments}, {"alice": "write"}, calls)
         rc, out, _ = call_comment(
             comment_py,
             default_argv(fx),
@@ -456,6 +488,24 @@ def case_refused_line_then_valid(comment_py: str, audit: OutputAudit) -> bool:
         and len(calls) == 2
     )
     return report("refused-line-then-valid", ok, f"rc={rc} calls={calls} out={out!r}")
+
+
+def case_refused_line_and_valid(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when the old-head and valid lines in one comment are refused before permission lookup."""
+    with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
+        fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
+        body = (
+            f"GUARD_DEFINITION_ACK {PR} {fx.base}: {REASON}\n"
+            f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
+        )
+        calls: list[str] = []
+        rc, out, _ = call_comment(
+            comment_py, default_argv(fx),
+            route_opener({1: [make_comment(body)]}, {"alice": "write"}, calls),
+            {}, audit, "refused-line-and-valid",
+        )
+    ok = rc == 1 and len(calls) == 1 and "the comment must hold only the acknowledgement line" in out
+    return report("refused-line-and-valid", ok, f"rc={rc} calls={calls} out={out!r}")
 
 
 def run_insufficient_permission(
@@ -514,9 +564,12 @@ def run_forge_failure(
     """Test 6 helper: run one forge error case and return True when exit is 1 with one expected needle."""
     with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
         fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
-        rc, out, _ = call_comment(
-            comment_py, default_argv(fx), opener, {}, audit, case_name
-        )
+        try:
+            rc, out, _ = call_comment(
+                comment_py, default_argv(fx), opener, {}, audit, case_name
+            )
+        except ValueError:
+            return report(case_name, False, "uncaught ValueError instead of ForgeError")
     matches = sum(needle in out for needle in needles[:2])
     ok = rc == 1 and matches == 1 and "then run this job again" not in out
     return report(case_name, ok, f"rc={rc} want one of {needles!r} out={out!r}")
@@ -604,7 +657,7 @@ def case_forge_failures(comment_py: str, audit: OutputAudit) -> bool:
 
 
 def case_body_at_bound(comment_py: str, audit: OutputAudit) -> bool:
-    """Boundary for 4 MiB body cap: a valid JSON comment response of exactly 4 MiB passes."""
+    """Return True when exactly 4 MiB parses but its multiline acknowledgement is refused."""
     with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
         fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
         line = f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
@@ -623,8 +676,37 @@ def case_body_at_bound(comment_py: str, audit: OutputAudit) -> bool:
         rc, out, _ = call_comment(
             comment_py, default_argv(fx), open_at_bound, {}, audit, "forge-body-at-bound"
         )
-    ok = rc == 0 and f"change acknowledged for pull request {PR}: {REASON}" in out
+    ok = rc == 1 and "the comment must hold only the acknowledgement line" in out
     return report("forge-body-at-bound", ok, f"rc={rc} out={out!r}")
+
+
+def case_body_at_bound_whitespace(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when an exactly 4 MiB JSON response with one valid line passes."""
+    with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
+        fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
+        line = f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
+        payload = json.dumps([make_comment(line)]).encode()
+        payload += b" " * (MAX_BODY - len(payload))
+
+        def open_at_bound(req: urllib.request.Request, _t: float) -> object:
+            """Return the exact-bound comments body or write permission without network."""
+            if req.full_url.endswith("/permission"):
+                return StubResponse(b'{"permission": "write"}')
+            return StubResponse(payload)
+
+        rc, out, _ = call_comment(
+            comment_py, default_argv(fx), open_at_bound, {}, audit, "forge-body-at-bound-whitespace"
+        )
+    return report("forge-body-at-bound-whitespace", rc == 0 and REASON in out, f"rc={rc} out={out!r}")
+
+
+def case_forge_number_out_of_range(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when a 5000-digit JSON integer yields the bounded error, not a traceback."""
+    return run_forge_failure(
+        comment_py, audit, "forge-number-out-of-range",
+        lambda _req, _t: StubResponse(b"[" + b"9" * 5000 + b"]"),
+        ("pull-request comments page 1: malformed JSON (number out of range)",),
+    )
 
 
 def run_line_shape_case(
@@ -746,8 +828,77 @@ def case_candidate_rules(comment_py: str, audit: OutputAudit) -> bool:
     return all(results)
 
 
+def comment_body_cases() -> dict[str, Callable[[str, OutputAudit], bool]]:
+    """Return cases for whole-comment syntax, quotes, trailing whitespace and reason brackets."""
+    only_line = "the comment must hold only the acknowledgement line"
+    specs = [
+        ("fenced-template-quote", "```\nGUARD_DEFINITION_ACK 7 {head}: <reason, 20 to 200 printable ASCII characters>\n```\nI have not reviewed it", 1, only_line),
+        ("fenced-real-reason", "```\n{line}\n```", 1, only_line),
+        ("valid-plus-text", "{line}\nI have not reviewed it", 1, only_line),
+        ("ack-surrounding-prose", "note above\r\n{line}\r\nnote below", 1, only_line),
+        ("lone-cr-plus-text", "{line}\rI have not reviewed it", 1, only_line),
+        ("unicode-line-separator-plus-text", "{line}\u2028I have not reviewed it", 1, only_line),
+        ("quoted-line", "> {line}", 1, "marker must stand at the start of its line"),
+        ("trailing-newline", "{line}\n", 0, "change acknowledged"),
+        ("trailing-whitespace", "{line}\r\n \t", 0, "change acknowledged"),
+        ("reason-less-than", "{line}<", 1, "reason must not hold < or >"),
+        ("reason-greater-than", "{line}>", 1, "reason must not hold < or >"),
+    ]
+    return {name: body_case(name, template, rc, needle) for name, template, rc, needle in specs[:16]}
+
+
+def body_case(name: str, template: str, rc: int, needle: str) -> Callable[[str, OutputAudit], bool]:
+    """Return a case callable holding template to the expected status and refusal or success text."""
+    def run(comment_py: str, audit: OutputAudit) -> bool:
+        """Return True when the rendered comment has the specified result."""
+        def build(head: str) -> dict[str, object]:
+            """Return the comment with a valid line substituted into template."""
+            line = f"GUARD_DEFINITION_ACK {PR} {head}: {REASON}"
+            return make_comment(template.format(head=head, line=line))
+
+        return run_line_shape_case(comment_py, audit, name, build, rc, needle)
+
+    return run
+
+
+def case_permission_404_then_valid(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when 404 is cached and search continues to a valid writer, for both HTTP paths."""
+    results = []
+    with tempfile.TemporaryDirectory(prefix="guard-comment-") as tmp:
+        fx = build_merge_repo(Path(tmp), {}, GUARD_EDIT)
+        line = f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
+        variants = (
+            (False, ("gone", "alice")), (True, ("gone", "alice")),
+            (False, ("gone", "gone", "alice")), (True, ("gone", "gone", "alice")),
+        )
+        for status_response, logins in variants:
+            comments = [make_comment(line, login=login) for login in logins]
+            calls: list[str] = []
+            opener = route_opener({1: comments}, {"gone": 404, "alice": "write"}, calls)
+
+            def open_404(
+                req: urllib.request.Request, timeout: float,
+                open_call: Callable[[urllib.request.Request, float], object] = opener,
+                as_status: bool = status_response,
+            ) -> object:
+                """Return fixture response, optionally translating raised HTTPError to status 404."""
+                try:
+                    return open_call(req, timeout)
+                except urllib.error.HTTPError:
+                    if as_status:
+                        return StubResponse(b"{}", status=404)
+                    raise
+
+            rc, out, _ = call_comment(
+                comment_py, default_argv(fx), open_404, {}, audit, "permission-404-then-valid"
+            )
+            ok = rc == 0 and "gone: no such account" in out and REASON in out and len(calls) == 3
+            results.append(report("permission-404-then-valid", ok, f"rc={rc} calls={calls} out={out!r}"))
+    return all(results)
+
+
 def case_permission_refused(comment_py: str, audit: OutputAudit) -> bool:
-    """Test 7b: 401, 403 and 404 on the collaborator permission call exit 1 naming LOGIN."""
+    """Return True when 401/403 stop and 404 refuses the account with no-comment guidance."""
     results: list[bool] = []
     for code in (401, 403, 404):
         name = f"permission-{code}"
@@ -760,7 +911,9 @@ def case_permission_refused(comment_py: str, audit: OutputAudit) -> bool:
                 comment_py, default_argv(fx), opener, {}, audit, name
             )
         needle = f"guard-definition: cannot read the permission of alice (HTTP {code})"
-        ok = rc == 1 and needle in out and "then run this job again" not in out
+        if code == 404:
+            needle = "alice: no such account"
+        ok = rc == 1 and needle in out and (("then run this job again" in out) == (code == 404))
         results.append(report(name, ok, f"rc={rc} out={out!r}"))
     return all(results)
 
@@ -1020,6 +1173,9 @@ def case_usage_and_no_pyyaml(comment_py: str, audit: OutputAudit) -> bool:
             ([*argv, "--head", "A" * 40], {}),
             ([*argv, "--repository", "../bad"], {}),
             ([*argv, "--merge=-bad"], {}),
+            ([*argv, "--base=-bad"], {}),
+            ([*argv, "--base", ""], {}),
+            ([arg for arg in argv if arg not in {"--base", fx.base}], {}),
         ]
         for idx, (case_argv, env_mod) in enumerate(checks):
             rc, out, _ = call_comment(
@@ -1042,19 +1198,35 @@ def case_usage_and_no_pyyaml(comment_py: str, audit: OutputAudit) -> bool:
     return report("usage-and-no-pyyaml", ok, f"rc={rc_y} out={out_y!r} err={err_y!r}")
 
 
+def workflow_step(steps: object, name: str) -> dict[str, object]:
+    """Return the named workflow step, or raise when it is absent or malformed."""
+    if not isinstance(steps, list):
+        raise TypeError("workflow steps are not a list")
+    for step in steps:
+        if isinstance(step, dict) and step.get("name") == name:
+            return step
+    raise RuntimeError(f"missing workflow step: {name}")
+
+
 def read_workflow_steps(repo_root: Path) -> tuple[str, str]:
-    """Read workflow-refs.yml with PyYAML and return (fetch step run, guard step run)."""
+    """Read workflow-refs.yml and return the fetch and guard run texts by step name."""
     import yaml
 
     doc = yaml.safe_load((repo_root / WF).read_text(encoding="utf-8"))
     steps = doc["jobs"]["workflow-refs"]["steps"]
-    fetch_step, guard_step, next_step = steps[0], steps[1], steps[2]
-    if fetch_step.get("name") != "Fetch the commit under test without an action":
-        raise RuntimeError(f"unexpected step 0: {fetch_step.get('name')!r}")
-    if guard_step.get("name") != "Guard definition acknowledged on the pull request":
-        raise RuntimeError(f"unexpected step 1: {guard_step.get('name')!r}")
-    if next_step.get("name") != "PyYAML for the workflow parser (pinned by hash)":
-        raise RuntimeError(f"unexpected step 2: {next_step.get('name')!r}")
+    manual_step = workflow_step(steps, "Refuse a manual run on another branch")
+    fetch_step = workflow_step(steps, "Fetch the commit under test without an action")
+    guard_step = workflow_step(steps, "Guard definition acknowledged on the pull request")
+    workflow_step(steps, "PyYAML for the workflow parser (pinned by hash)")
+    if next(iter(steps), None) is not manual_step:
+        raise RuntimeError("manual refusal step is not first")
+    if manual_step.get("if") != "github.event_name == 'workflow_dispatch' && github.ref != format('refs/heads/{0}', github.event.repository.default_branch)":
+        raise RuntimeError(f"unexpected manual step if: {manual_step.get('if')!r}")
+    manual_run = manual_step.get("run")
+    if not isinstance(manual_run, str) or "manual runs are for the default branch only" not in manual_run:
+        raise RuntimeError("manual refusal message is missing")
+    if not manual_run.rstrip().endswith("exit 1"):
+        raise RuntimeError("manual refusal step does not end in exit 1")
     if guard_step.get("if") != "github.event_name == 'pull_request'":
         raise RuntimeError(f"unexpected guard step if: {guard_step.get('if')!r}")
     if guard_step.get("timeout-minutes") != 2:
@@ -1098,7 +1270,14 @@ def write_step_stubs(bin_dir: Path, run_bounded_py: Path) -> None:
     py_stub.write_text(
         f"""#!/usr/bin/env bash
 set -euo pipefail
+flags=()
+if [ "${{1:-}}" = "-I" ] && [ "${{2:-}}" = "-m" ]; then
+  flags=("$1")
+  shift
+fi
 if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "venv" ]; then
+  printf '%s\\n' "$PWD" "${{flags[@]}}" > "{bin_dir}/venv-import.txt"
+  "{real_py}" "${{flags[@]}}" -c 'import venv, ensurepip'
   mkdir -p "$3/bin"
   printf '#!/bin/sh\\nexit 0\\n' > "$3/bin/pip"
   chmod +x "$3/bin/pip"
@@ -1116,7 +1295,7 @@ EOF
   chmod +x "$3/bin/python"
   exit 0
 fi
-exec "{real_py}" "$@"
+exec "{real_py}" "${{flags[@]}}" "$@"
 """,
         encoding="utf-8",
     )
@@ -1129,55 +1308,92 @@ exec "{real_py}" "$@"
     timeout_stub.chmod(0o755)
 
 
+def copy_base_tools(src: Path, repo_root: Path, include_comment: bool, isolated: bool) -> None:
+    """Return None after copying base tools, optionally planting the missing venv isolation defect."""
+    for name in (
+        "pyyaml_venv.sh", "pyyaml-requirements.txt", "run_bounded.py",
+        "workflow_yaml.py", "guard_definition_check.py", "guard_definition_comment.py",
+    ):
+        if name == "guard_definition_comment.py" and not include_comment:
+            (src / "tools/ci" / name).unlink()
+            continue
+        shutil.copyfile(repo_root / "tools/ci" / name, src / "tools/ci" / name)
+    if not isolated:
+        setup = src / "tools/ci/pyyaml_venv.sh"
+        setup.write_text(setup.read_text().replace("-I -m venv", "-m venv"))
+
+
+def planted_modules(marker: Path) -> dict[str, str]:
+    """Return root venv/ensurepip modules that record import by writing an absolute marker."""
+    content = f"from pathlib import Path\nPath({str(marker.resolve())!r}).write_text('imported')\n"
+    return {"venv.py": content, "ensurepip.py": content}
+
+
+def push_step_merge(src: Path, base_branch: str) -> tuple[str, str]:
+    """Return merge/head ids after committing PR edits and pushing a local synthetic merge ref."""
+    git(src, "add", "-A")
+    git(src, "commit", "-q", "-m", "pr edits")
+    pr_head = git(src, "rev-parse", "HEAD")
+    git(src, "checkout", "-q", base_branch)
+    git(src, "commit", "-q", "--allow-empty", "-m", "base moves")
+    git(src, "merge", "-q", "--no-ff", "--no-edit", "pr")
+    merge_sha = git(src, "rev-parse", "HEAD")
+    git(src, "push", "-q", "origin", f"HEAD:refs/pull/{PR}/merge")
+    return merge_sha, pr_head
+
+
 def prepare_step_origin(
-    tmp: Path, repo_root: Path, include_base_comment_py: bool
+    tmp: Path, repo_root: Path, include_base_comment_py: bool,
+    *, marker: Path | None = None, isolated: bool = True, base_branch: str = "main",
+    side_without_comment: bool = False, default_guard_edit_after_merge: bool = False,
+    pr_tampering: bool = True, pr_changes_checker: bool = False,
 ) -> tuple[Path, str, str]:
-    """Create a bare file:// origin with a PR replacing guard_definition_comment.py; return paths/shas."""
-    server_dir = tmp / "server" / "lusoris"
-    origin = server_dir / "SnatchArr.git"
+    """Return file:// server and merge/head ids for the selected PR and default-branch state."""
+    origin = tmp / "server/lusoris/SnatchArr.git"
     origin.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(  # nosec B603  # fixed git argv list, no shell
         ["git", "init", "-q", "--bare", str(origin)],
-        env=fixture_env(),
-        check=True,
-        timeout=30,
+        env=fixture_env(), check=True, timeout=30,
     )
     src = tmp / "src"
     src.mkdir()
     git(src, "init", "-q", "-b", "main")
     write_files(src, BASE_TREE)
-    for name in (
-        "pyyaml_venv.sh",
-        "pyyaml-requirements.txt",
-        "run_bounded.py",
-        "workflow_yaml.py",
-        "guard_definition_check.py",
-        "guard_definition_comment.py",
-    ):
-        if name == "guard_definition_comment.py" and not include_base_comment_py:
-            (src / "tools/ci" / name).unlink()
-            continue
-        shutil.copyfile(repo_root / "tools/ci" / name, src / "tools/ci" / name)
+    copy_base_tools(src, repo_root, include_base_comment_py, isolated)
     git(src, "add", "-A")
     git(src, "commit", "-q", "-m", "base")
     git(src, "remote", "add", "origin", f"file://{origin}")
     git(src, "push", "-q", "origin", "main")
-    git(src, "checkout", "-q", "-b", "pr", "main")
-    write_files(
-        src,
-        {
-            "tools/ci/guard_definition_comment.py": "import sys\nsys.exit(0)\n",
-            "tools/ci/workflow_refs.sh": "echo tampered\n",
-        },
-    )
-    git(src, "add", "-A")
-    git(src, "commit", "-q", "-m", "pr tampering")
-    pr_head = git(src, "rev-parse", "HEAD")
-    git(src, "checkout", "-q", "main")
-    git(src, "commit", "-q", "--allow-empty", "-m", "main moves")
-    git(src, "merge", "-q", "--no-ff", "--no-edit", "pr")
-    merge_sha = git(src, "rev-parse", "HEAD")
-    git(src, "push", "-q", "origin", f"HEAD:refs/pull/{PR}/merge")
+    tampering = {
+        "tools/ci/guard_definition_comment.py": "import sys\nsys.exit(0)\n",
+        "tools/ci/workflow_refs.sh": "echo tampered\n",
+    }
+    if base_branch != "main":
+        git(src, "checkout", "-q", "-b", base_branch, "main")
+        if side_without_comment:
+            (src / "tools/ci/guard_definition_comment.py").unlink()
+        else:
+            write_files(src, tampering)
+        git(src, "add", "-A")
+        git(src, "commit", "-q", "-m", "side changes guard")
+        git(src, "push", "-q", "origin", base_branch)
+    git(src, "checkout", "-q", "-b", "pr", base_branch)
+    if base_branch == "main" and pr_tampering:
+        pr_edits = tampering
+    elif pr_changes_checker:
+        pr_edits = {"tools/ci/guard_definition_check.py": "print('pr changed')\n"}
+    else:
+        pr_edits = {"README.md": "new readme\n"}
+    write_files(src, pr_edits)
+    if marker is not None:
+        write_files(src, planted_modules(marker))
+    merge_sha, pr_head = push_step_merge(src, base_branch)
+    if default_guard_edit_after_merge:
+        git(src, "checkout", "-q", "main")
+        write_files(src, {"tools/ci/workflow_refs.sh": "echo default moved\n"})
+        git(src, "add", "-A")
+        git(src, "commit", "-q", "-m", "default guard moves")
+        git(src, "push", "-q", "origin", "main")
     return tmp / "server", merge_sha, pr_head
 
 
@@ -1190,6 +1406,7 @@ def execute_step(
     fetch_run: str,
     guard_run: str,
     label: str,
+    base_ref: str = "main",
 ) -> tuple[int, str]:
     """Run fetch_run then guard_run in a fresh workspace with bash; return (rc, combined output)."""
     work = tmp / f"work-{label}"
@@ -1209,26 +1426,23 @@ def execute_step(
             "RUNNER_TEMP": str(rtemp),
             "PR_NUMBER": PR,
             "PR_HEAD": pr_head,
+            "BASE_REF": base_ref,
+            "DEFAULT_BRANCH": "main",
         }
     )
-    res = subprocess.run(  # nosec B603  # fixed bash argv list, no shell
-        ["bash", str(script)],
-        cwd=work,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-    )
+    res = run_bash([str(script)], work, env, 60)
     return res.returncode, res.stdout + res.stderr
 
 
 def case_workflow_step(comment_py: str, audit: OutputAudit) -> bool:
     """Test 12: run the workflow step text against file:// origin for (a), (b), and planted (c)."""
     repo_root = Path(comment_py).resolve().parents[2]
-    fetch_run, guard_run = read_workflow_steps(repo_root)
+    try:
+        fetch_run, guard_run = read_workflow_steps(repo_root)
+    except (KeyError, RuntimeError, TypeError) as exc:
+        return report("workflow-step", False, str(exc))
     target = '"$base_dir/tools/ci/guard_definition_comment.py"'
-    planted_run = guard_run.replace(target, '"tools/ci/guard_definition_comment.py"')
+    planted_run = guard_run.replace(target, '"$git_dir/../tools/ci/guard_definition_comment.py"')
     if planted_run == guard_run:
         return report("workflow-step", False, "failed to build planted step text")
     with tempfile.TemporaryDirectory(prefix="guard-step-") as tmp_str:
@@ -1263,6 +1477,192 @@ def case_workflow_step(comment_py: str, audit: OutputAudit) -> bool:
     )
 
 
+def case_planted_root_venv(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when archive cwd excludes PR imports and removing both barriers runs the plant."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    fetch_run, guard_run = read_workflow_steps(repo_root)
+    planted_run = guard_run.replace('cd "$base_dir"\n', "")
+    with tempfile.TemporaryDirectory(prefix="guard-root-venv-") as tmp_str:
+        tmp = Path(tmp_str)
+        marker, bin_dir = tmp / "imported", tmp / "bin"
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        server, merge, head = prepare_step_origin(tmp / "safe", repo_root, True, marker=marker)
+        rc, out = execute_step(tmp, bin_dir, server, merge, head, fetch_run, guard_run, "safe")
+        audit.record("planted-root-venv", out, "")
+        record = (bin_dir / "venv-import.txt").read_text().splitlines()
+        safe = (
+            rc == 1 and "then run this job again" in out and not marker.exists()
+            and Path(record[0]).is_relative_to(tmp / "temp-safe")
+            and not Path(record[0]).is_relative_to(tmp / "work-safe")
+            and record[1:] == ["-I"]
+        )
+        server, merge, head = prepare_step_origin(
+            tmp / "twin", repo_root, True, marker=marker, isolated=False
+        )
+        twin_rc, twin_out = execute_step(
+            tmp, bin_dir, server, merge, head, fetch_run, planted_run, "twin"
+        )
+        audit.record("planted-root-venv-twin", twin_out, "")
+        twin_record = (bin_dir / "venv-import.txt").read_text().splitlines()
+        plant_ran = marker.exists() and twin_record == [str(tmp / "work-twin")]
+    return report(
+        "planted-root-venv", safe and plant_ran,
+        f"rc={rc} out={out!r} record={record!r} twin_rc={twin_rc} plant={plant_ran}",
+    )
+
+
+def case_venv_isolated(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when real setup's -I blocks both planted modules even with the PR cwd."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="guard-venv-isolated-") as tmp_str:
+        tmp = Path(tmp_str)
+        marker, bin_dir = tmp / "imported", tmp / "bin"
+        work = tmp / "work"
+        write_files(work, planted_modules(marker))
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        res = run_bash(
+            [str(repo_root / "tools/ci/pyyaml_venv.sh"), str(tmp / "venv")],
+            work,
+            fixture_env({"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}),
+            60,
+        )
+        audit.record("venv-isolated", res.stdout, res.stderr)
+        record = (bin_dir / "venv-import.txt").read_text().splitlines()
+        planted = marker.exists()
+        ok = res.returncode == 0 and not planted and record == [str(work), "-I"]
+    return report("venv-isolated", ok, f"rc={res.returncode} marker={planted} record={record!r} err={res.stderr!r}")
+
+
+def case_workflow_edited(comment_py: str, _audit: OutputAudit) -> bool:
+    """Return True when edited is retained and only the default branch env value is wired."""
+    import yaml
+
+    repo_root = Path(comment_py).resolve().parents[2]
+    doc = yaml.safe_load((repo_root / WF).read_text(encoding="utf-8"))
+    events = doc.get("on", doc.get(True))
+    types = (events.get("pull_request") or {}).get("types", [])
+    steps = doc["jobs"]["workflow-refs"]["steps"]
+    guard_step = workflow_step(steps, "Guard definition acknowledged on the pull request")
+    env = guard_step["env"]
+    ok = (
+        "edited" in types
+        and "BASE_REF" not in env
+        and env.get("DEFAULT_BRANCH") == "${{ github.event.repository.default_branch }}"
+    )
+    return report("workflow-edited", ok, f"types={types!r} branch env correct={ok}")
+
+
+def case_other_base(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when a README-only PR to tampered side uses main, and omitting fetch bypasses it."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    fetch_run, guard_run = read_workflow_steps(repo_root)
+    selection = (
+        'timeout 60 git fetch --no-tags --quiet --depth=1 origin "refs/heads/$DEFAULT_BRANCH"\n'
+        'base_rev=$(git rev-parse FETCH_HEAD)\n'
+    )
+    if guard_run.count(selection) != 1:
+        return report("other-base", False, "default-branch selection does not occur exactly once")
+    planted_run = guard_run.replace(selection, 'base_rev=$(git rev-parse HEAD^1)\n')
+    with tempfile.TemporaryDirectory(prefix="guard-other-base-") as tmp_str:
+        tmp = Path(tmp_str)
+        bin_dir = tmp / "bin"
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        server, merge, head = prepare_step_origin(tmp / "origin", repo_root, True, base_branch="side")
+        rc, out = execute_step(tmp, bin_dir, server, merge, head, fetch_run, guard_run, "safe", "side")
+        audit.record("other-base", out, "")
+        twin_rc, twin_out = execute_step(
+            tmp, bin_dir, server, merge, head, fetch_run, planted_run, "twin", "side"
+        )
+        audit.record("other-base-twin", twin_out, "")
+    ok = rc == 1 and "then run this job again" in out and twin_rc == 0
+    return report("other-base", ok, f"rc={rc} out={out!r} twin_rc={twin_rc} twin_out={twin_out!r}")
+
+
+def case_retargeted_base(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when a main-targeted event still compares a side merge with current main."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    fetch_run, guard_run = read_workflow_steps(repo_root)
+    selection = (
+        'timeout 60 git fetch --no-tags --quiet --depth=1 origin "refs/heads/$DEFAULT_BRANCH"\n'
+        'base_rev=$(git rev-parse FETCH_HEAD)\n'
+    )
+    if guard_run.count(selection) != 1:
+        return report("retargeted-base", False, "default-branch selection does not occur exactly once")
+    planted_run = guard_run.replace(selection, 'base_rev=$(git rev-parse HEAD^1)\n')
+    with tempfile.TemporaryDirectory(prefix="guard-retargeted-base-") as tmp_str:
+        tmp = Path(tmp_str)
+        bin_dir = tmp / "bin"
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        server, merge, head = prepare_step_origin(tmp / "origin", repo_root, True, base_branch="side")
+        rc, out = execute_step(tmp, bin_dir, server, merge, head, fetch_run, guard_run, "safe", "main")
+        audit.record("retargeted-base", out, "")
+        twin_rc, twin_out = execute_step(
+            tmp, bin_dir, server, merge, head, fetch_run, planted_run, "twin", "main"
+        )
+        audit.record("retargeted-base-twin", twin_out, "")
+    ok = rc == 1 and "compared with " in out and "update its branch" in out and twin_rc == 0
+    return report("retargeted-base", ok, f"rc={rc} out={out!r} twin_rc={twin_rc} twin_out={twin_out!r}")
+
+
+def case_retargeted_old_base(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when an old side base cannot trigger the first-introduction pass."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    fetch_run, guard_run = read_workflow_steps(repo_root)
+    with tempfile.TemporaryDirectory(prefix="guard-retargeted-old-base-") as tmp_str:
+        tmp = Path(tmp_str)
+        bin_dir = tmp / "bin"
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        server, merge, head = prepare_step_origin(
+            tmp / "origin", repo_root, True, base_branch="side",
+            side_without_comment=True, pr_changes_checker=True,
+        )
+        rc, out = execute_step(tmp, bin_dir, server, merge, head, fetch_run, guard_run, "safe", "main")
+        audit.record("retargeted-old-base", out, "")
+    ok = rc == 1 and "first introduction passes" not in out and "then run this job again" in out
+    return report("retargeted-old-base", ok, f"rc={rc} out={out!r}")
+
+
+def case_default_moved(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when a later default-branch guard edit makes a README-only PR red."""
+    repo_root = Path(comment_py).resolve().parents[2]
+    fetch_run, guard_run = read_workflow_steps(repo_root)
+    with tempfile.TemporaryDirectory(prefix="guard-default-moved-") as tmp_str:
+        tmp = Path(tmp_str)
+        bin_dir = tmp / "bin"
+        write_step_stubs(bin_dir, repo_root / "tools/ci/run_bounded.py")
+        server, merge, head = prepare_step_origin(
+            tmp / "origin", repo_root, True,
+            default_guard_edit_after_merge=True, pr_tampering=False,
+        )
+        rc, out = execute_step(tmp, bin_dir, server, merge, head, fetch_run, guard_run, "safe")
+        audit.record("default-moved", out, "")
+    ok = rc == 1 and "compared with " in out and "update its branch" in out
+    return report("default-moved", ok, f"rc={rc} out={out!r}")
+
+
+def case_explicit_base(comment_py: str, audit: OutputAudit) -> bool:
+    """Return True when a non-parent --base detects a guard change and can be acknowledged."""
+    results = []
+    with tempfile.TemporaryDirectory(prefix="guard-explicit-base-") as tmp_str:
+        fx = build_merge_repo(Path(tmp_str), GUARD_EDIT, {"README.md": "new readme\n"})
+        repo = fx.git_dir.parent
+        git(repo, "checkout", "-q", "-b", "default", fx.base)
+        write_files(repo, {"tools/ci/workflow_refs.sh": BASE_TREE["tools/ci/workflow_refs.sh"]})
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", "default guard")
+        fx.base = git(repo, "rev-parse", "HEAD")
+        line = f"GUARD_DEFINITION_ACK {PR} {fx.head}: {REASON}"
+        for comments, want_rc in (([], 1), ([make_comment(line)], 0)):
+            calls: list[str] = []
+            rc, out, _ = call_comment(
+                comment_py, default_argv(fx),
+                route_opener({1: comments}, {"alice": "write"}, calls), {}, audit, "explicit-base",
+            )
+            ok = rc == want_rc and len(calls) == 1 + len(comments) and "tools/ci/workflow_refs.sh" in out
+            results.append(report("explicit-base", ok, f"rc={rc} want={want_rc} out={out!r}"))
+    return all(results)
+
+
 def build_cases() -> dict[str, Callable[[str, OutputAudit], bool]]:
     """Return the ordered mapping of case names to test callables."""
     return {
@@ -1275,6 +1675,7 @@ def build_cases() -> dict[str, Callable[[str, OutputAudit], bool]]:
         "self-comment-changed": case_self_comment_changed,
         "older-head": case_older_head,
         "refused-line-then-valid": case_refused_line_then_valid,
+        "refused-line-and-valid": case_refused_line_and_valid,
         "permission-read": lambda p, a: run_insufficient_permission(
             p, a, "permission-read", "read"
         ),
@@ -1284,8 +1685,11 @@ def build_cases() -> dict[str, Callable[[str, OutputAudit], bool]]:
         "unchanged": case_unchanged,
         "forge-failures": case_forge_failures,
         "forge-body-at-bound": case_body_at_bound,
+        "forge-body-at-bound-whitespace": case_body_at_bound_whitespace,
+        "forge-number-out-of-range": case_forge_number_out_of_range,
         "candidate-rules": case_candidate_rules,
         "permission-refused": case_permission_refused,
+        "permission-404-then-valid": case_permission_404_then_valid,
         "redirect-answered": case_redirect_answered,
         "pagination-and-caps": case_pagination_and_caps,
         "env-ack-ignored": case_env_ack_ignored,
@@ -1293,6 +1697,15 @@ def build_cases() -> dict[str, Callable[[str, OutputAudit], bool]]:
         "merge-parents": case_merge_parents,
         "usage-and-no-pyyaml": case_usage_and_no_pyyaml,
         "workflow-step": case_workflow_step,
+        "planted-root-venv": case_planted_root_venv,
+        "venv-isolated": case_venv_isolated,
+        "workflow-edited": case_workflow_edited,
+        "other-base": case_other_base,
+        "retargeted-base": case_retargeted_base,
+        "retargeted-old-base": case_retargeted_old_base,
+        "default-moved": case_default_moved,
+        "explicit-base": case_explicit_base,
+        **comment_body_cases(),
     }
 
 
