@@ -217,13 +217,12 @@
       "customType": "regex",
       "datasourceTemplate": "git-refs",
       "depNameTemplate": "praetor-workflow-engine-pin",
-      "description": "praetor workflow engine commit pin: track the engine default branch",
+      "description": "Keep the devcontainer install on the same engine commit as CI.",
       "managerFilePatterns": [
-        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+        ".devcontainer/snatcharr/post-create.sh"
       ],
       "matchStrings": [
-        "(?m)^[\\t ]*(PRAETOR_COMMIT)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-f]{40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$",
-        "(?m)^[\\t ]*(PRAETOR_REF)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-fA-F]{7,40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$"
+        "(?m)^go install github\\.com/cordanaLLM/praetor/cmd/standardsctl@(?<currentDigest>[0-9a-f]{40})[ \\t]*\\r?$"
       ],
       "packageNameTemplate": "https://github.com/tekmora/praetor"
     },
@@ -411,6 +410,16 @@
       ],
       "groupName": "upstream specs",
       "automerge": false
+    },
+    {
+      "description": "Update both Praetor pins together, independently of upstream specification checksums.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDepNames": [
+        "praetor-workflow-engine-pin"
+      ],
+      "groupName": "Praetor engine"
     },
     {
       "description": "Rust release: rust-toolchain.toml channel and Cargo.toml rust-version in one pull request",
