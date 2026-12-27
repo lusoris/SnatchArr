@@ -11,10 +11,15 @@
 # another target name is prose ("make tests deterministic").
 # "make" alone counts at the start of a line and after "&&", "||", ";" or "(", also behind env, sudo, exec, time,
 # timeout, nice, nohup or command, when a line end, one of ) ; & | > (also 2>), "and" or "then" follows. Behind
-# an assignment (X=1 make) only a line end or one of ) ; & may follow. A wrapped line that ends in "; make" is
-# therefore refused as well. It also counts as the first word of a list item and after "run" (not after "not run"
-# or "never run") when a line end, ". ", ", ", "; ", "and" or "then" follows. Between two single backticks on one line "make" counts when a space, a quote, the
-# closing backtick or one of ; | & < > ) follows it.
+# an assignment (X=1 make) a line end or one of the same signs must follow. A wrapped line that ends in "; make"
+# is therefore refused as well. It also counts as the first word of a list item and after "run" (not after "not
+# run" or "never run") when a line end, one of & | > (also 2>), ". ", ", ", "; ", "and" or "then" follows. Between
+# two single backticks on one line "make" counts when a space, a quote, the closing backtick or one of ; | & < > )
+# follows it.
+# "prettier" counts before an option, a path, a dot or a file name wherever it stands. Before bare words
+# (prettier src, prettier lib tests) it counts only as a command: at the start of a line, after one of ; ( & | or
+# a backtick, or behind npx or exec, and only when the words run up to a line end or one of ; ) & | > or a
+# backtick (at most nine words). The word "than" makes it prose.
 # The value of an assignment is plain characters, a quoted string, or a parenthesis with one nested level, such
 # as $(dirname $(pwd)). The checker refuses another form after a plain "=" (ASSIGNMENT_VALUE); "[=]" marks a
 # pattern that ends at the sign and holds no value.
@@ -40,11 +45,11 @@ forbidden_by_stage:
     - '(?m)(?<![\w.-])g?make(?:[ \t]++(?:(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test)|\w+(?:-\w+)+(?<!only|free|side))(?![\w-]))++[ \t]*+(?:$|[^\w\s]|\d|(?:and|then)\b)'
     - '\bprettier\b[^\n`]{0,80}?[ \t]-\S|(?<!\.)\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b(?![.-][a-z])|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
     - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++(?!(?:run|format)\b)[^\s`-]\S*+)?+){0,8}+[ \t]++(?:run[ \t]++(?:-[\w-]++[ \t]++){0,4}+)?+format\b'
-    - '\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*(?:/|\.(?:[cm]?[jt]sx?|svelte|css|json|md|ya?ml|html)\b))|-m[ \t]++black\b'
+    - '(?m)\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*(?:/|\.[a-z]{2}))|-m[ \t]++black\b|(?:^[ \t]*|[;(&|`]\s*|(?:npx|exec)[ \t]+)prettier(?:[ \t]++(?!than\b)[\w-]++){1,9}+[ \t]*(?:$|[;)&|>`])'
     - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}(?<![.:;])\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,60}?\b(?i:if|when|unless|whether|in case|optional\w*)\b'
     - '\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,120}:?\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,80}?lane-return\.md'
-    - '(?m)\S=(?:[^\s&|;()"''=]|"[^"\n]*"|''[^''\n]*''|\((?:[^()\n]|\([^()\n]*\))*+\))*+\s++(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S+|\d+\w?)\s+){0,9}+(?:\S*/)?g?make[ \t]*+(?:$|[);&])'
-    - '(?m)(?<![\w.-])g?make[ \t]+(?:-{1,2}\w|[A-Z_][A-Z\d_]*+[=])|(?:^[ \t]*+(?:[-*+]|\d+[.)])[ \t]++(?:\[[ xX]] ++)?+|(?<!not )(?<![Nn]ever )\b[Rr]un[ \t]++)g?make[ \t]*+(?:$|[.,;](?:\s|$)|(?:and|then)\b)'
+    - '(?m)\S=(?:[^\s&|;()"''=]|"[^"\n]*"|''[^''\n]*''|\((?:[^()\n]|\([^()\n]*\))*+\))*+\s++(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S+|\d+\w?)\s+){,9}+(?:\S*/)?g?make\s*(?:$|[);&|>]|\d>)'
+    - '(?m)(?<![\w.-])g?make[ \t]+(?:-{1,2}\w|[A-Z_][A-Z\d_]*[=])|(?:^[ \t]*+(?:[-*+]|\d+[.)])[ \t]++(?:\[[ xX]] +)?+|(?<!not )(?<![Nn]ever )\b[Rr]un[ \t]++)g?make\s*(?:$|\d?[&>|]|[.,;](?!\S)|(?:and|then)\b)'
     - '(?<![\w.-])g?make(?:[ \t]++(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test|\w+(?:-\w+)+(?<!only|free|side)))++[ \t]++(?:to|in|on|or|with|for|before|after|first|locally)\b'
   fix: *brief_refusal_patterns
   impl: *brief_refusal_patterns

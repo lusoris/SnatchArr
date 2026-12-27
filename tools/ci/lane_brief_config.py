@@ -23,12 +23,13 @@ import multiprocessing
 import os
 import re
 import runpy
+import signal
 import sys
 import tempfile
 from collections.abc import Callable
 from multiprocessing.sharedctypes import Synchronized
 from pathlib import Path
-from time import process_time
+from time import process_time, sleep
 from unittest.mock import patch
 
 import yaml
@@ -56,11 +57,11 @@ MAX_STAGES = 8
 MAX_PATTERNS = 16
 CASE_MAX_STAGES = 9
 CASE_MAX_PATTERNS = 17
-MAX_CASES = 320
+MAX_CASES = 360
 # Targets read from the Makefile for the target cases.
 MAX_MAKE_TARGETS = 200
 MAX_PATTERN_LENGTH = 200
-MAX_TIMING_CASES = 37
+MAX_TIMING_CASES = 38
 MAX_TIMING_LENGTHS = 2
 # Times are processor time of this process, so waiting for a busy machine does not count. Each size is measured
 # TIMING_REPEATS times and the fastest run counts: a disturbance only adds time.
@@ -255,6 +256,21 @@ REFUSE_CASES = (
     ("prettier source file", "prettier src/app.js", 10),
     ("prettier directory span", "`prettier web/src`", 10),
     ("prettier dot", "prettier .", 10),
+    ("prettier bare directory", "prettier src", 10),
+    ("prettier bare directory after and", "cd x && prettier src", 10),
+    ("prettier two bare directories", "prettier lib tests", 10),
+    ("prettier bare directory in a span", "- `prettier src` rc 0", 10),
+    ("prettier bare directory behind npx", "then npx prettier src", 10),
+    ("prettier bare directory behind exec", "pnpm exec prettier src > out.txt", 10),
+    ("prettier on a vue file", "prettier a.vue", 10),
+    ("assignment make with output to a file", "X=1 make > build.log", 13),
+    ("assignment make with both streams joined", "X=1 make 2>&1", 13),
+    ("assignment make into a pipe", "X=1 make | tee log", 13),
+    ("list item make into a pipe", "- make | tee log", 14),
+    ("list item make with a next command", "- make && echo done", 14),
+    ("run make with output to a file", "Run make > build.log", 14),
+    ("run make with both streams joined", "Run make 2>&1", 14),
+    ("list item make with errors to a file", "- make 2> errors.log", 14),
     ("pnpm silent format", "pnpm --silent format", 9),
     ("pnpm silent run format", "pnpm --silent run format", 9),
     ("pnpm format script", "pnpm format", 9),
@@ -467,6 +483,12 @@ ACCEPT_CASES = (
     ),
     ("formatter ban prose", "- Never run a formatter in any mode."),
     ("prettier layout prose", "a prettier layout of the table"),
+    ("prettier layout prose at a line end", "this gives a prettier layout"),
+    ("prettier prose at a line start", "prettier layout of the table, then stop"),
+    ("prettier comparison at a line start", "prettier than before"),
+    ("prettier version prose", "the lock file pins prettier 3.9.4"),
+    ("assignment make before a number", "X=1 make 2 files"),
+    ("list item make before a number", "- make 2 files"),
     (
         "patch apply command",
         "`git apply .cache/lane-input/1404-r3-ruff-format.patch`",
@@ -609,6 +631,7 @@ TIMING_UNITS = (
     "cd a && ",
     "sudo ",
     "prettier ",
+    "npx prettier ",
     "pnpm --a ",
     "black ",
     "lane-return.md if ",
@@ -755,8 +778,11 @@ def match_indexes(patterns: list[re.Pattern[str]], text: str) -> list[int]:
 
 
 def makefile_targets(text: str) -> list[str]:
-    """Return the explicit target names of a Makefile."""
-    names = sorted(set(re.findall(r"(?m)^([A-Za-z0-9][\w-]*):(?!=)", text)))
+    """Return the explicit target names of a Makefile, each name of a rule that lists several."""
+    joined = text.replace("\\\n", " ")
+    heads = re.findall(r"(?m)^([^\s#:=][^#:=\n]*)::?(?![:=])", joined)
+    words = {word for head in heads for word in head.split()}
+    names = sorted(word for word in words if re.fullmatch(r"[A-Za-z0-9][\w-]*", word))
     if not 0 < len(names) <= MAX_MAKE_TARGETS:
         raise ValueError(f"{len(names)} make targets, wanted 1 to {MAX_MAKE_TARGETS}")
     return names
@@ -1098,13 +1124,13 @@ def replay_mutation_checks(patterns: list[str]) -> int:
 
 
 def adversarial_text(unit: str, length: int) -> str:
-    """Build a fixed-length adversarial input by bounded repetition."""
+    """Repeat unit to length; the last character is "!", so a pattern that needs a line end cannot match there."""
     if len(unit) > 32 or length > 65536:
         raise ValueError("timing input exceeds bound")
     repeats = length // len(unit) + 1
     if unit == F6_TIMING_UNIT:
-        return "`" + (unit * repeats)[: length - 1]
-    return (unit * repeats)[:length]
+        return "`" + (unit * repeats)[: length - 2] + "!"
+    return (unit * repeats)[: length - 1] + "!"
 
 
 def timing_exceeded(timings: list[float]) -> bool:
@@ -1263,12 +1289,21 @@ def value_form_checks(patterns: list[str]) -> int:
 
 def makefile_target_check(patterns: list[str]) -> int:
     """Prove a Makefile target that no pattern knows is reported, and a known one is not."""
-    targets = makefile_targets("lint: api-lint\nfrobnicate:\nVALUE := x\n")
-    failures = makefile_failures(compiled_patterns(patterns), targets)
-    passed = targets == ["frobnicate", "lint"] and bool(failures)
-    passed = passed and all("frobnicate" in failure for failure in failures)
-    print(f"{'ok   ' if passed else 'FAIL '} unknown Makefile target reported")
-    return 0 if passed else 1
+    compiled = compiled_patterns(patterns)
+    failed = 0
+    for name, text in (
+        ("on its own", "lint: api-lint\nfrobnicate:\nVALUE := x\nOTHER ::= y\n"),
+        ("in a rule with two", "lint frobnicate: api-lint\n.PHONY: other\n"),
+        ("before a double colon", "lint frobnicate :: api-lint\n"),
+        ("on a continued line", "lint \\\n  frobnicate: api-lint\n\techo no: rule\n"),
+    ):
+        targets = makefile_targets(text)
+        failures = makefile_failures(compiled, targets)
+        passed = targets == ["frobnicate", "lint"] and bool(failures)
+        passed = passed and all("frobnicate" in failure for failure in failures)
+        print(f"{'ok   ' if passed else 'FAIL '} unknown Makefile target reported: {name}")
+        failed += int(not passed)
+    return failed
 
 
 def repository_replay_task() -> int:
@@ -1430,17 +1465,96 @@ def whole_run(config: str) -> None:
         runpy.run_path(__file__, run_name="__main__")
 
 
-def whole_run_status(config: str) -> int | None:
-    """Return the exit status of whole_run(config) in a child process, None past RUN_DEADLINE_S."""
+def lead_group(target: Callable[[str], None], argument: str) -> None:
+    """Child entry of group_status: lead a new process group where the platform has them, then run target."""
+    if hasattr(os, "setpgid"):
+        os.setpgid(0, 0)
+    target(argument)
+
+
+def kill_group(child: multiprocessing.Process) -> None:
+    """Kill child and, on POSIX, every process it started: killing it alone leaves its workers running.
+
+    A child that does not lead its group yet has started nothing, so killing it alone is enough. Windows
+    has no process groups (HISS-21): there a worker ends at its own deadline.
+    """
+    child.kill()
+    if hasattr(os, "killpg"):
+        if (
+            not isinstance(child.pid, int)
+            or isinstance(child.pid, bool)
+            or child.pid <= 1
+            or child.pid == os.getpgrp()
+        ):
+            raise ValueError(f"no process group to kill: {child.pid}")
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(child.pid, signal.SIGKILL)
+    child.join()
+
+
+def group_status(target: Callable[[str], None], argument: str, deadline: float) -> int | None:
+    """Return the exit status of target(argument) in a child process, None past the deadline."""
     sys.stdout.flush()
-    child = multiprocessing.Process(target=whole_run, args=(config,))
+    child = multiprocessing.Process(target=lead_group, args=(target, argument))
     child.start()
-    child.join(RUN_DEADLINE_S)
+    child.join(deadline)
     if child.is_alive():
-        child.kill()
-        child.join()
+        kill_group(child)
         return None
     return child.exitcode
+
+
+def held_worker(path: str) -> None:
+    """Grandchild of group_kill_check: hold a lock on path until it is killed or its time is over."""
+    import fcntl
+
+    with open(path, "w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        lock.write("held")
+        lock.flush()
+        sleep(4 * WITNESS_DEADLINE_S)
+
+
+def held_run(path: str) -> None:
+    """Child of group_kill_check: start one worker and wait for it, as a run waits for its child."""
+    worker = multiprocessing.Process(target=held_worker, args=(path,))
+    worker.start()
+    worker.join()
+
+
+def lock_released(path: Path) -> bool:
+    """Return whether the lock on path can be taken within two seconds."""
+    import fcntl
+
+    with path.open("a", encoding="utf-8") as lock:
+        for _ in range(20):
+            with contextlib.suppress(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            sleep(0.1)
+    return False
+
+
+def group_kill_check() -> int:
+    """Prove the outer deadline also stops the worker of a run: the lock the worker held is free again."""
+    if not hasattr(os, "killpg"):
+        print("ok   outer deadline stops the worker: skipped, no process groups here")
+        return 0
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "held"
+        status = group_status(held_run, str(path), WITNESS_DEADLINE_S)
+        started = path.exists() and path.read_text(encoding="utf-8") == "held"
+        stopped = lock_released(path)
+    passed = status is None and started and stopped
+    print(
+        f"{'ok   ' if passed else 'FAIL '} outer deadline stops the worker: started {started}, stopped {stopped}"
+    )
+    return 0 if passed else 1
+
+
+def whole_run_status(config: str) -> int | None:
+    """Return the exit status of whole_run(config) in a child process, None past RUN_DEADLINE_S."""
+    return group_status(whole_run, config, RUN_DEADLINE_S)
 
 
 def red_run_check() -> int:
@@ -1505,6 +1619,7 @@ def self_test() -> int:
     failed += repository_mutation_check()
     failed += guarded_section("timing measurement", confirmed_timings_check)
     failed += guarded_section("red run", red_run_check)
+    failed += guarded_section("outer deadline", group_kill_check)
     failed += timing_regression_witness(
         "span pattern", SLOW_SPAN_PATTERN, F6_TIMING_UNIT
     )
