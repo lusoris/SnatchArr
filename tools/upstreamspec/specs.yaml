@@ -25,7 +25,7 @@
 # it receives with them. An entry with a `POST .../command` operation must list its classes.
 source:
   repository: golusoris/goenvoy
-  commit: e455e0a487d0c27a7b0bf06928880e6e86143d8a
+  commit: 324eb34c2dc4699039978b3ae52a21484eb288f7
   path: upstream/specs.yaml
   sha256: 269184ab6c843fca50426ecd6d93828c113c50300e17046ade5132db5d8d6148
 specs:

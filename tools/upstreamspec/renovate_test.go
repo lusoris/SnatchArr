@@ -5,6 +5,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -38,6 +39,7 @@ const (
 //
 //nolint:tagliatelle // renovate.json is camelCase
 type renovateConfig struct {
+	Extends             []string        `json:"extends"`
 	EnabledManagers     []string        `json:"enabledManagers"`
 	CustomManagers      []customManager `json:"customManagers"`
 	PackageRules        []packageRule   `json:"packageRules"`
@@ -53,12 +55,14 @@ type customManager struct {
 	MatchStrings         []string `json:"matchStrings"`
 	CurrentValueTemplate string   `json:"currentValueTemplate"`
 	DepNameTemplate      string   `json:"depNameTemplate"`
+	PackageNameTemplate  string   `json:"packageNameTemplate"`
 	DatasourceTemplate   string   `json:"datasourceTemplate"`
 	VersioningTemplate   string   `json:"versioningTemplate"`
 }
 
 //nolint:tagliatelle // renovate.json is camelCase
 type packageRule struct {
+	GroupName         string   `json:"groupName"`
 	MatchManagers     []string `json:"matchManagers"`
 	MatchFileNames    []string `json:"matchFileNames"`
 	MatchDepNames     []string `json:"matchDepNames"`
@@ -162,15 +166,10 @@ func (m customManager) readInto(read map[string]reading, manifest string) (int, 
 				}
 				return ""
 			}
-			branch := group("currentValue")
-			if branch == "" {
-				branch = m.CurrentValueTemplate
-			}
-			pkg := group("packageName")
-			if pkg == "" {
-				pkg = group("depName")
-			}
-			read[group("depName")] = reading{
+			branch := cmp.Or(group("currentValue"), m.CurrentValueTemplate)
+			dep := cmp.Or(group("depName"), m.DepNameTemplate)
+			pkg := cmp.Or(group("packageName"), m.PackageNameTemplate, dep)
+			read[dep] = reading{
 				datasource: m.DatasourceTemplate,
 				repository: pkg,
 				branch:     branch,
@@ -839,5 +838,68 @@ func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 				t.Fatalf("playwrightPinProblems() = %v (len %d); want %d problem(s)", got, len(got), tc.wantProblems)
 			}
 		})
+	}
+}
+
+const engineDependency = "praetor-workflow-engine-pin"
+
+// TestEnginePinsMoveTogether checks the local devcontainer manager and grouping.
+// Extending Horistes and enabling custom.regex do not prove that Renovate tracks
+// ci.yml. tools/ci/engine_pin_check.py checks the ci.yml pin against the devcontainer.
+func TestEnginePinsMoveTogether(t *testing.T) {
+	t.Parallel()
+	raw, _, _ := committed(t)
+	var cfg renovateConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(cfg.Extends, "github>plurano/horistes") || !slices.Contains(cfg.EnabledManagers, customRegex) {
+		t.Fatal("missing Horistes preset or custom.regex. Enabling both does not prove workflow tracking. " +
+			"tools/ci/engine_pin_check.py checks the ci.yml pin against the devcontainer.")
+	}
+	const path = ".devcontainer/snatcharr/post-create.sh"
+	data, err := os.ReadFile("../../" + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var managers []customManager
+	for _, m := range cfg.CustomManagers {
+		if m.DepNameTemplate == engineDependency {
+			managers = append(managers, m)
+		}
+	}
+	if len(managers) != 1 {
+		t.Fatalf("want only the devcontainer manager locally, got %d", len(managers))
+	}
+	m := managers[0]
+	if m.CustomType != "regex" || !slices.Equal(m.ManagerFilePatterns, []string{path}) {
+		t.Fatal("the engine manager must read only the devcontainer script")
+	}
+	read := make(map[string]reading)
+	count, err := m.readInto(read, string(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := read[engineDependency]
+	if count != 1 || !regexp.MustCompile("^[0-9a-f]{40}$").MatchString(pin.commit) {
+		t.Fatalf("%s: got %d engine pins, want one full digest", path, count)
+	}
+	if pin.branch != "main" || pin.repository != "https://github.com/tekmora/praetor" || pin.datasource != "git-refs" {
+		t.Fatalf("unexpected engine source: %+v", pin)
+	}
+	checkEngineGroup(t, cfg, path)
+	checkEngineGroup(t, cfg, ".github/workflows/ci.yml")
+}
+
+func checkEngineGroup(t *testing.T, cfg renovateConfig, path string) {
+	t.Helper()
+	var group string
+	for _, rule := range cfg.PackageRules {
+		if rule.GroupName != "" && (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, path, []string{engineDependency}) {
+			group = rule.GroupName
+		}
+	}
+	if group != "Praetor engine" {
+		t.Fatalf("%s: engine group = %q, want Praetor engine", path, group)
 	}
 }
