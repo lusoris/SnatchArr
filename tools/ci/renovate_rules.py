@@ -66,9 +66,10 @@ MODELED_RULE_KEYS = SUPPORTED_MATCHERS | frozenset({
 # matching disable would refuse the live config.
 # `pinDigests` only adds or drops digest pin updates (Renovate lookup/index.js); it sets no
 # registry or release age, so it cannot redirect a Docker lookup or shorten the wait.
+# `semanticCommitType` only names the commit and the pull request (updates/generate.js).
 INERT_RULE_KEYS = frozenset({
     "allowedVersions", "automerge", "description", "enabled", "groupName", "labels",
-    "pinDigests",
+    "pinDigests", "semanticCommitType",
 })
 RULE_REDIRECT_KEYS = (
     "registryUrls", "defaultRegistryUrls", "registryAliases", "registryUrlTemplate",

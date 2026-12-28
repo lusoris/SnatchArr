@@ -43,6 +43,7 @@ type renovateConfig struct {
 	EnabledManagers     []string        `json:"enabledManagers"`
 	CustomManagers      []customManager `json:"customManagers"`
 	PackageRules        []packageRule   `json:"packageRules"`
+	PostUpdateOptions   []string        `json:"postUpdateOptions"`
 	LockFileMaintenance *struct {
 		Enabled bool `json:"enabled"`
 	} `json:"lockFileMaintenance"`
@@ -62,14 +63,15 @@ type customManager struct {
 
 //nolint:tagliatelle // renovate.json is camelCase
 type packageRule struct {
-	GroupName         string   `json:"groupName"`
-	MatchManagers     []string `json:"matchManagers"`
-	MatchFileNames    []string `json:"matchFileNames"`
-	MatchDepNames     []string `json:"matchDepNames"`
-	MatchCurrentValue string   `json:"matchCurrentValue"`
-	AllowedVersions   string   `json:"allowedVersions"`
-	Automerge         *bool    `json:"automerge"`
-	PinDigests        *bool    `json:"pinDigests"`
+	GroupName          string   `json:"groupName"`
+	MatchManagers      []string `json:"matchManagers"`
+	MatchFileNames     []string `json:"matchFileNames"`
+	MatchDepNames      []string `json:"matchDepNames"`
+	MatchCurrentValue  string   `json:"matchCurrentValue"`
+	AllowedVersions    string   `json:"allowedVersions"`
+	Automerge          *bool    `json:"automerge"`
+	PinDigests         *bool    `json:"pinDigests"`
+	SemanticCommitType string   `json:"semanticCommitType"`
 }
 
 // reading is what Renovate takes from the manifest source block, and the datasource it asks about it.
@@ -787,11 +789,113 @@ type packageDependencies struct {
 // exactVersion matches a dependency specifier that names one version and no range.
 var exactVersion = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 
+// sharedCatalog is the specifier of a package whose version comes from @sveltesentio/versions.
+const sharedCatalog = "catalog:sveltesentio"
+
+// sharedSetPin matches the one exact version of the shared set in web/pnpm-workspace.yaml.
+var sharedSetPin = regexp.MustCompile(`(?m)^  '@sveltesentio/versions': \d+\.\d+\.\d+$`)
+
+// lastGroupAndType returns the group and the commit type of the last rules that set them for a
+// dependency a custom manager reads from file.
+func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string) {
+	for _, rule := range config.PackageRules {
+		if (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, file, []string{dependency}) {
+			group = cmp.Or(rule.GroupName, group)
+			commitType = cmp.Or(rule.SemanticCommitType, commitType)
+		}
+	}
+	return group, commitType
+}
+
+// sharedSetProblems reports why an update of the shared set would not arrive as one release-cutting
+// pull request with the Playwright image: no custom manager captures the pin, or the last rule that
+// sets the group or the commit type of the set says something else.
+func sharedSetProblems(config renovateConfig, workspace string) []string {
+	const file, set = "web/pnpm-workspace.yaml", "@sveltesentio/versions"
+	read := map[string]reading{}
+	for _, manager := range config.CustomManagers {
+		if manager.CustomType != "regex" || !slices.Contains(manager.ManagerFilePatterns, file) {
+			continue
+		}
+		if _, err := manager.readInto(read, workspace); err != nil {
+			return []string{err.Error()}
+		}
+	}
+	var problems []string
+	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(got.branch) {
+		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want its npm version", got, set, file))
+	}
+	const image = "mcr.microsoft.com/playwright"
+	if imageGroup, _ := lastGroupAndType(config, "web/e2e/visual-image.env", image); imageGroup != "web versions" {
+		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", image, imageGroup))
+	}
+	group, commitType := lastGroupAndType(config, file, set)
+	if group != "web versions" {
+		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", set, group))
+	}
+	if commitType != "fix" {
+		problems = append(problems, fmt.Sprintf("an update of %s is a %q commit; want \"fix\", which cuts a release", set, commitType))
+	}
+	// Renovate runs no "pnpm install" for a pin its npm manager does not read. "pnpm dedupe" runs
+	// for every pnpm branch and is what writes the new set into web/pnpm-lock.yaml.
+	if !slices.Contains(config.PostUpdateOptions, "pnpmDedupe") {
+		problems = append(problems, fmt.Sprintf("postUpdateOptions lacks pnpmDedupe; an update of %s leaves the lockfile behind", set))
+	}
+	return problems
+}
+
+// TestRenovateMovesTheSharedSet checks the committed configuration and refuses one that does not
+// capture the pin, groups the set elsewhere, gives its update no release or leaves the lockfile behind.
+func TestRenovateMovesTheSharedSet(t *testing.T) {
+	t.Parallel()
+	text, _, _ := committed(t)
+	workspace, err := os.ReadFile("../../web/pnpm-workspace.yaml")
+	if err != nil {
+		t.Fatalf("read web/pnpm-workspace.yaml: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		old, replacement string
+		want             int
+	}{
+		"the committed configuration": {"", "", 0},
+		"planted pattern":             {"(?<depName>@sveltesentio/versions)", "(?<depName>@sveltesentio/version)", 1},
+		"planted group":               {`"web versions"`, `"npm non-major"`, 2},
+		"planted image outside the group": {`        "@sveltesentio/versions",
+        "mcr.microsoft.com/playwright"
+`, `        "@sveltesentio/versions"
+`, 1},
+		"planted commit type":   {`"semanticCommitType": "fix"`, `"semanticCommitType": "chore"`, 1},
+		"planted lockfile step": {`"pnpmDedupe"`, `"npmDedupe"`, 1},
+		"planted later group": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchManagers": ["custom.regex"], "groupName": "upstream specs"},`, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			planted := strings.ReplaceAll(string(text), tc.old, tc.replacement)
+			if tc.old == "" {
+				planted = string(text)
+			} else if planted == string(text) {
+				t.Fatalf("renovate.json has no %s to change", tc.old)
+			}
+			var config renovateConfig
+			if err := json.Unmarshal([]byte(planted), &config); err != nil {
+				t.Fatalf("decode renovate.json: %v", err)
+			}
+			if got := sharedSetProblems(config, string(workspace)); len(got) != tc.want {
+				t.Fatalf("problems = %q; want %d", got, tc.want)
+			}
+		})
+	}
+}
+
 // playwrightPinProblems reports why lock file maintenance could move @playwright/test alone:
 // tools/e2e/web_visual.sh refuses a lock version that differs from the Playwright image, and a
 // lock refresh moves any version a range allows without touching web/e2e/visual-image.env. An
-// exact specifier leaves the move to the "playwright" group, which updates both.
-func playwrightPinProblems(packageJSON []byte) ([]string, error) {
+// exact specifier, or the shared catalog while web/pnpm-workspace.yaml pins its package to one
+// version, leaves the move to the "web versions" group, which updates both.
+func playwrightPinProblems(packageJSON, workspace []byte) ([]string, error) {
 	var pkg packageDependencies
 	if err := json.Unmarshal(packageJSON, &pkg); err != nil {
 		return nil, fmt.Errorf("decode web/package.json: %w", err)
@@ -803,6 +907,12 @@ func playwrightPinProblems(packageJSON []byte) ([]string, error) {
 	if !ok {
 		return []string{"@playwright/test is missing from web/package.json"}, nil
 	}
+	if spec == sharedCatalog {
+		if !sharedSetPin.Match(workspace) {
+			return []string{"web/pnpm-workspace.yaml does not pin @sveltesentio/versions to one version"}, nil
+		}
+		return nil, nil
+	}
 	if !exactVersion.MatchString(spec) {
 		return []string{fmt.Sprintf("@playwright/test specifier %q is a range; lock file maintenance can move it without the image", spec)}, nil
 	}
@@ -810,19 +920,29 @@ func playwrightPinProblems(packageJSON []byte) ([]string, error) {
 }
 
 // TestPlaywrightPinnedForLockFileMaintenance checks that web/package.json pins @playwright/test to one
-// version, and that a caret range, a tilde range and a missing entry are reported.
+// version, directly or through the shared set, and that a caret range, a tilde range, a missing entry
+// and a shared set without an exact version are reported.
 func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 	t.Parallel()
 	committedPackage, err := os.ReadFile("../../web/package.json")
 	if err != nil {
 		t.Fatalf("read web/package.json: %v", err)
 	}
+	committedWorkspace, err := os.ReadFile("../../web/pnpm-workspace.yaml")
+	if err != nil {
+		t.Fatalf("read web/pnpm-workspace.yaml: %v", err)
+	}
+	fromCatalog := []byte(`{"devDependencies":{"@playwright/test":"catalog:sveltesentio"}}`)
 	cases := []struct {
 		name         string
 		packageJSON  []byte
+		workspace    []byte
 		wantProblems int
 	}{
-		{name: "the committed web/package.json", packageJSON: committedPackage, wantProblems: 0},
+		{name: "the committed web/package.json", packageJSON: committedPackage, workspace: committedWorkspace, wantProblems: 0},
+		{name: "exact version", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"1.64.1"}}`), wantProblems: 0},
+		{name: "planted shared set range", packageJSON: fromCatalog, workspace: []byte("  '@sveltesentio/versions': ^0.1.1\n"), wantProblems: 1},
+		{name: "planted missing shared set", packageJSON: fromCatalog, wantProblems: 1},
 		{name: "planted caret range", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"^1.64.1"}}`), wantProblems: 1},
 		{name: "planted tilde range", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"~1.64.1"}}`), wantProblems: 1},
 		{name: "planted missing entry", packageJSON: []byte(`{"devDependencies":{}}`), wantProblems: 1},
@@ -830,7 +950,7 @@ func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := playwrightPinProblems(tc.packageJSON)
+			got, err := playwrightPinProblems(tc.packageJSON, tc.workspace)
 			if err != nil {
 				t.Fatalf("playwrightPinProblems: %v", err)
 			}

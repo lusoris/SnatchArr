@@ -213,6 +213,17 @@
       "versioningTemplate": "regex:^v(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-(?<compatibility>.+)$"
     },
     {
+      "description": "The shared web version set (web/pnpm-workspace.yaml configDependencies), which Renovate's npm manager does not read; package.json names it as catalog:sveltesentio",
+      "customType": "regex",
+      "managerFilePatterns": [
+        "web/pnpm-workspace.yaml"
+      ],
+      "matchStrings": [
+        "'(?<depName>@sveltesentio/versions)': (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n"
+      ],
+      "datasourceTemplate": "npm"
+    },
+    {
       "currentValueTemplate": "main",
       "customType": "regex",
       "datasourceTemplate": "git-refs",
@@ -453,16 +464,6 @@
       "enabled": false
     },
     {
-      "description": "TypeScript 7 drops the JavaScript compiler API that @sveltejs/kit reads tsconfig through (svelte-kit sync fails with \"Cannot read properties of undefined (reading 'readFile')\"), and @sveltejs/kit 3.1.0 declares the peer range typescript ^6.0.0. Revisit when a released @sveltejs/kit peer range admits typescript 7 (#149)",
-      "matchManagers": [
-        "npm"
-      ],
-      "matchPackageNames": [
-        "typescript"
-      ],
-      "allowedVersions": "<7"
-    },
-    {
       "description": "praetorctl dedupe runs the foreign clone scan only when jscpd reports the exact version the engine pins (engine internal/dedupe JscpdVersion), so a Renovate jscpd bump fails tools/ci/clones_check.py (PR 1229, jscpd 5.4.3); web/package.json moves jscpd by hand in the engine pin update that changes JscpdVersion; revisit when the engine accepts a version range or ships its own jscpd",
       "matchManagers": [
         "npm"
@@ -541,12 +542,19 @@
       "allowedVersions": "!/^(\\d+\\.04\\.|14\\.)/"
     },
     {
-      "description": "@playwright/test and the Playwright image of the visual baseline move together: tools/e2e/web_visual.sh refuses an image whose version differs from the lockfile",
+      "description": "The set carries packages of the shipped web app, zod and svelte-sonner among them. Renovate reads no dependency type from a custom manager and would call the update chore, which cuts no release; its npm manager called updates of these packages fix",
       "matchDepNames": [
-        "@playwright/test",
+        "@sveltesentio/versions"
+      ],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "The shared web version set carries @playwright/test and tools/e2e/web_visual.sh refuses an image whose version differs from the lockfile, so the set and the Playwright image of the visual baseline share one pull request. When a new image is out before the set carries the same Playwright, that pull request stays red until the next set release; to land an earlier set release, restore the image line in it. The set holds typescript below 7 in its own Renovate rule. Renovate arms no automerge here (the rule for custom manager pins above); the merge train lands the pull request once its checks pass and the release age is over",
+      "matchDepNames": [
+        "@sveltesentio/versions",
         "mcr.microsoft.com/playwright"
       ],
-      "groupName": "playwright"
+      "groupName": "web versions"
     },
     {
       "description": "praetor-managed engine: updates arrive in one coordinated adoption pull request",
