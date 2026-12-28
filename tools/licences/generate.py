@@ -17,6 +17,9 @@ OWN_CRATES = {"snatch-worker", "snatch-core", "snatch-proto", "arr-client"}
 # Upper bound for one dependency tool run (cargo about, go-licenses, pnpm): with a cold
 # cache it fetches every crate and module licence over the network.
 CMD_TIMEOUT_SECONDS = 900
+# The one place that pins cargo-about: CI installs it from here and Renovate updates it.
+CARGO_ABOUT_PIN_FILE = Path(".github/actions/setup-licences/action.yml")
+CARGO_ABOUT_PIN = re.compile(r"^[ \t]*tool: cargo-about@([0-9]+\.[0-9]+\.[0-9]+)[ \t]*$", re.MULTILINE)
 
 
 class LicenceError(Exception):
@@ -86,11 +89,25 @@ def build_rust_license_map(licenses):
     return crate_texts
 
 
-def collect_rust(repo_root):
-    """Collect third-party Rust dependencies using cargo-about 0.9.2."""
+def cargo_about_version(repo_root):
+    """Return the cargo-about version pinned in the licences action; exit 2 without exactly one pin."""
+    path = repo_root / CARGO_ABOUT_PIN_FILE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as err:
+        raise LicenceError(f"Error reading the cargo-about pin from {path}: {err}", 2) from err
+    pins = CARGO_ABOUT_PIN.findall(text)
+    if len(pins) != 1:
+        raise LicenceError(f"Error: expected one 'tool: cargo-about@X.Y.Z' line in {path}, found {len(pins)}", 2)
+    return pins[0]
+
+
+def collect_rust(repo_root, about_version):
+    """Collect third-party Rust dependencies using the pinned cargo-about version."""
+    expected = f"cargo-about {about_version}"
     version_out = run_cmd(["cargo", "about", "--version"], cwd=repo_root).strip()
-    if version_out != "cargo-about 0.9.2":
-        raise LicenceError(f"Refusing cargo-about version: expected 'cargo-about 0.9.2', got '{version_out}'", 2)
+    if version_out != expected:
+        raise LicenceError(f"Refusing cargo-about version: expected '{expected}', got '{version_out}'", 2)
 
     raw_json = run_cmd(["cargo", "about", "generate", "--format", "json"], cwd=repo_root)
     data = json.loads(raw_json)
@@ -354,7 +371,8 @@ def build_payload(repo_root, committed_path=None, check=False):
     """Build the complete sorted payload dictionary and validate licenses."""
     if committed_path is None:
         committed_path = repo_root / "web" / "static" / "licences.json"
-    rust_pkgs = collect_rust(repo_root)
+    about_version = cargo_about_version(repo_root)
+    rust_pkgs = collect_rust(repo_root, about_version)
     go_pkgs = collect_go(repo_root, committed_path=committed_path, check=check)
     pnpm_ver, npm_pkgs = collect_npm(repo_root)
 
@@ -370,7 +388,7 @@ def build_payload(repo_root, committed_path=None, check=False):
 
     payload = {
         "generatedBy": {
-            "cargo-about": "0.9.2",
+            "cargo-about": about_version,
             "go-licenses": "2.0.1",
             "pnpm": pnpm_ver,
         },

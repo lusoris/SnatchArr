@@ -534,6 +534,14 @@ expect_preset_case "unknown-rule-key" 3 "packageRules[0]: unknown rule key 'myst
 # update outside the schedule: accepted, and it never makes a forbidden Docker key pass.
 expect_preset_case "rule-key-update-not-scheduled" 0 "renovate_presets: ok" \
   '{"packageRules":[{"matchManagers":["npm"],"updateNotScheduled":false}]}'
+# replacementVersionTemplate (Renovate 45.53.0: string, compiled into the replacement version only when
+# replacementVersion is unset) names no image: accepted, and it never makes a forbidden Docker key pass.
+expect_preset_case "rule-key-replacement-version-template" 0 "renovate_presets: ok" \
+  '{"packageRules":[{"matchDatasources":["docker"],"matchPackageNames":["a/b"],"replacementName":"c/d","replacementVersionTemplate":"{{{currentValue}}}"}]}'
+expect_preset_case "rule-key-replacement-version-template-misspelt" 3 "unknown rule key 'replacementVersionTemplates'" \
+  '{"packageRules":[{"matchManagers":["npm"],"replacementVersionTemplates":"x"}]}'
+expect_preset_case "replacement-version-template-forbidden-docker-key" 3 "packageRules[0]: key 'overridePackageName' is not allowed on a Docker-reachable rule" \
+  '{"packageRules":[{"replacementVersionTemplate":"x","overridePackageName":"x"}]}'
 expect_preset_case "rule-enabled-not-boolean" 1 "packageRules[0]: key 'enabled' must be a boolean" \
   '{"packageRules":[{"matchManagers":["npm"],"enabled":"false"}]}'
 expect_preset_case "update-not-scheduled-not-boolean" 1 "packageRules[0]: key 'updateNotScheduled' must be a boolean" \
@@ -1547,8 +1555,12 @@ PY
 # workflow_timeout_checks: emit the Python assertions and minimum calculation.
 workflow_timeout_checks() {
   cat <<'PY'
+# The cosign installer step is recognised by its action, so an update of its pin stays green;
+# only a full commit pin with its version comment counts as that step.
+COSIGN_STEP = "      - uses: sigstore/cosign-installer"
+COSIGN_PIN = re.compile(re.escape(COSIGN_STEP) + r"@[0-9a-f]{40} # v[0-9]+(?:\.[0-9]+)*")
 markers = {
-    "      - uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3": "cosign-installer",
+    COSIGN_STEP: "cosign-installer",
     "      - name: The Renovate pull helper and preset check refuse their planted cases": "planted-cases",
     "      - name: Renovate presets reachable from renovate.json keep Docker release-age coverage, after their planted cases": "presets",
     "      - name: The full workflows-verify target passes every check and its planted cases": "workflows-verify",
@@ -1557,6 +1569,8 @@ step_sum, presets_step, presets_min, seen = 0, None, 0, set()
 for block in blocks:
     code = "\n".join(ln for ln in block.splitlines() if not ln.lstrip().startswith("#"))
     first = code.splitlines()[0]
+    if COSIGN_PIN.fullmatch(first):
+        first = COSIGN_STEP
     timeouts = re.findall(r"^        timeout-minutes: ([0-9]+)$", code, re.M)
     if first in markers:
         if len(timeouts) != 1:
@@ -1688,7 +1702,32 @@ for tag, marker in (
     (out_dir / f"ci-{tag}-step-no-timeout.yml").write_text(
         text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8"
     )
+for tag, pin in (
+    ("other-pin", "sigstore/cosign-installer@" + "a1" * 20 + " # v9.9.9"),
+    ("tag-pin", "sigstore/cosign-installer@v4"),
+    ("other-action", "sigstore/cosign-installer-fork@" + "a1" * 20 + " # v9.9.9"),
+):
+    mut, count = re.subn(r"^(      - uses: )sigstore/cosign-installer@[^\n]+$", rf"\g<1>{pin}", job, flags=re.M)
+    assert count == 1
+    (out_dir / f"ci-cosign-{tag}.yml").write_text(
+        text[: job_m.start("body")] + mut + text[job_m.end("body") :], encoding="utf-8"
+    )
 PY
+}
+
+# test_workflow_cosign_step: any full commit pin of the cosign installer passes; no timeout, a tag pin or another action fails.
+test_workflow_cosign_step() {
+  local name rc out
+  rc=0; out="$(assert_workflow_timeout "$work/ci-cosign-step-no-timeout.yml" 2>&1)" || rc=$?
+  check_case "workflow-cosign-step-missing-timeout" 1 "$rc" \
+    "workflows step must carry exactly one timeout-minutes: - uses: sigstore/cosign-installer" "$out"
+
+  expect_named_pass "workflow-cosign-other-pin" assert_workflow_timeout "$work/ci-cosign-other-pin.yml"
+  for name in tag-pin other-action; do
+    rc=0; out="$(assert_workflow_timeout "$work/ci-cosign-$name.yml" 2>&1)" || rc=$?
+    check_case "workflow-cosign-$name" 1 "$rc" \
+      "workflows step has an unexpected timeout-minutes: - uses: sigstore/cosign-installer" "$out"
+  done
 }
 
 # test_workflow_timeout: prove step/job timeout bounds, missing-timeout refusal and Docker dump deadline coverage.
@@ -1727,9 +1766,7 @@ test_workflow_timeout() {
   check_case "workflow-planted-step-missing-timeout" 1 "$rc" \
     "workflows step must carry exactly one timeout-minutes: - name: The Renovate pull helper and preset check refuse their planted cases" "$out"
 
-  rc=0; out="$(assert_workflow_timeout "$work/ci-cosign-step-no-timeout.yml" 2>&1)" || rc=$?
-  check_case "workflow-cosign-step-missing-timeout" 1 "$rc" \
-    "workflows step must carry exactly one timeout-minutes: - uses: sigstore/cosign-installer" "$out"
+  test_workflow_cosign_step
 
   rc=0; out="$(assert_workflow_timeout "$work/ci-workflows-verify-step-no-timeout.yml" 2>&1)" || rc=$?
   check_case "workflows-verify-step-missing-timeout" 1 "$rc" \

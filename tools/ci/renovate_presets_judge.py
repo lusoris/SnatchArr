@@ -119,6 +119,7 @@ MEASURED_RULE_KEYS = frozenset({
     "replacementName",
     "replacementNameTemplate",
     "replacementVersion",
+    "replacementVersionTemplate",
     "schedule",
     "semanticCommitType",
     "updateNotScheduled",
