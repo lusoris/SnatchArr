@@ -843,8 +843,9 @@ func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 
 const engineDependency = "praetor-workflow-engine-pin"
 
-// TestEnginePinsMoveTogether checks the local half of the pair. Horistes owns
-// the workflow manager. engine_pin_check.py compares the actual commit IDs.
+// TestEnginePinsMoveTogether checks the local devcontainer manager and grouping.
+// Extending Horistes and enabling custom.regex do not prove that Renovate tracks
+// ci.yml. tools/ci/engine_pin_check.py checks the ci.yml pin against the devcontainer.
 func TestEnginePinsMoveTogether(t *testing.T) {
 	t.Parallel()
 	raw, _, _ := committed(t)
@@ -853,7 +854,8 @@ func TestEnginePinsMoveTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !slices.Contains(cfg.Extends, "github>plurano/horistes") || !slices.Contains(cfg.EnabledManagers, customRegex) {
-		t.Fatal("workflow engine updates require the Horistes regex manager")
+		t.Fatal("missing Horistes preset or custom.regex. Enabling both does not prove workflow tracking. " +
+			"tools/ci/engine_pin_check.py checks the ci.yml pin against the devcontainer.")
 	}
 	const path = ".devcontainer/snatcharr/post-create.sh"
 	data, err := os.ReadFile("../../" + path)
