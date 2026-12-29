@@ -542,18 +542,12 @@
       "allowedVersions": "!/^(\\d+\\.04\\.|14\\.)/"
     },
     {
-      "description": "The set carries packages of the shipped web app, zod and svelte-sonner among them. Renovate reads no dependency type from a custom manager and would call the update chore, which cuts no release; its npm manager called updates of these packages fix",
-      "matchDepNames": [
-        "@sveltesentio/versions"
-      ],
-      "semanticCommitType": "fix"
-    },
-    {
-      "description": "The shared web version set carries @playwright/test and tools/e2e/web_visual.sh refuses an image whose version differs from the lockfile, so the set and the Playwright image of the visual baseline share one pull request. When a new image is out before the set carries the same Playwright, that pull request stays red until the next set release; to land an earlier set release, restore the image line in it. The set holds typescript below 7 in its own Renovate rule. Renovate arms no automerge here (the rule for custom manager pins above); the merge train lands the pull request once its checks pass and the release age is over",
+      "description": "The shared web version set carries @playwright/test and tools/e2e/web_visual.sh refuses an image whose version differs from the lockfile, so the set and the Playwright image of the visual baseline share one pull request. When a new image is out before the set carries the same Playwright, that pull request stays red until the next set release; to land an earlier set release, restore the image line in it. The set holds typescript below 7 in its own Renovate rule. Renovate arms no automerge here (the rule for custom manager pins above); the merge train lands the pull request once its checks pass and the release age is over. The set also carries packages of the shipped web app, zod and svelte-sonner among them. Renovate reads no dependency type from a custom manager and would call the update chore, which cuts no release, so the whole group is fix",
       "matchDepNames": [
         "@sveltesentio/versions",
         "mcr.microsoft.com/playwright"
       ],
+      "semanticCommitType": "fix",
       "groupName": "web versions"
     },
     {

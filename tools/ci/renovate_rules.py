@@ -590,6 +590,9 @@ def self_test_override_and_aliases() -> None:
     without_digest_rule = judge({}, [pin])
     if without_digest_rule != [pin] or judge({"packageRules": [digest_rule]}, [pin]) != without_digest_rule:
         raise AssertionError("pinDigests: false must not give an undated pin release-age coverage")
+    typed_rule = {"matchDepNames": [pin], "semanticCommitType": "fix"}
+    if judge({"packageRules": [typed_rule]}, [pin]) != without_digest_rule:
+        raise AssertionError("semanticCommitType must not give an undated pin release-age coverage")
     if judge({"registryAliases": {}, "registryUrls": [], "defaultRegistryUrls": None}, []) != []:
         raise AssertionError("empty or null top-level redirect keys must pass")
     npm_redir = {"matchDatasources": ["npm"], "registryUrls": ["https://registry.npmjs.org"]}

@@ -63,7 +63,7 @@ type customManager struct {
 
 //nolint:tagliatelle // renovate.json is camelCase
 type packageRule struct {
-	GroupName          string   `json:"groupName"`
+	GroupName          ruleText `json:"groupName"`
 	MatchManagers      []string `json:"matchManagers"`
 	MatchFileNames     []string `json:"matchFileNames"`
 	MatchDepNames      []string `json:"matchDepNames"`
@@ -72,7 +72,46 @@ type packageRule struct {
 	AllowedVersions    string   `json:"allowedVersions"`
 	Automerge          *bool    `json:"automerge"`
 	PinDigests         *bool    `json:"pinDigests"`
-	SemanticCommitType string   `json:"semanticCommitType"`
+	SemanticCommitType ruleText `json:"semanticCommitType"`
+
+	// unread names the matchers of the rule that lastGroupAndType does not judge.
+	unread []string
+}
+
+// UnmarshalJSON reads the settings above and lists every other matcher the rule has, so a matcher
+// Renovate adds later is refused too.
+func (r *packageRule) UnmarshalJSON(data []byte) error {
+	type settings packageRule
+	if err := json.Unmarshal(data, (*settings)(r)); err != nil {
+		return fmt.Errorf("package rule: %w", err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return fmt.Errorf("package rule keys: %w", err)
+	}
+	read := []string{"matchManagers", "matchFileNames", "matchDepNames", "matchPackageNames"}
+	for key := range keys {
+		if (strings.HasPrefix(key, "match") || strings.HasPrefix(key, "exclude")) && !slices.Contains(read, key) {
+			r.unread = append(r.unread, key)
+		}
+	}
+	return nil
+}
+
+// ruleText is a string setting of a rule. A rule that says null takes an earlier value back, and one
+// that does not name the setting keeps it, so set tells the two apart.
+type ruleText struct {
+	set  bool
+	text string
+}
+
+// UnmarshalJSON reads the string or null.
+func (r *ruleText) UnmarshalJSON(data []byte) error {
+	r.set, r.text = true, ""
+	if err := json.Unmarshal(data, &r.text); err != nil {
+		return fmt.Errorf("rule setting: %w", err)
+	}
+	return nil
 }
 
 // reading is what Renovate takes from the manifest source block, and the datasource it asks about it.
@@ -811,6 +850,7 @@ func sharedSetVersion(workspace []byte) (string, error) {
 
 // selectorMatches reports whether a Renovate name selector takes name; an empty selector takes all.
 // It knows a plain name, "/pattern/" and "name/**", and returns an error for every other form.
+// Renovate compares names and globs without regard to case.
 func selectorMatches(selector []string, name string) (bool, error) {
 	matched := len(selector) == 0
 	for _, entry := range selector {
@@ -824,12 +864,12 @@ func selectorMatches(selector []string, name string) (bool, error) {
 				return false, fmt.Errorf("selector %q: %w", entry, err)
 			}
 			matched = matched || compiled.MatchString(name)
-		case isTree && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, "!*?[{"):
-			matched = matched || strings.HasPrefix(name, prefix)
+		case isTree && !isPattern && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, "!*?[{"):
+			matched = matched || strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix))
 		case strings.ContainsAny(entry, "!*?[{") || isPattern:
 			return false, fmt.Errorf("selector %q has a form this test does not read", entry)
 		default:
-			matched = matched || entry == name
+			matched = matched || strings.EqualFold(entry, name)
 		}
 	}
 	return matched, nil
@@ -839,18 +879,26 @@ func selectorMatches(selector []string, name string) (bool, error) {
 // dependency a custom manager reads from file.
 func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string, err error) {
 	for _, rule := range config.PackageRules {
-		if len(rule.MatchManagers) != 0 && !forSpecs(rule) ||
-			len(rule.MatchFileNames) != 0 && !slices.Contains(rule.MatchFileNames, file) {
+		if len(rule.MatchManagers) != 0 && !forSpecs(rule) || !rule.GroupName.set && !rule.SemanticCommitType.set {
 			continue
 		}
+		byFile, fileErr := selectorMatches(rule.MatchFileNames, file)
 		byDependency, depErr := selectorMatches(rule.MatchDepNames, dependency)
 		byPackage, packageErr := selectorMatches(rule.MatchPackageNames, dependency)
-		if err := cmp.Or(depErr, packageErr); err != nil {
+		if err := cmp.Or(fileErr, depErr, packageErr); err != nil {
 			return "", "", err
 		}
-		if byDependency && byPackage {
-			group = cmp.Or(rule.GroupName, group)
-			commitType = cmp.Or(rule.SemanticCommitType, commitType)
+		if !byFile || !byDependency || !byPackage {
+			continue
+		}
+		if len(rule.unread) != 0 {
+			return "", "", fmt.Errorf("a rule for %s has matchers this test does not read: %q", dependency, rule.unread)
+		}
+		if rule.GroupName.set {
+			group = rule.GroupName.text
+		}
+		if rule.SemanticCommitType.set {
+			commitType = rule.SemanticCommitType.text
 		}
 	}
 	return group, commitType, nil
@@ -865,21 +913,26 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 	if err != nil {
 		return []string{err.Error()}
 	}
-	read := map[string]reading{}
+	read, pins := map[string]reading{}, 0
 	for _, manager := range config.CustomManagers {
 		if manager.CustomType != "regex" || !slices.Contains(manager.ManagerFilePatterns, file) {
 			continue
 		}
-		if _, err = manager.readInto(read, workspace); err != nil {
-			return []string{err.Error()}
+		matches, readErr := manager.readInto(read, workspace)
+		if readErr != nil {
+			return []string{readErr.Error()}
 		}
+		pins += matches
 	}
 	var problems []string
+	if pins > 1 {
+		problems = append(problems, fmt.Sprintf("Renovate reads %d pins in %s; want one", pins, file))
+	}
 	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(pinned) || got.branch != pinned {
 		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want npm and the exact version under configDependencies, now %q", got, set, file, pinned))
 	}
 	const image = "mcr.microsoft.com/playwright"
-	imageGroup, _, err := lastGroupAndType(config, "web/e2e/visual-image.env", image)
+	imageGroup, imageType, err := lastGroupAndType(config, "web/e2e/visual-image.env", image)
 	if err != nil {
 		return []string{err.Error()}
 	}
@@ -893,8 +946,9 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 	if group != "web versions" {
 		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", set, group))
 	}
-	if commitType != "fix" {
-		problems = append(problems, fmt.Sprintf("an update of %s is a %q commit; want \"fix\", which cuts a release", set, commitType))
+	// The set and the image share one commit, so both say fix and no rule decides which one wins.
+	if commitType != "fix" || imageType != "fix" {
+		problems = append(problems, fmt.Sprintf("an update of %s is a %q commit and of %s a %q one; want \"fix\", which cuts a release", set, commitType, image, imageType))
 	}
 	// Renovate runs no "pnpm install" for a pin its npm manager does not read. "pnpm dedupe" runs
 	// for every pnpm branch and is what writes the new set into web/pnpm-lock.yaml.
@@ -923,7 +977,7 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
 		"planted image outside the group": {`        "@sveltesentio/versions",
         "mcr.microsoft.com/playwright"
 `, `        "@sveltesentio/versions"
-`, 1},
+`, 2},
 		"planted commit type":   {`"semanticCommitType": "fix"`, `"semanticCommitType": "chore"`, 1},
 		"planted lockfile step": {`"pnpmDedupe"`, `"npmDedupe"`, 1},
 		"planted later group": {`"groupName": "web versions"
@@ -931,11 +985,27 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
     },
     {"matchManagers": ["custom.regex"], "groupName": "upstream specs"},`, 2},
 		"planted package name that shuts the group out": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchPackageNames": ["unrelated-package"]`, 2},
+      "matchPackageNames": ["unrelated-package"]`, 3},
 		"planted later group by package pattern": {`"groupName": "web versions"
     },`, `"groupName": "web versions"
     },
     {"matchPackageNames": ["/^@sveltesentio/"], "groupName": "sveltesentio"},`, 1},
+		"planted later rule that takes the group back": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchDepNames": ["@sveltesentio/versions"], "groupName": null},`, 1},
+		"planted later group by package tree in another case": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchPackageNames": ["@SvelteSentio/**"], "groupName": "sveltesentio"},`, 1},
+		"planted later group by file tree": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchFileNames": ["web/**"], "groupName": "web"},`, 2},
+		"planted matcher this test does not read": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchDatasources": ["docker"]`, 1},
+		"planted tree that starts with a slash": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["/@sveltesentio/**"]`, 1},
 		"planted selector of an unknown form": {`"groupName": "web versions"`, `"groupName": "web versions",
       "matchPackageNames": ["!unrelated-package"]`, 1},
 	} {
@@ -969,7 +1039,8 @@ func TestSharedSetPinIsReadFromConfigDependencies(t *testing.T) {
 	}
 	const pin = "configDependencies:\n  '@sveltesentio/versions': 0.1.1\n"
 	const ranged = "configDependencies:\n  '@sveltesentio/versions': ^0.1.1\ncatalog:\n  '@sveltesentio/versions': 0.1.1\n"
-	for workspace, want := range map[string]int{pin: 0, ranged: 1, "configDependencies: [": 1} {
+	const twice = pin + "catalog:\n  '@sveltesentio/versions': 0.1.1\n"
+	for workspace, want := range map[string]int{pin: 0, ranged: 1, twice: 1, "configDependencies: [": 1} {
 		if got := sharedSetProblems(config, workspace); len(got) != want {
 			t.Errorf("sharedSetProblems(%q) = %q; want %d", workspace, got, want)
 		}
@@ -1106,8 +1177,8 @@ func checkEngineGroup(t *testing.T, cfg renovateConfig, path string) {
 	t.Helper()
 	var group string
 	for _, rule := range cfg.PackageRules {
-		if rule.GroupName != "" && (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, path, []string{engineDependency}) {
-			group = rule.GroupName
+		if rule.GroupName.text != "" && (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, path, []string{engineDependency}) {
+			group = rule.GroupName.text
 		}
 	}
 	if group != "Praetor engine" {
