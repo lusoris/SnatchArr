@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -267,6 +268,7 @@ func checkExamples(t *testing.T, tests []example) {
 			if got := string(file.Operations["GET /x"].Response); got != test.want {
 				t.Errorf("response = %s, want %s", got, test.want)
 			}
+			checkExampleValid(t, spec, file.Operations["GET /x"].Response)
 		})
 	}
 }
@@ -426,13 +428,29 @@ func TestExampleAlternativesAndEnums(t *testing.T) {
 		{"a fraction first value of a number", "{type: number, enum: [2.5]}", "{}", `2.5`},
 		{"a boolean enum", "{type: boolean, enum: [false]}", "{}", `false`},
 		{"an integer enum", "{type: integer, enum: [7]}", "{}", `7`},
-		{"an integer beyond int64", "{type: integer, enum: [18446744073709551615]}", "{}", `18446744073709551615`},
 		// Boundary: without uniqueItems, a repeated element is valid.
 		{"an array enum", "{type: array, enum: [[1, 1]]}", "{}", `[1,1]`},
 		{"an object enum", "{type: object, enum: [{a: 1}]}", "{}", `{"a":1}`},
 		{"an enum without type", "{enum: [{a: 1}, x]}", "{}", `{"a":1}`},
 		{"a null first value without type", "{enum: [~, x]}", "{}", `null`},
 	})
+}
+
+// TestExampleIntegerBeyondFloat64 checks that the builder keeps exact uint64 enum digits while the
+// float64-backed oracle refuses them as outside its domain.
+func TestExampleIntegerBeyondFloat64(t *testing.T) {
+	t.Parallel()
+	spec := fmt.Sprintf(schemaDocument("{type: integer, enum: [18446744073709551615]}", "{}"), "")
+	file, err := parse(t, spec).contractOf(pin{Name: "sample", Operations: []string{"GET /x"}})
+	if err != nil {
+		t.Fatalf("contractOf: %v", err)
+	}
+	if got, want := string(file.Operations["GET /x"].Response), "18446744073709551615"; got != want {
+		t.Errorf("response = %s, want %s", got, want)
+	}
+	if _, err = exampleSchema(spec); !errors.Is(err, errOutsideOracle) {
+		t.Errorf("exampleSchema error = %v, want %v", err, errOutsideOracle)
+	}
 }
 
 // TestExampleAllOf covers the one-entry allOf wrappers the Chaptarr v0.9.1000 spec uses.

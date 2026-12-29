@@ -16,6 +16,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
+
+	"github.com/golusoris/golusoris/core/clock"
+	"github.com/golusoris/golusoris/core/retry"
 
 	"github.com/lusoris/SnatchArr/tools/upstreamspec/contract"
 )
@@ -25,11 +29,20 @@ const (
 	rawBase = "https://raw.githubusercontent.com"
 	// maxSpecBytes bounds one download; the pinned specs are about 300 kB each.
 	maxSpecBytes = 4 << 20
+	// maxAttempts bounds the requests for one file; the waits between them add up to 31 s at most.
+	maxAttempts = 6
+	// attemptTimeout bounds one request with its whole reply, so a server that never answers is
+	// asked again. All attempts and waits for one file fit into the deadline of a run.
+	attemptTimeout = 10 * time.Second
 )
+
+// newClient returns the client of a run; its timeout bounds each attempt, not the run.
+func newClient() *http.Client { return &http.Client{Timeout: attemptTimeout} }
 
 // fetcher fills the cache directory: the pinned spec files and the contracts built from them.
 type fetcher struct {
 	client *http.Client
+	clk    clock.Clock
 	base   string
 	cache  string
 	out    io.Writer
@@ -141,21 +154,9 @@ func (f fetcher) pinned(ctx context.Context, p pin, remote, cached, want string)
 // download reads the pinned file and returns it only when it has the pinned checksum.
 func (f fetcher) download(ctx context.Context, p pin, remote, want string) ([]byte, error) {
 	source := p.sourceOf(f.base, remote)
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, http.NoBody)
+	data, err := get(ctx, f.client, f.clk, source)
 	if err != nil {
-		return nil, fmt.Errorf("request %s: %w", source, err)
-	}
-	// #nosec G107 G704 -- the address is the fixed base plus manifest fields matched against patterns
-	reply, err := f.client.Do(request)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", source, err)
-	}
-	data, err := body(reply)
-	if err != nil {
-		return nil, fmt.Errorf("get %s: %w", source, err)
-	}
-	if len(data) > maxSpecBytes {
-		return nil, fmt.Errorf("%s is larger than %d bytes; nothing was written", source, maxSpecBytes)
+		return nil, err
 	}
 	if got := digest(data); got != want {
 		return nil, fmt.Errorf("%s at commit %s has sha256 %s, the manifest pins %s; nothing was written",
@@ -164,10 +165,59 @@ func (f fetcher) download(ctx context.Context, p pin, remote, want string) ([]by
 	return data, nil
 }
 
+// statusError is a reply other than 200.
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("HTTP %d", int(e)) }
+
+// transient reports whether another request can end better: a reply of 429 or 5xx, or no whole
+// reply at all. Any other status is the answer of the upstream and stands.
+func transient(err error) bool {
+	var status statusError
+	if !errors.As(err, &status) {
+		return true
+	}
+	return status == http.StatusTooManyRequests || status/100 == 5
+}
+
+// downloadPolicy waits 1, 2, 4, 8 and 16 s, each up to a fifth shorter, between the requests.
+func downloadPolicy() retry.Policy {
+	return retry.Policy{
+		Initial: time.Second, Max: 16 * time.Second, Multiplier: 2, Jitter: 0.2,
+		MaxAttempts: maxAttempts, Retryable: transient,
+	}
+}
+
+// get downloads source and refuses a file above the size bound. A transient failure is tried
+// again, up to maxAttempts requests; the caller checks the bytes against the pinned checksum.
+func get(ctx context.Context, client *http.Client, clk clock.Clock, source string) ([]byte, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, source, http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("request %s: %w", source, err)
+	}
+	var data []byte
+	err = retry.Do(ctx, func(ctx context.Context) error {
+		// #nosec G107 G704 -- the address is the base plus manifest fields matched against patterns
+		reply, failure := client.Do(request.Clone(ctx))
+		if failure != nil {
+			return fmt.Errorf("send the request: %w", failure)
+		}
+		data, failure = body(reply)
+		return failure
+	}, downloadPolicy(), clk)
+	if err != nil {
+		return nil, fmt.Errorf("get %s: %w", source, err)
+	}
+	if len(data) > maxSpecBytes {
+		return nil, fmt.Errorf("%s is larger than %d bytes; nothing was written", source, maxSpecBytes)
+	}
+	return data, nil
+}
+
 // body closes the reply and returns what a 200 reply carried, at most one byte above the size bound.
 func body(reply *http.Response) ([]byte, error) {
 	if reply.StatusCode != http.StatusOK {
-		return nil, errors.Join(fmt.Errorf("HTTP %d", reply.StatusCode), reply.Body.Close())
+		return nil, errors.Join(statusError(reply.StatusCode), reply.Body.Close())
 	}
 	data, err := io.ReadAll(io.LimitReader(reply.Body, maxSpecBytes+1))
 	if err = errors.Join(err, reply.Body.Close()); err != nil {
