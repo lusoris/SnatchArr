@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/lusoris/SnatchArr/tools/upstreamspec/contract"
 )
 
@@ -184,7 +186,7 @@ func TestFetchRefusesACommandClass(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			var out bytes.Buffer
-			err := fetcher{client: &http.Client{Timeout: 10 * time.Second}, base: server.URL, cache: filepath.Join(t.TempDir(), "cache"), out: &out}.all(ctx, []pin{p})
+			err := fetcher{client: &http.Client{Timeout: 10 * time.Second}, clk: clockwork.NewRealClock(), base: server.URL, cache: filepath.Join(t.TempDir(), "cache"), out: &out}.all(ctx, []pin{p})
 			if err == nil || !strings.Contains(err.Error(), test.want) {
 				t.Fatalf("fetch = %v, want an error with %q", err, test.want)
 			}

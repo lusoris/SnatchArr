@@ -9,9 +9,16 @@ allowBuilds:
 # Outside packages keep the hold.
 minimumReleaseAgeExclude:
   - '@sveltesentio/*'
+# One version set for the web tools our repositories share (Svelte, Vite, Vitest, ESLint and
+# others). package.json names it as `catalog:sveltesentio`; one version number here moves all.
+configDependencies:
+  '@sveltesentio/versions': 0.1.1
+include:
+  '@sveltesentio/versions':
+    - catalogs.sveltesentio
 # GHSA-g3hv-75wg-m249: replace vulnerable minimatch versions with the patched release.
 overrides:
-  'minimatch@<11.0.1': 11.0.21
+  'minimatch@<11.0.1': 11.0.24
 # Redocly calls the old CommonJS default; minimatch 11 requires its named export.
 # Remove patch and minimatch override when @redocly/openapi-core supports minimatch >=10.
 # Keyed by a 1.x range: an exact key stops lock maintenance (tools/ci/pnpm_patch_keys_check.py).

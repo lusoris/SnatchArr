@@ -158,9 +158,9 @@ def _is_bullet_item(tokens: list[Token], idx: int) -> bool:
     return (prev.type, prev.level) == ("list_item_open", 1) and prev.markup in BULLETS
 
 
-def _html_block_text(raw: str) -> str:
-    """Return HTML block text, turning a tokenizer AssertionError into CheckError."""
-    reader = _HTMLText()
+def _html_block_text(raw: str, reader: _HTMLText | None = None) -> str:
+    """Return HTML block text as READER collects it; a tokenizer AssertionError is a CheckError."""
+    reader = reader or _HTMLText()
     try:
         reader.feed(raw)
         reader.close()
