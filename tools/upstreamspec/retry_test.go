@@ -8,6 +8,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -78,6 +80,38 @@ func skipWaits(t *testing.T) (clock.Clock, *atomic.Int32) {
 	return clk, &waits
 }
 
+// TestTransient checks which failures are tried again and which stand as final.
+func TestTransient(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"429", statusError(429), true},
+		{"428", statusError(428), false},
+		{"430", statusError(430), false},
+		{"499", statusError(499), false},
+		{"500", statusError(500), true},
+		{"599", statusError(599), true},
+		{"600", statusError(600), false},
+		{"999", statusError(999), false},
+		{"404", statusError(404), false},
+		{"non-status error", io.ErrUnexpectedEOF, true},
+		{"wrapped 503", fmt.Errorf("reply: %w", statusError(503)), true},
+		{"wrapped 600", fmt.Errorf("reply: %w", statusError(600)), false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			if got := transient(test.err); got != test.want {
+				t.Errorf("transient(%v) = %t, want %t", test.err, got, test.want)
+			}
+		})
+	}
+}
+
+// TestFetchRetries checks retry, exhaustion and permanent-failure handling across download attempts.
 func TestFetchRetries(t *testing.T) {
 	t.Parallel()
 	body := []byte(sampleSpec)
@@ -96,6 +130,7 @@ func TestFetchRetries(t *testing.T) {
 		{"200 on the last attempt", []int{500, 502, 503, 504, 429, 200}, body, maxAttempts, "", nil},
 		{"an endless 503", []int{503}, body, maxAttempts, "HTTP 503", retry.ErrExhausted},
 		{"404 is final", []int{404, 200}, body, 1, "HTTP 404", retry.ErrPermanent},
+		{"600 is final", []int{600, 200}, body, 1, "HTTP 600", retry.ErrPermanent},
 		{"wrong content is final", []int{200}, []byte("other"), 1, "the manifest pins " + digest(body), nil},
 		{"a file above the size bound is final", []int{200}, bytes.Repeat([]byte("#"), maxSpecBytes+1), 1, "is larger than", nil},
 		{"wrong content after a 503", []int{503, 200}, []byte("other"), 2, "the manifest pins " + digest(body), nil},

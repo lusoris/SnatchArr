@@ -177,7 +177,7 @@ func transient(err error) bool {
 	if !errors.As(err, &status) {
 		return true
 	}
-	return status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+	return status == http.StatusTooManyRequests || status/100 == 5
 }
 
 // downloadPolicy waits 1, 2, 4, 8 and 16 s, each up to a fifth shorter, between the requests.
