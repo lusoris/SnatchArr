@@ -431,6 +431,9 @@ jobs:
             contracts:
               - 'tools/upstreamspec/**'
               - 'renovate.json'
+              - 'web/package.json'
+              - 'web/pnpm-workspace.yaml'
+              - 'web/e2e/visual-image.env'
               - 'api/internal/seerrclient/**'
               - 'worker/crates/arr-client/**'
               - 'worker/crates/snatch-core/**'
