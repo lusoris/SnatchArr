@@ -8,26 +8,69 @@
 #
 # Every run ends after PLANTED_SECONDS (default 600) and then fails with the tail of its
 # output. A run that hung once took the whole CI job to its timeout with nothing in the log,
-# since the output of a planted case is captured (main, 2026-10-18).
+# since the output of a planted case is captured (main, 2026-10-18). PLANTED_GRACE (default 60
+# when unset; decimal 1 to 600, empty or anything else fails) sets the seconds after TERM
+# before timeout escalates to KILL.
 #
 #   tools/e2e/planted.sh VAR script.sh "plant:message"...
 set -euo pipefail
+
+# in_decimal_range VALUE MIN [MAX]: true when VALUE is decimal digits from MIN to MAX.
+in_decimal_range() {
+    case "$1" in
+    '' | *[!0123456789]*) return 1 ;;
+    esac
+    if [ "${#1}" -gt 9 ] || [ "$1" -lt "$2" ]; then
+        return 1
+    fi
+    if [ "$#" -ge 3 ] && [ "$1" -gt "$3" ]; then
+        return 1
+    fi
+    return 0
+}
 
 var=$1
 script=$2
 shift 2
 seconds=${PLANTED_SECONDS:-600}
+grace=${PLANTED_GRACE-60}
+if ! in_decimal_range "$grace" 1 600; then
+    echo "planted: PLANTED_GRACE must be decimal 1 to 600, got '$grace'" >&2
+    exit 1
+fi
 [ "$#" -gt 0 ] || { echo "planted: no planted case for $script" >&2; exit 1; }
+bounded_group_file=""
 
 # bounded NAME COMMAND...: runs COMMAND for at most $seconds; a run past it fails as a hang.
-# timeout signals the whole process group, and the script's EXIT trap still cleans up.
+# Both GNU and uutils timeout start a new process group and send TERM to the whole group at the
+# bound, so the script's EXIT trap still cleans up. After $grace seconds GNU timeout sends KILL
+# to the whole group, whereas uutils timeout sends KILL only to its direct child and returns
+# once that child dies. A grandchild that ignores TERM would keep a captured pipe open, so
+# bounded records timeout's PID (the process group ID) and sends KILL to the whole group before
+# returning.
 bounded() {
-    local name=$1 status=0
+    local name=$1 status=0 group=""
     shift
-    timeout --kill-after=60 "$seconds" "$@" || status=$?
+    bounded_group_file=$(mktemp)
+    trap '[ -z "$bounded_group_file" ] || rm -f "$bounded_group_file"' EXIT
+    timeout --kill-after="$grace" "$seconds" \
+        bash -c 'printf "%s\n" "$PPID" >"$1" && shift && exec "$@"' \
+        planted "$bounded_group_file" "$@" || status=$?
     if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
+        if [ ! -r "$bounded_group_file" ] || ! group=$(cat "$bounded_group_file" 2>/dev/null) || [ -z "$group" ]; then
+            echo "planted: unreadable or empty group file $bounded_group_file" >&2
+        elif ! in_decimal_range "$group" 2; then
+            echo "planted: invalid process group '$group' in $bounded_group_file" >&2
+        else
+            group=$((10#$group))
+            if ! kill -s KILL -- "-$group" 2>/dev/null; then
+                echo "planted: process group $group was already gone" >&2
+            fi
+        fi
         echo "planted: $name of $script did not end within ${seconds}s" >&2
     fi
+    rm -f "$bounded_group_file"
+    bounded_group_file=""
     return "$status"
 }
 

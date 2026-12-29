@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Cases for planted.sh: refusal and timeout handling, labelled and traceback reasons, and Go
+# Cases for planted.sh: refusal and timeout handling, PLANTED_GRACE validation, TERM-ignoring
+# grandchildren under both uutils-like and host timeout, labelled and traceback reasons, and Go
 # test, build, setup, slash-label, and gomod reasons that must survive container-log noise.
 set -euo pipefail
 
@@ -12,7 +13,8 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 
 # The script under test: PLANT=bad fails with "refused bad", PLANT=quiet passes, PLANT=hang and
-# HANG_CLEAN=1 sleep past the bound, PLANT=labelled, spaced, traceback, gotest, gobuild, gosetup,
+# HANG_CLEAN=1 sleep past the bound, PLANT=hangchild spawns a TERM-ignoring child that holds
+# stdout open before hanging itself, PLANT=labelled, spaced, traceback, gotest, gobuild, gosetup,
 # slashlabel, and gomod print reasons followed by container noise, and PLANT=hanglabelled prints a
 # reason before hanging. The clean run passes.
 cat >"$work/check.sh" <<'SCRIPT'
@@ -20,6 +22,16 @@ case "${PLANT:-}" in
 bad) echo "refused bad" >&2; exit 1 ;;
 quiet) exit 0 ;;
 hang) sleep 120 ;;
+hangchild)
+    trap '' TERM
+    bash -c 'trap "" TERM; i=0; while [ "$i" -lt 40 ]; do sleep 1; i=$((i + 1)); done' &
+    printf '%s\n' "$!" >"${CHILD_PID_FILE:?}"
+    i=0
+    while [ "$i" -lt 40 ]; do
+        sleep 1
+        i=$((i + 1))
+    done
+    ;;
 hanglabelled) echo "check: the hang reason" >&2; for i in $(seq 30); do echo "api-1 | noise $i"; done; sleep 120 ;;
 labelled) echo "check: the real reason" >&2; for i in $(seq 30); do echo "api-1 | noise $i"; done; exit 1 ;;
 spaced) echo "pushtitle check: the spaced reason" >&2; for i in $(seq 30); do echo "api-1 | noise $i"; done; exit 1 ;;
@@ -61,14 +73,102 @@ esac
 exit 0
 SCRIPT
 
+# Stub timeout that mirrors uutils timeout: runs in its own process group, sends TERM to the
+# whole group at the bound while ignoring TERM itself, and after the grace sends KILL only to its
+# direct child before exiting 137.
+mkdir "$work/stub-bin"
+cat >"$work/stub-bin/timeout" <<'STUB'
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+
+
+def main() -> int:
+    """Run a command with a uutils-like group TERM and direct-child-only KILL escalation."""
+    marker = os.environ.get("STUB_MARKER")
+    if marker:
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("1\n")
+    grace = 0.0
+    args = sys.argv[1:]
+    while args and args[0].startswith("-"):
+        opt = args.pop(0)
+        if opt == "--":
+            break
+        if opt.startswith("--kill-after="):
+            grace = float(opt.split("=", 1)[1].rstrip("s"))
+        elif opt in ("--kill-after", "-k"):
+            grace = float(args.pop(0).rstrip("s"))
+        elif opt.startswith("-k"):
+            grace = float(opt[2:].rstrip("s"))
+        else:
+            print(f"stub timeout: unsupported option {opt}", file=sys.stderr)
+            return 125
+    bound = float(args[0].rstrip("s"))
+    cmd = args[1:]
+    try:
+        os.setpgid(0, 0)
+    except PermissionError:
+        if os.getpgrp() != os.getpid():
+            raise
+    proc = subprocess.Popen(cmd)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        rc = proc.wait(timeout=bound)
+        return 128 - rc if rc < 0 else rc
+    except subprocess.TimeoutExpired:
+        group = os.getpgrp()
+        if group != os.getpid() or group <= 1:
+            print(f"stub timeout: unsafe process group {group}", file=sys.stderr)
+            return 125
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    status = 124
+    if grace > 0:
+        try:
+            proc.wait(timeout=grace)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+            status = 137
+    else:
+        proc.wait(timeout=5)
+    override = os.environ.get("STUB_GROUP_FILE_TEXT")
+    if override is not None and len(cmd) > 4:
+        with open(cmd[4], "w", encoding="utf-8") as fh:
+            fh.write(override)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+STUB
+chmod +x "$work/stub-bin/timeout"
+
+# Bash reads this file before planted.sh and replaces its kill builtin for group-file cases.
+cat >"$work/kill-stub.sh" <<'STUB'
+if [ -n "${PREVIOUS_BASH_ENV:-}" ]; then
+    . "$PREVIOUS_BASH_ENV"
+fi
+# Record the arguments without sending a signal.
+kill() {
+    printf '%s\n' "$*" >>"$KILL_LOG"
+    return 1
+}
+STUB
+
 # run_planted [ENV=VALUE...] -- CASE...: run planted.sh and retain its output, status, and time.
 run_planted() {
     local status=0 start
-    local envs=()
+    local envs=("PLANTED_SECONDS=2")
     while [ "$1" != -- ]; do envs+=("$1"); shift; done
     shift
     start=$SECONDS
-    RUN_OUTPUT=$(env PLANTED_SECONDS=2 "${envs[@]}" bash "$here/planted.sh" PLANT "$work/check.sh" "$@" 2>&1) || status=$?
+    RUN_OUTPUT=$(env "${envs[@]}" bash "$here/planted.sh" PLANT "$work/check.sh" "$@" 2>&1) || status=$?
     RUN_STATUS=$status
     RUN_TOOK=$((SECONDS - start))
 }
@@ -114,6 +214,105 @@ expect_absent() {
     fi
 }
 
+# expect_group_text TEXT WANT_MESSAGE WANT_LOG [NAME]: check a timeout with a stubbed kill.
+expect_group_text() {
+    local group_text=$1 want_message=$2 want_log=$3 name=${4:-"group text '$1'"}
+    local kill_log="$work/kill.log" want_file="$work/kill.want"
+    rm -f "$kill_log" "$work/stub.ran"
+    if [ -n "$want_log" ]; then
+        printf '%s\n' "$want_log" >"$want_file"
+    else
+        : >"$want_file"
+    fi
+    run_planted STUB_GROUP_FILE_TEXT="$group_text" KILL_LOG="$kill_log" \
+        PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-stub.sh" \
+        STUB_MARKER="$work/stub.ran" PATH="$work/stub-bin:$PATH" -- "hang:never"
+    if [ ! -f "$work/stub.ran" ]; then
+        echo "FAIL $name: stub timeout did not run" >&2
+        failed=1
+    elif [ "$RUN_STATUS" = 0 ]; then
+        echo "FAIL $name: passed, want a refusal" >&2
+        failed=1
+    elif [[ $RUN_OUTPUT != *"$want_message"* ]]; then
+        echo "FAIL $name: output lacks '$want_message': $RUN_OUTPUT" >&2
+        failed=1
+    elif [ "$RUN_TOOK" -gt 30 ]; then
+        echo "FAIL $name: took ${RUN_TOOK}s, past the 2 s bound plus the kill grace" >&2
+        failed=1
+    elif [ -f "$kill_log" ] && ! cmp -s "$want_file" "$kill_log"; then
+        echo "FAIL $name: unexpected kill log:" >&2
+        cat "$kill_log" >&2
+        failed=1
+    elif [ ! -f "$kill_log" ] && [ -s "$want_file" ]; then
+        echo "FAIL $name: kill log missing, want '$want_log'" >&2
+        failed=1
+    else
+        echo "ok   $name"
+    fi
+}
+
+# valid_pid accepts only decimal process IDs above one.
+valid_pid() {
+    [[ $1 =~ ^0*([2-9]|[1-9][0-9]+)$ ]]
+}
+
+# wait_gone PID SECONDS: true once kill -s 0 finds no process PID, polling at most SECONDS.
+wait_gone() {
+    local pid=$1 limit=$2 waited=0
+    while kill -s 0 "$pid" 2>/dev/null; do
+        if [ "$waited" -ge "$limit" ]; then
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+    return 0
+}
+
+# expect_hangchild NAME WANT_STUB [ENV=VALUE...]: assert a TERM-ignoring grandchild ends and dies.
+expect_hangchild() {
+    local name=$1 want_stub=$2 child_pid=""
+    shift 2
+    rm -f "$work/child.pid" "$work/stub.ran"
+    run_planted PLANTED_GRACE=1 CHILD_PID_FILE="$work/child.pid" STUB_MARKER="$work/stub.ran" \
+        "$@" -- "hangchild:never"
+    if [ -r "$work/child.pid" ]; then
+        child_pid=$(cat "$work/child.pid")
+    fi
+    if [ "$want_stub" = 1 ] && [ ! -f "$work/stub.ran" ]; then
+        echo "FAIL $name: stub timeout did not run" >&2
+        failed=1
+    elif [ "$want_stub" = 0 ] && [ -f "$work/stub.ran" ]; then
+        echo "FAIL $name: stub timeout ran instead of host timeout" >&2
+        failed=1
+    elif [ "$RUN_STATUS" = 0 ]; then
+        echo "FAIL $name: passed, want a refusal" >&2
+        failed=1
+    elif [ "$RUN_TOOK" -gt 15 ]; then
+        echo "FAIL $name: took ${RUN_TOOK}s, want within 15s" >&2
+        failed=1
+    elif [[ $RUN_OUTPUT != *"case hangchild of $work/check.sh did not end within 2s"* ]]; then
+        echo "FAIL $name: output lacks 'did not end within 2s': $RUN_OUTPUT" >&2
+        failed=1
+    elif [ -z "$child_pid" ]; then
+        echo "FAIL $name: grandchild wrote no pid" >&2
+        failed=1
+    elif ! valid_pid "$child_pid"; then
+        echo "FAIL $name: grandchild wrote invalid pid '$child_pid'" >&2
+        failed=1
+    elif ! wait_gone "$child_pid" 5; then
+        echo "FAIL $name: grandchild $child_pid still alive after 5s" >&2
+        failed=1
+    else
+        echo "ok   $name"
+    fi
+    if valid_pid "$child_pid" && kill -s 0 "$child_pid" 2>/dev/null; then
+        if ! kill -s KILL "$child_pid" 2>/dev/null; then
+            echo "planted_test: grandchild $child_pid exited before cleanup" >&2
+        fi
+    fi
+}
+
 expect "refused plant, clean pass" 0 "planted case bad refused: refused bad" -- "bad:refused bad"
 expect "a plant that passes is refused" 1 "case quiet passed" -- "quiet:anything"
 expect "a wrong message is refused" 1 "failed without 'other text'" -- "bad:other text"
@@ -149,5 +348,22 @@ expect_absent "Go test noise stays outside the log tail" "api-1 | noise 5" -- "g
 expect_absent "testcontainers setup log stays filtered" "Creating container for image x" -- "gotest:other text"
 # A case that hangs after its reason line ends at the bound and still shows that reason.
 expect "a hung case keeps its reason line" 1 "check: the hang reason" -- "hanglabelled:never"
+expect_hangchild "a hung grandchild ignoring TERM ends under uutils-like timeout" 1 \
+    PATH="$work/stub-bin:$PATH"
+expect_hangchild "a hung grandchild ignoring TERM ends under host timeout" 0
+expect_group_text "" "unreadable or empty group file /" "" "an empty group file is reported on stderr"
+expect_group_text 0 "invalid process group" ""
+expect_group_text 1 "invalid process group '1'" "" "process group 1 is refused without signalling"
+expect_group_text 01 "invalid process group" ""
+expect_group_text -1 "invalid process group" ""
+expect_group_text 1x "invalid process group" ""
+expect_group_text "2 3" "invalid process group" ""
+expect_group_text 2 "process group 2 was already gone" "-s KILL -- -2"
+expect_group_text 4194305 "process group 4194305 was already gone" "-s KILL -- -4194305"
+expect "PLANTED_GRACE 0 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=0 -- "bad:refused bad"
+expect "PLANTED_GRACE 601 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=601 -- "bad:refused bad"
+expect "PLANTED_GRACE abc is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=abc -- "bad:refused bad"
+expect "empty PLANTED_GRACE is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE="" -- "bad:refused bad"
+expect "PLANTED_GRACE 600 is accepted" 0 "planted case bad refused: refused bad" PLANTED_GRACE=600 -- "bad:refused bad"
 expect "no planted case is refused" 1 "no planted case" --
 exit "$failed"

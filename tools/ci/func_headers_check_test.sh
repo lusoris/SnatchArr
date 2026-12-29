@@ -42,7 +42,7 @@ expect() {
     out=$(python3 -I "$check" --root "$repo" "--base=$base" 2>&1)
     status=$?
     set -e
-    if [ "$status" -ne "$want" ] || ! printf '%s' "$out" | grep -qF -- "$text"; then
+    if [ "$status" -ne "$want" ] || ! [[ "$out" == *"$text"* ]]; then
         echo "FAIL $name: status $status (want $want), output: $out"
         failed=1
     else
@@ -202,6 +202,36 @@ edit_27() {
     sed_edit "s/@functools.cache/@functools.lru_cache/" lib.py
 }
 
+# edit_28: a Python call followed by another statement in a touched heredoc passes.
+edit_28() {
+    printf '%s\n' '' "python3 <<'PY'" 'proc.kill()' 'proc.wait(timeout=5)' 'PY' >>lib.sh
+}
+
+# edit_29: a bare call at the end of the file passes.
+edit_29() {
+    printf '%s\n' '' 'name()' >>lib.sh
+}
+
+# edit_30: a function with its opening brace on the next line needs a header.
+edit_30() {
+    printf '%s\n' '' 'next_brace()' '{' '    :' '}' >>lib.sh
+}
+
+# edit_31: blank and comment lines before the opening brace do not supply a header.
+edit_31() {
+    printf '%s\n' '' 'spaced_brace()' '' '# The body starts below.' '    {' '    :' '}' >>lib.sh
+}
+
+# edit_32: a function with a subshell body on the next line needs a header.
+edit_32() {
+    printf '%s\n' '' 'next_subshell()' '(' '    :' ')' >>lib.sh
+}
+
+# edit_33: a header before a function with its opening brace on the next line passes.
+edit_33() {
+    printf '%s\n' '' '# Documented brace function.' 'next_brace()' '{' '    :' '}' >>lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -229,6 +259,12 @@ expect "untracked name with leading space checked" 1 "shell function bare_space 
 expect "committed file with space in name in diff checked" 1 "my script.sh" edit_25
 expect "decorator-only edit of a bare Python function refused" 1 "lib.py:9: Python function deco has no docstring" edit_26
 expect "decorator-only edit of a documented Python function passes" 0 "ok (" edit_27
+expect "Python call in touched heredoc passes" 0 "func_headers_check: ok (" edit_28
+expect "bare call at end of file passes" 0 "func_headers_check: ok (" edit_29
+expect "brace on next line without header refused" 1 "shell function next_brace has no header comment" edit_30
+expect "blank and comment before brace without header refused" 1 "shell function spaced_brace has no header comment" edit_31
+expect "subshell on next line without header refused" 1 "shell function next_subshell has no header comment" edit_32
+expect "brace on next line with header passes" 0 "func_headers_check: ok (" edit_33
 
 if [ "$failed" -ne 0 ]; then
     exit 1
