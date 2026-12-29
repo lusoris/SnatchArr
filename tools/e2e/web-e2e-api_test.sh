@@ -57,10 +57,13 @@ if [ ! -s "$work/cleanup.sh" ]; then
     exit 1
 fi
 
+CLEANUP_LOG_MARKER="cleanup-log-tail-marker"
+
 # run_cleanup_case MODE EXIT_CODE CASE_DIR: executes extracted cleanup() under a 15 s timeout.
 run_cleanup_case() {
     local mode=$1 want_code=$2 case_dir=$3 start
     mkdir -p "$case_dir/logs"
+    printf '%s\n' "$CLEANUP_LOG_MARKER" >"$case_dir/logs/service.log"
     CLEANUP_STATUS=0
     CLEANUP_PID=""
     start=$SECONDS
@@ -69,17 +72,11 @@ run_cleanup_case() {
         cleanup_file=$1 mode=$2 want_code=$3 log_dir=$4 pid_file=$5 ready_file=$6
         LOG_DIR=$log_dir
         PIDS=()
-        # shellcheck disable=SC1090
+        # shellcheck disable=SC1090 # the sourced file is the cleanup() text extracted at run time.
         . "$cleanup_file"
         trap cleanup EXIT
         case "$mode" in
         empty) ;;
-        term)
-            sleep 60 >/dev/null 2>&1 &
-            child=$!
-            PIDS+=("$child")
-            printf "%s\n" "$child" >"$pid_file"
-            ;;
         crash | exited)
             child_code=0
             if [ "$mode" = "crash" ]; then child_code=3; fi
@@ -91,11 +88,12 @@ run_cleanup_case() {
             done
             ! kill -0 "$child" 2>/dev/null
             ;;
-        ignore)
+        term | ignore)
             python3 -c "import pathlib, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-pathlib.Path(sys.argv[1]).write_text(\"ok\", encoding=\"utf-8\")
-time.sleep(60)" "$ready_file" >/dev/null 2>&1 &
+handler = signal.SIG_IGN if sys.argv[1] == \"ignore\" else signal.SIG_DFL
+signal.signal(signal.SIGTERM, handler)
+pathlib.Path(sys.argv[2]).write_text(\"ok\", encoding=\"utf-8\")
+time.sleep(60)" "$mode" "$ready_file" >/dev/null 2>&1 &
             child=$!
             PIDS+=("$child")
             printf "%s\n" "$child" >"$pid_file"
@@ -115,9 +113,25 @@ time.sleep(60)" "$ready_file" >/dev/null 2>&1 &
     fi
 }
 
-# check_cleanup_status NAME MODE: verifies expected wait-status diagnostics in CLEANUP_OUT.
+# check_cleanup_log NAME WANT_CODE: verifies CLEANUP_OUT holds the log marker iff WANT_CODE is non-zero.
+check_cleanup_log() {
+    local name=$1 want_code=$2
+    if [ "$want_code" -ne 0 ] && [[ "$CLEANUP_OUT" != *"$CLEANUP_LOG_MARKER"* ]]; then
+        echo "FAIL $name: missing log marker '$CLEANUP_LOG_MARKER' in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    if [ "$want_code" -eq 0 ] && [[ "$CLEANUP_OUT" == *"$CLEANUP_LOG_MARKER"* ]]; then
+        echo "FAIL $name: unexpected log marker '$CLEANUP_LOG_MARKER' in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    echo "ok   $name"
+}
+
+# check_cleanup_status NAME MODE WANT_CODE: verifies wait-status and log-tail diagnostics in CLEANUP_OUT.
 check_cleanup_status() {
-    local name=$1 mode=$2
+    local name=$1 mode=$2 want_code=$3
     if [[ "$CLEANUP_OUT" == *"ended before SIGTERM"* ]]; then
         echo "FAIL $name: unexpected ended-before-SIGTERM line in '$CLEANUP_OUT'" >&2
         failed=1
@@ -134,7 +148,7 @@ check_cleanup_status() {
         failed=1
         return 0
     fi
-    echo "ok   $name"
+    check_cleanup_log "$name" "$want_code"
 }
 
 # expect_cleanup NAME MODE WANT_CODE: verifies bounded child exit, diagnostic lines, and handed-on status.
@@ -165,7 +179,7 @@ expect_cleanup() {
         failed=1
         return 0
     fi
-    check_cleanup_status "$name" "$mode"
+    check_cleanup_status "$name" "$mode" "$want_code"
 }
 
 expect_cleanup "cleanup with empty PIDS under set -u hands on exit 0" empty 0
