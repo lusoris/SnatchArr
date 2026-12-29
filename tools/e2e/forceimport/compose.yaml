@@ -55,6 +55,6 @@ services:
     volumes: *downloads
 
   ffmpeg:
-    image: lscr.io/linuxserver/ffmpeg:9.0.2-cli-ls86@sha256:742e17516dd4d7b76b939d774bd08f0f6b7cab8bce1c014b95ab2fb992fd0a1f
+    image: lscr.io/linuxserver/ffmpeg:9.1-cli-ls96@sha256:03edd818f750c2b144872eac9de11396efec9502fecebe4ad3491c84382dd07d
     profiles: [tools]
     volumes: *downloads
