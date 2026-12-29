@@ -50,14 +50,20 @@ GPU; it needs Docker. Two planted visual changes run first and must fail the com
 
 After an intended change to these pages, run `make web-visual-update`, look at the changed PNGs
 in the diff, and commit them with the change. The image version must equal `@playwright/test`
-in `pnpm-lock.yaml`; Renovate moves both in one pull request (group `playwright`).
+in `pnpm-lock.yaml`. That version comes from the shared set `@sveltesentio/versions`, and Renovate
+moves the set and the image in one pull request (group `web versions`). A security fix of a package
+in the set arrives with the next release of the set, not as a pull request of its own.
+
+A new image can appear before the set carries the same Playwright. The pull request then stays red
+until the next release of the set. To land an earlier set release, restore the image line in that
+pull request.
 
 ## Dependency overrides and patches
 
-[pnpm-workspace.yaml](pnpm-workspace.yaml) overrides `minimatch@<11.0.1` with `11.0.9`
+[pnpm-workspace.yaml](pnpm-workspace.yaml) overrides `minimatch@<11.0.1` with `11.0.24`
 for GHSA-g3hv-75wg-m249 (Dependabot alert #5). The dependency chain in
 [pnpm-lock.yaml](pnpm-lock.yaml) is `openapi-typescript@7.13.0` →
-`@redocly/openapi-core@1.34.20`; that Redocly release pins minimatch to `5.1.9` exactly.
+`@redocly/openapi-core@1.34.25`; that Redocly release pins minimatch to `5.1.9` exactly.
 The patch key is `@redocly/openapi-core@^1.34.20`; an exact key stops a lockfile refresh with
 `ERR_PNPM_UNUSED_PATCH`, which `tools/ci/pnpm_patch_keys_check.py` refuses.
 The [compatibility patch](patches/@redocly__openapi-core@1.34.20.patch) changes
