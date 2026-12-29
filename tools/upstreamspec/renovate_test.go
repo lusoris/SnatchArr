@@ -7,7 +7,9 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"regexp"
 	"regexp/syntax"
@@ -512,7 +514,7 @@ func planted(t *testing.T, text, old, replacement string) string {
 	return strings.Replace(text, old, replacement, 1)
 }
 
-// forSpecs reports whether rule applies to the custom managers.
+// forSpecs reports whether rule names the custom managers; the planted defects find their rule by it.
 func forSpecs(rule packageRule) bool { return slices.Contains(rule.MatchManagers, customRegex) }
 
 // renovateCase is one defect: change plants it in the configuration and in the manager that reads
@@ -852,6 +854,7 @@ func sharedSetVersion(workspace []byte) (string, error) {
 // It knows a plain name, "/pattern/" and "name/**", and returns an error for every other form.
 // Renovate compares names and globs without regard to case.
 func selectorMatches(selector []string, name string) (bool, error) {
+	const special = `!*?[{(\`
 	matched := len(selector) == 0
 	for _, entry := range selector {
 		pattern, isPattern := strings.CutPrefix(entry, "/")
@@ -864,9 +867,9 @@ func selectorMatches(selector []string, name string) (bool, error) {
 				return false, fmt.Errorf("selector %q: %w", entry, err)
 			}
 			matched = matched || compiled.MatchString(name)
-		case isTree && !isPattern && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, "!*?[{"):
+		case isTree && !isPattern && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, special):
 			matched = matched || strings.HasPrefix(strings.ToLower(name), strings.ToLower(prefix))
-		case strings.ContainsAny(entry, "!*?[{") || isPattern:
+		case strings.ContainsAny(entry, special) || isPattern:
 			return false, fmt.Errorf("selector %q has a form this test does not read", entry)
 		default:
 			matched = matched || strings.EqualFold(entry, name)
@@ -875,20 +878,30 @@ func selectorMatches(selector []string, name string) (bool, error) {
 	return matched, nil
 }
 
+// takesCustomManagers reports whether rule applies to them, whatever form names them. It
+// refuses "regex", the name these managers had before Renovate called them custom.regex.
+func takesCustomManagers(rule packageRule) (bool, error) {
+	if slices.Contains(rule.MatchManagers, "regex") {
+		return false, errors.New(`matchManagers names "regex"; want custom.regex`)
+	}
+	return selectorMatches(rule.MatchManagers, customRegex)
+}
+
 // lastGroupAndType returns the group and the commit type of the last rules that set them for a
 // dependency a custom manager reads from file.
 func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string, err error) {
 	for _, rule := range config.PackageRules {
-		if len(rule.MatchManagers) != 0 && !forSpecs(rule) || !rule.GroupName.set && !rule.SemanticCommitType.set {
+		if !rule.GroupName.set && !rule.SemanticCommitType.set {
 			continue
 		}
+		byManager, managerErr := takesCustomManagers(rule)
 		byFile, fileErr := selectorMatches(rule.MatchFileNames, file)
 		byDependency, depErr := selectorMatches(rule.MatchDepNames, dependency)
 		byPackage, packageErr := selectorMatches(rule.MatchPackageNames, dependency)
-		if err := cmp.Or(fileErr, depErr, packageErr); err != nil {
+		if err := cmp.Or(managerErr, fileErr, depErr, packageErr); err != nil {
 			return "", "", err
 		}
-		if !byFile || !byDependency || !byPackage {
+		if !byManager || !byFile || !byDependency || !byPackage {
 			continue
 		}
 		if len(rule.unread) != 0 {
@@ -958,19 +971,15 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 	return problems
 }
 
-// TestRenovateMovesTheSharedSet checks the committed configuration and refuses one that does not
-// capture the pin, groups the set elsewhere, gives its update no release or leaves the lockfile behind.
-func TestRenovateMovesTheSharedSet(t *testing.T) {
-	t.Parallel()
-	text, _, _ := committed(t)
-	workspace, err := os.ReadFile("../../web/pnpm-workspace.yaml")
-	if err != nil {
-		t.Fatalf("read web/pnpm-workspace.yaml: %v", err)
-	}
-	for name, tc := range map[string]struct {
-		old, replacement string
-		want             int
-	}{
+// sharedSetCase replaces old in renovate.json and names the number of problems that must follow.
+type sharedSetCase struct {
+	old, replacement string
+	want             int
+}
+
+// sharedSetCases changes the settings the "web versions" group and its pin stand on.
+func sharedSetCases() map[string]sharedSetCase {
+	return map[string]sharedSetCase{
 		"the committed configuration": {"", "", 0},
 		"planted pattern":             {"(?<depName>@sveltesentio/versions)", "(?<depName>@sveltesentio/version)", 1},
 		"planted group":               {`"web versions"`, `"npm non-major"`, 2},
@@ -980,12 +989,26 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
 `, 2},
 		"planted commit type":   {`"semanticCommitType": "fix"`, `"semanticCommitType": "chore"`, 1},
 		"planted lockfile step": {`"pnpmDedupe"`, `"npmDedupe"`, 1},
+		"planted package name that shuts the group out": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["unrelated-package"]`, 3},
+		"planted matcher this test does not read": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchDatasources": ["docker"]`, 1},
+		"planted tree that starts with a slash": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["/@sveltesentio/**"]`, 1},
+		"planted alternatives in brackets": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["@(unrelated|package)"]`, 1},
+		"planted selector of an unknown form": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["!unrelated-package"]`, 1},
+	}
+}
+
+// laterGroupCases adds a rule behind the "web versions" one; Renovate lets the last match win.
+func laterGroupCases() map[string]sharedSetCase {
+	return map[string]sharedSetCase{
 		"planted later group": {`"groupName": "web versions"
     },`, `"groupName": "web versions"
     },
     {"matchManagers": ["custom.regex"], "groupName": "upstream specs"},`, 2},
-		"planted package name that shuts the group out": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchPackageNames": ["unrelated-package"]`, 3},
 		"planted later group by package pattern": {`"groupName": "web versions"
     },`, `"groupName": "web versions"
     },
@@ -1002,13 +1025,33 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
     },`, `"groupName": "web versions"
     },
     {"matchFileNames": ["web/**"], "groupName": "web"},`, 2},
-		"planted matcher this test does not read": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchDatasources": ["docker"]`, 1},
-		"planted tree that starts with a slash": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchPackageNames": ["/@sveltesentio/**"]`, 1},
-		"planted selector of an unknown form": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchPackageNames": ["!unrelated-package"]`, 1},
-	} {
+		"planted later group by manager pattern": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchManagers": ["/^custom\\./"], "groupName": "upstream specs"},`, 2},
+		"planted later group for another manager": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchManagers": ["npm", "/^docker/"], "groupName": "upstream specs"},`, 0},
+		"planted later group by the old manager name": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchManagers": ["regex"], "groupName": "upstream specs"},`, 1},
+	}
+}
+
+// TestRenovateMovesTheSharedSet checks the committed configuration and refuses one that does not
+// capture the pin, groups the set elsewhere, gives its update no release or leaves the lockfile behind.
+func TestRenovateMovesTheSharedSet(t *testing.T) {
+	t.Parallel()
+	text, _, _ := committed(t)
+	workspace, err := os.ReadFile("../../web/pnpm-workspace.yaml")
+	if err != nil {
+		t.Fatalf("read web/pnpm-workspace.yaml: %v", err)
+	}
+	cases := sharedSetCases()
+	maps.Copy(cases, laterGroupCases())
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			planted := strings.ReplaceAll(string(text), tc.old, tc.replacement)
@@ -1177,7 +1220,14 @@ func checkEngineGroup(t *testing.T, cfg renovateConfig, path string) {
 	t.Helper()
 	var group string
 	for _, rule := range cfg.PackageRules {
-		if rule.GroupName.text != "" && (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, path, []string{engineDependency}) {
+		if !rule.GroupName.set {
+			continue
+		}
+		byManager, err := takesCustomManagers(rule)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		if byManager && digestRuleMatches(rule, path, []string{engineDependency}) {
 			group = rule.GroupName.text
 		}
 	}
