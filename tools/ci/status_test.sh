@@ -68,6 +68,17 @@ check_case "status before another job without a pin comment" 0 "$got" "matches t
 accepted=$((accepted + 1))
 echo "ok   status before another job without a pin comment"
 
+awk '{ sub(/^  # Other jobs$/, "# Other jobs"); print }' "$WORK/ci.yml" > "$WORK/comment.yml"
+if cmp -s "$WORK/ci.yml" "$WORK/comment.yml"; then
+  echo "FAIL column 0 comment: the planted edit changed nothing" >&2
+  exit 1
+fi
+got=0
+out="$(sh "$STATUS_SH" "$WORK/comment.yml" 2>&1)" || got=$?
+check_case "column 0 comment between jobs" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   column 0 comment between jobs"
+
 awk '/^    name: Trivy / { print "    name: Scan \044{{ matrix.x }}"; next } { print }' \
   "$WORKFLOW" > "$WORK/ci.yml"
 if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
@@ -97,6 +108,40 @@ refuses_byte "carriage return in comment" "$(printf '    # x\015    continue-on-
 refuses_byte "U+0085 in name" "$(printf '    name: Trivy\302\205    continue-on-error: true')"
 refuses_byte "U+2028 in comment" "$(printf '    # x\342\200\250    continue-on-error: true')"
 refuses_byte "tab in name" "$(printf '    name: Trivy\011scan')"
+
+workflow_lines="$(awk 'END { print NR }' "$WORKFLOW")"
+refuses_block() {
+  expected="line $((workflow_lines + $2)): jobs must be the last top-level key and no value may go on in column 0. Use exactly one jobs: line."
+  refuses "$1" "$expected" "$3"
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL $1: expected only the jobs rule and line number" >&2
+    exit 1
+  fi
+}
+
+# Move logos after status and put a job after the continued value.
+# shellcheck disable=SC2016 # $0 is the awk record.
+HIDDEN_JOB='
+  /^  [A-Za-z0-9_-]+:$/ { logos = /^  logos:$/ }
+  logos { saved = saved $0 "\n"; next }
+  { print }
+  END {
+    printf "%s", saved
+    print ENVIRON["ENV_LINES"]
+    print "  hidden:"
+    print "    runs-on: ubuntu-26.04"
+    print "    steps:"
+    print "      - run: echo hidden"
+  }'
+ENV_LINES='    env: {A: b,
+}' refuses_block "job after a flow mapping" 2 "$HIDDEN_JOB"
+ENV_LINES='    env:
+      A: "b
+c"' refuses_block "job after quoted text" 3 "$HIDDEN_JOB"
+refuses_block "second jobs line" 1 '{ print } END { print "jobs:" }'
+refuses_block "top-level key after jobs" 1 '{ print } END { print "run-name: CI" }'
+refuses_block "document marker after jobs" 1 '{ print } END { print "---" }'
+refuses_block "missing jobs line" 0 '!/^jobs:$/'
 
 UNREADABLE="jobs: unreadable line:"
 refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \

@@ -58,10 +58,24 @@ check_ascii() {
   esac
 }
 
+# Keep every job in view through the end of the file.
+check_jobs_block() {
+  awk '
+    function refuse(line) {
+      print "line " line ": jobs must be the last top-level key and no value may go on in column 0. Use exactly one jobs: line."
+      exit 1
+    }
+    !in_jobs { in_jobs = ($0 == "jobs:"); next }
+    /^($|[ #])/ { next }
+    { refuse(NR) }
+    END { if (!in_jobs) refuse(NR + 1) }
+  ' "$1" >&2
+}
+
 # workflow_jobs FILE: "<job>|<job-level if expression>" per job of the workflow.
 workflow_jobs() {
   awk '
-    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    /^jobs:$/ { in_jobs = 1; next }
     in_jobs && /^  [A-Za-z0-9_-]+:$/ {
       if (job != "") print job "|" cond
       job = substr($0, 3, length($0) - 3); cond = ""
@@ -88,7 +102,7 @@ check_job_keys() {
       expr = index(value, "\044{{")
       return expr && substr(value, 1, expr - 1) == substr("CI success", 1, expr - 1)
     }
-    /^[^ #]/ { end_job(); in_jobs = ($0 == "jobs:"); next }
+    /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^ *(#|$)/ { next }
     /^  [A-Za-z0-9_-]+:$/ {
       end_job()
@@ -125,7 +139,7 @@ check_job_keys() {
 # status_needs FILE: the jobs the status job needs, one per line.
 status_needs() {
   awk '
-    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^[[:space:]]*(#|$)/ { next }
     /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); in_needs = 0; next }
     in_status && /^    needs:$/ { in_needs = 1; next }
@@ -137,9 +151,10 @@ status_needs() {
 # first_steps FILE: "<job>|<name of its first step>" per job of the workflow.
 first_steps() {
   awk '
-    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
-    in_jobs && /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_steps = 0; seen = 0; next }
-    in_jobs && job != "" && !seen && /^    uses: \.\// {
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || /^#/ { next }
+    /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_steps = 0; seen = 0; next }
+    job != "" && !seen && /^    uses: \.\// {
       file = substr($0, 13)
       while ((getline line < file) > 0) {
         if (line ~ /^      - /) {
@@ -152,7 +167,7 @@ first_steps() {
       close(file)
       next
     }
-    in_jobs && job != "" && /^    steps:$/ { in_steps = 1; next }
+    job != "" && /^    steps:$/ { in_steps = 1; next }
     # Read the name after &stop-draft and reuse it for *stop-draft.
     anchored != "" {
       step = $0
@@ -172,11 +187,11 @@ first_steps() {
 # Hold blank lines and job comments until another line places them inside the job.
 status_job() {
   awk '
-    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    /^jobs:$/ { in_jobs = 1; next }
     !in_jobs { next }
     /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); pending = "" }
     !in_status { next }
-    /^[[:blank:]]*$/ || /^  #/ { pending = pending $0 "\n"; next }
+    /^[[:blank:]]*$/ || /^(  )?#/ { pending = pending $0 "\n"; next }
     { printf "%s", pending; pending = "" }
     in_needs && /^      - / {
       if (items++ == 0) print "      - JOBS"
@@ -319,6 +334,7 @@ EOF
 check_workflow() {
   file="$1"
   check_ascii "$file" || return 1
+  check_jobs_block "$file" || return 1
   jobs="$(workflow_jobs "$file")"
   needs="$(status_needs "$file")"
   steps="$(first_steps "$file")"
