@@ -80,6 +80,24 @@ check_case "matrix after a distinct name" 0 "$got" "matches the rule table" "$ou
 accepted=$((accepted + 1))
 echo "ok   matrix after a distinct name"
 
+ASCII="only plain ASCII text is read"
+trivy_line="$(awk '/^    name: Trivy / { print NR; exit }' "$WORKFLOW")"
+refuses_byte() {
+  expected="line $trivy_line: $ASCII"
+  TRIVY_TEXT="$2" refuses "$1" "$expected" \
+    '/^    name: Trivy / { print ENVIRON["TRIVY_TEXT"]; next } { print }'
+  if [ "$out" != "$expected" ]; then
+    echo "FAIL $1: expected just the line number and the ASCII rule" >&2
+    exit 1
+  fi
+}
+
+refuses_byte "carriage return in name" "$(printf '    name: Trivy\015    continue-on-error: true')"
+refuses_byte "carriage return in comment" "$(printf '    # x\015    continue-on-error: true')"
+refuses_byte "U+0085 in name" "$(printf '    name: Trivy\302\205    continue-on-error: true')"
+refuses_byte "U+2028 in comment" "$(printf '    # x\342\200\250    continue-on-error: true')"
+refuses_byte "tab in name" "$(printf '    name: Trivy\011scan')"
+
 UNREADABLE="jobs: unreadable line:"
 refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \
   '{ print } /^  trivy:$/ { print "    \"continue\\u002don-error\": true" }'
@@ -93,9 +111,9 @@ refuses "merged continue-on-error" "$UNREADABLE     <<: {continue-on-error: true
   '{ print } /^  trivy:$/ { print "    <<: {continue-on-error: true}" }'
 refuses "quoted merge key" "$UNREADABLE     \"<<\": {continue-on-error: true}" \
   '{ print } /^  trivy:$/ { print "    \"<<\": {continue-on-error: true}" }'
-refuses "tab indent" "$UNREADABLE$(printf ' \tname: Trivy')" \
+refuses "tab indent" "$ASCII" \
   '/^    name: Trivy / { print "\tname: Trivy"; next } { print }'
-refuses "tab after five spaces" "$UNREADABLE$(printf '      \t- run: true')" \
+refuses "tab after five spaces" "$ASCII" \
   '{ print } /^    steps:$/ && !seen++ { print "     \t- run: true" }'
 refuses "one space indent" "$UNREADABLE  env:" \
   '{ print } /^  trivy:$/ { print " env:" }'

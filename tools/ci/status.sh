@@ -7,7 +7,7 @@
 #
 #   tools/ci/status.sh WORKFLOW
 #
-# Exit status: 0 passed, 1 refused, 2 usage. Needs awk.
+# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, grep, cut and sort.
 set -eu
 
 # One job per line with what selects it: "always", "commits" (the condition of job commits),
@@ -46,6 +46,18 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
+# Keep only the first line number. Only grep exit 1 means no match.
+check_ascii() {
+  bad_line="$({
+    LC_ALL=C grep -an -m 1 '[^ -~]' "$1" || [ "$?" -eq 1 ] || echo error
+  } | LC_ALL=C cut -d: -f1)" || return 1
+  case "$bad_line" in
+    '') return 0 ;;
+    error) return 1 ;;
+    *) echo "line $bad_line: only plain ASCII text is read" >&2; return 1 ;;
+  esac
+}
+
 # workflow_jobs FILE: "<job>|<job-level if expression>" per job of the workflow.
 workflow_jobs() {
   awk '
@@ -76,20 +88,19 @@ check_job_keys() {
       expr = index(value, "\044{{")
       return expr && substr(value, 1, expr - 1) == substr("CI success", 1, expr - 1)
     }
-    /^[^[:blank:]#]/ { end_job(); in_jobs = ($0 == "jobs:"); next }
-    !in_jobs || /^[[:blank:]]*(#|$)/ { next }
+    /^[^ #]/ { end_job(); in_jobs = ($0 == "jobs:"); next }
+    !in_jobs || /^ *(#|$)/ { next }
     /^  [A-Za-z0-9_-]+:$/ {
       end_job()
       job = substr($0, 3, length($0) - 3)
       next
     }
-    /^ *\t/ { unreadable($0); next }
     /^     / {
       if (key == "") unreadable($0)
       else if (key == "name" || key == "if") one_line()
       next
     }
-    /^    continue-on-error[[:blank:]]*:/ {
+    /^    continue-on-error *:/ {
       refuse("job " job ": continue-on-error hides its failure from the status job")
       next
     }
@@ -101,7 +112,7 @@ check_job_keys() {
       key = substr($1, 1, length($1) - 1)
       if (key != "name" && key != "if") next
       value = $0
-      sub(/^    (name|if):[[:blank:]]*/, "", value)
+      sub(/^    (name|if): */, "", value)
       if (value ~ /^($|#|[>|])/) one_line()
       else if (key == "name" && job != "status" && reserved(value))
         refuse("job " job ": only the status job may be called CI success")
@@ -307,6 +318,7 @@ EOF
 # check_workflow WORKFLOW: refuses a CI workflow that does not match the rule table.
 check_workflow() {
   file="$1"
+  check_ascii "$file" || return 1
   jobs="$(workflow_jobs "$file")"
   needs="$(status_needs "$file")"
   steps="$(first_steps "$file")"
