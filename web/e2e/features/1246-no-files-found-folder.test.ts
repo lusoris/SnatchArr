@@ -111,14 +111,42 @@ async function sweep(page: Page, csrf: string, instanceId: string): Promise<void
 	expect(res.status()).toBe(204);
 }
 
+// Delete any created instances, close all started stubs, and record any errors in order.
+async function cleanupQueueTest(
+	page: Page,
+	csrf: string,
+	instanceIds: readonly string[],
+	stubs: readonly StubHandle[],
+	errors: unknown[]
+): Promise<void> {
+	if (instanceIds.length > 0) {
+		try {
+			await deleteRows(page, csrf, 'instances', instanceIds);
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+	for (const stub of stubs) {
+		try {
+			await stub.close();
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+}
+
 // 1246: output visibility decides whether the no-files message may strike or remove.
 test('1246: no-files items act only when the parent lists the job folder', async ({ page }) => {
 	const csrf = await signIn(page);
 	const suffix = uniqueSuffix();
-	const listed = await startQueueStub(true);
-	const missing = await startQueueStub(false);
+	const stubs: StubHandle[] = [];
 	const instanceIds: string[] = [];
+	const errors: unknown[] = [];
 	try {
+		const listed = await startQueueStub(true);
+		stubs.push(listed.stub);
+		const missing = await startQueueStub(false);
+		stubs.push(missing.stub);
 		for (const [label, stub] of [
 			['listed', listed],
 			['missing', missing]
@@ -148,9 +176,10 @@ test('1246: no-files items act only when the parent lists the job folder', async
 		expect(listed.deletes).toEqual([1]);
 		expect((await missingStrikes.json()).length).toBe(0);
 		expect(missing.deletes).toEqual([]);
+	} catch (err) {
+		errors.push(err);
 	} finally {
-		await deleteRows(page, csrf, 'instances', instanceIds);
-		await listed.stub.close();
-		await missing.stub.close();
+		await cleanupQueueTest(page, csrf, instanceIds, stubs, errors);
 	}
+	if (errors.length > 0) throw errors[0];
 });

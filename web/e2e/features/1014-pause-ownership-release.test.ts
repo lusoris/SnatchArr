@@ -205,20 +205,91 @@ async function waitForObservations(stub: PriorityStub, minimum: number): Promise
 		.toBeGreaterThanOrEqual(minimum);
 }
 
-// Deletes created rows and closes every stub even when an assertion fails.
+// Lists download clients and merges rows ending in this test's suffix with known IDs.
+async function collectClientIds(
+	page: Page,
+	suffix: string,
+	knownIds: readonly string[]
+): Promise<string[]> {
+	const ids = new Set(knownIds);
+	const response = await page.request.get('/api/v1/download-clients', {
+		timeout: REQUEST_TIMEOUT_MS
+	});
+	expect(response.status(), `list download-clients: ${await response.text()}`).toBe(200);
+	const clients = (await response.json()) as DownloadClientRow[];
+	for (const client of clients) {
+		if (client.name.endsWith(suffix)) ids.add(client.id);
+	}
+	return [...ids];
+}
+
+// Deletes created download-client and instance rows, continuing when an earlier step fails.
+async function deleteCreatedRows(
+	page: Page,
+	csrf: string,
+	suffix: string,
+	instanceIds: readonly string[],
+	clientIds: readonly string[]
+): Promise<void> {
+	if (!csrf) return;
+	const errors: unknown[] = [];
+	let allClientIds = [...new Set(clientIds)];
+	try {
+		allClientIds = await collectClientIds(page, suffix, clientIds);
+	} catch (err) {
+		errors.push(err);
+	}
+	if (allClientIds.length > 0) {
+		try {
+			await deleteRows(page, csrf, 'download-clients', allClientIds);
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+	if (instanceIds.length > 0) {
+		try {
+			await deleteRows(page, csrf, 'instances', [...new Set(instanceIds)]);
+		} catch (err) {
+			errors.push(err);
+		}
+	}
+	if (errors.length > 0) throw errors[0];
+}
+
+// Closes every started stub and throws an AggregateError when any close rejects.
+async function closeStubs(stubs: readonly StubHandle[]): Promise<void> {
+	const settled = await Promise.allSettled(stubs.map((stub) => stub.close()));
+	const reasons: unknown[] = [];
+	for (const result of settled) {
+		if (result.status === 'rejected') reasons.push(result.reason);
+	}
+	if (reasons.length > 0) {
+		throw new AggregateError(reasons, 'failed to close test stubs');
+	}
+}
+
+// Deletes created rows and closes every stub even when an assertion or close fails.
 async function cleanup(
 	page: Page,
 	csrf: string,
-	instanceIds: string[],
-	clientIds: string[],
-	stubs: StubHandle[]
+	suffix: string,
+	instanceIds: readonly string[],
+	clientIds: readonly string[],
+	stubs: readonly StubHandle[]
 ): Promise<void> {
+	const errors: unknown[] = [];
 	try {
-		if (clientIds.length > 0) await deleteRows(page, csrf, 'download-clients', clientIds);
-		if (instanceIds.length > 0) await deleteRows(page, csrf, 'instances', instanceIds);
-	} finally {
-		await Promise.allSettled(stubs.map((stub) => stub.close()));
+		await deleteCreatedRows(page, csrf, suffix, instanceIds, clientIds);
+	} catch (err) {
+		errors.push(err);
 	}
+	try {
+		await closeStubs(stubs);
+	} catch (err) {
+		errors.push(err);
+	}
+	if (errors.length === 1) throw errors[0];
+	if (errors.length > 1) throw new AggregateError(errors, 'cleanup failed');
 }
 
 // Create both discovery instances, import their clients and return the discovered rows.
@@ -285,13 +356,22 @@ test('1014: a manual resume releases SnatchArr pause ownership', async ({ page }
 	const suffix = uniqueSuffix();
 	const highCategory = `e2e-1014-high-${suffix}`;
 	const lowCategory = `e2e-1014-low-${suffix}`;
-	const qbit = await startPriorityStub(highCategory, lowCategory);
-	const highDiscovery = await startDiscoveryStub(qbit.url, `e2e-1014-high-${suffix}`, highCategory);
-	const lowDiscovery = await startDiscoveryStub(qbit.url, `e2e-1014-low-${suffix}`, lowCategory);
 	let csrf = '';
+	const stubs: StubHandle[] = [];
 	const instanceIds: string[] = [];
 	const clientIds: string[] = [];
+	const errors: unknown[] = [];
 	try {
+		const qbit = await startPriorityStub(highCategory, lowCategory);
+		stubs.push(qbit);
+		const highDiscovery = await startDiscoveryStub(
+			qbit.url,
+			`e2e-1014-high-${suffix}`,
+			highCategory
+		);
+		stubs.push(highDiscovery);
+		const lowDiscovery = await startDiscoveryStub(qbit.url, `e2e-1014-low-${suffix}`, lowCategory);
+		stubs.push(lowDiscovery);
 		csrf = await signIn(page);
 		const discovered = await seedDiscovered(
 			page,
@@ -309,7 +389,14 @@ test('1014: a manual resume releases SnatchArr pause ownership', async ({ page }
 		for (const client of discovered) await enableAct(page, csrf, client);
 		await waitForObservations(qbit, beforeAct + 2);
 		await checkRelease(qbit);
+	} catch (err) {
+		errors.push(err);
 	} finally {
-		await cleanup(page, csrf, instanceIds, clientIds, [qbit, highDiscovery, lowDiscovery]);
+		try {
+			await cleanup(page, csrf, suffix, instanceIds, clientIds, stubs);
+		} catch (err) {
+			errors.push(err);
+		}
 	}
+	if (errors.length > 0) throw errors[0];
 });

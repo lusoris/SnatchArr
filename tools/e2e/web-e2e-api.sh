@@ -74,12 +74,38 @@ FAKE_KEY=fake-api-key-0123456789
 LOG_DIR=$(mktemp -d)
 PIDS=()
 
+# cleanup stops every started service within 10 s, prints logs on failure, and preserves exit status.
 cleanup() {
-    local code=$? pid
-    for pid in "${PIDS[@]}"; do
-        if kill "$pid" 2>/dev/null && ! wait "$pid" 2>/dev/null; then
-            :
+    local code=$? pid start tries=0 alive status
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+        if kill -0 "$pid" 2>/dev/null && ! kill -TERM "$pid" 2>/dev/null; then
+            echo "web-e2e-api: service pid $pid ended before SIGTERM" >&2
         fi
+    done
+    start=$SECONDS
+    while [ "$tries" -lt 50 ] && [ $((SECONDS - start)) -lt 10 ]; do
+        alive=0
+        for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+            if kill -0 "$pid" 2>/dev/null; then
+                alive=1
+                break
+            fi
+        done
+        [ "$alive" -eq 1 ] || break
+        sleep 0.2
+        tries=$((tries + 1))
+    done
+    for pid in ${PIDS[@]+"${PIDS[@]}"}; do
+        if kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null; then
+            echo "web-e2e-api: sent SIGKILL to pid $pid after 10 s" >&2
+        fi
+        status=0
+        wait "$pid" 2>/dev/null || status=$?
+        # 143 = ended on SIGTERM, 137 = on SIGKILL.
+        case "$status" in
+            0 | 137 | 143) ;;
+            *) echo "web-e2e-api: service pid $pid ended with status $status" >&2 ;;
+        esac
     done
     if [ "$code" -ne 0 ]; then
         echo "web-e2e-api: FAILED (exit $code); last log lines:" >&2

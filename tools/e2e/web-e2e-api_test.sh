@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: 2026 lusoris
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Self-test of the start of tools/e2e/web-e2e-api.sh: which database it uses and which ports it
-# picks. Needs neither Docker nor Postgres: a stub `docker` records that it was called, and every
-# other case ends at the port check, before the first service starts.
+# Self-test of tools/e2e/web-e2e-api.sh: which database it uses, which ports it picks, and how
+# cleanup() bounds child shutdown and hands on the exit status. Needs neither Docker nor Postgres:
+# a stub `docker` records that it was called, and the launcher cases end before the first service
+# starts.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -49,5 +50,129 @@ expect "second API port defaults above the first" \
 expect "second gRPC port defaults above the first" \
     '^web-e2e-api: port 28192 is chosen for both jellyfin_api and jellyfin_grpc$' \
     SMOKE_DSN=$one SMOKE_JELLYFIN_DSN=$two SMOKE_GRPC_PORT=28191 SMOKE_JELLYFIN_API_PORT=28192
+
+sed -n '/^cleanup() {/,/^}/p' "$script_dir/web-e2e-api.sh" >"$work/cleanup.sh"
+if [ ! -s "$work/cleanup.sh" ]; then
+    echo "FAIL extract cleanup(): function not found in web-e2e-api.sh" >&2
+    exit 1
+fi
+
+# run_cleanup_case MODE EXIT_CODE CASE_DIR: executes extracted cleanup() under a 15 s timeout.
+run_cleanup_case() {
+    local mode=$1 want_code=$2 case_dir=$3 start
+    mkdir -p "$case_dir/logs"
+    CLEANUP_STATUS=0
+    CLEANUP_PID=""
+    start=$SECONDS
+    CLEANUP_OUT=$(timeout 15 bash -c '
+        set -euo pipefail
+        cleanup_file=$1 mode=$2 want_code=$3 log_dir=$4 pid_file=$5 ready_file=$6
+        LOG_DIR=$log_dir
+        PIDS=()
+        # shellcheck disable=SC1090
+        . "$cleanup_file"
+        trap cleanup EXIT
+        case "$mode" in
+        empty) ;;
+        term)
+            sleep 60 >/dev/null 2>&1 &
+            child=$!
+            PIDS+=("$child")
+            printf "%s\n" "$child" >"$pid_file"
+            ;;
+        crash | exited)
+            child_code=0
+            if [ "$mode" = "crash" ]; then child_code=3; fi
+            (exit "$child_code") >/dev/null 2>&1 &
+            child=$!; PIDS+=("$child"); printf "%s\n" "$child" >"$pid_file"
+            tries=0
+            while kill -0 "$child" 2>/dev/null && [ "$tries" -lt 50 ]; do
+                sleep 0.1; tries=$((tries + 1))
+            done
+            ! kill -0 "$child" 2>/dev/null
+            ;;
+        ignore)
+            python3 -c "import pathlib, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pathlib.Path(sys.argv[1]).write_text(\"ok\", encoding=\"utf-8\")
+time.sleep(60)" "$ready_file" >/dev/null 2>&1 &
+            child=$!
+            PIDS+=("$child")
+            printf "%s\n" "$child" >"$pid_file"
+            tries=0
+            while [ ! -f "$ready_file" ] && [ "$tries" -lt 50 ]; do
+                sleep 0.1
+                tries=$((tries + 1))
+            done
+            [ -f "$ready_file" ]
+            ;;
+        esac
+        exit "$want_code"
+    ' _ "$work/cleanup.sh" "$mode" "$want_code" "$case_dir/logs" "$case_dir/pid" "$case_dir/ready" 2>&1) || CLEANUP_STATUS=$?
+    CLEANUP_ELAPSED=$((SECONDS - start))
+    if [ -f "$case_dir/pid" ]; then
+        CLEANUP_PID=$(cat "$case_dir/pid")
+    fi
+}
+
+# check_cleanup_status NAME MODE: verifies expected wait-status diagnostics in CLEANUP_OUT.
+check_cleanup_status() {
+    local name=$1 mode=$2
+    if [[ "$CLEANUP_OUT" == *"ended before SIGTERM"* ]]; then
+        echo "FAIL $name: unexpected ended-before-SIGTERM line in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    if [ "$mode" = "crash" ]; then
+        if [ -z "$CLEANUP_PID" ] || [[ "$CLEANUP_OUT" != *"web-e2e-api: service pid $CLEANUP_PID ended with status 3"* ]]; then
+            echo "FAIL $name: missing status 3 line naming pid $CLEANUP_PID in '$CLEANUP_OUT'" >&2
+            failed=1
+            return 0
+        fi
+    elif [[ "$CLEANUP_OUT" == *"ended with status"* ]]; then
+        echo "FAIL $name: unexpected ended-with-status line in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    echo "ok   $name"
+}
+
+# expect_cleanup NAME MODE WANT_CODE: verifies bounded child exit, diagnostic lines, and handed-on status.
+expect_cleanup() {
+    local name=$1 mode=$2 want_code=$3 case_dir
+    case_dir=$(mktemp -d "$work/case.XXXXXX")
+    run_cleanup_case "$mode" "$want_code" "$case_dir"
+    if [ -n "$CLEANUP_PID" ] && kill -0 "$CLEANUP_PID" 2>/dev/null; then
+        echo "FAIL $name: child pid $CLEANUP_PID still alive after cleanup" >&2
+        if ! kill -KILL "$CLEANUP_PID" 2>/dev/null; then
+            echo "web-e2e-api_test: child pid $CLEANUP_PID ended before SIGKILL" >&2
+        fi
+        failed=1
+        return 0
+    fi
+    if [ "$CLEANUP_STATUS" -ne "$want_code" ] || [ "$CLEANUP_ELAPSED" -ge 15 ] || [ -e "$case_dir/logs" ]; then
+        echo "FAIL $name: status $CLEANUP_STATUS (want $want_code), ${CLEANUP_ELAPSED}s (<15s), out '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    if [ "$mode" = "ignore" ] && [[ "$CLEANUP_OUT" != *"KILL"* || "$CLEANUP_OUT" != *"$CLEANUP_PID"* ]]; then
+        echo "FAIL $name: missing KILL line naming pid $CLEANUP_PID in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    if [ "$mode" != "ignore" ] && [[ "$CLEANUP_OUT" == *"KILL"* ]]; then
+        echo "FAIL $name: unexpected KILL line in '$CLEANUP_OUT'" >&2
+        failed=1
+        return 0
+    fi
+    check_cleanup_status "$name" "$mode"
+}
+
+expect_cleanup "cleanup with empty PIDS under set -u hands on exit 0" empty 0
+expect_cleanup "cleanup with TERM-responsive child gets no KILL line" term 0
+expect_cleanup "cleanup hands on non-zero exit code without KILL line" term 7
+expect_cleanup "cleanup kills TERM-ignoring child inside 15 s and hands on exit code" ignore 5
+expect_cleanup "cleanup stays quiet when child already ended with status 0" exited 0
+expect_cleanup "cleanup reports child that ended with status 3 and hands on exit 0" crash 0
 
 exit "$failed"

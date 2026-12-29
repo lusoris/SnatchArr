@@ -147,14 +147,16 @@ test('993: Lidarr missing tracks are blocklisted without a ManualImport command'
 	const csrf = await signIn(page);
 	const suffix = uniqueSuffix();
 	const fake = await startLidarrStub();
-	const instanceId = await createRow(page, csrf, 'instances', {
-		name: `e2e-993-lidarr-${suffix}`,
-		kind: 'lidarr',
-		base_url: fake.stub.url,
-		api_key: 'fake-api-key-0123456789',
-		enabled: true
-	});
+	let instanceId = '';
+	const errors: unknown[] = [];
 	try {
+		instanceId = await createRow(page, csrf, 'instances', {
+			name: `e2e-993-lidarr-${suffix}`,
+			kind: 'lidarr',
+			base_url: fake.stub.url,
+			api_key: 'fake-api-key-0123456789',
+			enabled: true
+		});
 		await setBrokenPolicy(page, csrf, instanceId);
 		const sweep = await page.request.post(`/api/v1/instances/${instanceId}/queue/sweep`, {
 			headers: { 'X-CSRF-Token': csrf },
@@ -165,8 +167,19 @@ test('993: Lidarr missing tracks are blocklisted without a ManualImport command'
 			{ blocklist: true, removeFromClient: true, skipRedownload: false }
 		]);
 		expect(fake.commands).not.toContain('ManualImport');
+	} catch (err) {
+		errors.push(err);
 	} finally {
-		await deleteRows(page, csrf, 'instances', [instanceId]);
-		await fake.stub.close();
+		try {
+			if (instanceId) await deleteRows(page, csrf, 'instances', [instanceId]);
+		} catch (err) {
+			errors.push(err);
+		}
+		try {
+			await fake.stub.close();
+		} catch (err) {
+			errors.push(err);
+		}
 	}
+	if (errors.length > 0) throw errors[0];
 });

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-// covers: #1017 #1244
+// covers: #1017
 
 import { expect, test, type Page } from '@playwright/test';
 import { signIn } from './layout-fixtures.js';
@@ -96,7 +96,11 @@ async function restoreSettings(
 
 test.describe.configure({ mode: 'serial' });
 
-test('1017/1244: runtime cache settings validate, persist and clear', async ({ page }) => {
+// The served surface of #1017 is the two runtime settings (default, bounds, persist, clear); the
+// values are read when the API starts, and the cached variant search has no HTTP or MCP route, so
+// its effect is proven in api/internal/prowlarr tests. The two metadata.cache rows are checked as
+// settings only and claim no coverage of the TVDB transport.
+test('1017: runtime cache settings validate, persist and clear', async ({ page }) => {
 	const csrf = await signIn(page);
 	const original = new Map<string, RuntimeSetting>();
 	for (const setting of CASES) original.set(setting.key, await readSetting(page, setting.key));

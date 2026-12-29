@@ -114,7 +114,7 @@ async function checkPlanDialog(page: Page, name: string): Promise<void> {
 	const dialog = page.getByRole('dialog');
 	await expect(dialog).toBeVisible();
 	await expect(dialog).toContainText(
-		/no observation yet|noch keine beobachtung|no priority.*planned|keine .*änderungen.*geplant/i
+		/No priority, queue order, pause or resume changes planned\.|Keine Änderungen an Prioritäten, Reihenfolge, Pausen oder Fortsetzungen geplant\./
 	);
 	await dialog.getByRole('button', { name: /^close$|^schließen$/i }).click();
 }
@@ -162,8 +162,8 @@ test('1006: new clients observe by default and mode changes persist without clie
 			secret: 'fake-sab-api-key',
 			enabled: true
 		});
-		await checkPlanDialog(page, name);
 		await waitForPlan(page, clientId, 'observe');
+		await checkPlanDialog(page, name);
 		expectOnlySabReadCalls(stub);
 
 		await switchToAct(page, clientId, name);
