@@ -67,6 +67,7 @@ type packageRule struct {
 	MatchManagers      []string `json:"matchManagers"`
 	MatchFileNames     []string `json:"matchFileNames"`
 	MatchDepNames      []string `json:"matchDepNames"`
+	MatchPackageNames  []string `json:"matchPackageNames"`
 	MatchCurrentValue  string   `json:"matchCurrentValue"`
 	AllowedVersions    string   `json:"allowedVersions"`
 	Automerge          *bool    `json:"automerge"`
@@ -792,44 +793,103 @@ var exactVersion = regexp.MustCompile(`^\d+\.\d+\.\d+$`)
 // sharedCatalog is the specifier of a package whose version comes from @sveltesentio/versions.
 const sharedCatalog = "catalog:sveltesentio"
 
-// sharedSetPin matches the one exact version of the shared set in web/pnpm-workspace.yaml.
-var sharedSetPin = regexp.MustCompile(`(?m)^  '@sveltesentio/versions': \d+\.\d+\.\d+$`)
+// sharedSet is the package whose one version decides the web tool versions.
+const sharedSet = "@sveltesentio/versions"
+
+// sharedSetVersion returns the version of the shared set under configDependencies in
+// web/pnpm-workspace.yaml, the one place pnpm loads the set from; empty when it is not there.
+func sharedSetVersion(workspace []byte) (string, error) {
+	//nolint:tagliatelle // pnpm-workspace.yaml is camelCase
+	var file struct {
+		ConfigDependencies map[string]string `yaml:"configDependencies"`
+	}
+	if err := yaml.Unmarshal(workspace, &file); err != nil {
+		return "", fmt.Errorf("decode web/pnpm-workspace.yaml: %w", err)
+	}
+	return file.ConfigDependencies[sharedSet], nil
+}
+
+// selectorMatches reports whether a Renovate name selector takes name; an empty selector takes all.
+// It knows a plain name, "/pattern/" and "name/**", and returns an error for every other form.
+func selectorMatches(selector []string, name string) (bool, error) {
+	matched := len(selector) == 0
+	for _, entry := range selector {
+		pattern, isPattern := strings.CutPrefix(entry, "/")
+		pattern, closed := strings.CutSuffix(pattern, "/")
+		prefix, isTree := strings.CutSuffix(entry, "**")
+		switch {
+		case isPattern && closed:
+			compiled, err := regexp.Compile(pattern)
+			if err != nil {
+				return false, fmt.Errorf("selector %q: %w", entry, err)
+			}
+			matched = matched || compiled.MatchString(name)
+		case isTree && strings.HasSuffix(prefix, "/") && !strings.ContainsAny(prefix, "!*?[{"):
+			matched = matched || strings.HasPrefix(name, prefix)
+		case strings.ContainsAny(entry, "!*?[{") || isPattern:
+			return false, fmt.Errorf("selector %q has a form this test does not read", entry)
+		default:
+			matched = matched || entry == name
+		}
+	}
+	return matched, nil
+}
 
 // lastGroupAndType returns the group and the commit type of the last rules that set them for a
 // dependency a custom manager reads from file.
-func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string) {
+func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string, err error) {
 	for _, rule := range config.PackageRules {
-		if (len(rule.MatchManagers) == 0 || forSpecs(rule)) && digestRuleMatches(rule, file, []string{dependency}) {
+		if len(rule.MatchManagers) != 0 && !forSpecs(rule) ||
+			len(rule.MatchFileNames) != 0 && !slices.Contains(rule.MatchFileNames, file) {
+			continue
+		}
+		byDependency, depErr := selectorMatches(rule.MatchDepNames, dependency)
+		byPackage, packageErr := selectorMatches(rule.MatchPackageNames, dependency)
+		if err := cmp.Or(depErr, packageErr); err != nil {
+			return "", "", err
+		}
+		if byDependency && byPackage {
 			group = cmp.Or(rule.GroupName, group)
 			commitType = cmp.Or(rule.SemanticCommitType, commitType)
 		}
 	}
-	return group, commitType
+	return group, commitType, nil
 }
 
 // sharedSetProblems reports why an update of the shared set would not arrive as one release-cutting
 // pull request with the Playwright image: no custom manager captures the pin, or the last rule that
 // sets the group or the commit type of the set says something else.
 func sharedSetProblems(config renovateConfig, workspace string) []string {
-	const file, set = "web/pnpm-workspace.yaml", "@sveltesentio/versions"
+	const file, set = "web/pnpm-workspace.yaml", sharedSet
+	pinned, err := sharedSetVersion([]byte(workspace))
+	if err != nil {
+		return []string{err.Error()}
+	}
 	read := map[string]reading{}
 	for _, manager := range config.CustomManagers {
 		if manager.CustomType != "regex" || !slices.Contains(manager.ManagerFilePatterns, file) {
 			continue
 		}
-		if _, err := manager.readInto(read, workspace); err != nil {
+		if _, err = manager.readInto(read, workspace); err != nil {
 			return []string{err.Error()}
 		}
 	}
 	var problems []string
-	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(got.branch) {
-		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want its npm version", got, set, file))
+	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(pinned) || got.branch != pinned {
+		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want npm and the exact version under configDependencies, now %q", got, set, file, pinned))
 	}
 	const image = "mcr.microsoft.com/playwright"
-	if imageGroup, _ := lastGroupAndType(config, "web/e2e/visual-image.env", image); imageGroup != "web versions" {
+	imageGroup, _, err := lastGroupAndType(config, "web/e2e/visual-image.env", image)
+	if err != nil {
+		return []string{err.Error()}
+	}
+	if imageGroup != "web versions" {
 		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", image, imageGroup))
 	}
-	group, commitType := lastGroupAndType(config, file, set)
+	group, commitType, err := lastGroupAndType(config, file, set)
+	if err != nil {
+		return []string{err.Error()}
+	}
 	if group != "web versions" {
 		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", set, group))
 	}
@@ -870,6 +930,14 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
     },`, `"groupName": "web versions"
     },
     {"matchManagers": ["custom.regex"], "groupName": "upstream specs"},`, 2},
+		"planted package name that shuts the group out": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["unrelated-package"]`, 2},
+		"planted later group by package pattern": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchPackageNames": ["/^@sveltesentio/"], "groupName": "sveltesentio"},`, 1},
+		"planted selector of an unknown form": {`"groupName": "web versions"`, `"groupName": "web versions",
+      "matchPackageNames": ["!unrelated-package"]`, 1},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -887,6 +955,24 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
 				t.Fatalf("problems = %q; want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// TestSharedSetPinIsReadFromConfigDependencies refuses a workspace whose config dependency is a range
+// while another list of the same file names the set with an exact version.
+func TestSharedSetPinIsReadFromConfigDependencies(t *testing.T) {
+	t.Parallel()
+	text, _, _ := committed(t)
+	var config renovateConfig
+	if err := json.Unmarshal(text, &config); err != nil {
+		t.Fatalf("decode renovate.json: %v", err)
+	}
+	const pin = "configDependencies:\n  '@sveltesentio/versions': 0.1.1\n"
+	const ranged = "configDependencies:\n  '@sveltesentio/versions': ^0.1.1\ncatalog:\n  '@sveltesentio/versions': 0.1.1\n"
+	for workspace, want := range map[string]int{pin: 0, ranged: 1, "configDependencies: [": 1} {
+		if got := sharedSetProblems(config, workspace); len(got) != want {
+			t.Errorf("sharedSetProblems(%q) = %q; want %d", workspace, got, want)
+		}
 	}
 }
 
@@ -908,7 +994,11 @@ func playwrightPinProblems(packageJSON, workspace []byte) ([]string, error) {
 		return []string{"@playwright/test is missing from web/package.json"}, nil
 	}
 	if spec == sharedCatalog {
-		if !sharedSetPin.Match(workspace) {
+		version, err := sharedSetVersion(workspace)
+		if err != nil {
+			return nil, err
+		}
+		if !exactVersion.MatchString(version) {
 			return []string{"web/pnpm-workspace.yaml does not pin @sveltesentio/versions to one version"}, nil
 		}
 		return nil, nil
@@ -941,7 +1031,8 @@ func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 	}{
 		{name: "the committed web/package.json", packageJSON: committedPackage, workspace: committedWorkspace, wantProblems: 0},
 		{name: "exact version", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"1.64.1"}}`), wantProblems: 0},
-		{name: "planted shared set range", packageJSON: fromCatalog, workspace: []byte("  '@sveltesentio/versions': ^0.1.1\n"), wantProblems: 1},
+		{name: "planted shared set range", packageJSON: fromCatalog, workspace: []byte("configDependencies:\n  '@sveltesentio/versions': ^0.1.1\n"), wantProblems: 1},
+		{name: "planted range beside an exact catalog entry", packageJSON: fromCatalog, workspace: []byte("configDependencies:\n  '@sveltesentio/versions': ^0.1.1\ncatalog:\n  '@sveltesentio/versions': 0.1.1\n"), wantProblems: 1},
 		{name: "planted missing shared set", packageJSON: fromCatalog, wantProblems: 1},
 		{name: "planted caret range", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"^1.64.1"}}`), wantProblems: 1},
 		{name: "planted tilde range", packageJSON: []byte(`{"devDependencies":{"@playwright/test":"~1.64.1"}}`), wantProblems: 1},
