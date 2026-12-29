@@ -60,28 +60,54 @@ workflow_jobs() {
   ' "$1"
 }
 
-# Require readable keys. Reserve CI success for status and keep failed jobs visible in needs.
+# Read only known job keys. Reserve CI success for status.
 check_job_keys() {
   awk '
-    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    function refuse(message) { print message; refused = 1 }
+    function unreadable(line) { refuse("jobs: unreadable line: " line) }
+    function one_line() { refuse("job " job ": " key " must be one line") }
+    function end_job() {
+      if (job != "" && key == "") unreadable("  " job ":")
+      job = key = ""
+    }
+    function reserved(value,    expr) {
+      if (index(value, "CI success")) return 1
+      # An expression can supply the rest of the reserved name.
+      expr = index(value, "\044{{")
+      return expr && substr(value, 1, expr - 1) == substr("CI success", 1, expr - 1)
+    }
+    /^[^[:blank:]#]/ { end_job(); in_jobs = ($0 == "jobs:"); next }
     !in_jobs || /^[[:blank:]]*(#|$)/ { next }
-    /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_name = 0; next }
-    /^  [^ ]/ || /^    ["\047](name|if)["\047][[:blank:]]*:/ {
-      print "jobs: unreadable line: " $0
-      refused = 1
+    /^  [A-Za-z0-9_-]+:$/ {
+      end_job()
+      job = substr($0, 3, length($0) - 3)
       next
     }
-    job == "status" { next }
-    /^    [^ ]/ { in_name = /^    name[[:blank:]]*:/ }
-    in_name && /CI success/ {
-      print "job " job ": only the status job may be called CI success"
-      refused = 1
+    /^ *\t/ { unreadable($0); next }
+    /^     / {
+      if (key == "") unreadable($0)
+      else if (key == "name" || key == "if") one_line()
+      next
     }
-    /^    ["\047]?continue-on-error["\047]?[[:blank:]]*:/ {
-      print "job " job ": continue-on-error hides its failure from the status job"
-      refused = 1
+    /^    continue-on-error[[:blank:]]*:/ {
+      refuse("job " job ": continue-on-error hides its failure from the status job")
+      next
     }
-    END { if (refused) exit 1 }
+    job == "" || !/^    (name|if|needs|uses|with|secrets|permissions|outputs|env|defaults|strategy|runs-on|environment|concurrency|container|services|snapshot|timeout-minutes|steps):( |$)/ {
+      unreadable($0)
+      next
+    }
+    {
+      key = substr($1, 1, length($1) - 1)
+      if (key != "name" && key != "if") next
+      value = $0
+      sub(/^    (name|if):[[:blank:]]*/, "", value)
+      if (value ~ /^($|#|[>|])/) one_line()
+      else if (key == "name" && job != "status" && reserved(value))
+        refuse("job " job ": only the status job may be called CI success")
+      else if (key == "name" && value !~ /^[A-Za-z0-9]/) unreadable($0)
+    }
+    END { end_job(); if (refused) exit 1 }
   ' "$1" >&2
 }
 

@@ -68,6 +68,73 @@ check_case "status before another job without a pin comment" 0 "$got" "matches t
 accepted=$((accepted + 1))
 echo "ok   status before another job without a pin comment"
 
+awk '/^    name: Trivy / { print "    name: Scan \044{{ matrix.x }}"; next } { print }' \
+  "$WORKFLOW" > "$WORK/ci.yml"
+if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
+  echo "FAIL matrix after a distinct name: the planted edit changed nothing" >&2
+  exit 1
+fi
+got=0
+out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+check_case "matrix after a distinct name" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   matrix after a distinct name"
+
+UNREADABLE="jobs: unreadable line:"
+refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \
+  '{ print } /^  trivy:$/ { print "    \"continue\\u002don-error\": true" }'
+refuses "explicit continue-on-error key" "$UNREADABLE     ? continue-on-error" \
+  '{ print } /^  trivy:$/ { print "    ? continue-on-error"; print "    : true" }'
+refuses "tagged continue-on-error" "$UNREADABLE     !!str continue-on-error: true" \
+  '{ print } /^  trivy:$/ { print "    !!str continue-on-error: true" }'
+refuses "anchored continue-on-error" "$UNREADABLE     &k continue-on-error: true" \
+  '{ print } /^  trivy:$/ { print "    &k continue-on-error: true" }'
+refuses "merged continue-on-error" "$UNREADABLE     <<: {continue-on-error: true}" \
+  '{ print } /^  trivy:$/ { print "    <<: {continue-on-error: true}" }'
+refuses "quoted merge key" "$UNREADABLE     \"<<\": {continue-on-error: true}" \
+  '{ print } /^  trivy:$/ { print "    \"<<\": {continue-on-error: true}" }'
+refuses "tab indent" "$UNREADABLE$(printf ' \tname: Trivy')" \
+  '/^    name: Trivy / { print "\tname: Trivy"; next } { print }'
+refuses "tab after five spaces" "$UNREADABLE$(printf '      \t- run: true')" \
+  '{ print } /^    steps:$/ && !seen++ { print "     \t- run: true" }'
+refuses "one space indent" "$UNREADABLE  env:" \
+  '{ print } /^  trivy:$/ { print " env:" }'
+refuses "three space indent" "$UNREADABLE    env:" \
+  '{ print } /^  trivy:$/ { print "   env:" }'
+refuses "missing space after colon" "$UNREADABLE     env:{}" \
+  '{ print } /^  trivy:$/ { print "    env:{}" }'
+refuses "key before the first job" "$UNREADABLE     env: {}" \
+  '{ print } /^jobs:$/ { print "    env: {}" }'
+refuses "job without keys" "$UNREADABLE   trivy:" \
+  '{ print } /^  trivy:$/ { print "  trivy:" }'
+refuses "six spaces before the first job key" "$UNREADABLE       name: Trivy" \
+  '/^  trivy:$/ { trivy = 1 } /^  [^ ]/ && !/^  trivy:$/ { trivy = 0 }
+   trivy && /^    / { printf "  " } { print }'
+refuses "continued condition after a comment" "job api-lint: if must be one line" \
+  '/^  api-lint:$/ { lint = 1 } { print }
+   lint && /^    if: / { print "    # More"; print "      && false"; lint = 0 }'
+refuses "empty condition" "job trivy: if must be one line" \
+  '{ print } /^  trivy:$/ { print "    if: # empty" }'
+refuses "empty block condition" "job trivy: if must be one line" \
+  '{ print } /^  trivy:$/ { print "    if: >-" }'
+
+ONE_LINE="job trivy: name must be one line"
+RESERVED="job trivy: only the status job may be called CI success"
+refuses "empty name" "$ONE_LINE" \
+  '/^    name: Trivy / { print "    name:"; next } { print }'
+refuses "continued name" "$ONE_LINE" \
+  '/^    name: Trivy / { print "    name: CI"; print "      success"; next } { print }'
+refuses "continued name after a blank" "$ONE_LINE" \
+  '/^    name: Trivy / { print "    name: CI"; print ""; print "      success"; next } { print }'
+refuses "escaped job name" "$UNREADABLE     name: \"CI \\x73uccess\"" \
+  '/^    name: Trivy / { print "    name: \"CI \\x73uccess\""; next } { print }'
+refuses "folded name across two lines" "$ONE_LINE" \
+  '/^    name: Trivy / { print "    name: >-"; print "      CI"; print "      success"; next } { print }'
+refuses "expression as job name" "$RESERVED" \
+  '/^    name: Trivy / { print "    name: \044{{ format(\047CI {0}\047, \047success\047) }}"; next } { print }'
+refuses "matrix after CI" "$RESERVED" \
+  '/^    name: Trivy / { print "    name: CI \044{{ matrix.x }}"; next } { print }'
+
 JOB="status: the job differs from the rule table"
 refuses "continued status condition" "$JOB" \
   '{ print } /^    if: always\(\)$/ { print "      && false" }'
@@ -88,7 +155,7 @@ refuses "quoted CI success in another job name" \
   "job workflows: only the status job may be called CI success" \
   '/^    name: Workflows / { print "    name: \"Other CI success check\""; next } { print }'
 refuses "CI success in a folded job name" \
-  "job workflows: only the status job may be called CI success" \
+  "job workflows: name must be one line" \
   '/^    name: Workflows / { print "    name: >-"; print "      CI success"; next } { print }'
 refuses "comment inside status" "$JOB" \
   '{ print } /^    name: CI success$/ { print "    # A comment" }'
