@@ -5,12 +5,17 @@
 package adult
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 func TestWriteStashIgnore(t *testing.T) {
@@ -67,14 +72,7 @@ func TestWriteStashIgnore(t *testing.T) {
 				if err := os.MkdirAll(roDir, 0o750); err != nil {
 					t.Fatalf("mkdir: %v", err)
 				}
-				if err := os.Chmod(roDir, 0o555); err != nil {
-					t.Fatalf("chmod: %v", err)
-				}
-				t.Cleanup(func() {
-					if err := os.Chmod(roDir, 0o750); err != nil {
-						t.Logf("cleanup chmod: %v", err)
-					}
-				})
+				denyFileCreation(t, roDir)
 				return roDir
 			},
 			checkFile: true,
@@ -148,4 +146,41 @@ func TestWriteStashIgnore(t *testing.T) {
 			}
 		})
 	}
+}
+
+// denyFileCreation makes creating a file in dir fail with fs.ErrPermission until
+// the test ends. Windows ignores the read-only attribute on directories, which is
+// all os.Chmod sets there, so that platform gets a deny entry in the access list.
+func denyFileCreation(t *testing.T, dir string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0o750); err != nil {
+				t.Logf("cleanup chmod: %v", err)
+			}
+		})
+		return
+	}
+	const everyone = "*S-1-1-0" // SID, because the group's name is localized
+	icacls := func(args ...string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		// #nosec G204 -- fixed program and arguments, path in the test's temp dir
+		out, err := exec.CommandContext(ctx, "icacls", append([]string{dir}, args...)...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("icacls %v: %w: %s", args, err, out)
+		}
+		return nil
+	}
+	if err := icacls("/deny", everyone+":(WD)"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := icacls("/remove:d", everyone); err != nil {
+			t.Logf("cleanup: %v", err)
+		}
+	})
 }
