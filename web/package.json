@@ -55,19 +55,19 @@
 	},
 	"dependencies": {
 		"@inlang/paraglide-js": "^3.0.0",
-		"@lucide/svelte": "1.95.0",
+		"@lucide/svelte": "1.96.0",
 		"@sveltesentio/api": "0.6.2",
 		"@sveltesentio/core": "0.7.0",
 		"@sveltesentio/query": "0.6.0",
 		"@sveltesentio/realtime": "0.8.2",
-		"@sveltesentio/ui": "0.10.0",
+		"@sveltesentio/ui": "0.10.1",
 		"@tanstack/svelte-query": "^6.2.1",
-		"js-yaml": "4.3.3",
+		"js-yaml": "5.6.1",
 		"openapi-fetch": "^0.17.0",
 		"svelte-sonner": "^1.2.1",
 		"zod": "^4.6.5"
 	},
-	"packageManager": "pnpm@12.30.1",
+	"packageManager": "pnpm@12.31.0",
 	"imports": {
 		"#lib/*": "./src/lib/*"
 	}
