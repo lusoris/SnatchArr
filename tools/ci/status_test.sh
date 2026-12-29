@@ -2,156 +2,88 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Planted cases for status.sh: job results with the verdict the rule must give, then the CI
-# workflow against the rule table, unchanged and with one defect planted at a time.
+# Planted cases for status.sh: the CI workflow against the rule table, unchanged and with one
+# defect planted at a time.
 #
 #   tools/ci/status_test.sh
 #
-# Exit status: 0 every case behaved as recorded, 1 otherwise. Needs jq and awk.
+# Exit status: 0 every case behaved as recorded, 1 otherwise. Needs awk and cmp.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-# shellcheck source=tools/ci/test_lib.sh
+# shellcheck source=tools/ci/test_lib.sh disable=SC1091
 . "$HERE/test_lib.sh"
 WORKFLOW="$HERE/../../.github/workflows/ci.yml"
+STATUS_SH="${STATUS_SH:-$HERE/status.sh}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-
-# Every job ran and succeeded; the change filter selected every component.
-ALL="$(jq -n '
-  [ "workflows", "secret-scan", "semgrep", "trivy", "changes", "commits", "api-lint", "api-test", "api-security", "api-openapi", "metadata-proxy",
-    "worker", "e2e", "image-smoke", "dev-compose", "dlclients-live", "arr-forceimport-live", "arr-pushtitle-live", "integrations-live", "web", "web-e2e-api", "web-visual", "proto", "deploy", "contracts", "governance", "docs", "licences", "logos", "release-e2e-map" ]
-  | map({key: ., value: {result: "success", outputs: {}}}) | from_entries
-  | .changes.outputs = ( [ "api", "metadata_proxy", "worker", "web", "proto", "deploy", "governance", "contracts", "docs", "licences", "logos" ]
-                         | map({key: ., value: "true"}) | from_entries )
-')"
-# No component selected: every filtered job is skipped.
-NONE="$(printf '%s' "$ALL" | jq '
-  .changes.outputs |= map_values("false")
-  | (.["api-lint"], .["api-test"], .["api-security"], .["api-openapi"], .["metadata-proxy"], .worker, .e2e, .["image-smoke"], .["dev-compose"], .["dlclients-live"], .["arr-forceimport-live"], .["arr-pushtitle-live"], .["integrations-live"], .web, .["web-e2e-api"], .["web-visual"],
-     .proto, .deploy, .contracts, .governance, .docs, .licences, .["release-e2e-map"]).result = "skipped"
-')"
 
 accepted=0
 refused=0
 
-# expect WANT NAME COMMITS_EXPECTED BASE [JQ EDIT [NEEDLE]]: the rule must exit WANT (0 or 1)
-# on BASE after JQ EDIT, and name NEEDLE when it refuses.
-expect() {
-  want="$1" name="$2" commits="$3" needs="$(printf '%s' "$4" | jq -c "${5:-.}")" needle="${6:-}"
-  got=0
-  out="$(NEEDS="$needs" COMMITS_EXPECTED="$commits" sh "$HERE/status.sh" 2>&1)" || got=$?
-  check_case "$name" "$want" "$got" "$needle" "$out" "refused without"
-  if [ "$want" -eq 0 ]; then accepted=$((accepted + 1)); else refused=$((refused + 1)); fi
-  echo "ok   $name"
-}
+got=0
+out="$(sh "$STATUS_SH" 2>&1)" || got=$?
+check_case "no arguments" 2 "$got" "usage:" "$out"
+refused=$((refused + 1))
+echo "ok   no arguments"
 
-expect 0 "every job ran" true "$ALL"
-expect 0 "no component changed" true "$NONE"
-expect 0 "bot pull request or push: commits skipped" false "$NONE" '.commits.result = "skipped"'
-expect 0 "only proto changed: e2e ran, the api jobs did not" true "$NONE" \
-  '.changes.outputs.proto = "true" | (.proto, .e2e, .["image-smoke"]).result = "success"'
-RELEASE_EXPECTED=true expect 0 "release-please pull request: release-e2e-map and web-e2e-api ran" false "$NONE" \
-  '.commits.result = "skipped" | (.["release-e2e-map"], .["web-e2e-api"]).result = "success"'
-RELEASE_EXPECTED=true expect 1 "release-please pull request, release-e2e-map skipped" false "$NONE" \
-  '.commits.result = "skipped" | .["web-e2e-api"].result = "success"' "job release-e2e-map: skipped, must succeed"
-RELEASE_EXPECTED=true expect 1 "release-please pull request, web-e2e-api skipped" false "$NONE" \
-  '.commits.result = "skipped" | .["release-e2e-map"].result = "success"' "job web-e2e-api: skipped, must succeed"
+got=0
+out="$(sh "$STATUS_SH" mirror "$WORKFLOW" 2>&1)" || got=$?
+check_case "legacy mirror subcommand" 2 "$got" "usage:" "$out"
+refused=$((refused + 1))
+echo "ok   legacy mirror subcommand"
 
-expect 1 "workflows failed" true "$ALL" '.workflows.result = "failure"' "job workflows: failure, must succeed"
-expect 1 "workflows skipped" true "$NONE" '.workflows.result = "skipped"' "job workflows: skipped, must succeed"
-expect 1 "changes failed, the rest skipped" true "$NONE" \
-  '.changes = {result: "failure", outputs: {}}' "job changes: failure, must succeed"
-expect 1 "api selected, api-test skipped" true "$ALL" \
-  '.["api-test"].result = "skipped"' "job api-test: skipped, must succeed"
-expect 1 "metadata_proxy selected, metadata-proxy skipped" true "$ALL" \
-  '.["metadata-proxy"].result = "skipped"' "job metadata-proxy: skipped, must succeed"
-expect 1 "api selected, the live download clients skipped" true "$ALL" \
-  '.["dlclients-live"].result = "skipped"' "job dlclients-live: skipped, must succeed"
-expect 1 "api selected, the live force import skipped" true "$ALL" \
-  '.["arr-forceimport-live"].result = "skipped"' "job arr-forceimport-live: skipped, must succeed"
-expect 1 "api selected, the live push title skipped" true "$ALL" \
-  '.["arr-pushtitle-live"].result = "skipped"' "job arr-pushtitle-live: skipped, must succeed"
-expect 1 "only proto changed, e2e skipped" true "$NONE" \
-  '.changes.outputs.proto = "true" | (.proto, .["image-smoke"]).result = "success"' "job e2e: skipped, must succeed"
-expect 1 "docs changed, docs skipped" true "$NONE" \
-  '.changes.outputs.docs = "true"' "job docs: skipped, must succeed"
-expect 1 "licences changed, licences skipped" true "$NONE" \
-  '.changes.outputs.licences = "true"' "job licences: skipped, must succeed"
-expect 1 "web cancelled" true "$ALL" '.web.result = "cancelled"' "job web: cancelled, must succeed"
-expect 1 "unselected job failed" true "$NONE" \
-  '.deploy.result = "failure"' "job deploy: failure, may only be skipped"
-expect 1 "commits skipped on a maintainer pull request" true "$NONE" \
-  '.commits.result = "skipped"' "job commits: skipped, must succeed"
-expect 1 "commits failed (draft)" true "$ALL" '.commits.result = "failure"' "job commits: failure, must succeed"
-expect 1 "commits failed although not expected" false "$NONE" \
-  '.commits.result = "failure"' "job commits: failure, may only be skipped"
-expect 1 "job without a rule" true "$ALL" \
-  '.stray = {result: "success", outputs: {}}' "job stray: no rule in tools/ci/status.sh"
-expect 1 "job missing from needs" true "$ALL" 'del(.governance)' "job governance: not in needs, must succeed"
-expect 1 "results are not an object" true '[]' . "the job results could not be read"
-
-# Unreadable input and a missing COMMITS_EXPECTED must not pass either.
-for row in "empty results|true|1" "broken results|true|1" "commits expectation missing||2"; do
-  name="${row%%|*}" rest="${row#*|}"
-  needs="$ALL"
-  [ "$name" = "empty results" ] && needs=""
-  [ "$name" = "broken results" ] && needs="{"
-  got=0
-  NEEDS="$needs" COMMITS_EXPECTED="${rest%%|*}" sh "$HERE/status.sh" > /dev/null 2>&1 || got=$?
-  if [ "$got" -ne "${rest#*|}" ]; then
-    echo "FAIL $name: exit $got, want ${rest#*|}" >&2
-    exit 1
-  fi
-  refused=$((refused + 1))
-  echo "ok   $name"
-done
-
-# mirror_refuses NAME NEEDLE AWK_PROGRAM: the workflow with one planted edit must be refused.
-mirror_refuses() {
+# refuses NAME NEEDLE AWK_PROGRAM: the workflow with one planted edit must be refused.
+refuses() {
   awk "$3" "$WORKFLOW" > "$WORK/ci.yml"
   if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
     echo "FAIL $1: the planted edit changed nothing" >&2
     exit 1
   fi
-  if out="$(sh "$HERE/status.sh" mirror "$WORK/ci.yml" 2>&1)"; then
-    printf 'FAIL %s: accepted\n%s\n' "$1" "$out" >&2
-    exit 1
-  fi
-  case "$out" in
-    *"$2"*) ;;
-    *)
-      printf 'FAIL %s: refused without "%s"\n%s\n' "$1" "$2" "$out" >&2
-      exit 1
-      ;;
-  esac
+  got=0
+  out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+  check_case "$1" 1 "$got" "$2" "$out" "refused without"
   refused=$((refused + 1))
   echo "ok   $1"
 }
 
-mirror_rc=0
-mirror_out="$(sh "$HERE/status.sh" mirror "$WORKFLOW" 2>&1)" || mirror_rc=$?
-check_case "the CI workflow matches the rule table" 0 "$mirror_rc" "matches the rule table" "$mirror_out"
+clean_rc=0
+clean_out="$(sh "$STATUS_SH" "$WORKFLOW" 2>&1)" || clean_rc=$?
+check_case "the CI workflow matches the rule table" 0 "$clean_rc" "matches the rule table" "$clean_out"
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
 
-mirror_refuses "job dropped from the needs of status" "job governance: not needed by the status job" \
+refuses "continue-on-error on governance" \
+  "job governance: continue-on-error hides its failure from the status job" \
+  '{ print } /^  governance:$/ { print "    continue-on-error: true" }'
+refuses "quoted continue-on-error on status" \
+  "job status: continue-on-error hides its failure from the status job" \
+  '{ print } /^  status:$/ { print "    \"continue-on-error\": false" }'
+refuses "job dropped from the needs of status" "job governance: not needed by the status job" \
   '!/^      - governance$/'
-mirror_refuses "job that is not in the rule table" "job stray: no rule in tools/ci/status.sh" \
+refuses "unknown need after a comment" "job stray: no rule in tools/ci/status.sh" \
+  '{ print } /^      - release-e2e-map$/ { print "      # More jobs"; print "      - stray" }'
+refuses "job that is not in the rule table" "job stray: no rule in tools/ci/status.sh" \
   '{ sub(/^  governance:$/, "  stray:"); print }'
-mirror_refuses "condition of a job changed" \
+refuses "condition of a job changed" \
   "job e2e: the workflow does not carry the condition of its rule (api,worker,proto)" \
   '/^    if: needs.changes.outputs.api == .true. .. needs.changes.outputs.worker / {
      print "    if: needs.changes.outputs.api == \047true\047"; next } { print }'
-mirror_refuses "filter put on the workflows job" \
+refuses "filter put on the workflows job" \
   "job workflows: the workflow does not carry the condition of its rule (always)" \
   '{ print } /^    name: Workflows / { print "    if: needs.changes.outputs.governance == \047true\047" }'
-mirror_refuses "status no longer runs always" 'status: must run with "if: always()"' \
+refuses "filter after the steps of the workflows job" \
+  "job workflows: the workflow does not carry the condition of its rule (always)" \
+  '/^  [A-Za-z0-9_-]+:$/ {
+     if (in_workflows) print "    if: false"
+     in_workflows = /^  workflows:$/
+   } { print }'
+refuses "status no longer runs always" 'status: must run with "if: always()"' \
   '{ sub(/^    if: always\(\)$/, "    if: success()"); print }'
-mirror_refuses "commits condition differs from the expectation" \
-  "job commits: the workflow does not carry the condition of its rule (commits)" \
-  '/^    if: github.event_name == / { print "    if: github.event_name == \047pull_request\047"; next } { print }'
-# Planted bot-skip cases (#1069): the edit lands on the commits job and on COMMITS_EXPECTED
+refuses "commits condition differs from allowed-skips" \
+  "status: the steps differ from the rule table" \
+  '/^    if: github.event_name == / { sub(/\047bot\/\047/, "\047other/\047") } { print }'
+# Planted bot-skip cases (#1069): the edit lands on the commits job and on allowed-skips
 # alike, so the two still match and only the binding check can refuse it. SWAP replaces the
 # text in SWAP_FROM with SWAP_TO once per line.
 # shellcheck disable=SC2016 # an awk program: $0 is awk's record, not shell expansion
@@ -162,39 +94,83 @@ SKIP="!(github.event.pull_request.head.repo.full_name == github.repository && co
 export SWAP_FROM SWAP_TO
 SWAP_FROM="$SKIP"
 SWAP_TO="(github.event.pull_request.user.type != 'Bot' || startsWith(github.head_ref, 'bot/'))"
-mirror_refuses "bots skipped by account type" \
-  "status: COMMITS_EXPECTED skips pull requests by account type" "$SWAP"
+refuses "bots skipped by account type" \
+  "job commits: if condition skips pull requests by account type" "$SWAP"
 SWAP_FROM="github.event.pull_request.head.repo.full_name == github.repository && "
 SWAP_TO=""
-mirror_refuses "bot skip not bound to this repository" \
-  "status: COMMITS_EXPECTED does not bind the bot skip to this repository and the bot logins" "$SWAP"
+refuses "bot skip not bound to this repository" \
+  "job commits: if condition does not bind the bot skip to this repository and the bot logins" "$SWAP"
 SWAP_FROM="contains(fromJSON('[\"renovate[bot]\",\"snatcharr-release[bot]\"]'), github.event.pull_request.user.login) && "
-mirror_refuses "bot skip not bound to the bot logins" \
-  "status: COMMITS_EXPECTED does not bind the bot skip to this repository and the bot logins" "$SWAP"
+SWAP_TO=""
+refuses "bot skip not bound to the bot logins" \
+  "job commits: if condition does not bind the bot skip to this repository and the bot logins" "$SWAP"
 # Planted draft cases (#147): the changes job stops a draft for every component job it feeds.
-mirror_refuses "draft step dropped from the changes job" \
+refuses "draft step dropped from the changes job" \
   'job changes: the first step is not "Stop on a draft pull request"' \
   '/^  changes:$/ { in_changes = 1 } /^  [a-z-]+:$/ && !/^  changes:$/ { in_changes = 0 }
    in_changes && /^      - (name: Stop on a draft pull request|\*stop-draft)$/ { skip = 1; next }
    skip && /^      - / { skip = 0 } !skip { print }'
-mirror_refuses "draft step dropped from the semgrep job" \
+refuses "draft step dropped from the semgrep job" \
   'job semgrep: the first step is not "Stop on a draft pull request"' \
   '/^  semgrep:$/ { in_job = 1 } /^  [a-z-]+:$/ && !/^  semgrep:$/ { in_job = 0 }
    in_job && /^      - (name: Stop on a draft pull request|\*stop-draft)$/ { skip = 1; next }
    skip && /^      - / { skip = 0 } !skip { print }'
 # The jobs share the step through the YAML anchor &stop-draft: an alias reads the anchor's name.
 # shellcheck disable=SC2016 # an awk program: $0 is awk's record, not shell expansion
-mirror_refuses "anchored draft step names another step" \
+refuses "anchored draft step names another step" \
   'job semgrep: the first step is not "Stop on a draft pull request"' \
   'prev == "      - &stop-draft" { sub(/name: Stop on a draft pull request$/, "name: Stop early") }
    { print; prev = $0 }'
-mirror_refuses "expectation of the commits job removed" "status: no COMMITS_EXPECTED expression" \
-  '!/^ *COMMITS_EXPECTED: /'
-mirror_refuses "expectation of the release job removed" "status: no RELEASE_EXPECTED expression" \
-  '!/^ *RELEASE_EXPECTED: /'
-
-mirror_refuses "reusable commits workflow missing draft step" \
+refuses "condition of the commits job removed" "job commits: has no if condition" \
+  '!/^    if: github\.event_name == /'
+refuses "condition of the release-e2e-map job removed" "job release-e2e-map: has no if condition" \
+  '!/^    if: startsWith\(github\.head_ref, \047release-please--\047\)$/'
+refuses "reusable commits workflow missing draft step" \
   'job commits: the first step is not "Stop on a draft pull request"' \
   '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml/, "uses: ./.github/workflows/nonexistent.yml"); print }'
+
+# Planted re-actors/alls-green and allowed-skips cases.
+STEPS="status: the steps differ from the rule table"
+refuses "commits missing in allowed-skips" "$STEPS" \
+  '!/&& \047commits,\047 \|\| \047\047 \}\}$/'
+refuses "web missing in allowed-skips" "$STEPS" \
+  '!/&& \047web,\047 \|\| \047\047 \}\}$/'
+refuses "one output dropped from the e2e entry only" "$STEPS" \
+  '/&& \047e2e,\047/ { sub(/ \|\| needs\.changes\.outputs\.proto == \047true\047/, "") } { print }'
+refuses "workflows added to allowed-skips" "$STEPS" \
+  '{ print } /^          allowed-skips: >-$/ { print "            \044{{ !(true) && \047workflows,\047 || \047\047 }}" }'
+refuses "trap form in allowed-skips" "$STEPS" \
+  '/&& \047web,\047/ { print "            \044{{ needs.changes.outputs.web == \047true\047 && \047\047 || \047web,\047 }}"; next } { print }'
+refuses "condition in allowed-skips differs from the job" "$STEPS" \
+  '/&& \047worker,\047/ { sub(/outputs\.worker/, "outputs.proto") } { print }'
+refuses "job behind a # in allowed-skips" "$STEPS" \
+  '{ print } /&& \047commits,\047/ { print "            # trivy," }'
+refuses "action pinned to a tag" "$STEPS" \
+  '{ sub(/re-actors\/alls-green@[0-9a-f]+/, "re-actors/alls-green@v1.3.0"); print }'
+refuses "literal PIN in place of a commit" "$STEPS" \
+  '{ sub(/re-actors\/alls-green@.*/, "re-actors/alls-green@PIN"); print }'
+refuses "action pinned to a shortened commit" "$STEPS" \
+  '{ sub(/re-actors\/alls-green@[0-9a-f]+/, "re-actors/alls-green@b5b5b37"); print }'
+refuses "action replaced by another" "$STEPS" \
+  '{ sub(/re-actors\/alls-green@/, "other/alls-green@"); print }'
+refuses "allowed-failures: trivy added" "$STEPS" \
+  '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          allowed-failures: trivy" }'
+refuses "jobs: line removed" "$STEPS" \
+  '!/^          jobs: /'
+refuses "extra step before the action" "$STEPS" \
+  '/^  status:$/ { in_status = 1 } in_status && /^    steps:$/ {
+     print; print "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"; next } { print }'
+refuses "extra step after a comment" "$STEPS" \
+  '{ print } /&& \047release-e2e-map,\047/ { print "    # Another step"; print "      - run: exit 1" }'
+refuses "unknown job in allowed-skips" "$STEPS" \
+  '{ print } /^          allowed-skips: >-$/ { print "            \044{{ !(true) && \047stray,\047 || \047\047 }}" }'
+refuses "duplicate job in allowed-skips" "$STEPS" \
+  '/&& \047web,\047/ { print } { print }'
+refuses "other text in allowed-skips" "$STEPS" \
+  '{ print } /^          allowed-skips: >-$/ { print "            web," }'
+refuses "allowed-skips not a folded block" "$STEPS" \
+  '{ sub(/^          allowed-skips: >-$/, "          allowed-skips: |"); print }'
+refuses "unexpected input passed to action" "$STEPS" \
+  '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          extra-input: x" }'
 
 echo "status rule: $accepted accepted, $refused refused"

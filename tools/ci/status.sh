@@ -2,20 +2,18 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Decides "CI success", the required check that stands for every job of the CI workflow.
-# A job the change filter leaves out ends as skipped, and a skipped job satisfies a required
-# check on its own. This script reads every job result instead: a job passes when it succeeded,
-# or when it was skipped and nothing selected it.
+# Holds the CI workflow and its "CI success" job (status) to the rule table below.
+# The status job runs re-actors/alls-green on toJSON(needs) and lists every conditional job
+# in allowed-skips under its negated job-level condition.
 #
-#   NEEDS='<toJSON(needs)>' COMMITS_EXPECTED=true|false tools/ci/status.sh
-#   tools/ci/status.sh mirror WORKFLOW     the workflow must match the rule table below
+#   tools/ci/status.sh WORKFLOW
 #
-# Exit status: 0 passed, 1 refused, 2 usage. Needs jq (first form) and awk (second form).
+# Exit status: 0 passed, 1 refused, 2 usage. Needs awk.
 set -eu
 
-# One job per line with what selects it: "always", "commits" (COMMITS_EXPECTED), "release"
-# (RELEASE_EXPECTED), or the outputs of the changes job, any of which selects the job.
-# The mirror form holds ci.yml to this table.
+# One job per line with what selects it: "always", "commits" (the condition of job commits),
+# "release" (the condition of job release-e2e-map), or the outputs of the changes job, any of
+# which selects the job.
 RULES='workflows always
 secret-scan always
 semgrep always
@@ -49,57 +47,43 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
-decide() {
-  case "${COMMITS_EXPECTED:-}:${RELEASE_EXPECTED-false}" in
-    true:true | true:false | false:true | false:false) ;;
-    *)
-      echo "usage: NEEDS=<json> COMMITS_EXPECTED=true|false [RELEASE_EXPECTED=true|false] ${0##*/}" >&2
-      return 2
-      ;;
-  esac
-  if ! refused="$(jq -n -r --arg needs "${NEEDS:-}" --arg rules "$RULES" --arg commits "$COMMITS_EXPECTED" --arg release "${RELEASE_EXPECTED-false}" '
-    ($needs | fromjson) as $needs
-    | ($needs.changes.outputs // {}) as $selected
-    | ($rules | split("\n") | map(split(" ") | {job: .[0], on: .[1]})) as $table
-    | (
-        $table[]
-        | . as $rule
-        | ($needs[$rule.job].result // "not in needs") as $got
-        | (if $rule.on == "always" then true
-           elif $rule.on == "commits" then $commits == "true"
-           else any($rule.on | split(",")[]; if . == "release" then $release == "true" else $selected[.] == "true" end) end) as $must
-        | select(($got == "success" or (($must | not) and $got == "skipped")) | not)
-        | "job \($rule.job): \($got)" + (if $must then ", must succeed" else ", may only be skipped" end)
-      ),
-      (($needs | keys) - ($table | map(.job)) | .[] | "job \(.): no rule in tools/ci/status.sh")
-  ')"; then
-    echo "error: the job results could not be read" >&2
-    return 1
-  fi
-  if [ -n "$refused" ]; then
-    printf '%s\n' "$refused" >&2
-    return 1
-  fi
-  echo "CI success: every job ended as its rule demands"
-}
-
 # workflow_jobs FILE: "<job>|<job-level if expression>" per job of the workflow.
 workflow_jobs() {
   awk '
-    /^jobs:$/ { in_jobs = 1; next }
+    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
     in_jobs && /^  [A-Za-z0-9_-]+:$/ {
       if (job != "") print job "|" cond
-      job = substr($0, 3, length($0) - 3); cond = ""; seen = 0
+      job = substr($0, 3, length($0) - 3); cond = ""
       next
     }
-    in_jobs && job != "" && !seen && /^    if: / { cond = substr($0, 9); seen = 1 }
+    in_jobs && job != "" && /^    if: / { cond = substr($0, 9) }
     END { if (job != "") print job "|" cond }
   ' "$1"
+}
+
+# A failed job with continue-on-error can report success in needs.
+# Check every job, including status. A step may still use the key.
+check_continue_on_error() {
+  awk '
+    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    in_jobs && /^  ["\047]?[A-Za-z0-9_-]+["\047]?[[:blank:]]*:/ {
+      match($0, /[A-Za-z0-9_-]+/)
+      job = substr($0, RSTART, RLENGTH)
+      next
+    }
+    in_jobs && job != "" && /^    ["\047]?continue-on-error["\047]?[[:blank:]]*:/ {
+      print "job " job ": continue-on-error hides its failure from the status job"
+      refused = 1
+    }
+    END { if (refused) exit 1 }
+  ' "$1" >&2
 }
 
 # status_needs FILE: the jobs the status job needs, one per line.
 status_needs() {
   awk '
+    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    !in_jobs || /^[[:space:]]*(#|$)/ { next }
     /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); in_needs = 0; next }
     in_status && /^    needs:$/ { in_needs = 1; next }
     in_needs && /^      - / { print substr($0, 9); next }
@@ -110,7 +94,7 @@ status_needs() {
 # first_steps FILE: "<job>|<name of its first step>" per job of the workflow.
 first_steps() {
   awk '
-    /^jobs:$/ { in_jobs = 1; next }
+    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
     in_jobs && /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_steps = 0; seen = 0; next }
     in_jobs && job != "" && !seen && /^    uses: \.\// {
       file = substr($0, 13)
@@ -126,7 +110,7 @@ first_steps() {
       next
     }
     in_jobs && job != "" && /^    steps:$/ { in_steps = 1; next }
-    # A step anchored as &stop-draft names itself on the next line; *stop-draft resolves to that name.
+    # Read the name after &stop-draft and reuse it for *stop-draft.
     anchored != "" {
       step = $0
       if (sub(/^        name: /, "", step)) draft = step; else step = "&stop-draft"
@@ -141,16 +125,70 @@ first_steps() {
   ' "$1"
 }
 
+# Keep every line of allowed-skips, including lines starting with #.
+# Replace a full action commit SHA and its optional version comment with PIN.
+status_steps() {
+  awk '
+    /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
+    !in_jobs { next }
+    /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); in_steps = 0; next }
+    /^  #/ || /^    #/ || !in_status { next }
+    /^    [^[:space:]]/ { in_steps = ($0 == "    steps:") }
+    in_steps && /^        uses: / {
+      sub(/ # [^ ]+$/, "")
+      if (match($0, /@[0-9a-f]+$/) && RLENGTH == 41) $0 = substr($0, 1, RSTART) "PIN"
+      else print "expected a full commit SHA"
+    }
+    in_steps { print }
+  ' "$1"
+}
+
+# Each expression allows a skip only when the job condition is false.
+# The form "cond && '' || job" always allows the skip because an empty string is false.
+expected_steps() {
+  cat <<'EOF'
+    steps:
+      - name: Check every job result
+        uses: re-actors/alls-green@PIN
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: >-
+EOF
+  while read -r ex_job ex_on; do
+    [ "$ex_on" = always ] && continue
+    printf "            \${{ !(%s) && '%s,' || '' }}\n" "$(expected_if "$ex_on" "$1" "$2")" "$ex_job"
+  done <<EOF
+$RULES
+EOF
+}
+
+# job_condition JOBS JOB: prints the job-level if expression of JOB from JOBS.
+job_condition() {
+  JOBS="$1" JOB="$2" awk '
+    BEGIN {
+      n = split(ENVIRON["JOBS"], lines, "\n")
+      prefix = ENVIRON["JOB"] "|"; plen = length(prefix)
+      for (i = 1; i <= n; i++) {
+        if (substr(lines[i], 1, plen) == prefix) {
+          print substr(lines[i], plen + 1)
+          exit
+        }
+      }
+    }
+  '
+}
+
 # expected_if ON COMMITS_EXPRESSION RELEASE_EXPRESSION: the job-level condition a rule stands for.
 expected_if() {
   case "$1" in
     always) echo "" ;;
-    commits) echo "$2" ;;
-    release) echo "$3" ;;
+    commits) printf '%s\n' "$2" ;;
+    release) printf '%s\n' "$3" ;;
     *)
-      echo "$1" | awk -F, -v rel="$3" '{
-        for (i = 1; i <= NF; i++) {
-          cond = ($i == "release" ? rel : "needs.changes.outputs." $i " == \047true\047")
+      ON="$1" REL="$3" awk 'BEGIN {
+        n = split(ENVIRON["ON"], parts, ",")
+        for (i = 1; i <= n; i++) {
+          cond = (parts[i] == "release" ? ENVIRON["REL"] : "needs.changes.outputs." parts[i] " == \047true\047")
           printf "%s%s", (i > 1 ? " || " : ""), cond
         }
         print ""
@@ -165,84 +203,109 @@ expected_if() {
 bot_skip_bound() {
   case "$1" in
     *user.type*)
-      echo "status: COMMITS_EXPECTED skips pull requests by account type; name the bot logins" >&2
+      echo "job commits: if condition skips pull requests by account type; name the bot logins" >&2
       return 1
       ;;
     *"github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('"*"'), github.event.pull_request.user.login)"*)
       return 0
       ;;
   esac
-  echo "status: COMMITS_EXPECTED does not bind the bot skip to this repository and the bot logins" >&2
+  echo "job commits: if condition does not bind the bot skip to this repository and the bot logins" >&2
   return 1
 }
 
-# mirror WORKFLOW: refuses a CI workflow that does not match the rule table.
-mirror() {
-  file="$1"
-  jobs="$(workflow_jobs "$file")"
-  needs="$(status_needs "$file")"
-  commits_expr="$(sed -n 's/^ *COMMITS_EXPECTED: \${{ \(.*\) }}$/\1/p' "$file")"
-  release_expr="$(sed -n 's/^ *RELEASE_EXPECTED: \${{ \(.*\) }}$/\1/p' "$file")"
-  status=0
-  if [ -z "$commits_expr" ]; then
-    echo "status: no COMMITS_EXPECTED expression" >&2
-    status=1
-  elif ! bot_skip_bound "$commits_expr"; then
-    status=1
-  fi
-  if [ -z "$release_expr" ]; then
-    echo "status: no RELEASE_EXPECTED expression" >&2
-    status=1
-  fi
-  if ! printf '%s\n' "$jobs" | grep -qx 'status|always()'; then
-    echo "status: must run with \"if: always()\"" >&2
-    status=1
-  fi
-  steps="$(first_steps "$file")"
+# Check the job conditions, draft steps and status dependencies against RULES.
+check_rule_table() {
+  tbl_jobs="$1" tbl_needs="$2" tbl_steps="$3" tbl_commits="$4" tbl_release="$5"
+  tbl_rc=0
   while read -r job on; do
-    # A draft runs no gate: a job the change filter decides needs the changes job, which stops
-    # the draft in its first step, so GitHub skips it; every other job stops the draft itself.
+    # Filtered jobs depend on changes, which stops drafts. The other jobs check drafts themselves.
     case "$on" in
       always | commits | release)
-        if ! printf '%s\n' "$steps" | grep -qxF "$job|$DRAFT_STEP"; then
+        if ! printf '%s\n' "$tbl_steps" | grep -qxF "$job|$DRAFT_STEP"; then
           echo "job $job: the first step is not \"$DRAFT_STEP\"" >&2
-          status=1
+          tbl_rc=1
         fi
         ;;
     esac
-    want="$(expected_if "$on" "$commits_expr" "$release_expr")"
-    if ! printf '%s\n' "$jobs" | grep -qxF "$job|$want"; then
-      echo "job $job: the workflow does not carry the condition of its rule ($on)" >&2
-      status=1
+    if { [ "$on" != "commits" ] || [ -n "$tbl_commits" ]; } && { [ "$on" != "release" ] || [ -n "$tbl_release" ]; }; then
+      want="$(expected_if "$on" "$tbl_commits" "$tbl_release")"
+      if ! printf '%s\n' "$tbl_jobs" | grep -qxF "$job|$want"; then
+        echo "job $job: the workflow does not carry the condition of its rule ($on)" >&2
+        tbl_rc=1
+      fi
     fi
-    if ! printf '%s\n' "$needs" | grep -qxF "$job"; then
+    if ! printf '%s\n' "$tbl_needs" | grep -qxF "$job"; then
       echo "job $job: not needed by the status job" >&2
-      status=1
+      tbl_rc=1
     fi
   done <<EOF
 $RULES
 EOF
   unknown="$({
-    printf '%s\n' "$jobs" | cut -d'|' -f1
-    printf '%s\n' "$needs"
+    printf '%s\n' "$tbl_jobs" | cut -d'|' -f1
+    printf '%s\n' "$tbl_needs"
   } | sort -u | while read -r job; do
-    if [ -n "$job" ] && [ "$job" != status ] && ! printf '%s\n' "$RULES" | grep -q "^$job "; then
+    if [ -n "$job" ] && [ "$job" != status ] && ! printf '%s\n' "$RULES" | cut -d' ' -f1 | grep -qxF "$job"; then
       echo "job $job: no rule in tools/ci/status.sh"
     fi
   done)"
   if [ -n "$unknown" ]; then
     printf '%s\n' "$unknown" >&2
-    status=1
+    tbl_rc=1
   fi
-  [ "$status" -eq 0 ] && echo "mirror: $file matches the rule table"
-  return "$status"
+  return "$tbl_rc"
+}
+
+# check_workflow WORKFLOW: refuses a CI workflow that does not match the rule table.
+check_workflow() {
+  file="$1"
+  jobs="$(workflow_jobs "$file")"
+  needs="$(status_needs "$file")"
+  steps="$(first_steps "$file")"
+  commits_expr="$(job_condition "$jobs" commits)"
+  release_expr="$(job_condition "$jobs" release-e2e-map)"
+  wf_rc=0
+  check_continue_on_error "$file" || wf_rc=1
+  if [ -z "$commits_expr" ]; then
+    echo "job commits: has no if condition" >&2
+    wf_rc=1
+  elif ! bot_skip_bound "$commits_expr"; then
+    wf_rc=1
+  fi
+  if [ -z "$release_expr" ]; then
+    echo "job release-e2e-map: has no if condition" >&2
+    wf_rc=1
+  fi
+  if ! printf '%s\n' "$jobs" | grep -qxF 'status|always()'; then
+    echo "status: must run with \"if: always()\"" >&2
+    wf_rc=1
+  fi
+  got_steps="$(status_steps "$file")"
+  want_steps="$(expected_steps "$commits_expr" "$release_expr")"
+  if [ "$got_steps" != "$want_steps" ]; then
+    printf 'status: the steps differ from the rule table\nexpected:\n%s\nfound:\n%s\n' "$want_steps" "$got_steps" >&2
+    wf_rc=1
+  fi
+  check_rule_table "$jobs" "$needs" "$steps" "$commits_expr" "$release_expr" || wf_rc=1
+  [ "$wf_rc" -eq 0 ] && echo "$file matches the rule table"
+  return "$wf_rc"
 }
 
 case "$#:${1:-}" in
-  0:) decide ;;
-  2:mirror) mirror "$2" ;;
+  1:-* | 1:)
+    echo "usage: ${0##*/} WORKFLOW" >&2
+    exit 2
+    ;;
+  1:*)
+    if [ ! -r "$1" ]; then
+      echo "error: cannot read $1" >&2
+      exit 1
+    fi
+    check_workflow "$1"
+    ;;
   *)
-    echo "usage: ${0##*/} | ${0##*/} mirror WORKFLOW" >&2
+    echo "usage: ${0##*/} WORKFLOW" >&2
     exit 2
     ;;
 esac
