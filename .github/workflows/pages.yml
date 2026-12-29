@@ -17,8 +17,10 @@ permissions:
   contents: read
 
 concurrency:
-  # A manual preview must not replace a pending publish from main.
-  group: pages-${{ github.event_name }}-${{ github.ref }}
+  # Keep pushes on pages-<ref> (pages-refs/heads/main on main) so any run already queued under
+  # the previous workflow shares the publish queue and cannot deploy older docs last; put manual
+  # runs in pages-preview-<ref> so a preview never displaces a pending publish from main.
+  group: ${{ github.event_name == 'push' && 'pages' || 'pages-preview' }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -40,6 +42,15 @@ jobs:
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
+      # The preview is a plain artifact, never the Pages artifact, so it cannot be deployed.
+      - name: Upload preview artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: docs-preview
+          path: site
+          if-no-files-found: error
+          retention-days: 7
 
   deploy:
     name: Deploy to GitHub Pages
