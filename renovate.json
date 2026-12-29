@@ -473,29 +473,29 @@
       "enabled": false
     },
     {
-      "description": "The upgrade test moves a database from the previous Postgres major to the current one (storetest.PreviousMajorImage, #252): that pin takes digest and minor updates but stays on major 17. Move it with the current major when Postgres 19 is adopted",
+      "description": "The upgrade test moves a database from the previous Postgres major to the current one (storetest.PreviousMajorImage, #252): that pin takes digest and minor updates but stays on major 18. Move it with the current major when Postgres 20 is adopted",
       "matchFileNames": [
         "api/internal/store/storetest/storetest.go"
       ],
       "matchDepNames": [
         "postgres"
       ],
-      "matchCurrentValue": "/^17-/",
-      "allowedVersions": "/^17-/"
+      "matchCurrentValue": "/^18-/",
+      "allowedVersions": "/^18-/"
     },
     {
-      "description": "The chart upgrade test moves a CloudNativePG cluster from the previous Postgres major to the current one (tools/e2e/cnpg_pg_upgrade.sh, #252): each operand pin takes digest and minor updates on its own major. Move both, with old_major and new_major, when Postgres 19 is adopted",
+      "description": "The chart upgrade test moves a CloudNativePG cluster from the previous Postgres major to the current one (tools/e2e/cnpg_pg_upgrade.sh, #252): each operand pin takes digest and minor updates on its own major. Move both, with old_major and new_major, when Postgres 20 is adopted",
       "matchFileNames": [
         "tools/e2e/cnpg_pg_upgrade.sh"
       ],
       "matchDepNames": [
         "ghcr.io/cloudnative-pg/postgresql"
       ],
-      "matchCurrentValue": "/^17\\./",
-      "allowedVersions": "/^17\\./"
+      "matchCurrentValue": "/^18\\./",
+      "allowedVersions": "/^18\\./"
     },
     {
-      "description": "See the rule above: the current-major operand pin of the chart upgrade test and deployment example stays on 18",
+      "description": "See the rule above: the current-major operand pin of the chart upgrade test and deployment example stays on 19",
       "matchFileNames": [
         "tools/e2e/cnpg_pg_upgrade.sh",
         "docs/deployment.md"
@@ -503,8 +503,8 @@
       "matchDepNames": [
         "ghcr.io/cloudnative-pg/postgresql"
       ],
-      "matchCurrentValue": "/^18\\./",
-      "allowedVersions": "/^18\\./"
+      "matchCurrentValue": "/^19\\./",
+      "allowedVersions": "/^19\\./"
     },
     {
       "description": "The deployment example pins the CloudNativePG operand by version only, so digest pinning stays off for it.",

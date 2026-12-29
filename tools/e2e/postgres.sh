@@ -7,7 +7,7 @@
 # container on exit (HISS-19).
 set -euo pipefail
 
-: "${E2E_POSTGRES:=mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5}"
+: "${E2E_POSTGRES:=mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8}"
 
 if [ -z "${SMOKE_DSN:-}" ]; then
     cid=$(docker run -d --rm -e POSTGRES_PASSWORD=smoke -p 127.0.0.1::5432 "$E2E_POSTGRES")

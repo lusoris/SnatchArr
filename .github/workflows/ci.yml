@@ -661,7 +661,7 @@ jobs:
     services:
       # The Postgres the integration tests pin, through the Docker Hub mirror.
       postgres: &postgres
-        image: mirror.gcr.io/library/postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+        image: mirror.gcr.io/library/postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
         env:
           POSTGRES_PASSWORD: smoke
         options: >-
@@ -1007,7 +1007,7 @@ jobs:
           node_image: mirror.gcr.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
       - name: CloudNativePG operator (its CRDs and webhooks validate the Cluster)
         run: |
-          kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.28/releases/cnpg-1.28.0.yaml
+          kubectl apply --server-side -f https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/release-1.31/releases/cnpg-1.31.0.yaml
           kubectl -n cnpg-system rollout status deploy/cnpg-controller-manager --timeout=180s
       - name: server-side dry run (default and all-features renders)
         run: |

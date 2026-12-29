@@ -30,12 +30,11 @@ new_major=$(pin Major)
     fail "could not read the Postgres pins from $storetest"
 
 compose_init
-# The install before the upgrade: compose.yaml as a previous-major install writes it, with that
-# image and the volume at /var/lib/postgresql/data, where images up to 17 keep their data.
+# The install before the upgrade: compose.yaml with the previous-major image. Images from 18 on
+# keep their data in a per-major directory below /var/lib/postgresql, the mount of compose.yaml.
 sed -e "s#^\( *image: \)postgres:.*#\1$(mirrored "$old_image")#" \
-    -e 's#postgres-data:/var/lib/postgresql$#postgres-data:/var/lib/postgresql/data#' \
     "$compose" >"$work/compose-old.yaml"
-grep -q "postgres-data:/var/lib/postgresql/data\$" "$work/compose-old.yaml" ||
+grep -q "postgres-data:/var/lib/postgresql\$" "$work/compose-old.yaml" ||
     fail "no postgres-data volume line in $compose"
 new_files=("${files[@]}")
 files=(-f "$work/compose-old.yaml")

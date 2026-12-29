@@ -84,12 +84,15 @@ across as below.
 
 ### Postgres major upgrade
 
-This bundle ships Postgres 18 and mounts its volume at `/var/lib/postgresql`. An install that
-runs Postgres 17, or any earlier major, keeps its data at `/var/lib/postgresql/data`. The
-official image refuses to start 18 on that volume ("in 18+, these Docker images are configured
-to store database data in a format which is compatible with pg_ctlcluster"), so nothing
-starts empty by accident. The same steps move a later install from 18 to 19; replace 17 with
-the major you leave.
+This bundle ships Postgres 19 and mounts its volume at `/var/lib/postgresql`. An install that
+runs Postgres 18 keeps its data in `18/docker` on that volume; one that runs Postgres 17, or
+any earlier major, keeps it at `/var/lib/postgresql/data`. The official image refuses to start
+19 on a volume that holds either ("there appears to be PostgreSQL data in"), so nothing starts
+empty by accident. Coming from 18 the mount stays at `/var/lib/postgresql` and only the
+directory on the volume changes, from `18/docker` to `19/docker`; coming from 17 or earlier the
+mount itself moves up from `/var/lib/postgresql/data`. A `compose.yaml` of your own that still
+mounts the `/data` path needs that change first. The steps below leave Postgres 18; replace 18
+with the major you leave.
 
 1. With the old `compose.yaml` still in place, stop the API and worker and dump the database:
 
@@ -104,8 +107,8 @@ the major you leave.
 
    ```sh
    docker compose run --rm --no-deps --entrypoint sh postgres -c "cd /var/lib/postgresql &&
-     mkdir data-pg17 &&
-     find . -mindepth 1 -maxdepth 1 ! -name data-pg17 -exec mv {} data-pg17/ ';'"
+     mkdir data-pg18 &&
+     find . -mindepth 1 -maxdepth 1 ! -name data-pg18 -exec mv {} data-pg18/ ';'"
    ```
 
 3. Start the new Postgres on the emptied volume, restore the dump and start the rest:
@@ -120,7 +123,7 @@ the major you leave.
 4. Once SnatchArr runs and shows your data, remove the old data directory:
 
    ```sh
-   docker compose exec -T postgres rm -rf /var/lib/postgresql/data-pg17
+   docker compose exec -T postgres rm -rf /var/lib/postgresql/data-pg18
    ```
 
 To go back before step 4, put the old `compose.yaml` back, start it on a fresh volume and

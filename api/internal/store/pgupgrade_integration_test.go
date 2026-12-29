@@ -117,7 +117,7 @@ func dumpRestore(t *testing.T, target *tcpostgres.PostgresContainer) {
 	}
 }
 
-// An installed release on Postgres 17, with a full dataset, moves to Postgres 18 by dump and
+// An installed release on Postgres 18, with a full dataset, moves to Postgres 19 by dump and
 // restore; the migrations then bring it to the latest schema and every row reads back.
 func TestPostgresMajorUpgradeByDumpRestore(t *testing.T) {
 	t.Parallel()
