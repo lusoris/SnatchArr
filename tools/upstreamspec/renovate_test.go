@@ -76,7 +76,7 @@ type packageRule struct {
 	PinDigests         *bool    `json:"pinDigests"`
 	SemanticCommitType ruleText `json:"semanticCommitType"`
 
-	// unread names the matchers of the rule that lastGroupAndType does not judge.
+	// unread names the matchers of the rule that lastSettings does not judge.
 	unread []string
 }
 
@@ -156,19 +156,23 @@ func renovateProblems(config renovateConfig, manifest string, source manifestSou
 }
 
 // mergedByHand reports whether the last package rule that sets automerge and can apply to an
-// update of the custom manager sets it to false. Later rules win in Renovate. A rule counts as
-// applicable unless it names other managers, which is stricter than Renovate: its other matchers
-// are not read here.
+// update of the custom manager sets it to false. Later rules win in Renovate. The other matchers of
+// a rule are not judged here, so a rule that has some counts when it turns automerge on and not
+// when it turns it off. A manager selector this test does not read counts as automerge.
 func (c renovateConfig) mergedByHand() bool {
 	byHand := false
 	for _, rule := range c.PackageRules {
 		if rule.Automerge == nil {
 			continue
 		}
-		if len(rule.MatchManagers) > 0 && !slices.Contains(rule.MatchManagers, customRegex) {
-			continue
+		takes, err := takesCustomManagers(rule)
+		if err != nil {
+			return false
 		}
-		byHand = !*rule.Automerge
+		others := len(rule.MatchFileNames) + len(rule.MatchDepNames) + len(rule.MatchPackageNames) + len(rule.unread)
+		if takes && (*rule.Automerge || others == 0) {
+			byHand = !*rule.Automerge
+		}
 	}
 	return byHand
 }
@@ -887,39 +891,65 @@ func takesCustomManagers(rule packageRule) (bool, error) {
 	return selectorMatches(rule.MatchManagers, customRegex)
 }
 
-// lastGroupAndType returns the group and the commit type of the last rules that set them for a
-// dependency a custom manager reads from file.
-func lastGroupAndType(config renovateConfig, file, dependency string) (group, commitType string, err error) {
+// dependency is one update a custom manager proposes: the file it reads, the name it captures there
+// and the package it looks up, which differs from the name when the manager has a template for it.
+type dependency struct{ file, name, packageName string }
+
+// takenBy reports whether rule applies to d, matchers in rule.unread aside.
+func (d dependency) takenBy(rule packageRule) (bool, error) {
+	byManager, managerErr := takesCustomManagers(rule)
+	byFile, fileErr := selectorMatches(rule.MatchFileNames, d.file)
+	byName, nameErr := selectorMatches(rule.MatchDepNames, d.name)
+	byPackage, packageErr := selectorMatches(rule.MatchPackageNames, d.packageName)
+	if err := cmp.Or(managerErr, fileErr, nameErr, packageErr); err != nil {
+		return false, err
+	}
+	return byManager && byFile && byName && byPackage, nil
+}
+
+// updateSettings is what the package rules decide for one dependency.
+type updateSettings struct {
+	group, commitType string
+	// byHand says that the last rule that sets automerge turns it off.
+	byHand bool
+}
+
+// lastSettings returns the settings the last rules that name them give d. A rule with a matcher this
+// test does not read is refused when it sets the group or the commit type. For automerge it counts
+// when it turns automerge on and not when it turns it off, so no doubt reads as merged by hand.
+func lastSettings(config renovateConfig, d dependency) (updateSettings, error) {
+	var last updateSettings
 	for _, rule := range config.PackageRules {
-		if !rule.GroupName.set && !rule.SemanticCommitType.set {
+		named := rule.GroupName.set || rule.SemanticCommitType.set
+		if !named && rule.Automerge == nil {
 			continue
 		}
-		byManager, managerErr := takesCustomManagers(rule)
-		byFile, fileErr := selectorMatches(rule.MatchFileNames, file)
-		byDependency, depErr := selectorMatches(rule.MatchDepNames, dependency)
-		byPackage, packageErr := selectorMatches(rule.MatchPackageNames, dependency)
-		if err := cmp.Or(managerErr, fileErr, depErr, packageErr); err != nil {
-			return "", "", err
+		taken, err := d.takenBy(rule)
+		if err != nil {
+			return updateSettings{}, err
 		}
-		if !byManager || !byFile || !byDependency || !byPackage {
+		if !taken {
 			continue
 		}
-		if len(rule.unread) != 0 {
-			return "", "", fmt.Errorf("a rule for %s has matchers this test does not read: %q", dependency, rule.unread)
+		if named && len(rule.unread) != 0 {
+			return updateSettings{}, fmt.Errorf("a rule for %s has matchers this test does not read: %q", d.name, rule.unread)
 		}
 		if rule.GroupName.set {
-			group = rule.GroupName.text
+			last.group = rule.GroupName.text
 		}
 		if rule.SemanticCommitType.set {
-			commitType = rule.SemanticCommitType.text
+			last.commitType = rule.SemanticCommitType.text
+		}
+		if rule.Automerge != nil && (*rule.Automerge || len(rule.unread) == 0) {
+			last.byHand = !*rule.Automerge
 		}
 	}
-	return group, commitType, nil
+	return last, nil
 }
 
 // sharedSetProblems reports why an update of the shared set would not arrive as one release-cutting
 // pull request with the Playwright image: no custom manager captures the pin, or the last rule that
-// sets the group or the commit type of the set says something else.
+// sets the group, the commit type or automerge of the set or the image says something else.
 func sharedSetProblems(config renovateConfig, workspace string) []string {
 	const file, set = "web/pnpm-workspace.yaml", sharedSet
 	pinned, err := sharedSetVersion([]byte(workspace))
@@ -944,29 +974,37 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(pinned) || got.branch != pinned {
 		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want npm and the exact version under configDependencies, now %q", got, set, file, pinned))
 	}
-	const image = "mcr.microsoft.com/playwright"
-	imageGroup, imageType, err := lastGroupAndType(config, "web/e2e/visual-image.env", image)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	if imageGroup != "web versions" {
-		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", image, imageGroup))
-	}
-	group, commitType, err := lastGroupAndType(config, file, set)
-	if err != nil {
-		return []string{err.Error()}
-	}
-	if group != "web versions" {
-		problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", set, group))
-	}
-	// The set and the image share one commit, so both say fix and no rule decides which one wins.
-	if commitType != "fix" || imageType != "fix" {
-		problems = append(problems, fmt.Sprintf("an update of %s is a %q commit and of %s a %q one; want \"fix\", which cuts a release", set, commitType, image, imageType))
-	}
+	problems = append(problems, sharedGroupProblems(config, file)...)
 	// Renovate runs no "pnpm install" for a pin its npm manager does not read. "pnpm dedupe" runs
 	// for every pnpm branch and is what writes the new set into web/pnpm-lock.yaml.
 	if !slices.Contains(config.PostUpdateOptions, "pnpmDedupe") {
 		problems = append(problems, fmt.Sprintf("postUpdateOptions lacks pnpmDedupe; an update of %s leaves the lockfile behind", set))
+	}
+	return problems
+}
+
+// sharedGroupProblems reports what keeps the set and the Playwright image out of one "web versions"
+// pull request that a person merges and that cuts a release.
+func sharedGroupProblems(config renovateConfig, workspaceFile string) []string {
+	var problems []string
+	for _, d := range []dependency{
+		{"web/e2e/visual-image.env", "mcr.microsoft.com/playwright", "mcr.microsoft.com/playwright"},
+		{workspaceFile, sharedSet, sharedSet},
+	} {
+		last, err := lastSettings(config, d)
+		if err != nil {
+			return []string{err.Error()}
+		}
+		if last.group != "web versions" {
+			problems = append(problems, fmt.Sprintf("%s is in group %q; want \"web versions\"", d.name, last.group))
+		}
+		// The set and the image share one commit, so both say fix and no rule decides which one wins.
+		if last.commitType != "fix" {
+			problems = append(problems, fmt.Sprintf("an update of %s is a %q commit; want \"fix\", which cuts a release", d.name, last.commitType))
+		}
+		if !last.byHand {
+			problems = append(problems, fmt.Sprintf("the last rule that sets automerge for %s does not turn it off", d.name))
+		}
 	}
 	return problems
 }
@@ -987,10 +1025,10 @@ func sharedSetCases() map[string]sharedSetCase {
         "mcr.microsoft.com/playwright"
 `, `        "@sveltesentio/versions"
 `, 2},
-		"planted commit type":   {`"semanticCommitType": "fix"`, `"semanticCommitType": "chore"`, 1},
+		"planted commit type":   {`"semanticCommitType": "fix"`, `"semanticCommitType": "chore"`, 2},
 		"planted lockfile step": {`"pnpmDedupe"`, `"npmDedupe"`, 1},
 		"planted package name that shuts the group out": {`"groupName": "web versions"`, `"groupName": "web versions",
-      "matchPackageNames": ["unrelated-package"]`, 3},
+      "matchPackageNames": ["unrelated-package"]`, 4},
 		"planted matcher this test does not read": {`"groupName": "web versions"`, `"groupName": "web versions",
       "matchDatasources": ["docker"]`, 1},
 		"planted tree that starts with a slash": {`"groupName": "web versions"`, `"groupName": "web versions",
@@ -1040,8 +1078,28 @@ func laterGroupCases() map[string]sharedSetCase {
 	}
 }
 
+// laterAutomergeCases adds a rule about automerge behind the "web versions" one.
+func laterAutomergeCases() map[string]sharedSetCase {
+	const last = `"groupName": "web versions"
+    },`
+	return map[string]sharedSetCase{
+		"planted later automerge": {last, last + `
+    {"matchManagers": ["custom.regex"], "automerge": true},`, 2},
+		"planted later automerge by manager pattern": {last, last + `
+    {"matchManagers": ["/^custom\\./"], "automerge": true},`, 2},
+		"planted later automerge of the set alone": {last, last + `
+    {"matchPackageNames": ["@sveltesentio/**"], "automerge": true},`, 1},
+		"planted later automerge of some update types": {last, last + `
+    {"matchUpdateTypes": ["patch"], "automerge": true},`, 2},
+		"planted automerge turned off for some update types only": {last, last + `
+    {"automerge": true}, {"matchUpdateTypes": ["major"], "automerge": false},`, 2},
+		"planted later automerge for another manager": {last, last + `
+    {"matchManagers": ["npm"], "automerge": true},`, 0},
+	}
+}
+
 // TestRenovateMovesTheSharedSet checks the committed configuration and refuses one that does not
-// capture the pin, groups the set elsewhere, gives its update no release or leaves the lockfile behind.
+// capture the pin, groups the set elsewhere, merges it unread, gives its update no release or leaves the lockfile behind.
 func TestRenovateMovesTheSharedSet(t *testing.T) {
 	t.Parallel()
 	text, _, _ := committed(t)
@@ -1051,6 +1109,7 @@ func TestRenovateMovesTheSharedSet(t *testing.T) {
 	}
 	cases := sharedSetCases()
 	maps.Copy(cases, laterGroupCases())
+	maps.Copy(cases, laterAutomergeCases())
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -1166,7 +1225,10 @@ func TestPlaywrightPinnedForLockFileMaintenance(t *testing.T) {
 	}
 }
 
-const engineDependency = "praetor-workflow-engine-pin"
+const (
+	engineDependency = "praetor-workflow-engine-pin"
+	engineRepository = "https://github.com/tekmora/praetor"
+)
 
 // TestEnginePinsMoveTogether checks the local devcontainer manager and grouping.
 // Extending Horistes and enabling custom.regex do not prove that Renovate tracks
@@ -1209,29 +1271,50 @@ func TestEnginePinsMoveTogether(t *testing.T) {
 	if count != 1 || !regexp.MustCompile("^[0-9a-f]{40}$").MatchString(pin.commit) {
 		t.Fatalf("%s: got %d engine pins, want one full digest", path, count)
 	}
-	if pin.branch != "main" || pin.repository != "https://github.com/tekmora/praetor" || pin.datasource != "git-refs" {
+	if pin.branch != "main" || pin.repository != engineRepository || pin.datasource != "git-refs" {
 		t.Fatalf("unexpected engine source: %+v", pin)
 	}
-	checkEngineGroup(t, cfg, path)
-	checkEngineGroup(t, cfg, ".github/workflows/ci.yml")
-}
-
-func checkEngineGroup(t *testing.T, cfg renovateConfig, path string) {
-	t.Helper()
-	var group string
-	for _, rule := range cfg.PackageRules {
-		if !rule.GroupName.set {
-			continue
-		}
-		byManager, err := takesCustomManagers(rule)
-		if err != nil {
-			t.Fatalf("%s: %v", path, err)
-		}
-		if byManager && digestRuleMatches(rule, path, []string{engineDependency}) {
-			group = rule.GroupName.text
+	for _, file := range []string{path, ".github/workflows/ci.yml"} {
+		if problem := engineGroupProblem(cfg, file); problem != "" {
+			t.Error(problem)
 		}
 	}
-	if group != "Praetor engine" {
-		t.Fatalf("%s: engine group = %q, want Praetor engine", path, group)
+}
+
+// engineGroupProblem says why an update of the engine pin in file would leave the "Praetor engine"
+// group; empty when it stays.
+func engineGroupProblem(cfg renovateConfig, file string) string {
+	last, err := lastSettings(cfg, dependency{file, engineDependency, engineRepository})
+	if err != nil {
+		return fmt.Sprintf("%s: %v", file, err)
+	}
+	if last.group != "Praetor engine" {
+		return fmt.Sprintf("%s: engine group = %q, want Praetor engine", file, last.group)
+	}
+	return ""
+}
+
+// TestLaterRuleMovesTheEngineGroup adds a rule behind the committed ones: one that selects the engine
+// takes it out of its group, and one for another package leaves it there.
+func TestLaterRuleMovesTheEngineGroup(t *testing.T) {
+	t.Parallel()
+	raw, _, _ := committed(t)
+	for rule, moves := range map[string]bool{
+		`{"matchPackageNames": ["unrelated-package"], "groupName": null}`:                      false,
+		`{"matchDepNames": ["unrelated-package"], "groupName": null}`:                          false,
+		`{"matchPackageNames": ["https://github.com/tekmora/praetor"], "groupName": null}`:     true,
+		`{"matchDepNames": ["praetor-workflow-engine-pin"], "groupName": null}`:                true,
+		`{"matchManagers": ["custom.regex"], "groupName": "upstream specs"}`:                   true,
+		`{"matchManagers": ["custom.regex"], "matchDatasources": ["npm"], "groupName": "npm"}`: true,
+	} {
+		config := decoded(t, raw)
+		var later packageRule
+		if err := json.Unmarshal([]byte(rule), &later); err != nil {
+			t.Fatalf("decode %s: %v", rule, err)
+		}
+		config.PackageRules = append(config.PackageRules, later)
+		if got := engineGroupProblem(*config, ".github/workflows/ci.yml"); (got != "") != moves {
+			t.Errorf("rule %s: problem = %q; want one: %t", rule, got, moves)
+		}
 	}
 }
