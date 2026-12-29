@@ -187,7 +187,8 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 	sh tools/cover/gotest_test.sh
 	cd api
 	mkdir -p tmp
-	sh ../tools/cover/gotest.sh tmp/cover-test.log -- go test -count=1 -covermode=atomic -coverprofile=tmp/cover.out ./...
+	# .ONESHELL runs one shared shell per recipe, so an audit cannot read the go test command; bounded_gotest.sh refuses a missing or larger bound.
+	sh ../tools/cover/gotest.sh tmp/cover-test.log -- sh ../tools/cover/bounded_gotest.sh 10m -count=1 -covermode=atomic -coverprofile=tmp/cover.out ./...
 	grep -vE 'internal/(build|gen)/|internal/store/sqlcgen/' tmp/cover.out > tmp/cover.filtered.out
 	pct=$$(go tool cover -func=tmp/cover.filtered.out | awk '/^total:/ {gsub("%","",$$3); print $$3}')
 	echo "coverage (non-generated): $${pct}% (min $(API_COVER_MIN)%)"
@@ -200,7 +201,7 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 api-latency: ## Wall-clock latency tests alone: no race, no coverage, no other package (#1297)
 	sh tools/cover/latency_step_test.sh
 	mkdir -p api/tmp
-	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- go -C api test -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
+	sh tools/cover/latency_step.sh api/tmp/latency-test.log -- sh tools/cover/bounded_gotest.sh 10m -C api -parallel=1 -count=1 -v -run '^(TestIdleLongPollLatencyUnderLoad|TestLeaseLatencyUnderLoad)$$' ./internal/workergrpc/
 
 # ── tools/ (Go, root module) ─────────────────────────────────────────────────
 # The gate code under tools/ gets the gate it applies to api/: the same .golangci.yml, go vet,
@@ -233,10 +234,11 @@ tools-lint: ## golangci-lint over tools/; a finding needs a dated entry in the g
 # deadline; the last step runs it at full strength without -race. A cold build cache costs it
 # minutes (TestRepository's comment), hence the step's own timeout.
 tools-test: ## go vet + go test -race over tools/, then the repository start-hook scan without -race
+	sh tools/cover/bounded_gotest_test.sh
 	go vet $(TOOLS_PKG)
 	go vet -tags $(TOOLS_TAG) $(TOOLS_PKG)
-	go test -race -count=1 -timeout=120s $(TOOLS_PKG)
-	go test -count=1 -timeout=600s -run '^TestRepository$$' ./tools/starthookdeadline/
+	sh tools/cover/bounded_gotest.sh 120s -race -count=1 $(TOOLS_PKG)
+	sh tools/cover/bounded_gotest.sh 600s -count=1 -run '^TestRepository$$' ./tools/starthookdeadline/
 
 # api-gosec scans tools/ without the tag (it runs over ./...); this is the scan with it.
 tools-gosec: ## gosec over tools/ built with the apicompatgate tag
@@ -260,7 +262,7 @@ metadata-proxy-verify: ## golangci-lint + go fix + go vet + go test -race + gose
 	$(GOLANGCI) run --config .golangci.yml $(METADATA_PROXY_PKG)
 	go fix -diff $(METADATA_PROXY_PKG)
 	go vet $(METADATA_PROXY_PKG)
-	go test -race -count=1 -timeout=120s $(METADATA_PROXY_PKG)
+	sh tools/cover/bounded_gotest.sh 120s -race -count=1 $(METADATA_PROXY_PKG)
 	$(MAKE) api-gosec GOSEC_PKG="$(METADATA_PROXY_PKG)" GOSEC_SARIF=api/tmp/gosec-metadata-proxy.sarif
 	$(MAKE) metadata-proxy-vuln
 
@@ -691,11 +693,11 @@ kind-down: ## Delete the kind VM, its profile and the kubeconfig
 # contract test leaves when it passed against the pinned commit.
 SPEC_CACHE ?= .cache/upstream-specs
 contracts-verify: ## Hand-written clients against the pinned upstream OpenAPI specs
-	go test -count=1 ./tools/upstreamspec/...
+	sh tools/cover/bounded_gotest.sh 10m -count=1 ./tools/upstreamspec/...
 	go run ./tools/upstreamspec fetch -cache "$(SPEC_CACHE)"
 	go run ./tools/upstreamspec guard -cache "$(SPEC_CACHE)"
 	export SNATCHARR_SPEC_CACHE="$(abspath $(SPEC_CACHE))"
-	go test -count=1 -run '^TestUpstreamContract$$' ./api/internal/seerrclient/
+	sh tools/cover/bounded_gotest.sh 10m -count=1 -run '^TestUpstreamContract$$' ./api/internal/seerrclient/
 	cargo test --locked -p arr-client -- --ignored upstream_contract
 	go run ./tools/upstreamspec receipts -cache "$(SPEC_CACHE)"
 
