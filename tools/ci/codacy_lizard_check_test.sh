@@ -119,7 +119,7 @@ only_env() {
     local names
     names=$(entries "$1")
     case "$names" in
-        lizard-*-*.*) ;;
+        lizard-v2-*-*.*) ;;
         *) fail "$2: expected one environment in $1, found: $names" ;;
     esac
     case "$names" in
@@ -138,7 +138,7 @@ pip_runs() {
 fresh=$work/fresh
 planted_ok 'fresh cache' "$fresh"
 fresh_venv=$(only_env "$fresh" 'fresh cache')
-cache_key=${fresh_venv##*/lizard-}
+cache_key=${fresh_venv##*/lizard-v2-}
 [ "$(pip_runs "$fresh")" = 1 ] || fail "fresh cache: expected one pip run, got $(pip_runs "$fresh")"
 case " $(cat "$fresh.log") " in
     *' -I -m pip install '*' --timeout 15 --retries 2'*' --require-hashes '*)
@@ -170,7 +170,7 @@ file_hash() {
 }
 [ "$(file_hash "$mutroot/tools/lizard/requirements.txt")" != "$requirements_hash" ] || fail 'changed requirements: the plant did not change the file'
 mutated_venv=$(only_env "$mutated" 'changed requirements')
-[ "${mutated_venv##*/lizard-}" = "$cache_key" ] || fail "changed requirements: published under ${mutated_venv##*/}, expected lizard-$cache_key"
+[ "${mutated_venv##*/lizard-v2-}" = "$cache_key" ] || fail "changed requirements: published under ${mutated_venv##*/}, expected lizard-v2-$cache_key"
 [ "$(file_hash "$mutated.log.req")" = "$requirements_hash" ] || fail 'changed requirements: pip installed other requirements than the ones the cache key names'
 echo 'ok   requirements changed between keying and install: the install matches the cache key'
 
@@ -184,26 +184,50 @@ planted_ok 'usable cache' "$fresh"
 [ -z "$(find "$fresh" -newer "$work/stamp" -print)" ] || fail 'usable cache: something was written'
 echo 'ok   usable environment reused without a write'
 
+# A usable pre-v2 environment at lizard-$cache_key is neither used nor touched; v2 is built beside it.
+pre_v2=$work/pre-v2
+pre_v2_venv=$pre_v2/lizard-$cache_key
+mkdir -p "$pre_v2_venv/bin"
+cp "$fake/interpreter" "$pre_v2_venv/bin/python"
+chmod +x "$pre_v2_venv/bin/python"
+touch "$pre_v2_venv/ready"
+"$pre_v2_venv/bin/python" -I -c 'import lizard, pathspec, pygments, yaml' || fail 'pre-v2 cache: planted old environment is not usable'
+touch "$work/pre-v2-stamp"
+sleep 1
+pre_v2_before=$(find "$pre_v2_venv" | sort)
+: > "$work/pre-v2-usable.log"
+planted_ok 'pre-v2 cache' "$pre_v2" FAKE_USABLE_LOG="$work/pre-v2-usable.log"
+[ "$(pip_runs "$pre_v2")" = 1 ] || fail "pre-v2 cache: expected one pip run, got $(pip_runs "$pre_v2")"
+if grep -qF "$pre_v2_venv/" "$work/pre-v2-usable.log"; then
+    fail 'pre-v2 cache: the old environment was checked'
+fi
+[ "$(find "$pre_v2_venv" | sort)" = "$pre_v2_before" ] || fail 'pre-v2 cache: old environment listing changed'
+[ -z "$(find "$pre_v2_venv" -newer "$work/pre-v2-stamp" -print)" ] || fail 'pre-v2 cache: old environment was touched'
+[ -f "$pre_v2/lizard-v2-$cache_key/ready" ] || fail 'pre-v2 cache: v2 environment was not built'
+want_pre_v2=$(printf '%s\n%s\n' "lizard-$cache_key" "lizard-v2-$cache_key" | sort)
+[ "$(entries "$pre_v2" | sort)" = "$want_pre_v2" ] || fail "pre-v2 cache: expected old and v2 environments, found: $(entries "$pre_v2")"
+echo 'ok   usable pre-v2 environment ignored and untouched; v2 built beside it'
+
 # An executable interpreter that cannot import lizard, with a finished-looking install, is rebuilt.
 cannot_import=$work/cannot-import
-mkdir -p "$cannot_import/lizard-$cache_key/bin"
-cat > "$cannot_import/lizard-$cache_key/bin/python" <<'SH'
+mkdir -p "$cannot_import/lizard-v2-$cache_key/bin"
+cat > "$cannot_import/lizard-v2-$cache_key/bin/python" <<'SH'
 #!/bin/sh
 [ "$2" != -c ] || exit 1
 exit 0
 SH
-chmod +x "$cannot_import/lizard-$cache_key/bin/python"
-touch "$cannot_import/lizard-$cache_key/.installed" "$cannot_import/lizard-$cache_key/stale"
+chmod +x "$cannot_import/lizard-v2-$cache_key/bin/python"
+touch "$cannot_import/lizard-v2-$cache_key/.installed" "$cannot_import/lizard-v2-$cache_key/stale"
 planted_ok 'interpreter without lizard' "$cannot_import"
 only_env "$cannot_import" 'interpreter without lizard' > /dev/null
-[ ! -e "$cannot_import/lizard-$cache_key/stale" ] || fail 'interpreter without lizard: stale files remain'
+[ ! -e "$cannot_import/lizard-v2-$cache_key/stale" ] || fail 'interpreter without lizard: stale files remain'
 [ "$(pip_runs "$cannot_import")" = 1 ] || fail 'interpreter without lizard: expected one pip run'
 echo 'ok   executable interpreter that cannot import lizard rebuilt'
 
 # A real venv without pip, as a failed earlier install leaves it, is rebuilt.
 no_pip=$work/no-pip
 mkdir -p "$no_pip"
-"$real_python3" -m venv --without-pip "$no_pip/lizard-$cache_key"
+"$real_python3" -m venv --without-pip "$no_pip/lizard-v2-$cache_key"
 planted_ok 'environment without pip' "$no_pip"
 no_pip_venv=$(only_env "$no_pip" 'environment without pip')
 [ ! -e "$no_pip_venv/pyvenv.cfg" ] || fail 'environment without pip: the old environment remains'
@@ -266,7 +290,7 @@ echo 'ok   TERM during the install removes the private directory'
 # directory is left alone and never run.
 real=$work/real
 old_venv=$real/lizard-$requirements_hash
-broken_venv=$real/lizard-$cache_key
+broken_venv=$real/lizard-v2-$cache_key
 mkdir -p "$old_venv/bin" "$broken_venv/bin"
 for dir in "$old_venv" "$broken_venv"; do
     printf '%s\n' '#!/bin/sh' 'exit 1' > "$dir/bin/python"
@@ -290,7 +314,7 @@ echo 'ok   broken interpreter rebuilt; requirements-only cache ignored'
 # it releases the lock is kept and never moved, not even away and back. The planted interpreter logs
 # every environment the wrapper checks (FAKE_USABLE_LOG).
 locked=$work/locked
-locked_venv=$locked/lizard-$cache_key
+locked_venv=$locked/lizard-v2-$cache_key
 mkdir -p "$locked_venv/bin"
 cp "$fake/interpreter" "$locked_venv/bin/python"
 chmod +x "$locked_venv/bin/python"
@@ -337,6 +361,95 @@ if grep -qF '/.lizard-old.' "$work/locked-usable.log"; then
 fi
 only_env "$locked" 'cache lock' > /dev/null
 echo 'ok   publication waits for the cache lock and keeps an environment published meanwhile'
+
+# unopenable_lock_problem CACHE [WRAPPER]: run planted (or WRAPPER, like $mutroot) on an empty
+# CACHE whose .lizard.lock is a directory; print the failure reason when the run passes, misses
+# the lock message on stderr, or leaves a lizard-* or .lizard-build.* entry in CACHE.
+unopenable_lock_problem() {
+    local cache=$1 target=${2:-} status=0 resolved remaining
+    rm -rf "$cache" "$cache.rv" "$cache.log"
+    mkdir -p "$cache/.lizard.lock"
+    resolved=$(sh -c 'cd "$1" && pwd' _ "$cache")
+    if [ -z "$target" ]; then
+        planted "$cache" > "$work/out" 2> "$work/err" || status=$?
+    else
+        mkdir -p "$cache.rv"
+        bounded 60 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+            FAKE_LOG="$cache.log" FAKE_RV="$cache.rv" \
+            sh "$target" "$cache" --self-test > "$work/out" 2> "$work/err" || status=$?
+    fi
+    if [ "$status" -eq 0 ]; then
+        printf 'wrapper exited 0\n'
+        return 0
+    fi
+    if ! grep -qxF "codacy-lizard: cache lock $resolved/.lizard.lock unavailable; not publishing $resolved/lizard-v2-$cache_key" "$work/err"; then
+        printf 'stderr missed unavailable lock message: %s\n' "$(tr '\n' ' ' < "$work/err")"
+        return 0
+    fi
+    remaining=$(entries "$cache")
+    if [ -n "$remaining" ]; then
+        printf 'cache left entries: %s\n' "$remaining"
+        return 0
+    fi
+    if [ ! -f "$cache.log" ] || [ "$(pip_runs "$cache")" != 1 ]; then
+        printf 'expected one pip run\n'
+        return 0
+    fi
+    return 0
+}
+
+# When .lizard.lock cannot be opened (here a directory, which holds for root without chmod),
+# publish fails without leaving a lizard-* or .lizard-build.* entry; a usable cached environment
+# in that same cache is still reused without taking the lock.
+no_lock=$work/no-lock
+lock_problem=$(unopenable_lock_problem "$no_lock")
+[ -z "$lock_problem" ] || fail "unopenable cache lock: $lock_problem"
+[ -d "$no_lock/.lizard.lock" ] || fail 'unopenable cache lock: .lizard.lock directory missing'
+no_lock_venv=$no_lock/lizard-v2-$cache_key
+mkdir -p "$no_lock_venv/bin"
+cp "$fake/interpreter" "$no_lock_venv/bin/python"
+chmod +x "$no_lock_venv/bin/python"
+touch "$no_lock_venv/ready"
+status=0
+planted "$no_lock" > "$work/out" 2> "$work/err" || status=$?
+if [ "$status" -ne 0 ]; then
+    cat "$work/out" "$work/err"
+    fail "unopenable cache lock with usable environment: wrapper exited $status"
+fi
+[ "$(pip_runs "$no_lock")" = 1 ] || fail 'unopenable cache lock with usable environment: pip ran again'
+if grep -qE '(\.lizard\.lock|codacy-lizard:)' "$work/err"; then
+    fail "unopenable cache lock with usable environment: unexpected lock diagnostic: $(cat "$work/err")"
+fi
+only_env "$no_lock" 'unopenable cache lock with usable environment' > /dev/null
+echo 'ok   unavailable cache lock refuses publication; usable environment still reused'
+
+# Mutant: restoring unlocked publication in the file_lock rc 2 branch must turn the unopenable
+# lock case red. Run from a tree copy like $mutroot so the repository wrapper stays untouched.
+unlock_mutroot=$work/unlock-mutroot
+mkdir -p "$unlock_mutroot/tools/ci" "$unlock_mutroot/tools/lizard"
+cp "$HERE/file_lock.sh" "$unlock_mutroot/tools/ci/"
+cp "$requirements" "$unlock_mutroot/tools/lizard/requirements.txt"
+unlock_mutant=$unlock_mutroot/tools/ci/codacy_lizard_check.sh
+python3 -I -c '
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+out, count = re.subn(
+    r"\n    2\) [^\n]*not publishing [^\n]* return 1 ;;\n",
+    "\n    2) echo \"codacy-lizard: cache lock unavailable; publishing unlocked\" >&2 ;;\n",
+    src,
+)
+if count != 1:
+    sys.exit(f"expected one rc 2 refusal branch, replaced {count}")
+pathlib.Path(sys.argv[2]).write_text(out, encoding="utf-8")
+' "$wrapper" "$unlock_mutant"
+if cmp -s "$wrapper" "$unlock_mutant"; then
+    fail 'unopenable cache lock mutant: wrapper copy was not changed'
+fi
+mutant_problem=$(unopenable_lock_problem "$work/no-lock-mutant" "$unlock_mutant")
+[ -n "$mutant_problem" ] || fail 'unopenable cache lock mutant: unlocked rc 2 branch passed the check'
+[ "$mutant_problem" = 'wrapper exited 0' ] || fail "unopenable cache lock mutant: failed for unexpected reason: $mutant_problem"
+only_env "$work/no-lock-mutant" 'unopenable cache lock mutant' > /dev/null
+echo 'ok   unlocked rc 2 mutant turns the unavailable lock case red'
 
 # The shrink check of workflows-verify compares against LIZARD_BASE_REF. Read as text: make -n would run the
 # recipe, since .ONESHELL joins it with its $(MAKE) line.

@@ -45,7 +45,8 @@ trap 'exit 143' TERM
 snapshot="$(mktemp "${TMPDIR:-/tmp}/lizard-req.XXXXXX")"
 cp "$requirements" "$snapshot"
 venv_key="$(python3 -I -c 'import hashlib, sys; digest = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12]; print(digest + "-" + sys.implementation.name + "-" + str(sys.version_info.major) + "." + str(sys.version_info.minor))' "$snapshot")"
-venv="$cache/lizard-$venv_key"
+# Prefix v2 marks environments installed from the snapshot that names the key; raise it when that guarantee changes.
+venv="$cache/lizard-v2-$venv_key"
 # An environment is usable only when its own interpreter imports every module the check needs.
 usable() {
   "$1/bin/python" -I -c 'import lizard, pathspec, pygments, yaml' >/dev/null 2>&1
@@ -69,23 +70,24 @@ install_env() {
 }
 # Publish the verified build at the final path, under the cache lock (tools/ci/file_lock.sh,
 # at most 300 s), so no wrapper moves an environment another one published after its first
-# check. Under the lock a usable environment wins and the own copy is dropped; an unusable one
-# is renamed away first. Without fcntl (file_lock 2) the step says so and publishes unlocked.
+# check, and release the lock after replace. When the lock is unavailable (file_lock 2) or
+# still held after 300 s, fail without publishing.
 publish() {
-  locked=0
   lock_rc=0
   file_lock "$cache/.lizard.lock" 300 || lock_rc=$?
   case "$lock_rc" in
-    0) locked=1 ;;
-    2) echo "codacy-lizard: cache lock unavailable; publishing $venv unlocked" >&2 ;;
+    0) ;;
+    2) echo "codacy-lizard: cache lock $cache/.lizard.lock unavailable; not publishing $venv" >&2; return 1 ;;
     *) echo "codacy-lizard: cache lock $cache/.lizard.lock still held after 300 s" >&2; return 1 ;;
   esac
   publish_rc=0
   replace || publish_rc=$?
-  [ "$locked" -eq 0 ] || file_unlock
+  file_unlock
   return "$publish_rc"
 }
-# replace: the publication step of publish, run with the cache lock held.
+# replace: the publication step of publish, called only while the cache lock is held. A usable
+# environment at the final path wins and the own build stays for cleanup; otherwise any entry at
+# the final path is renamed aside (and restored if usable) before renaming the own build in.
 replace() {
   if usable "$venv"; then
     return 0
