@@ -6,11 +6,12 @@
 # "plant:message" sets the environment variable VAR to plant; the run must fail and print
 # message, or the check proves nothing. The clean run must pass.
 #
-# Every run ends after PLANTED_SECONDS (default 600) and then fails with the tail of its
-# output. A run that hung once took the whole CI job to its timeout with nothing in the log,
-# since the output of a planted case is captured (main, 2026-10-18). PLANTED_GRACE (default 60
-# when unset; decimal 1 to 600, empty or anything else fails) sets the seconds after TERM
-# before timeout escalates to KILL.
+# Every run ends after PLANTED_SECONDS (default 600) and then fails with the tail of its output.
+# A script that exits by itself and leaves a child holding the captured output pipe open keeps the
+# run waiting until that child ends. A run that hung once took the whole CI job to its timeout with
+# nothing in the log, since the output of a planted case is captured (main, 2026-10-18).
+# PLANTED_GRACE (default 60 when unset; decimal 1 to 600, empty or anything else fails) sets the
+# seconds after TERM before timeout escalates to KILL.
 #
 #   tools/e2e/planted.sh VAR script.sh "plant:message"...
 set -euo pipefail
@@ -47,9 +48,10 @@ bounded_group_file=""
 # to the whole group, whereas uutils timeout sends KILL only to its direct child and returns
 # once that child dies. A grandchild that ignores TERM would keep a captured pipe open, so
 # bounded records timeout's PID (the process group ID) and sends KILL to the whole group before
-# returning.
+# returning. If the direct child exits on TERM, timeout returns 124 and the group receives KILL
+# immediately.
 bounded() {
-    local name=$1 status=0 group=""
+    local name=$1 status=0 group="" own_group=""
     shift
     bounded_group_file=$(mktemp)
     trap '[ -z "$bounded_group_file" ] || rm -f "$bounded_group_file"' EXIT
@@ -63,8 +65,17 @@ bounded() {
             echo "planted: invalid process group '$group' in $bounded_group_file" >&2
         else
             group=$((10#$group))
-            if ! kill -s KILL -- "-$group" 2>/dev/null; then
-                echo "planted: process group $group was already gone" >&2
+            if ! own_group=$(ps -o pgid= -p $$ 2>/dev/null); then
+                echo "planted: cannot read own process group" >&2
+            else
+                own_group=${own_group//[[:space:]]/}
+                if ! in_decimal_range "$own_group" 1; then
+                    echo "planted: invalid own process group '$own_group'" >&2
+                elif [ "$group" -eq "$((10#$own_group))" ]; then
+                    echo "planted: refusing own process group $group" >&2
+                elif ! kill -s KILL -- "-$group" 2>/dev/null; then
+                    echo "planted: process group $group was already gone" >&2
+                fi
             fi
         fi
         echo "planted: $name of $script did not end within ${seconds}s" >&2

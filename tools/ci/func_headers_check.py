@@ -135,7 +135,8 @@ def shell_function_has_body(lines: list[str], idx: int) -> bool:
         text = lines[j].lstrip()
         if not text or text.startswith("#"):
             continue
-        return text.startswith(("{", "("))
+        return text.startswith(("{", "(")) or bool(re.match(
+            r"(?:if|for|while|until|case|select|\[\[)(?:\s|$)", text))
     return False
 
 

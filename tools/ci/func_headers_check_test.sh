@@ -232,6 +232,26 @@ edit_33() {
     printf '%s\n' '' '# Documented brace function.' 'next_brace()' '{' '    :' '}' >>lib.sh
 }
 
+# edit_34: an if compound body on the next line needs a header.
+edit_34() {
+    printf '%s\n' '' 'next_if()' 'if true; then' '    :' 'fi' >>lib.sh
+}
+
+# edit_35: a double-bracket compound body on the next line needs a header.
+edit_35() {
+    printf '%s\n' '' 'next_test()' '[[ -n x ]]' >>lib.sh
+}
+
+# edit_36: a bare call followed by format is not a function definition.
+edit_36() {
+    printf '%s\n' '' 'name()' 'format x' >>lib.sh
+}
+
+# edit_37: a bare call followed by an if-like name is not a function definition.
+edit_37() {
+    printf '%s\n' '' 'name()' 'iffy_call' >>lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -265,6 +285,10 @@ expect "brace on next line without header refused" 1 "shell function next_brace 
 expect "blank and comment before brace without header refused" 1 "shell function spaced_brace has no header comment" edit_31
 expect "subshell on next line without header refused" 1 "shell function next_subshell has no header comment" edit_32
 expect "brace on next line with header passes" 0 "func_headers_check: ok (" edit_33
+expect "if on next line without header refused" 1 "shell function next_if has no header comment" edit_34
+expect "double bracket on next line without header refused" 1 "shell function next_test has no header comment" edit_35
+expect "bare call followed by format is not a function" 0 "func_headers_check: ok (" edit_36
+expect "bare call followed by iffy_call is not a function" 0 "func_headers_check: ok (" edit_37
 
 if [ "$failed" -ne 0 ]; then
     exit 1

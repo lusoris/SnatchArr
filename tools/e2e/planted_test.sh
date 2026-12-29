@@ -161,6 +161,70 @@ kill() {
 }
 STUB
 
+# Guard real signals when a case does not install its own kill stub.
+cat >"$work/kill-guard.sh" <<'STUB'
+if [ -n "${PREVIOUS_BASH_ENV:-}" ]; then
+    . "$PREVIOUS_BASH_ENV"
+fi
+# Refuse targets outside the bounded decimal process group range.
+kill() {
+    local target="" digits=""
+    for target in "$@"; do :; done
+    digits=${target#-}
+    case "$digits" in
+    '' | *[!0123456789]*) echo "planted_test: refusing unsafe kill target '$target'" >&2; return 1 ;;
+    esac
+    if [ "${#digits}" -gt 9 ] || [ "$digits" -lt 2 ]; then
+        echo "planted_test: refusing unsafe kill target '$target'" >&2
+        return 1
+    fi
+    builtin kill "$@"
+}
+STUB
+
+# check_kill_env KIND FILE: fail before cases if the selected BASH_ENV did not install a kill function.
+check_kill_env() {
+    local kind=$1 file=$2 loaded=""
+    # Use a script file because a -c shell can read ~/.bashrc instead of BASH_ENV.
+    cat >"$work/check-kill-env.sh" <<'STUB'
+type -t kill
+STUB
+    local status=0
+    loaded=$(env -u POSIXLY_CORRECT PREVIOUS_BASH_ENV="${BASH_ENV-}" \
+        BASH_ENV="$file" KILL_LOG="$work/kill.log" bash "$work/check-kill-env.sh") || status=$?
+    if [ "$status" -ne 0 ]; then
+        echo "FAIL $kind: BASH_ENV probe exited $status" >&2
+        exit 1
+    elif [ "$loaded" != function ]; then
+        echo "FAIL $kind: BASH_ENV did not install kill function (got '$loaded')" >&2
+        exit 1
+    fi
+}
+
+check_kill_env stub "$work/kill-stub.sh"
+check_kill_env guard "$work/kill-guard.sh"
+
+# Pure guard check: replace builtin with a recorder so no signal can be sent.
+cat >"$work/check-kill-guard.sh" <<'STUB'
+# builtin records attempted signals without sending them.
+builtin() { printf "%s\n" "$*" >>"$BUILTIN_LOG"; }
+for target in 0 1 -1 -0 01 "" 1x; do
+    : >"$BUILTIN_LOG"
+    if kill -s KILL -- "$target" 2>"$GUARD_ERR"; then
+        echo "FAIL guard: accepted unsafe target $target" >&2; exit 1
+    fi
+    if [ -s "$BUILTIN_LOG" ] || ! grep -q "refusing unsafe kill target" "$GUARD_ERR"; then
+        echo "FAIL guard: unsafe target $target reached builtin or lacked refusal" >&2; exit 1
+    fi
+done
+: >"$BUILTIN_LOG"
+if ! kill -s KILL -- -2 || [ "$(cat "$BUILTIN_LOG")" != "kill -s KILL -- -2" ]; then
+    echo "FAIL guard: target -2 was not recorded" >&2; exit 1
+fi
+STUB
+env -u POSIXLY_CORRECT PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-guard.sh" \
+    BUILTIN_LOG="$work/builtin.log" GUARD_ERR="$work/guard.err" bash "$work/check-kill-guard.sh"
+
 # run_planted [ENV=VALUE...] -- CASE...: run planted.sh and retain its output, status, and time.
 run_planted() {
     local status=0 start
@@ -168,7 +232,9 @@ run_planted() {
     while [ "$1" != -- ]; do envs+=("$1"); shift; done
     shift
     start=$SECONDS
-    RUN_OUTPUT=$(env "${envs[@]}" bash "$here/planted.sh" PLANT "$work/check.sh" "$@" 2>&1) || status=$?
+    RUN_OUTPUT=$(env -u POSIXLY_CORRECT PREVIOUS_BASH_ENV="${BASH_ENV-}" \
+        BASH_ENV="$work/kill-guard.sh" "${envs[@]}" \
+        bash "$here/planted.sh" PLANT "$work/check.sh" "$@" 2>&1) || status=$?
     RUN_STATUS=$status
     RUN_TOOK=$((SECONDS - start))
 }
@@ -358,8 +424,29 @@ expect_group_text 01 "invalid process group" ""
 expect_group_text -1 "invalid process group" ""
 expect_group_text 1x "invalid process group" ""
 expect_group_text "2 3" "invalid process group" ""
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' 3
+STUB
+chmod +x "$work/stub-bin/ps"
 expect_group_text 2 "process group 2 was already gone" "-s KILL -- -2"
 expect_group_text 4194305 "process group 4194305 was already gone" "-s KILL -- -4194305"
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+exit 1
+STUB
+expect_group_text 4194305 "cannot read own process group" "" \
+    "unreadable own process group is refused without signalling"
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' x
+STUB
+expect_group_text 4194305 "invalid own process group" "" \
+    "nondecimal own process group is refused without signalling"
+rm -f "$work/stub-bin/ps"
+own_group=$(ps -o pgid= -p $$)
+own_group=${own_group//[[:space:]]/}
+expect_group_text "$own_group" "refusing own process group" "" "own process group is refused without signalling"
 expect "PLANTED_GRACE 0 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=0 -- "bad:refused bad"
 expect "PLANTED_GRACE 601 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=601 -- "bad:refused bad"
 expect "PLANTED_GRACE abc is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=abc -- "bad:refused bad"
