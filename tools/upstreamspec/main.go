@@ -26,9 +26,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 // deadline bounds one run: the goenvoy manifest and the pinned spec and class files, about 300 kB
@@ -65,14 +66,15 @@ func run(ctx context.Context, args []string, out io.Writer, base string) error {
 	default:
 		return errUsage
 	}
-	client := &http.Client{Timeout: deadline}
-	pins, err := readManifest(ctx, *manifest, *cache, base, client)
+	client := newClient()
+	clk := clockwork.NewRealClock()
+	pins, err := readManifest(ctx, *manifest, *cache, base, client, clk)
 	if err != nil {
 		return err
 	}
 	switch args[0] {
 	case "fetch":
-		return fetcher{client: client, base: base, cache: *cache, out: out}.all(ctx, pins)
+		return fetcher{client: client, clk: clk, base: base, cache: *cache, out: out}.all(ctx, pins)
 	case "guard":
 		return guard(ctx, *repo, *cache, pins, out)
 	case "receipts":

@@ -1395,7 +1395,7 @@
       "name": "@sveltesentio/ui",
       "text": "EUPL-1.2 License\n\nPackage: @sveltesentio/ui@0.10.0\n",
       "url": "https://github.com/plurano/sveltesentio#readme",
-      "version": "0.10.0"
+      "version": "0.10.1"
     },
     {
       "ecosystem": "npm",
@@ -1403,7 +1403,7 @@
       "name": "@tanstack/query-core",
       "text": "MIT License\n\nPackage: @tanstack/query-core@5.108.10\n",
       "url": "https://tanstack.com/query",
-      "version": "5.108.10"
+      "version": "5.108.9"
     },
     {
       "ecosystem": "npm",
@@ -1411,7 +1411,7 @@
       "name": "@tanstack/svelte-query",
       "text": "MIT License\n\nPackage: @tanstack/svelte-query@6.4.13\n",
       "url": "https://tanstack.com/query",
-      "version": "6.4.13"
+      "version": "6.4.12"
     },
     {
       "ecosystem": "npm",
