@@ -16,6 +16,7 @@ import (
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/golusoris/golusoris/core/clock"
 
@@ -37,7 +38,10 @@ func TestModuleWithoutUserAgentProviderLeasesDefault(t *testing.T) {
 	app := fxtest.New(t,
 		fx.Supply(f.srv.runs, f.srv.workers, f.srv.memory, f.srv.rec, f.srv.instances,
 			f.srv.policies, f.srv.seerr, f.srv.m, f.st, info, config.Options{},
-			slog.New(slog.DiscardHandler), grpc.NewServer(), new(snatch.Budget), new(snatch.Planner)),
+			slog.New(slog.DiscardHandler),
+			// The server never listens, so it needs no certificate.
+			grpc.NewServer(grpc.Creds(insecure.NewCredentials())),
+			new(snatch.Budget), new(snatch.Planner)),
 		fx.Provide(func() clock.Clock { return f.clk }, settings.New),
 		Module,
 		fx.Populate(&srv),
