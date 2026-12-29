@@ -418,6 +418,7 @@ jobs:
               - 'tools/ci/file_lock_test.sh'
               - '.github/workflows/ci.yml'
             licences:
+              - '.github/actions/setup-licences/**'
               - 'go.mod'
               - 'go.sum'
               - 'metadata-proxy/**'

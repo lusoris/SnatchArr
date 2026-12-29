@@ -19,7 +19,16 @@ OWN_CRATES = {"snatch-worker", "snatch-core", "snatch-proto", "arr-client"}
 CMD_TIMEOUT_SECONDS = 900
 # The one place that pins cargo-about: CI installs it from here and Renovate updates it.
 CARGO_ABOUT_PIN_FILE = Path(".github/actions/setup-licences/action.yml")
-CARGO_ABOUT_PIN = re.compile(r"^[ \t]*tool: cargo-about@([0-9]+\.[0-9]+\.[0-9]+)[ \t]*$", re.MULTILINE)
+# The whole installer step in its one accepted form. INSTALLER_TEXT counts every place that could
+# install a tool, however it is quoted, so text that only looks like a pin never stands in for one.
+CARGO_ABOUT_PIN = re.compile(
+    r"^    - name: Install cargo-about\n"
+    r"      uses: taiki-e/install-action@[0-9a-f]{40}(?: #[^\n]*)?\n"
+    r"      with:\n"
+    r"        tool: cargo-about@([0-9]+\.[0-9]+\.[0-9]+)[ \t]*$",
+    re.MULTILINE,
+)
+INSTALLER_TEXT = re.compile(r"install-action@|(?<![\w-])tool[\"']?[ \t]*:|cargo-about@")
 
 
 class LicenceError(Exception):
@@ -97,8 +106,13 @@ def cargo_about_version(repo_root):
     except (OSError, UnicodeError) as err:
         raise LicenceError(f"Error reading the cargo-about pin from {path}: {err}", 2) from err
     pins = CARGO_ABOUT_PIN.findall(text)
-    if len(pins) != 1:
-        raise LicenceError(f"Error: expected one 'tool: cargo-about@X.Y.Z' line in {path}, found {len(pins)}", 2)
+    installers = len(INSTALLER_TEXT.findall(text))
+    if len(pins) != 1 or installers != 3:
+        raise LicenceError(
+            f"Error: expected one install step with 'tool: cargo-about@X.Y.Z' in {path}, "
+            f"found {len(pins)}, and {installers} installer texts instead of 3",
+            2,
+        )
     return pins[0]
 
 

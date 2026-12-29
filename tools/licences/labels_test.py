@@ -277,6 +277,12 @@ class RustSourceInLicenceText(unittest.TestCase):
 class CargoAboutVersion(unittest.TestCase):
     """cargo_about_version: the licences action holds the only cargo-about pin."""
 
+    STEP = (
+        "    - name: Install cargo-about\n"
+        f"      uses: taiki-e/install-action@{'a1' * 20} # v2.90.6\n"
+        "      with:\n"
+    )
+
     def version_of(self, text):
         """Return the version read from a licences action that holds text."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,7 +293,7 @@ class CargoAboutVersion(unittest.TestCase):
 
     def test_positive_one_pin_read(self):
         """One pinned tool line gives its version."""
-        self.assertEqual(self.version_of("      with:\n        tool: cargo-about@1.20.3\n"), "1.20.3")
+        self.assertEqual(self.version_of(f"{self.STEP}        tool: cargo-about@1.20.3\n        fallback: none\n"), "1.20.3")
 
     def test_positive_committed_action_has_one_pin(self):
         """The committed action holds exactly one pin of the X.Y.Z shape."""
@@ -295,15 +301,22 @@ class CargoAboutVersion(unittest.TestCase):
         self.assertRegex(generate.cargo_about_version(root), r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 
     def test_negative_other_pin_shapes_refused(self):
-        """No pin, two pins or a pin of another shape is refused with status 2."""
-        pin = "        tool: cargo-about@0.9.3"
+        """No pin, two pins, a pin outside the install step or of another shape is refused with status 2."""
+        pin = f"{self.STEP}        tool: cargo-about@0.9.3"
+        unpinned = f"{self.STEP}        tool: cargo-about\n"
         cases = {
-            "none": "        tool: cargo-deny@0.9.3\n",
+            "none": f"{self.STEP}        tool: cargo-deny@0.9.3\n",
             "two": f"{pin}\n{pin}\n",
-            "short": "        tool: cargo-about@0.9\n",
+            "short": f"{self.STEP}        tool: cargo-about@0.9\n",
             "pre-release": f"{pin}-rc.1\n",
             "second tool": f"{pin},cargo-deny\n",
-            "comment": "        # tool: cargo-about@0.9.3\n",
+            "comment": f"{self.STEP}        # tool: cargo-about@0.9.3\n",
+            "no step": "        tool: cargo-about@0.9.3\n",
+            "text in description": f"description: |\n        tool: cargo-about@0.9.3\n{unpinned}",
+            "step in description": f"description: |\n{pin}\n{unpinned}",
+            "quoted second pin": f"{pin}\n{self.STEP}        tool: 'cargo-about@0.9.4'\n",
+            "quoted key": f'{pin}\n        "tool": cargo-about\n',
+            "flow second step": f"{pin}\n    - {{uses: taiki-e/install-action@v2, with: {{tool: cargo-about}}}}\n",
         }
         for name, text in cases.items():
             with self.subTest(name), self.assertRaises(generate.LicenceError) as ctx:
