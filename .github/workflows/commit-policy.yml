@@ -50,10 +50,12 @@ jobs:
         run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
       # A rerun replays the event payload of the first attempt, so the description comes from the
       # API: rerunning the failed job after a correction clears it. It is read once, for the template
-      # check and the scope check below, so one revision must pass both. A failed read fails the step
+      # check and the scope check below, so one revision must pass both; when a same-repository
+      # automation pull request from a Bot account skips both checks, this read is skipped too, so an
+      # API failure cannot fail the job for a file neither check reads. A failed read fails the step
       # (bash -e).
       - name: Read the current pull request description
-        if: github.event_name == 'pull_request'
+        if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.type != 'Bot' || !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))) }}
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}

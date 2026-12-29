@@ -253,6 +253,17 @@ done
 # shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
 body "$work/holder.md" 'See `x`' '/Makefile changed.'
 expect "a root file on the line after a code span counts" 0 "ok (1 changed paths" "$work/holder.md" "$work/makefile.txt"
+# A literal SLASH_TAG (U+FDD0) in the description is replaced by GAP, so it neither frees nor hides /Makefile.
+slash_tag=$(printf '\xef\xb7\x90')
+for tail in '/Makefile:1:not named' '(/Makefile):1:not named' ' /Makefile:0:ok (1 changed paths'; do
+    IFS=: read -r suffix want text <<<"$tail"
+    body "$work/holder.md" "See ${slash_tag}${suffix}."
+    expect "literal U+FDD0 before '$suffix' in a paragraph" "$want" "$text" "$work/holder.md" "$work/makefile.txt"
+    body "$work/holder.md" '```' "${slash_tag}${suffix}" '```'
+    expect "literal U+FDD0 before '$suffix' in a fenced block" "$want" "$text" "$work/holder.md" "$work/makefile.txt"
+    body "$work/holder.md" "<div>${slash_tag}${suffix}</div>"
+    expect "literal U+FDD0 before '$suffix' in an HTML block" "$want" "$text" "$work/holder.md" "$work/makefile.txt"
+done
 
 # A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py
@@ -319,12 +330,24 @@ set -e
 verdict "Python without PyYAML" 2 "cannot run" "$status" "$out"
 expect "missing paths file" 2 "cannot run" "$work/plain.md" "$work/absent.txt"
 
-# Boundary: exactly MAX_PATHS (2000) paths run; one more refuses to run.
+# Boundary: MAX_PATHS (2000) applies after exempt paths are removed; MAX_LISTED (100000) bounds the raw list.
 seq -f 'bulk/f%g.txt' 1 2000 | tr '\n' '\0' >"$work/2000.txt"
 seq -f 'bulk/f%g.txt' 1 2001 | tr '\n' '\0' >"$work/2001.txt"
+{
+    seq -f 'api/internal/build/f%g.go' 1 2001
+    printf 'bulk/f1.txt\n'
+} | tr '\n' '\0' >"$work/2001-exempt.txt"
+{
+    seq -f 'bulk/f%g.txt' 1 2000
+    printf 'api/internal/build/f1.go\n'
+} | tr '\n' '\0' >"$work/2000-and-exempt.txt"
+seq -f 'api/internal/build/f%.0f.go' 1 100001 | tr '\n' '\0' >"$work/100001.txt"
 body "$work/bulk.md" "Every file under \`bulk/\` changes."
 expect "exactly 2000 changed paths" 0 "ok (2000 changed paths" "$work/bulk.md" "$work/2000.txt"
-expect "2001 changed paths" 2 "lists 2001 paths, more than 2000" "$work/bulk.md" "$work/2001.txt"
+expect "2001 changed paths" 2 "2001 non-exempt changed paths, more than 2000" "$work/bulk.md" "$work/2001.txt"
+expect "2001 exempt paths and 1 named path" 0 "ok (2002 changed paths" "$work/bulk.md" "$work/2001-exempt.txt"
+expect "2000 named paths and 1 exempt path" 0 "ok (2001 changed paths" "$work/bulk.md" "$work/2000-and-exempt.txt"
+expect "100001 listed paths" 2 "lists 100001 paths, more than 100000" "$work/bulk.md" "$work/100001.txt"
 
 # A Codacy configuration without a usable exclude_paths list fails closed.
 printf '%s\n' 'exclude_paths:' '  - a/**' 'exclude_paths:' '  - b/**' >"$work/dup.yml"

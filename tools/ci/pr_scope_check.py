@@ -61,6 +61,7 @@ except ImportError as exc:
 if TYPE_CHECKING:
     from markdown_it.token import Token
 
+MAX_LISTED = 100_000
 MAX_PATHS = 2000
 TEST_SUFFIXES = ("_test.go", "_test.py", "_test.sh", ".test.ts", ".spec.ts")
 TEST_DIRS = frozenset({"testdata", "tests"})
@@ -193,7 +194,7 @@ def human_names(lines: list[str]) -> set[str]:
 def read_paths(path: Path) -> list[str]:
     """Return the NUL-terminated paths of PATH (git diff -z --name-only), each name unchanged.
 
-    A missing file, a last entry without its NUL or more than MAX_PATHS paths is a CheckError.
+    A missing file, a last entry without its NUL or more than MAX_LISTED paths is a CheckError.
     """
     try:
         raw = path.read_bytes()
@@ -202,8 +203,8 @@ def read_paths(path: Path) -> list[str]:
     *entries, rest = raw.split(b"\0")
     if rest:
         raise CheckError(f"{path} does not end with NUL; write it with git diff -z")
-    if len(entries) > MAX_PATHS:
-        raise CheckError(f"{path} lists {len(entries)} paths, more than {MAX_PATHS}")
+    if len(entries) > MAX_LISTED:
+        raise CheckError(f"{path} lists {len(entries)} paths, more than {MAX_LISTED}")
     return [entry.decode("utf-8", "surrogateescape") for entry in entries]
 
 
@@ -249,9 +250,20 @@ def named(path: str, names: set[str]) -> bool:
     return not names.isdisjoint(ends | parents | rooted)
 
 
-def findings(paths: list[str], names: set[str], exempt: list[str]) -> list[str]:
-    """Return one finding per changed path NAMES does not cover, in input order."""
+def checked_paths(paths: list[str], exempt: list[str]) -> list[str]:
+    """Return the paths of PATHS that EXEMPT does not cover; more than MAX_PATHS is a CheckError."""
     checked = [path for path in paths if not covered(path, exempt)]
+    if len(checked) > MAX_PATHS:
+        raise CheckError(f"{len(checked)} non-exempt changed paths, more than {MAX_PATHS}")
+    return checked
+
+
+def findings(paths: list[str], names: set[str], exempt: list[str]) -> list[str]:
+    """Return one finding per non-exempt changed path in PATHS that NAMES does not cover, in input order.
+
+    More than MAX_PATHS non-exempt paths is a CheckError.
+    """
+    checked = checked_paths(paths, exempt)
     named_dirs = {
         str(PurePosixPath(path).parent)
         for path in checked

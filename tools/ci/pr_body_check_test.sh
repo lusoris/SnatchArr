@@ -500,13 +500,21 @@ wired 'commits job: runs these cases' same_step commits 'Check the description c
 EOF
 wired 'commits job: current description' same_step commits "$read_step" <<'EOF'
       - name: Read the current pull request description
-        if: github.event_name == 'pull_request'
+        if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.type != 'Bot' || !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))) }}
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
         run: |
           timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
 EOF
+# same_automation: the read step and the scope step carry the same non-empty automation condition.
+same_automation() {
+    local read_auto scope_auto
+    read_auto=$(step commits "$read_step" | sed -n "s/^        if: \${{ github\.event_name == 'pull_request' && (github\.event\.pull_request\.user\.type != 'Bot' || !(\(.*\))) }}$/\1/p")
+    scope_auto=$(step commits "$scope_step" | sed -n "s/^        if: \${{ github\.event_name == 'pull_request' && !(\(.*\)) }}$/\1/p")
+    [ -n "$scope_auto" ] && [ "$read_auto" = "$scope_auto" ]
+}
+wired 'commits job: read and scope steps share the automation condition' same_automation
 # A second read could see a later revision, so that no single one passed both checks.
 wired 'commits job: one read of the description for both checks' \
     [ "$(job commits | grep -c -e 'gh api' -e 'pull_request\.body')" = 1 ]
