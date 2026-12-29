@@ -275,16 +275,22 @@ func cnpgManagerProblems(config renovateConfig, deployment string) []string {
 }
 
 // cnpgRuleProblems verifies that the documented current-major image has the same major guard as
-// the NEW_IMAGE operand, preventing a docs-only major update.
-func cnpgRuleProblems(config renovateConfig) []string {
+// the NEW_IMAGE operand, preventing a docs-only major update. The major comes from upgradeTag, so a
+// move to the next Postgres major needs no edit here.
+func cnpgRuleProblems(config renovateConfig, upgradeTag string) []string {
+	major, _, found := strings.Cut(upgradeTag, ".")
+	if !found || major == "" {
+		return []string{fmt.Sprintf("the CloudNativePG tag %q names no major", upgradeTag)}
+	}
+	guard := `/^` + regexp.QuoteMeta(major) + `\./`
 	for _, rule := range config.PackageRules {
 		if slices.Contains(rule.MatchFileNames, cnpgDeploymentDoc) &&
 			slices.Contains(rule.MatchDepNames, cnpgImage) &&
-			rule.MatchCurrentValue == `/^18\./` && rule.AllowedVersions == `/^18\./` {
+			rule.MatchCurrentValue == guard && rule.AllowedVersions == guard {
 			return nil
 		}
 	}
-	return []string{"no package rule keeps the documented CloudNativePG image on major 18"}
+	return []string{"no package rule keeps the documented CloudNativePG image on major " + major}
 }
 
 // cnpgDeploymentProblems reports a stale documented tag or configuration that leaves it outside
@@ -299,7 +305,7 @@ func cnpgDeploymentProblems(config renovateConfig, deployment, upgrade string) [
 			documentTag, cnpgUpgradeScript, upgradeTag)}
 	}
 	problems = append(problems, cnpgManagerProblems(config, deployment)...)
-	return append(problems, cnpgRuleProblems(config)...)
+	return append(problems, cnpgRuleProblems(config, upgradeTag)...)
 }
 
 // digestPinProblems reports Docker custom managers that cannot update a digest while global
@@ -652,6 +658,7 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 		t.Fatalf("read %s: %v", cnpgUpgradeScript, err)
 	}
 	documentTag, upgradeTag := matchingCNPGTags(t, deployment, upgrade)
+	upgradeMajor, _, _ := strings.Cut(upgradeTag, ".")
 	const staleTag = "0.0-stale-system-trixie"
 	cases := []struct {
 		name       string
@@ -678,6 +685,18 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 				}
 			},
 			want: "0 custom manager(s) read docs/deployment.md; want 1",
+		},
+		{
+			name:       "the rule guards another major",
+			deployment: string(deployment),
+			change: func(config *renovateConfig) {
+				for index := range config.PackageRules {
+					if slices.Contains(config.PackageRules[index].MatchFileNames, cnpgDeploymentDoc) {
+						config.PackageRules[index].MatchCurrentValue = `/^0\./`
+					}
+				}
+			},
+			want: "no package rule keeps the documented CloudNativePG image on major " + upgradeMajor,
 		},
 	}
 	for _, tc := range cases {
