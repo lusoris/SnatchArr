@@ -12,11 +12,14 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/instances"
 	"github.com/lusoris/SnatchArr/api/internal/seerrclient"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func TestSeerrLinkRead(t *testing.T) {
@@ -479,7 +482,7 @@ func (tc seerrJellyfinMapCase) run(t *testing.T) {
 		wantUser = u
 	}
 	now := f.clk.Now()
-	err := f.st.Q().UpsertSeerrRequest(ctx, sqlcgen.UpsertSeerrRequestParams{
+	err := f.st.Q().UpsertSeerrRequest(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertSeerrRequestParams{
 		LinkID: link.ID, RequestID: 501, MediaType: string(domain.SeerrMovie),
 		TmdbID: 1501, Title: "Mapped Movie", RequestStatus: 2, MediaStatus: 3,
 		RequestedBy: "seerr-alice", RequestedByJellyfinID: tc.jellyfinID,

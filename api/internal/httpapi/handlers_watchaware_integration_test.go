@@ -15,9 +15,12 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/build/oas"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 	"github.com/lusoris/SnatchArr/api/internal/watchaware"
 )
 
@@ -349,7 +352,7 @@ func TestReleaseWatchawareGateSeries_Integration(t *testing.T) {
 	instID := instUUID.String()
 
 	now := f.clk.Now()
-	if _, err := f.st.Q().CreateInstance(t.Context(), sqlcgen.CreateInstanceParams{
+	if _, err := f.st.Q().CreateInstance(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateInstanceParams{
 		ID:        instUUID,
 		Kind:      "sonarr",
 		Name:      "Sonarr Test",
@@ -369,7 +372,7 @@ func TestReleaseWatchawareGateSeries_Integration(t *testing.T) {
 	}
 
 	// Seed gated series with held seasons [2, 3]
-	if err := f.st.Q().UpsertGateSeries(t.Context(), sqlcgen.UpsertGateSeriesParams{
+	if err := f.st.Q().UpsertGateSeries(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.UpsertGateSeriesParams{
 		InstanceID:      instUUID,
 		SeriesID:        42,
 		TvdbID:          1042,

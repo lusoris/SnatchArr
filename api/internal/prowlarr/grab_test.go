@@ -24,6 +24,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/arrclient"
 	"github.com/lusoris/SnatchArr/api/internal/config"
@@ -438,7 +439,7 @@ func TestGrabForItem_UnderCapDebitsLinkAndGlobal(t *testing.T) {
 	seedGrabRelease(&f, "rel-under-cap")
 	ctx := t.Context()
 
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE settings SET global_hourly_cap = 50"); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET global_hourly_cap = 50"); err != nil {
 		t.Fatalf("set global_hourly_cap: %v", err)
 	}
 
@@ -476,7 +477,7 @@ func TestGrabForItem_AtCapRefused(t *testing.T) {
 	ctx := t.Context()
 
 	now := f.clk.Now()
-	err := f.st.Q().AddProwlarrBucketUsed(ctx, sqlcgen.AddProwlarrBucketUsedParams{
+	err := f.st.Q().AddProwlarrBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddProwlarrBucketUsedParams{
 		LinkID:      f.linkID,
 		WindowStart: snatch.Minute(now),
 		Used:        15,
@@ -511,11 +512,11 @@ func TestGrabForItem_GlobalCapExhaustedRefused(t *testing.T) {
 	seedGrabRelease(&f, "rel-global-exhausted")
 	ctx := t.Context()
 
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE settings SET global_hourly_cap = 5"); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE settings SET global_hourly_cap = 5"); err != nil {
 		t.Fatalf("set global_hourly_cap: %v", err)
 	}
 	now := f.clk.Now()
-	err := f.st.Q().AddGlobalBucketUsed(ctx, sqlcgen.AddGlobalBucketUsedParams{
+	err := f.st.Q().AddGlobalBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddGlobalBucketUsedParams{
 		WindowStart: snatch.Minute(now),
 		Used:        5,
 	})
@@ -544,7 +545,7 @@ func TestGrabForItem_BoundaryCap1(t *testing.T) {
 	seedGrabRelease(&f, "rel-cap-1")
 	ctx := t.Context()
 
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 1 WHERE id = $1", f.linkID); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 1 WHERE id = $1", f.linkID); err != nil {
 		t.Fatalf("update hourly_cap = 1: %v", err)
 	}
 
@@ -568,11 +569,11 @@ func TestGrabForItem_BoundaryCap500(t *testing.T) {
 	seedGrabRelease(&f, "rel-cap-500")
 	ctx := t.Context()
 
-	if _, err := f.st.Pool().Exec(ctx, "UPDATE prowlarr_links SET hourly_cap = 500 WHERE id = $1", f.linkID); err != nil {
+	if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "UPDATE prowlarr_links SET hourly_cap = 500 WHERE id = $1", f.linkID); err != nil {
 		t.Fatalf("update hourly_cap = 500: %v", err)
 	}
 	now := f.clk.Now()
-	err := f.st.Q().AddProwlarrBucketUsed(ctx, sqlcgen.AddProwlarrBucketUsedParams{
+	err := f.st.Q().AddProwlarrBucketUsed(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.AddProwlarrBucketUsedParams{
 		LinkID:      f.linkID,
 		WindowStart: snatch.Minute(now),
 		Used:        499,

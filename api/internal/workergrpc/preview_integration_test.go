@@ -16,6 +16,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -102,7 +103,7 @@ func TestAcquireBudgetDryRunQuotesWithoutDebit(t *testing.T) {
 	if !slices.Equal(dryResp.GetGrantedItems(), []uint32{3, 5}) || dryResp.GetGranted() != 8 {
 		t.Fatalf("dry run grant mismatch: %+v", dryResp)
 	}
-	used, _, err := f.srv.budget.Used(ctx, f.instanceID)
+	used, _, err := f.srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if err != nil || used != 0 {
 		t.Fatalf("budget Used() after dry run = %d, %v; want 0", used, err)
 	}
@@ -117,7 +118,7 @@ func TestAcquireBudgetDryRunQuotesWithoutDebit(t *testing.T) {
 	if err != nil || realResp.GetGranted() != 15 {
 		t.Fatalf("real run AcquireBudget() = %v, granted=%d; want 15", err, realResp.GetGranted())
 	}
-	usedAfterReal, _, _ := f.srv.budget.Used(ctx, f.instanceID)
+	usedAfterReal, _, _ := f.srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if usedAfterReal != 15 {
 		t.Fatalf("budget Used() after real run = %d, want 15", usedAfterReal)
 	}
@@ -153,7 +154,7 @@ func testDryRunAtCapBoundary(t *testing.T, f previewFixture, previousRunID strin
 		t.Fatalf("dry run at cap granted=%d, remaining=%d; want 0, 0",
 			dryCapResp.GetGranted(), dryCapResp.GetRemainingInWindow())
 	}
-	used, _, _ := f.srv.budget.Used(t.Context(), f.instanceID)
+	used, _, _ := f.srv.budget.Used(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if used != 15 {
 		t.Fatalf("budget Used() after dry run at cap = %d, want 15", used)
 	}
@@ -191,7 +192,7 @@ func TestCompleteRunDryRunPreservesMemoryAndCursor(t *testing.T) {
 func assertMemoryAndCursorUnchanged(t *testing.T, f previewFixture, wantCursor string, entityID int64) {
 	t.Helper()
 	ctx := t.Context()
-	row, err := f.st.Q().GetPolicy(ctx, f.instanceID)
+	row, err := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if err != nil {
 		t.Fatalf("Get policy: %v", err)
 	}
@@ -225,7 +226,7 @@ func assertRealRunUpdatesMemoryAndCursor(t *testing.T, f previewFixture, newCurs
 		t.Fatalf("CompleteRun(real) = %v", err)
 	}
 
-	row, _ := f.st.Q().GetPolicy(ctx, f.instanceID)
+	row, _ := f.st.Q().GetPolicy(testctx.Deadline(t, storetest.DBTimeout), f.instanceID)
 	if row.CursorMissing != newCursor {
 		t.Errorf("real run did not advance cursor: got %q, want %q", row.CursorMissing, newCursor)
 	}

@@ -21,6 +21,7 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 	"github.com/golusoris/golusoris/core/crypto"
 	"github.com/golusoris/golusoris/core/id"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/auth"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
@@ -245,7 +246,7 @@ func TestChangePassword(t *testing.T) {
 	s3 := "sess-3"
 	adminData := []byte(`{"user_id": "` + user.ID.String() + `"}`)
 	for _, sid := range []string{s1, s2, s3} {
-		if saveErr := st.Q().SaveSession(ctx, sqlcgen.SaveSessionParams{ID: sid, Data: adminData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
+		if saveErr := st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{ID: sid, Data: adminData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
 			t.Fatalf("SaveSession(%s): %v", sid, saveErr)
 		}
 	}
@@ -254,7 +255,7 @@ func TestChangePassword(t *testing.T) {
 	otherID := uuid.New()
 	sOther := "sess-other"
 	otherData := []byte(`{"user_id": "` + otherID.String() + `"}`)
-	if saveErr := st.Q().SaveSession(ctx, sqlcgen.SaveSessionParams{ID: sOther, Data: otherData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
+	if saveErr := st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{ID: sOther, Data: otherData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
 		t.Fatalf("SaveSession(%s): %v", sOther, saveErr)
 	}
 
@@ -264,7 +265,7 @@ func TestChangePassword(t *testing.T) {
 		t.Fatalf("ChangePassword wrong pass = %v, want ErrUnauthorized", err)
 	}
 	for _, sid := range []string{s1, s2, s3, sOther} {
-		if _, loadErr := st.Q().LoadSession(ctx, sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
+		if _, loadErr := st.Q().LoadSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
 			t.Fatalf("session %s unexpectedly missing after failed password change: %v", sid, loadErr)
 		}
 	}
@@ -275,7 +276,7 @@ func TestChangePassword(t *testing.T) {
 		t.Fatalf("ChangePassword short pass = %v, want ErrInvalid", err)
 	}
 	for _, sid := range []string{s1, s2, s3, sOther} {
-		if _, loadErr := st.Q().LoadSession(ctx, sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
+		if _, loadErr := st.Q().LoadSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
 			t.Fatalf("session %s unexpectedly missing after failed password change: %v", sid, loadErr)
 		}
 	}
@@ -288,13 +289,13 @@ func TestChangePassword(t *testing.T) {
 
 	// Every session of the user is gone, the calling s1 included (#268); the handler issues a new id.
 	for _, sid := range []string{s1, s2, s3} {
-		if _, err := st.Q().LoadSession(ctx, sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); !errors.Is(err, pgx.ErrNoRows) {
+		if _, err := st.Q().LoadSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); !errors.Is(err, pgx.ErrNoRows) {
 			t.Fatalf("session %s should be deleted, got err = %v", sid, err)
 		}
 	}
 
 	// Other user session sOther is untouched
-	if _, err := st.Q().LoadSession(ctx, sqlcgen.LoadSessionParams{ID: sOther, ExpiresAt: clk.Now()}); err != nil {
+	if _, err := st.Q().LoadSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.LoadSessionParams{ID: sOther, ExpiresAt: clk.Now()}); err != nil {
 		t.Fatalf("other user's session was deleted: %v", err)
 	}
 
@@ -324,7 +325,7 @@ func TestChangePasswordRollbackOnDeleteFailure(t *testing.T) {
 	s2 := "sess-2"
 	adminData := []byte(`{"user_id": "` + user.ID.String() + `"}`)
 	for _, sid := range []string{s1, s2} {
-		if saveErr := st.Q().SaveSession(ctx, sqlcgen.SaveSessionParams{ID: sid, Data: adminData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
+		if saveErr := st.Q().SaveSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.SaveSessionParams{ID: sid, Data: adminData, ExpiresAt: clk.Now().Add(sessionTTL)}); saveErr != nil {
 			t.Fatalf("SaveSession(%s): %v", sid, saveErr)
 		}
 	}
@@ -350,7 +351,7 @@ func TestChangePasswordRollbackOnDeleteFailure(t *testing.T) {
 
 	// Both sessions still exist
 	for _, sid := range []string{s1, s2} {
-		if _, loadErr := st.Q().LoadSession(ctx, sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
+		if _, loadErr := st.Q().LoadSession(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.LoadSessionParams{ID: sid, ExpiresAt: clk.Now()}); loadErr != nil {
 			t.Fatalf("session %s missing after rollback: %v", sid, loadErr)
 		}
 	}
@@ -482,7 +483,7 @@ func TestProvisionExternalUser_ConcurrentSignInsOneRow(t *testing.T) {
 		}
 	}
 
-	count, err := st.Q().CountUsers(ctx)
+	count, err := st.Q().CountUsers(testctx.Deadline(t, storetest.DBTimeout))
 	if err != nil {
 		t.Fatalf("CountUsers: %v", err)
 	}
