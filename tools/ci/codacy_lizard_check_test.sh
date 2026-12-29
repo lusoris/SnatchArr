@@ -66,6 +66,11 @@ if [ "$1 $2" = '-m venv' ]; then
   [ -z "${FAKE_MUTATE_REQ:-}" ] || echo '# changed after keying' >> "$FAKE_MUTATE_REQ"
   exit 0
 fi
+if [ -n "${FAKE_RENAME_LOG:-}" ] && [ "${2:-}" = -c ]; then
+  case "${3:-}" in
+    *os.rename*) printf '%s -> %s\n' "${4:-}" "${5:-}" >> "$FAKE_RENAME_LOG" ;;
+  esac
+fi
 exec "$REAL_PYTHON3" "$@"
 SH
 cat > "$fake/interpreter" <<'SH'
@@ -92,6 +97,23 @@ if [ "$2" = -m ]; then
   [ "${FAKE_PIP:-ok}" != hang ] || sleep 60
   [ "${FAKE_PIP:-ok}" = ok ] || exit 3
   : > "$env_dir/ready"
+fi
+if [ "$2" = tools/ci/codacy_lizard_check.py ] && [ -n "${FAKE_LOCK_RECORD:-}" ]; then
+  "$REAL_PYTHON3" -I -c '
+import fcntl, os, pathlib, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        state = "held"
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        state = "free"
+finally:
+    os.close(fd)
+pathlib.Path(sys.argv[2]).write_text(state + "\n", encoding="utf-8")
+' "$env_dir/../.lizard.lock" "$FAKE_LOCK_RECORD" || exit "$?"
 fi
 exit 0
 SH
@@ -220,9 +242,11 @@ exit 0
 SH
 chmod +x "$cannot_import/lizard-v2-$cache_key/bin/python"
 touch "$cannot_import/lizard-v2-$cache_key/.installed" "$cannot_import/lizard-v2-$cache_key/stale"
-planted_ok 'interpreter without lizard' "$cannot_import"
+: > "$work/cannot-import-renames.log"
+planted_ok 'interpreter without lizard' "$cannot_import" FAKE_RENAME_LOG="$work/cannot-import-renames.log"
 only_env "$cannot_import" 'interpreter without lizard' > /dev/null
 [ ! -e "$cannot_import/lizard-v2-$cache_key/stale" ] || fail 'interpreter without lizard: stale files remain'
+grep -qF '/.lizard-old.' "$work/cannot-import-renames.log" || fail 'interpreter without lizard: rename log recorded no .lizard-old. move'
 [ "$(pip_runs "$cannot_import")" = 1 ] || fail 'interpreter without lizard: expected one pip run'
 echo 'ok   executable interpreter that cannot import lizard rebuilt'
 
@@ -452,6 +476,122 @@ mutant_problem=$(unopenable_lock_problem "$work/no-lock-mutant" "$unlock_mutant"
 [ "$mutant_problem" = 'wrapper exited 0' ] || fail "unopenable cache lock mutant: failed for unexpected reason: $mutant_problem"
 only_env "$work/no-lock-mutant" 'unopenable cache lock mutant' > /dev/null
 echo 'ok   unlocked rc 2 mutant turns the unavailable lock case red'
+
+# released_lock_problem CACHE [WRAPPER]: run planted (or WRAPPER, like $mutroot) on an empty
+# CACHE with FAKE_LOCK_RECORD set so the checker records whether another process can take
+# .lizard.lock at once; print the failure reason when the run fails, skips pip, writes no
+# record, or still holds the lock during the checker run.
+released_lock_problem() {
+    local cache=$1 target=${2:-} status=0 record=$1.lock-state state
+    rm -rf "$cache" "$cache.rv" "$cache.log" "$record"
+    if [ -z "$target" ]; then
+        planted "$cache" FAKE_LOCK_RECORD="$record" > "$work/out" 2> "$work/err" || status=$?
+    else
+        mkdir -p "$cache.rv"
+        bounded 60 env PATH="$fake/bin:$PATH" REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+            FAKE_LOG="$cache.log" FAKE_RV="$cache.rv" FAKE_LOCK_RECORD="$record" \
+            sh "$target" "$cache" --self-test > "$work/out" 2> "$work/err" || status=$?
+    fi
+    if [ "$status" -ne 0 ]; then
+        printf 'wrapper exited %s\n' "$status"
+        return 0
+    fi
+    if [ ! -f "$cache.log" ] || [ "$(pip_runs "$cache")" != 1 ]; then
+        printf 'expected one pip run\n'
+        return 0
+    fi
+    if [ ! -f "$record" ]; then
+        printf 'checker wrote no lock record\n'
+        return 0
+    fi
+    state=$(cat "$record")
+    if [ "$state" != free ]; then
+        printf 'cache lock state during checker run: %s\n' "$state"
+        return 0
+    fi
+    return 0
+}
+
+# After installing and publishing, publish releases .lizard.lock before exec hands open
+# descriptors to codacy_lizard_check.py; FAKE_LOCK_RECORD stays off when unset.
+[ ! -e "$fresh.lock-state" ] || fail 'fresh cache: unexpected lock record while FAKE_LOCK_RECORD was unset'
+released_lock=$work/released-lock
+released_problem=$(released_lock_problem "$released_lock")
+[ -z "$released_problem" ] || fail "cache lock release before exec: $released_problem"
+only_env "$released_lock" 'cache lock release before exec' > /dev/null
+echo 'ok   publish releases the cache lock before exec runs the checker'
+
+# Mutant: dropping file_unlock from publish leaves descriptor 9 open across exec and must turn
+# the lock-release case red.
+release_mutroot=$work/release-mutroot
+mkdir -p "$release_mutroot/tools/ci" "$release_mutroot/tools/lizard"
+cp "$HERE/file_lock.sh" "$release_mutroot/tools/ci/"
+cp "$requirements" "$release_mutroot/tools/lizard/requirements.txt"
+release_mutant=$release_mutroot/tools/ci/codacy_lizard_check.sh
+python3 -I -c '
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+out, count = re.subn(r"\n  file_unlock\n", "\n", src)
+if count != 1:
+    sys.exit(f"expected one file_unlock line, replaced {count}")
+pathlib.Path(sys.argv[2]).write_text(out, encoding="utf-8")
+' "$wrapper" "$release_mutant"
+if cmp -s "$wrapper" "$release_mutant"; then
+    fail 'cache lock release mutant: wrapper copy was not changed'
+fi
+release_mutant_problem=$(released_lock_problem "$work/released-lock-mutant" "$release_mutant")
+[ -n "$release_mutant_problem" ] || fail 'cache lock release mutant: wrapper without file_unlock passed the check'
+[ "$release_mutant_problem" = 'cache lock state during checker run: held' ] || fail "cache lock release mutant: failed for unexpected reason: $release_mutant_problem"
+only_env "$work/released-lock-mutant" 'cache lock release mutant' > /dev/null
+echo 'ok   missing file_unlock mutant turns the lock-release case red'
+
+# When mktemp fails for the .lizard-old. template while an unusable environment sits at the
+# final path, replace stops before renaming anything, names the failure on stderr, leaves the
+# unusable environment in place, and cleans up the private build directory.
+real_mktemp=$(abs_command mktemp)
+old_mktemp=$work/old-mktemp
+mkdir -p "$old_mktemp"
+cat > "$old_mktemp/mktemp" <<'SH'
+#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    */.lizard-old.* | .lizard-old.*)
+      echo "mktemp: planted failure for $arg" >&2
+      exit 1
+      ;;
+  esac
+done
+exec "$REAL_MKTEMP" "$@"
+SH
+chmod +x "$old_mktemp/mktemp"
+old_fail=$work/old-mktemp-cache
+old_fail_venv=$old_fail/lizard-v2-$cache_key
+mkdir -p "$old_fail_venv/bin"
+cp "$fake/interpreter" "$old_fail_venv/bin/python"
+chmod +x "$old_fail_venv/bin/python"
+touch "$old_fail_venv/planted-unusable"
+: > "$work/old-mktemp-renames.log"
+mkdir -p "$old_fail.rv"
+status=0
+bounded 60 env PATH="$old_mktemp:$fake/bin:$PATH" REAL_MKTEMP="$real_mktemp" \
+    REAL_PYTHON3="$real_python3" FAKE_INTERPRETER="$fake/interpreter" \
+    FAKE_LOG="$old_fail.log" FAKE_RV="$old_fail.rv" \
+    FAKE_RENAME_LOG="$work/old-mktemp-renames.log" \
+    sh "$wrapper" "$old_fail" --self-test > "$work/out" 2> "$work/err" || status=$?
+[ "$status" -ne 0 ] || fail 'failed .lizard-old. mktemp: wrapper exited 0'
+[ "$(pip_runs "$old_fail")" = 1 ] || fail "failed .lizard-old. mktemp: expected one pip run, got $(pip_runs "$old_fail")"
+old_fail_resolved=$(sh -c 'cd "$1" && pwd' _ "$old_fail")
+if ! grep -qxF "codacy-lizard: cannot create a directory in $old_fail_resolved; not publishing $old_fail_resolved/lizard-v2-$cache_key" "$work/err"; then
+    fail "failed .lizard-old. mktemp: stderr missed diagnostic: $(tr '\n' ' ' < "$work/err")"
+fi
+if grep -qF ' -> /env' "$work/old-mktemp-renames.log"; then
+    fail "failed .lizard-old. mktemp: attempted rename to /env: $(tr '\n' '; ' < "$work/old-mktemp-renames.log")"
+fi
+[ ! -s "$work/old-mktemp-renames.log" ] || fail "failed .lizard-old. mktemp: unexpected rename calls: $(tr '\n' '; ' < "$work/old-mktemp-renames.log")"
+[ -f "$old_fail_venv/planted-unusable" ] || fail 'failed .lizard-old. mktemp: unusable environment was moved or replaced'
+[ ! -e "$old_fail_venv/ready" ] || fail 'failed .lizard-old. mktemp: unusable environment became ready'
+[ "$(entries "$old_fail")" = "lizard-v2-$cache_key" ] || fail "failed .lizard-old. mktemp: unexpected cache entries: $(entries "$old_fail")"
+echo 'ok   failed .lizard-old. mktemp refuses publication without renaming to /env'
 
 # The shrink check of workflows-verify compares against LIZARD_BASE_REF. Read as text: make -n would run the
 # recipe, since .ONESHELL joins it with its $(MAKE) line.

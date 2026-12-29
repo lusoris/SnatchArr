@@ -85,7 +85,8 @@ publish() {
   file_unlock
   return "$publish_rc"
 }
-# replace: the publication step of publish, called only while the cache lock is held. A usable
+# replace: the publication step of publish, called only while the cache lock is held. It runs under
+# replace ||, so set -e is off inside it and every command checks its own failure. A usable
 # environment at the final path wins and the own build stays for cleanup; otherwise any entry at
 # the final path is renamed aside (and restored if usable) before renaming the own build in.
 replace() {
@@ -93,7 +94,11 @@ replace() {
     return 0
   fi
   if [ -e "$venv" ] || [ -L "$venv" ]; then
-    aside="$(mktemp -d "$cache/.lizard-old.XXXXXX")"
+    if ! aside="$(mktemp -d "$cache/.lizard-old.XXXXXX")" || [ -z "$aside" ]; then
+      aside=""
+      echo "codacy-lizard: cannot create a directory in $cache; not publishing $venv" >&2
+      return 1
+    fi
     if rename "$venv" "$aside/env" 2>/dev/null && usable "$aside/env"; then
       # A usable environment appeared between the check and the move; put it back. When that fails,
       # the own build and the check below decide.
@@ -110,6 +115,7 @@ replace() {
     echo "codacy-lizard: cannot publish $venv" >&2
     return 1
   fi
+  return 0
 }
 if ! usable "$venv"; then
   install_env
