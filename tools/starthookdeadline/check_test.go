@@ -344,6 +344,28 @@ func TestAwaitScanPrefersEndedContext(t *testing.T) {
 	}
 }
 
+// TestAwaitScanEndsWithoutResult covers a scan that never finishes: the ended context alone ends
+// the wait, so blocked scan I/O cannot outlive the deadline of the caller.
+func TestAwaitScanEndsWithoutResult(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ended := make(chan error, 1)
+	never := make(chan scanResult)
+	go func() {
+		_, err := awaitScan(ctx, "root", never)
+		ended <- err
+	}()
+	select {
+	case err := <-ended:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("awaitScan() err = %v, want context.Canceled", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("awaitScan() still waits after its context ended")
+	}
+}
+
 // TestDedupe covers the key: a repeat of file, line, column and message is dropped, a second
 // column on the same line stays, and the result is sorted.
 func TestDedupe(t *testing.T) {
