@@ -777,7 +777,7 @@ OPENGREP_BASE_REF ?= origin/main
 
 workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, the release image tags, and the docs publish queue, against their cases
 	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
-	python3 -I tools/ci/pages_workflow_check.py --self-test && python3 -I tools/ci/pages_workflow_check.py
+	"$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py --self-test && "$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py
 	sh tools/ci/status_test.sh
 	sh tools/ci/security_issue_test.sh
 	sh tools/ci/squash_merge_test.sh
