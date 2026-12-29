@@ -241,6 +241,18 @@ for text in '<table><tr><td>api/</td><td>x</td></tr></table>' 'Moves api/<br>and
     body "$work/holder.md" "$text"
     expect "a name beside a break counts: $text" 0 "ok (1 changed paths" "$work/holder.md" "$work/deep.txt"
 done
+paths "$work/makefile.txt" Makefile
+for text in '<div>api/<table>/Makefile.</div>' 'See api/<table>/Makefile.' '<div>api/<table><b>/Makefile</b></div>'; do
+    body "$work/holder.md" "$text"
+    expect "a placeholder names no root file: $text" 1 "not named" "$work/holder.md" "$work/makefile.txt"
+done
+for text in '<div>docs/<li>Makefile</li></div>' 'See /Makefile.' '<table><tr><td>/Makefile</td></tr></table>'; do
+    body "$work/holder.md" "$text"
+    expect "a root file beside a break counts: $text" 0 "ok (1 changed paths" "$work/holder.md" "$work/makefile.txt"
+done
+# shellcheck disable=SC2016 # the backticks are Markdown, not command substitution
+body "$work/holder.md" 'See `x`' '/Makefile changed.'
+expect "a root file on the line after a code span counts" 0 "ok (1 changed paths" "$work/holder.md" "$work/makefile.txt"
 
 # A test file is covered by a changed, non-exempt, named file beside it and by nothing else.
 paths "$work/pytest.txt" tools/ci/status.py tools/ci/status_test.py

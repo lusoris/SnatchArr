@@ -72,6 +72,8 @@ TAIL = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L\d+)?|['\u2019]s)$")
 MAX_MARKS = 8
 # Stands where a code span or an unknown tag was, so the text on both sides never becomes a name.
 GAP = "\ufffc"
+# Left by a non-void opening breaking tag after /: joins a /... tail to GAP, else breaks after GAP.
+SLASH_TAG = "\ufdd0"
 # HTML tags that only format text, so the text on both sides reads as one.
 JOINING_TAGS = frozenset({
     "a", "abbr", "b", "bdi", "bdo", "big", "cite", "code", "del", "dfn", "em", "font", "i", "ins",
@@ -92,7 +94,7 @@ TAG = re.compile(r"</?([a-z][^\s/>]*)", re.IGNORECASE)
 def tag_text(tag: str, before: list[str], *, opening: bool) -> str:
     """Return what the HTML tag named TAG leaves between the texts BEFORE it and after it.
 
-    A word such as <table> can be a placeholder in a path: api/<table>/x.go does not name api/.
+    A word such as <table> can be a placeholder in a path: api/<table>/Makefile names neither part.
     """
     tag = tag.lower()
     if tag in JOINING_TAGS:
@@ -100,11 +102,15 @@ def tag_text(tag: str, before: list[str], *, opening: bool) -> str:
     if tag not in BREAKING_TAGS:
         return GAP
     last = next((part for part in reversed(before) if part), "")
-    return GAP + "\n" if opening and tag not in VOID_TAGS and last.endswith("/") else "\n"
+    return SLASH_TAG if opening and tag not in VOID_TAGS and last.endswith("/") else "\n"
 
 
 class _NameText(_HTMLText):
     """Collect HTML text in which tag_text decides what each tag leaves."""
+
+    def handle_data(self, data: str) -> None:
+        """Record text outside tags with any literal SLASH_TAG replaced by GAP; return None."""
+        super().handle_data(data.replace(SLASH_TAG, GAP))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         """Record what an opening or a self-closing tag leaves."""
@@ -144,7 +150,8 @@ def forms(word: str) -> set[str]:
 
 
 def written_names(text: str) -> set[str]:
-    """Return the names in TEXT: each run of characters without a space, as written and bare."""
+    """Resolve SLASH_TAG in TEXT and return each whitespace-separated word, as written and bare."""
+    text = text.replace(SLASH_TAG + "/", GAP + "/").replace(SLASH_TAG, GAP + "\n")
     return {name for word in text.split() for name in forms(word)}
 
 
@@ -163,7 +170,7 @@ def inline_names(children: list[Token]) -> set[str]:
             opening = not child.content.startswith("</")
             parts.append(tag_text(tag[1], parts, opening=opening) if tag else "")
         else:
-            parts.append(child.content)
+            parts.append(child.content.replace(SLASH_TAG, GAP))
     return names | written_names("".join(parts))
 
 
@@ -177,7 +184,7 @@ def human_names(lines: list[str]) -> set[str]:
         if tok.type == "html_block":
             names |= written_names(_html_block_text(tok.content, _NameText()))
         elif tok.type in ("fence", "code_block"):
-            names |= written_names(tok.content)
+            names |= written_names(tok.content.replace(SLASH_TAG, GAP))
         elif tok.type == "inline":
             names |= inline_names(tok.children or [])
     return names

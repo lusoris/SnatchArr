@@ -13,6 +13,7 @@ symbolic link in place of the file, is refused, because tools/ci/pr_scope_check.
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess  # nosec B404  # runs only git with a fixed argument list, never a shell
 import sys
@@ -160,18 +161,36 @@ def check(root: Path, files: dict[str, str]) -> list[str]:
 
 
 def link_test(good: str) -> int:
-    """Check GOOD as a regular file, then behind a link; return the number of wrong verdicts."""
+    """Check GOOD as a regular file, then behind a link; return the number of wrong verdicts.
+
+    Only symlink_to is guarded: on Windows (os.name == "nt") an OSError prints
+    "skip link to a valid file: <reason>" and leaves out that verdict alone, while on other
+    platforms it still raises; a link that is created and gets the wrong verdict still fails.
+    """
+    skip: OSError | None = None
+    linked: list[str] = []
     with tempfile.TemporaryDirectory() as name:
         root = Path(name)
         (root / CONFIG).write_text(good, encoding="utf-8")
         regular = check(root, {})
         (root / CONFIG).rename(root / "other.yml")
-        (root / CONFIG).symlink_to("other.yml")
-        linked = check(root, {})
+        try:
+            (root / CONFIG).symlink_to("other.yml")
+        except OSError as exc:
+            if os.name != "nt":
+                raise
+            skip = exc
+        else:
+            linked = check(root, {})
+    verdicts = [("regular file", not regular)]
+    if skip is None:
+        verdicts.append(("link to a valid file", "link" in "".join(linked)))
     failed = 0
-    for case, right in (("regular file", not regular), ("link to a valid file", "link" in "".join(linked))):
+    for case, right in verdicts:
         print(f"{'ok  ' if right else 'FAIL'} {case}")
         failed += not right
+    if skip is not None:
+        print(f"skip link to a valid file: {skip}")
     return failed
 
 
