@@ -895,16 +895,24 @@ func takesCustomManagers(rule packageRule) (bool, error) {
 // and the package it looks up, which differs from the name when the manager has a template for it.
 type dependency struct{ file, name, packageName string }
 
-// takenBy reports whether rule applies to d, matchers in rule.unread aside.
+// takenBy reports whether rule applies to d, matchers in rule.unread aside. Every selector must
+// match, so one that is read and does not match settles it, whatever form the others have.
 func (d dependency) takenBy(rule packageRule) (bool, error) {
-	byManager, managerErr := takesCustomManagers(rule)
-	byFile, fileErr := selectorMatches(rule.MatchFileNames, d.file)
-	byName, nameErr := selectorMatches(rule.MatchDepNames, d.name)
-	byPackage, packageErr := selectorMatches(rule.MatchPackageNames, d.packageName)
-	if err := cmp.Or(managerErr, fileErr, nameErr, packageErr); err != nil {
-		return false, err
+	taken, unread := takesCustomManagers(rule)
+	if unread == nil && !taken {
+		return false, nil
 	}
-	return byManager && byFile && byName && byPackage, nil
+	for _, by := range []struct {
+		selector []string
+		value    string
+	}{{rule.MatchFileNames, d.file}, {rule.MatchDepNames, d.name}, {rule.MatchPackageNames, d.packageName}} {
+		matched, err := selectorMatches(by.selector, by.value)
+		if err == nil && !matched {
+			return false, nil
+		}
+		unread = cmp.Or(unread, err)
+	}
+	return unread == nil, unread
 }
 
 // updateSettings is what the package rules decide for one dependency.
@@ -971,8 +979,8 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 	if pins > 1 {
 		problems = append(problems, fmt.Sprintf("Renovate reads %d pins in %s; want one", pins, file))
 	}
-	if got := read[set]; got.datasource != "npm" || !exactVersion.MatchString(pinned) || got.branch != pinned {
-		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want npm and the exact version under configDependencies, now %q", got, set, file, pinned))
+	if got := read[set]; got.datasource != "npm" || got.repository != set || !exactVersion.MatchString(pinned) || got.branch != pinned {
+		problems = append(problems, fmt.Sprintf("Renovate reads %+v for %s in %s; want that package from npm and the exact version under configDependencies, now %q", got, set, file, pinned))
 	}
 	problems = append(problems, sharedGroupProblems(config, file)...)
 	// Renovate runs no "pnpm install" for a pin its npm manager does not read. "pnpm dedupe" runs
@@ -1020,7 +1028,11 @@ func sharedSetCases() map[string]sharedSetCase {
 	return map[string]sharedSetCase{
 		"the committed configuration": {"", "", 0},
 		"planted pattern":             {"(?<depName>@sveltesentio/versions)", "(?<depName>@sveltesentio/version)", 1},
-		"planted group":               {`"web versions"`, `"npm non-major"`, 2},
+		"planted lookup of another package": {`(?<depName>@sveltesentio/versions)': (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n"
+      ],`, `(?<depName>@sveltesentio/versions)': (?<currentValue>\\d+\\.\\d+\\.\\d+)\\n"
+      ],
+      "packageNameTemplate": "typescript",`, 1},
+		"planted group": {`"web versions"`, `"npm non-major"`, 2},
 		"planted image outside the group": {`        "@sveltesentio/versions",
         "mcr.microsoft.com/playwright"
 `, `        "@sveltesentio/versions"
@@ -1071,6 +1083,18 @@ func laterGroupCases() map[string]sharedSetCase {
     },`, `"groupName": "web versions"
     },
     {"matchManagers": ["npm", "/^docker/"], "groupName": "upstream specs"},`, 0},
+		"planted later group for another manager with an unread selector": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchManagers": ["npm"], "matchPackageNames": ["!unrelated-package"], "groupName": "npm"},`, 0},
+		"planted later group for another package with an unread file": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchDepNames": ["unrelated-package"], "matchFileNames": ["*.json"], "groupName": "npm"},`, 0},
+		"planted later group for the set with an unread file": {`"groupName": "web versions"
+    },`, `"groupName": "web versions"
+    },
+    {"matchDepNames": ["@sveltesentio/versions"], "matchFileNames": ["*.yaml"], "groupName": "web"},`, 1},
 		"planted later group by the old manager name": {`"groupName": "web versions"
     },`, `"groupName": "web versions"
     },
