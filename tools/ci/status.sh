@@ -2,9 +2,8 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Holds the CI workflow and its "CI success" job (status) to the rule table below.
-# The status job runs re-actors/alls-green on toJSON(needs) and lists every conditional job
-# in allowed-skips under its negated job-level condition.
+# Check the complete "CI success" job against the rule table below.
+# Check its dependencies, their conditions and their first steps separately.
 #
 #   tools/ci/status.sh WORKFLOW
 #
@@ -61,17 +60,24 @@ workflow_jobs() {
   ' "$1"
 }
 
-# A failed job with continue-on-error can report success in needs.
-# Check every job, including status. A step may still use the key.
-check_continue_on_error() {
+# Require readable keys. Reserve CI success for status and keep failed jobs visible in needs.
+check_job_keys() {
   awk '
     /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
-    in_jobs && /^  ["\047]?[A-Za-z0-9_-]+["\047]?[[:blank:]]*:/ {
-      match($0, /[A-Za-z0-9_-]+/)
-      job = substr($0, RSTART, RLENGTH)
+    !in_jobs || /^[[:blank:]]*(#|$)/ { next }
+    /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_name = 0; next }
+    /^  [^ ]/ || /^    ["\047](name|if)["\047][[:blank:]]*:/ {
+      print "jobs: unreadable line: " $0
+      refused = 1
       next
     }
-    in_jobs && job != "" && /^    ["\047]?continue-on-error["\047]?[[:blank:]]*:/ {
+    job == "status" { next }
+    /^    [^ ]/ { in_name = /^    name[[:blank:]]*:/ }
+    in_name && /CI success/ {
+      print "job " job ": only the status job may be called CI success"
+      refused = 1
+    }
+    /^    ["\047]?continue-on-error["\047]?[[:blank:]]*:/ {
       print "job " job ": continue-on-error hides its failure from the status job"
       refused = 1
     }
@@ -125,28 +131,43 @@ first_steps() {
   ' "$1"
 }
 
-# Keep every line of allowed-skips, including lines starting with #.
-# Replace a full action commit SHA and its optional version comment with PIN.
-status_steps() {
+# Read the whole status job. Fold the needs list and the full action pin into markers.
+# Hold blank lines and job comments until another line places them inside the job.
+status_job() {
   awk '
     /^[^ #]/ { in_jobs = ($0 == "jobs:"); next }
     !in_jobs { next }
-    /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); in_steps = 0; next }
-    /^  #/ || /^    #/ || !in_status { next }
-    /^    [^[:space:]]/ { in_steps = ($0 == "    steps:") }
-    in_steps && /^        uses: / {
-      sub(/ # [^ ]+$/, "")
-      if (match($0, /@[0-9a-f]+$/) && RLENGTH == 41) $0 = substr($0, 1, RSTART) "PIN"
-      else print "expected a full commit SHA"
+    /^  [A-Za-z0-9_-]+:$/ { in_status = ($0 == "  status:"); pending = "" }
+    !in_status { next }
+    /^[[:blank:]]*$/ || /^  #/ { pending = pending $0 "\n"; next }
+    { printf "%s", pending; pending = "" }
+    in_needs && /^      - / {
+      if (items++ == 0) print "      - JOBS"
+      next
     }
-    in_steps { print }
+    { in_needs = ($0 == "    needs:"); items = 0 }
+    /^        uses: re-actors\/alls-green@/ {
+      pin = substr($0, index($0, "@") + 1)
+      sub(/ # [^ ]+$/, "", pin)
+      if (length(pin) == 40 && pin ~ /^[0-9a-f]+$/) $0 = substr($0, 1, index($0, "@")) "PIN"
+      else bad_pin = 1
+    }
+    { print }
+    END { if (bad_pin) exit 1 }
   ' "$1"
 }
 
-# Each expression allows a skip only when the job condition is false.
-# The form "cond && '' || job" always allows the skip because an empty string is false.
-expected_steps() {
+# Print the required job. Allow a skip only when the job condition is false.
+expected_job() {
   cat <<'EOF'
+  status:
+    name: CI success
+    if: always()
+    needs:
+      - JOBS
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
     steps:
       - name: Check every job result
         uses: re-actors/alls-green@PIN
@@ -266,7 +287,7 @@ check_workflow() {
   commits_expr="$(job_condition "$jobs" commits)"
   release_expr="$(job_condition "$jobs" release-e2e-map)"
   wf_rc=0
-  check_continue_on_error "$file" || wf_rc=1
+  check_job_keys "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then
     echo "job commits: has no if condition" >&2
     wf_rc=1
@@ -277,14 +298,9 @@ check_workflow() {
     echo "job release-e2e-map: has no if condition" >&2
     wf_rc=1
   fi
-  if ! printf '%s\n' "$jobs" | grep -qxF 'status|always()'; then
-    echo "status: must run with \"if: always()\"" >&2
-    wf_rc=1
-  fi
-  got_steps="$(status_steps "$file")"
-  want_steps="$(expected_steps "$commits_expr" "$release_expr")"
-  if [ "$got_steps" != "$want_steps" ]; then
-    printf 'status: the steps differ from the rule table\nexpected:\n%s\nfound:\n%s\n' "$want_steps" "$got_steps" >&2
+  want_job="$(expected_job "$commits_expr" "$release_expr")"
+  if ! got_job="$(status_job "$file")" || [ "$got_job" != "$want_job" ]; then
+    printf 'status: the job differs from the rule table\nexpected:\n%s\nfound:\n%s\n' "$want_job" "$got_job" >&2
     wf_rc=1
   fi
   check_rule_table "$jobs" "$needs" "$steps" "$commits_expr" "$release_expr" || wf_rc=1

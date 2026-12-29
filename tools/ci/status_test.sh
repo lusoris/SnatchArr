@@ -2,8 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Planted cases for status.sh: the CI workflow against the rule table, unchanged and with one
-# defect planted at a time.
+# Check the CI workflow, then plant changes to the status job and its dependencies.
 #
 #   tools/ci/status_test.sh
 #
@@ -53,11 +52,61 @@ check_case "the CI workflow matches the rule table" 0 "$clean_rc" "matches the r
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
 
+# Put status first, omit the pin comment and leave a blank line before the next job.
+# shellcheck disable=SC2016 # $0 is the awk record.
+awk '
+  /^jobs:$/ { jobs = 1; print; next }
+  /^  [A-Za-z0-9_-]+:$/ { status = /^  status:$/ }
+  jobs && !status { other = other $0 "\n"; next }
+  /re-actors\/alls-green@/ { sub(/ # .*/, "") }
+  { print }
+  END { print ""; print "  # Other jobs"; printf "%s", other }
+' "$WORKFLOW" > "$WORK/ci.yml"
+got=0
+out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+check_case "status before another job without a pin comment" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   status before another job without a pin comment"
+
+JOB="status: the job differs from the rule table"
+refuses "continued status condition" "$JOB" \
+  '{ print } /^    if: always\(\)$/ { print "      && false" }'
+refuses "status container" "$JOB" \
+  '{ print } /^  status:$/ { print "    container: ghcr.io/example/image:latest" }'
+refuses "status on a self-hosted runner" "$JOB" \
+  '/^  status:$/ { in_status = 1 }
+   in_status && /^    runs-on: / { print "    runs-on: self-hosted"; next } { print }'
+refuses "status environment" "$JOB" \
+  '{ print } /^  status:$/ { print "    env:"; print "      BASH_ENV: x" }'
+refuses "status renamed" "$JOB" \
+  '{ sub(/^    name: CI success$/, "    name: Other"); print }'
+refuses "status name moved to a needed job" \
+  "job workflows: only the status job may be called CI success" \
+  '/^    name: Workflows / { print "    name: CI success"; next }
+   { sub(/^    name: CI success$/, "    name: Other"); print }'
+refuses "quoted CI success in another job name" \
+  "job workflows: only the status job may be called CI success" \
+  '/^    name: Workflows / { print "    name: \"Other CI success check\""; next } { print }'
+refuses "CI success in a folded job name" \
+  "job workflows: only the status job may be called CI success" \
+  '/^    name: Workflows / { print "    name: >-"; print "      CI success"; next } { print }'
+refuses "comment inside status" "$JOB" \
+  '{ print } /^    name: CI success$/ { print "    # A comment" }'
+refuses "blank line inside status needs" "$JOB" \
+  '{ print } /^      - commits$/ { print "" }'
+refuses "quoted job key" 'jobs: unreadable line:   "stray":' \
+  '{ print } /^jobs:$/ { print "  \"stray\":" }'
+refuses "job key with a trailing comment" "jobs: unreadable line:   stray: # note" \
+  '{ print } /^jobs:$/ { print "  stray: # note" }'
+refuses "quoted job-level if" "jobs: unreadable line:     'if': false" \
+  '{ print } /^  workflows:$/ { print "    \047if\047: false" }'
+refuses "quoted job-level name" 'jobs: unreadable line:     "name": Workflows' \
+  '/^    name: Workflows / { sub(/name:/, "\"name\":") } { print }'
+
 refuses "continue-on-error on governance" \
   "job governance: continue-on-error hides its failure from the status job" \
   '{ print } /^  governance:$/ { print "    continue-on-error: true" }'
-refuses "quoted continue-on-error on status" \
-  "job status: continue-on-error hides its failure from the status job" \
+refuses "quoted continue-on-error on status" "$JOB" \
   '{ print } /^  status:$/ { print "    \"continue-on-error\": false" }'
 refuses "job dropped from the needs of status" "job governance: not needed by the status job" \
   '!/^      - governance$/'
@@ -78,10 +127,10 @@ refuses "filter after the steps of the workflows job" \
      if (in_workflows) print "    if: false"
      in_workflows = /^  workflows:$/
    } { print }'
-refuses "status no longer runs always" 'status: must run with "if: always()"' \
+refuses "status no longer runs always" "$JOB" \
   '{ sub(/^    if: always\(\)$/, "    if: success()"); print }'
 refuses "commits condition differs from allowed-skips" \
-  "status: the steps differ from the rule table" \
+  "$JOB" \
   '/^    if: github.event_name == / { sub(/\047bot\/\047/, "\047other/\047") } { print }'
 # Planted bot-skip cases (#1069): the edit lands on the commits job and on allowed-skips
 # alike, so the two still match and only the binding check can refuse it. SWAP replaces the
@@ -130,47 +179,46 @@ refuses "reusable commits workflow missing draft step" \
   '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml/, "uses: ./.github/workflows/nonexistent.yml"); print }'
 
 # Planted re-actors/alls-green and allowed-skips cases.
-STEPS="status: the steps differ from the rule table"
-refuses "commits missing in allowed-skips" "$STEPS" \
+refuses "commits missing in allowed-skips" "$JOB" \
   '!/&& \047commits,\047 \|\| \047\047 \}\}$/'
-refuses "web missing in allowed-skips" "$STEPS" \
+refuses "web missing in allowed-skips" "$JOB" \
   '!/&& \047web,\047 \|\| \047\047 \}\}$/'
-refuses "one output dropped from the e2e entry only" "$STEPS" \
+refuses "one output dropped from the e2e entry only" "$JOB" \
   '/&& \047e2e,\047/ { sub(/ \|\| needs\.changes\.outputs\.proto == \047true\047/, "") } { print }'
-refuses "workflows added to allowed-skips" "$STEPS" \
+refuses "workflows added to allowed-skips" "$JOB" \
   '{ print } /^          allowed-skips: >-$/ { print "            \044{{ !(true) && \047workflows,\047 || \047\047 }}" }'
-refuses "trap form in allowed-skips" "$STEPS" \
+refuses "trap form in allowed-skips" "$JOB" \
   '/&& \047web,\047/ { print "            \044{{ needs.changes.outputs.web == \047true\047 && \047\047 || \047web,\047 }}"; next } { print }'
-refuses "condition in allowed-skips differs from the job" "$STEPS" \
+refuses "condition in allowed-skips differs from the job" "$JOB" \
   '/&& \047worker,\047/ { sub(/outputs\.worker/, "outputs.proto") } { print }'
-refuses "job behind a # in allowed-skips" "$STEPS" \
+refuses "job behind a # in allowed-skips" "$JOB" \
   '{ print } /&& \047commits,\047/ { print "            # trivy," }'
-refuses "action pinned to a tag" "$STEPS" \
+refuses "action pinned to a tag" "$JOB" \
   '{ sub(/re-actors\/alls-green@[0-9a-f]+/, "re-actors/alls-green@v1.3.0"); print }'
-refuses "literal PIN in place of a commit" "$STEPS" \
+refuses "literal PIN in place of a commit" "$JOB" \
   '{ sub(/re-actors\/alls-green@.*/, "re-actors/alls-green@PIN"); print }'
-refuses "action pinned to a shortened commit" "$STEPS" \
+refuses "action pinned to a shortened commit" "$JOB" \
   '{ sub(/re-actors\/alls-green@[0-9a-f]+/, "re-actors/alls-green@b5b5b37"); print }'
-refuses "action replaced by another" "$STEPS" \
+refuses "action replaced by another" "$JOB" \
   '{ sub(/re-actors\/alls-green@/, "other/alls-green@"); print }'
-refuses "allowed-failures: trivy added" "$STEPS" \
+refuses "allowed-failures: trivy added" "$JOB" \
   '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          allowed-failures: trivy" }'
-refuses "jobs: line removed" "$STEPS" \
+refuses "jobs: line removed" "$JOB" \
   '!/^          jobs: /'
-refuses "extra step before the action" "$STEPS" \
+refuses "extra step before the action" "$JOB" \
   '/^  status:$/ { in_status = 1 } in_status && /^    steps:$/ {
      print; print "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"; next } { print }'
-refuses "extra step after a comment" "$STEPS" \
+refuses "extra step after a comment" "$JOB" \
   '{ print } /&& \047release-e2e-map,\047/ { print "    # Another step"; print "      - run: exit 1" }'
-refuses "unknown job in allowed-skips" "$STEPS" \
+refuses "unknown job in allowed-skips" "$JOB" \
   '{ print } /^          allowed-skips: >-$/ { print "            \044{{ !(true) && \047stray,\047 || \047\047 }}" }'
-refuses "duplicate job in allowed-skips" "$STEPS" \
+refuses "duplicate job in allowed-skips" "$JOB" \
   '/&& \047web,\047/ { print } { print }'
-refuses "other text in allowed-skips" "$STEPS" \
+refuses "other text in allowed-skips" "$JOB" \
   '{ print } /^          allowed-skips: >-$/ { print "            web," }'
-refuses "allowed-skips not a folded block" "$STEPS" \
+refuses "allowed-skips not a folded block" "$JOB" \
   '{ sub(/^          allowed-skips: >-$/, "          allowed-skips: |"); print }'
-refuses "unexpected input passed to action" "$STEPS" \
+refuses "unexpected input passed to action" "$JOB" \
   '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          extra-input: x" }'
 
 echo "status rule: $accepted accepted, $refused refused"
