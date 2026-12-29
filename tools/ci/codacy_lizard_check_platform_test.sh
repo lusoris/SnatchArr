@@ -5,9 +5,11 @@
 # Simulate Windows uname and require the Lizard cache test to skip before fixture creation.
 set -euo pipefail
 
-here=$(cd "$(dirname "$0")" && pwd)
-real_uname=$(command -v uname)
-real_mkdir=$(command -v mkdir)
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tools/ci/test_lib.sh
+. "$HERE/test_lib.sh"
+real_uname=$(abs_command uname)
+real_mkdir=$(abs_command mkdir)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/shims"
@@ -33,7 +35,7 @@ chmod +x "$work/shims/uname" "$work/shims/mkdir"
 status=0
 PATH="$work/shims:$PATH" REAL_UNAME="$real_uname" REAL_MKDIR="$real_mkdir" \
   LIZARD_MKDIR_LOG="$work/mkdir.log" \
-  bash "$here/codacy_lizard_check_test.sh" > "$work/stdout" 2> "$work/stderr" || status=$?
+  bash "$HERE/codacy_lizard_check_test.sh" > "$work/stdout" 2> "$work/stderr" || status=$?
 if [ "$status" -ne 0 ]; then
   echo "codacy_lizard_check_platform_test: expected exit 0, got $status" >&2
   cat "$work/stderr" >&2

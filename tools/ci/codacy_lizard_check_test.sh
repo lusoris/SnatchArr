@@ -22,6 +22,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 wrapper=$HERE/codacy_lizard_check.sh
 requirements=$HERE/../lizard/requirements.txt
 root=$(cd "$HERE/../.." && pwd)
+# shellcheck source=tools/ci/test_lib.sh
+. "$HERE/test_lib.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -51,7 +53,7 @@ usable_env() {
 # Planted tooling: `python3 -m venv DIR` writes DIR/bin/python from $fake/interpreter, which stands
 # for a venv. Its imports succeed once its planted pip ran; the planted pip logs its arguments, waits
 # for FAKE_PEERS peers to arrive, and then succeeds, fails (FAKE_PIP=fail) or hangs (FAKE_PIP=hang).
-real_python3=$(command -v python3)
+real_python3=$(abs_command python3)
 fake=$work/fake
 mkdir -p "$fake/bin"
 cat > "$fake/bin/python3" <<'SH'
