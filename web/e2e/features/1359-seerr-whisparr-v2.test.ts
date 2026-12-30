@@ -182,37 +182,61 @@ async function checkSync(page: Page, csrf: string, linkID: string): Promise<void
 	expect(result.unresolved).toBe(1);
 }
 
+// Attempt every cleanup step and append each failure after any test body error.
+async function cleanupSeerrTest(
+	page: Page,
+	csrf: string,
+	linkID: string | undefined,
+	instanceIDs: readonly string[],
+	stubs: readonly StubHandle[],
+	errors: unknown[]
+): Promise<void> {
+	if (linkID) {
+		try {
+			await deleteSeerrLink(page, csrf, linkID);
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+	try {
+		await deleteRows(page, csrf, 'instances', instanceIDs);
+	} catch (error) {
+		errors.push(error);
+	}
+	for (const stub of stubs) {
+		try {
+			await stub.close();
+		} catch (error) {
+			errors.push(error);
+		}
+	}
+}
+
+// Verify resolution and preserve body, partial-startup and cleanup failures together.
 test('1359: a TVDB Seerr request skips Whisparr v2 and queries Sonarr', async ({ page }) => {
 	test.setTimeout(60_000);
 	const suffix = uniqueSuffix();
-	const sonarr = await startArrStub();
-	const whisparr = await startArrStub();
-	const seerr = await startSeerrStub(sonarr.url);
 	let csrf = '';
 	let linkID: string | undefined;
 	const instanceIDs: string[] = [];
+	const stubs: StubHandle[] = [];
+	const errors: unknown[] = [];
+	const sonarr = await startArrStub();
 	try {
+		stubs.push(sonarr);
+		const whisparr = await startArrStub();
+		stubs.push(whisparr);
+		const seerr = await startSeerrStub(sonarr.url);
+		stubs.push(seerr);
 		csrf = await signIn(page);
-		instanceIDs.push(
-			await createInstance(
-				page,
-				csrf,
-				`e2e-1359-sonarr-${suffix}`,
-				'sonarr',
-				sonarr.url,
-				ARR_API_KEYS.sonarr
-			)
-		);
-		instanceIDs.push(
-			await createInstance(
-				page,
-				csrf,
-				`e2e-1359-whisparr-${suffix}`,
-				'whisparr_v2',
-				whisparr.url,
-				ARR_API_KEYS.whisparr_v2
-			)
-		);
+		for (const [kind, stub, apiKey] of [
+			['sonarr', sonarr, ARR_API_KEYS.sonarr],
+			['whisparr_v2', whisparr, ARR_API_KEYS.whisparr_v2]
+		] as const) {
+			instanceIDs.push(
+				await createInstance(page, csrf, `e2e-1359-${kind}-${suffix}`, kind, stub.url, apiKey)
+			);
+		}
 		linkID = await createSeerrLink(
 			page,
 			csrf,
@@ -225,12 +249,13 @@ test('1359: a TVDB Seerr request skips Whisparr v2 and queries Sonarr', async ({
 		expect(sonarr.requests).not.toContain('/api/v3/series?tvdbId=2345');
 		expect(whisparr.requests).not.toContain('/api/v3/series?tvdbId=1234');
 		expect(whisparr.requests).not.toContain('/api/v3/series?tvdbId=2345');
+	} catch (error) {
+		errors.push(error);
 	} finally {
-		try {
-			if (linkID) await deleteSeerrLink(page, csrf, linkID);
-			await deleteRows(page, csrf, 'instances', instanceIDs);
-		} finally {
-			await Promise.all([sonarr.close(), whisparr.close(), seerr.close()]);
-		}
+		await cleanupSeerrTest(page, csrf, linkID, instanceIDs, stubs, errors);
 	}
+	if (errors.length === 0) return;
+	throw errors.length === 1
+		? errors[0]
+		: new AggregateError(errors, 'Seerr test and cleanup failed');
 });

@@ -47,18 +47,28 @@ export async function createRow(
 	return ((await res.json()) as { id: string }).id;
 }
 
+// Attempt every deletion and preserve all request and status errors for the collection.
 export async function deleteRows(
 	page: Page,
 	csrf: string,
 	collection: Collection,
 	ids: readonly string[]
 ): Promise<void> {
+	const failures: unknown[] = [];
 	for (const id of ids) {
-		const res = await page.request.delete(`/api/v1/${collection}/${id}`, {
-			headers: { 'X-CSRF-Token': csrf }
-		});
-		expect([204, 404], `delete ${collection}/${id}`).toContain(res.status());
+		try {
+			const res = await page.request.delete(`/api/v1/${collection}/${id}`, {
+				headers: { 'X-CSRF-Token': csrf }
+			});
+			expect([204, 404], `delete ${collection}/${id}`).toContain(res.status());
+		} catch (error) {
+			failures.push(error);
+		}
 	}
+	if (failures.length === 0) return;
+	throw failures.length === 1
+		? failures[0]
+		: new AggregateError(failures, `Failed to delete rows from ${collection}`);
 }
 
 // An instance on the fake *arr. The base URL is unique per instance (a duplicate is refused);

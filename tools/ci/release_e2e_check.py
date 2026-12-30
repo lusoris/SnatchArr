@@ -29,13 +29,23 @@ from pathlib import Path
 GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
-# What cannot hold a call in TypeScript: comments, string literals and escaped
-# characters (regex literals). The leftmost match wins, so `//` inside a string
-# is part of the string. Template interpolations count as string text.
-NOT_CODE_RE = re.compile(
-    r"""//[^\n]*|/\*.*?(?:\*/|\Z)|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`|\\.""",
+# Linear tokens: comments and strings precede slash classification. The bounded
+# scanner treats templates (including interpolations) as opaque, not parsed code.
+# Regex literals start at a line boundary or after REGEX_PREFIXES; identifiers,
+# numbers, ')' and ']' make '/' division. This is a lexical heuristic, not a TS
+# parser. Unterminated literals end at their line boundary (templates: EOF).
+TOKEN_RE = re.compile(
+    r"(?P<comment>//[^\r\n]*|/\*.*?(?:\*/|\Z))"
+    r"""|(?P<literal>'(?:\\.|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))"""
+    r'''|"(?:\\.|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))'''
+    r"|`(?:\\.|[^`\\])*(?:`|\Z)|\\.)"
+    r"|(?P<word>[$\w]+)|(?P<space>\s+)|(?P<code>.)",
     re.DOTALL,
 )
+REGEX_PREFIXES = frozenset((
+    "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", ">",
+    "return", "typeof", "case",
+))
 FEATURE_TEST_RE = re.compile(r"^web/e2e/features/[^/]+\.test\.ts$")
 DEPS_RE = re.compile(r"^fix\(deps\)!?: ")
 NO_SUITE_REPORT = "no full e2e suite report"
@@ -193,6 +203,72 @@ def default_base_tag(repository: Path) -> str:
     return tag
 
 
+def regex_flags_end(content: str, start: int) -> int:
+    """Consume optional ASCII flags without examining any subsequent code."""
+    for index in range(start, len(content)):
+        if content[index] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ":
+            return index
+    return len(content)
+
+
+def regex_literal_end(content: str, start: int) -> int:
+    """Consume a regex once, respecting escapes, classes with slashes, and newlines."""
+    escaped = False
+    in_class = False
+    for index in range(start + 1, len(content)):
+        char = content[index]
+        if char in "\r\n":
+            return index
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == "[":
+            in_class = True
+        elif char == "]":
+            in_class = False
+        elif char == "/" and not in_class:
+            return regex_flags_end(content, index + 1)
+    return len(content)
+
+
+def regex_context(token: str, previous: bool) -> bool:
+    """Allow regex at a new line or after a declared expression prefix."""
+    if token.isspace():
+        return previous or "\n" in token or "\r" in token
+    return token in REGEX_PREFIXES
+
+
+def code_without_literals(content: str) -> str:
+    """Mask comments, strings and context-sensitive regex tokens in bounded linear work."""
+    parts: list[str] = []
+    position = 0
+    regex_allowed = True
+    for _ in range(len(content)):
+        if position == len(content):
+            break
+        match = TOKEN_RE.match(content, position)
+        if match is None:
+            raise CheckError(f"cannot scan TypeScript at offset {position}")
+        token = match.group()
+        if match.lastgroup == "comment":
+            regex_allowed = regex_allowed or "\n" in token
+            parts.append(" ")
+        elif match.lastgroup == "literal":
+            regex_allowed = False
+            parts.append(" ")
+        elif token == "/" and regex_allowed:
+            position = regex_literal_end(content, position)
+            regex_allowed = False
+            parts.append(" ")
+            continue
+        else:
+            parts.append(token)
+            regex_allowed = regex_context(token, regex_allowed)
+        position = match.end()
+    return "".join(parts)
+
+
 def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list[str]]]:
     """Return (path, covers_Fragments) for head feature tests that call test(."""
     listing = run_git(repository, "ls-tree", "--name-only", head, "--", "web/e2e/features/")
@@ -204,7 +280,7 @@ def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list
     loaded: list[tuple[str, list[str]]] = []
     for path in paths:
         content = run_git(repository, "show", f"{head}:{path}")
-        if "test(" not in NOT_CODE_RE.sub(" ", content):
+        if "test(" not in code_without_literals(content):
             continue
         covers = [
             line.split("covers:", 1)[1]
@@ -720,6 +796,14 @@ CALL_SCAN_CASES = (
     ("only a block-commented call", "/*\n test('x', run);\n*/\n", 1),
     ("real call after a URL string", "const u = 'http://127.0.0.1'; test('x', run);\n", 0),
     ("call text only in strings", "const a = 'test(', b = \"test(\", c = `\ntest(`;\n", 1),
+    ("real call after a backtick regex", "const backtick = /`/; test('backtick', async () => { expect('`').toMatch(backtick); });\n", 0),
+    ("real call after a quote regex", "const quotes = /['\"]/; test('quotes', run);\n", 0),
+    ("real call after a slash and backtick class", "const chars = /[/`]/g; test('chars', run);\n", 0),
+    ("call text only in a regex", r"const pattern = /test\(/;" + "\n", 1),
+    ("division around a string with call text", "const x = a / b; const text = 'test('; const y = c / d;\n", 1),
+    ("real call on the line after division", "const x = a / b;\ntest('division', run);\n", 0),
+    ("real call between two divisions on one line", "const x = a / b; test('division', run); const y = c / d;\n", 0),
+    ("real call after a regex with an escaped slash and a backtick", "const tick = /\\/`/; test('tick', run);\n", 0),
 )
 SELF_TEST_CASES += tuple(
     (label, f"call_scan_{index}", [

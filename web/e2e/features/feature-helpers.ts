@@ -13,9 +13,14 @@ export interface StubHandle {
 	close: () => Promise<void>;
 }
 
-// Run use, then always run close. The returned promise rejects if either rejects.
-export function useThenClose(close: () => Promise<void>, use: () => Promise<void>): Promise<void> {
-	return use().finally(close);
+// Run use, then always run close. Either rejection rejects; close's error wins if both reject.
+export async function useThenClose(
+	close: () => Promise<void>,
+	use: () => Promise<void>
+): Promise<void> {
+	const [used] = await Promise.allSettled([Promise.resolve().then(use)]);
+	await close();
+	if (used.status === 'rejected') throw used.reason;
 }
 
 // Switches the MCP route on in runtime settings when it is off. mcp-sweep.test.ts also switches
