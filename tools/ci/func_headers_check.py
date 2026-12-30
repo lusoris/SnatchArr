@@ -28,6 +28,8 @@ SHELL_DEF = re.compile(
     r"^(\s*)function\s+([A-Za-z_][A-Za-z0-9_:.-]*)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))"
 )
 HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+# A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
+SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
 ESCAPE_MAP = {
@@ -128,23 +130,29 @@ def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
 
 
 def shell_function_has_body(lines: list[str], idx: int) -> bool:
-    """Require an opening brace here or a compound body on the next non-comment line."""
+    """Require an opening brace here or a compound body as the next text that is not a comment.
+
+    A final backslash joins a line to the next one. Of an escaped backslash one is left, which starts no body.
+    """
     if "{" in lines[idx].split("#", 1)[0]:
         return True
-    for j in range(idx + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
-        text = lines[j].lstrip()
-        if not text or text.startswith("#"):
-            continue
-        return text.startswith(("{", "(")) or bool(re.match(
-            r"(?:if|for|while|until|case|select|\[\[)(?:\s|$)", text))
-    return False
+    text = ""
+    for line in lines[idx + 1:idx + 1 + MAX_FILE_LINES]:
+        text = (text + line).lstrip()
+        if text.startswith("#"):
+            text = ""
+        elif text.endswith("\\"):
+            text = text[:-1]
+        elif text:
+            break
+    return bool(SHELL_BODY.match(text))
 
 
 def shell_functions(lines: list[str]) -> list[tuple[str, int, int]]:
     """Return (name, first line, last line), 1-based, for each shell function definition."""
     funcs = []
     for idx, text in enumerate(lines):
-        m = SHELL_DEF.match(text)
+        m = SHELL_DEF.match(text.removesuffix("\\"))
         if not m or not shell_function_has_body(lines, idx):
             continue
         indent = m.group(1) if m.group(1) is not None else m.group(4)

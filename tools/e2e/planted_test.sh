@@ -443,10 +443,13 @@ printf '%s\n' x
 STUB
 expect_group_text 4194305 "invalid own process group" "" \
     "nondecimal own process group is refused without signalling"
+# A fixed number: the group this test runs in can be 1, which is refused earlier as invalid.
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+printf '  %s\n' 3
+STUB
+expect_group_text 3 "refusing own process group 3" "" "own process group is refused without signalling"
 rm -f "$work/stub-bin/ps"
-own_group=$(ps -o pgid= -p $$)
-own_group=${own_group//[[:space:]]/}
-expect_group_text "$own_group" "refusing own process group" "" "own process group is refused without signalling"
 expect "PLANTED_GRACE 0 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=0 -- "bad:refused bad"
 expect "PLANTED_GRACE 601 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=601 -- "bad:refused bad"
 expect "PLANTED_GRACE abc is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=abc -- "bad:refused bad"

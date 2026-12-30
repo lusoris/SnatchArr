@@ -55,6 +55,7 @@ bounded() {
     shift
     bounded_group_file=$(mktemp)
     trap '[ -z "$bounded_group_file" ] || rm -f "$bounded_group_file"' EXIT
+    # shellcheck disable=SC2016 # expanded by the inner bash, whose parent is timeout
     timeout --kill-after="$grace" "$seconds" \
         bash -c 'printf "%s\n" "$PPID" >"$1" && shift && exec "$@"' \
         planted "$bounded_group_file" "$@" || status=$?

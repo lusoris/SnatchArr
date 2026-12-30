@@ -11,6 +11,8 @@ check=$HERE/func_headers_check.py
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
+# The last character of a line that continues on the next one.
+backslash="\\"
 
 # shellcheck source=tools/ci/test_lib.sh
 . "$HERE/test_lib.sh"
@@ -252,6 +254,56 @@ edit_37() {
     printf '%s\n' '' 'name()' 'iffy_call' >>lib.sh
 }
 
+# edit_38: an escaped newline before the opening brace does not hide the function.
+edit_38() {
+    printf '%s\n' '' 'escaped_brace()' "$backslash" '{ :; }' >>lib.sh
+}
+
+# edit_39: a definition line that ends in an escaped newline is still a definition.
+edit_39() {
+    printf '%s\n' '' "escaped_def() $backslash" '{' '    :' '}' >>lib.sh
+}
+
+# edit_40: an escaped newline inside the keyword does not hide the function.
+edit_40() {
+    printf '%s\n' '' 'split_if()' "i$backslash" 'f true; then :; fi' >>lib.sh
+}
+
+# edit_41: if followed directly by a parenthesis is a compound body.
+edit_41() {
+    printf '%s\n' '' 'tight_if()' 'if(true); then :; fi' >>lib.sh
+}
+
+# edit_42: an arithmetic for without a blank is a compound body.
+edit_42() {
+    printf '%s\n' '' 'tight_for()' 'for((i = 0; i < 1; i++)); do :; done' >>lib.sh
+}
+
+# edit_43: a redirection directly after while is a compound body.
+edit_43() {
+    printf '%s\n' '' 'tight_while()' 'while</dev/null false; do :; done' >>lib.sh
+}
+
+# edit_44: a comment that ends in a backslash does not swallow the body.
+edit_44() {
+    printf '%s\n' '' 'after_comment()' "# not continued $backslash" '{' '    :' '}' >>lib.sh
+}
+
+# edit_45: two backslashes are no continuation, so the call before them is no definition.
+edit_45() {
+    printf '%s\n' '' 'name()' "$backslash$backslash" '{ :; }' >>lib.sh
+}
+
+# edit_47: an even number of backslashes does not join a keyword to the next line.
+edit_47() {
+    printf '%s\n' '' 'name()' "if$backslash$backslash" '(true); then :; fi' >>lib.sh
+}
+
+# edit_46: a call joined to an if-like name is not a function definition.
+edit_46() {
+    printf '%s\n' '' 'name()' "$backslash" 'iffy(1)' >>lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -289,6 +341,16 @@ expect "if on next line without header refused" 1 "shell function next_if has no
 expect "double bracket on next line without header refused" 1 "shell function next_test has no header comment" edit_35
 expect "bare call followed by format is not a function" 0 "func_headers_check: ok (" edit_36
 expect "bare call followed by iffy_call is not a function" 0 "func_headers_check: ok (" edit_37
+expect "escaped newline before brace without header refused" 1 "shell function escaped_brace has no header comment" edit_38
+expect "escaped newline after the parentheses without header refused" 1 "shell function escaped_def has no header comment" edit_39
+expect "keyword split by an escaped newline without header refused" 1 "shell function split_if has no header comment" edit_40
+expect "if with a parenthesis without header refused" 1 "shell function tight_if has no header comment" edit_41
+expect "arithmetic for without header refused" 1 "shell function tight_for has no header comment" edit_42
+expect "while with a redirection without header refused" 1 "shell function tight_while has no header comment" edit_43
+expect "comment with a final backslash before brace refused" 1 "shell function after_comment has no header comment" edit_44
+expect "bare call before two backslashes is not a function" 0 "func_headers_check: ok (" edit_45
+expect "bare call before if and two backslashes is not a function" 0 "func_headers_check: ok (" edit_47
+expect "bare call before an escaped newline and iffy is not a function" 0 "func_headers_check: ok (" edit_46
 
 if [ "$failed" -ne 0 ]; then
     exit 1
