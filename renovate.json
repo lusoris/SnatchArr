@@ -604,10 +604,8 @@
       "overridePackageName": "{{{replace '^mirror\\.gcr\\.io/' '' depName}}}"
     },
     {
-      "description": [
-        "ffmpeg is a test fixture tool rather than a consumer media app, so it keeps the 3-day minimumReleaseAge wait",
-        "lscr.io/linuxserver/ffmpeg:9.0.2-cli-ls86 carries the same manifest digest as docker.io/linuxserver/ffmpeg at the same tag (skopeo 1.25.1, 2026-11-11), so looking up linuxserver/ffmpeg dates it on Docker Hub"
-      ],
+      "description": "Track LinuxServer CLI builds across two- and three-part FFmpeg versions. Use Docker Hub release dates for the three-day fixture wait.",
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?-cli-ls(?<build>\\d+)$",
       "matchDatasources": [
         "docker"
       ],

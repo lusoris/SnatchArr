@@ -701,7 +701,8 @@ contracts-verify: ## Hand-written clients against the pinned upstream OpenAPI sp
 
 # ── Third-party licences ─────────────────────────────────────────────────────
 # Shipped dependencies across Go (api, metadata-proxy), Rust (snatch-worker) and npm (web prod).
-# cargo-about 0.9.2 requires the cli feature: cargo install --locked cargo-about --version 0.9.2 --features cli
+# cargo-about is pinned in .github/actions/setup-licences/action.yml; a local install of that version
+# requires the cli feature: cargo install --locked cargo-about --version <pin> --features cli
 licences: ## Generate web/static/licences.json for shipped dependencies
 	python3 tools/licences/generate.py
 

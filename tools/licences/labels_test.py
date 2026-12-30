@@ -274,6 +274,79 @@ class RustSourceInLicenceText(unittest.TestCase):
         generate.check_rust_text(prose, USED_BY)
 
 
+class CargoAboutVersion(unittest.TestCase):
+    """cargo_about_version: the licences action holds the only cargo-about pin."""
+
+    STEP = (
+        "    - name: Install cargo-about\n"
+        f"      uses: taiki-e/install-action@{'a1' * 20} # v2.90.6\n"
+        "      with:\n"
+    )
+
+    def version_of(self, text):
+        """Return the version read from a licences action that holds text."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / generate.CARGO_ABOUT_PIN_FILE
+            path.parent.mkdir(parents=True)
+            path.write_text(text, encoding="utf-8")
+            return generate.cargo_about_version(Path(tmp))
+
+    def test_positive_one_pin_read(self):
+        """One pinned tool line gives its version."""
+        self.assertEqual(self.version_of(f"{self.STEP}        tool: cargo-about@1.20.3\n        fallback: none\n"), "1.20.3")
+
+    def test_positive_committed_action_has_one_pin(self):
+        """The committed action holds exactly one pin of the X.Y.Z shape."""
+        root = Path(__file__).resolve().parents[2]
+        self.assertRegex(generate.cargo_about_version(root), r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
+
+    def test_negative_other_pin_shapes_refused(self):
+        """No pin, two pins, a pin outside the install step or of another shape is refused with status 2."""
+        pin = f"{self.STEP}        tool: cargo-about@0.9.3"
+        unpinned = f"{self.STEP}        tool: cargo-about\n"
+        cases = {
+            "none": f"{self.STEP}        tool: cargo-deny@0.9.3\n",
+            "two": f"{pin}\n{pin}\n",
+            "short": f"{self.STEP}        tool: cargo-about@0.9\n",
+            "pre-release": f"{pin}-rc.1\n",
+            "second tool": f"{pin},cargo-deny\n",
+            "comment": f"{self.STEP}        # tool: cargo-about@0.9.3\n",
+            "no step": "        tool: cargo-about@0.9.3\n",
+            "text in description": f"description: |\n        tool: cargo-about@0.9.3\n{unpinned}",
+            "step in description": f"description: |\n{pin}\n{unpinned}",
+            "quoted second pin": f"{pin}\n{self.STEP}        tool: 'cargo-about@0.9.4'\n",
+            "quoted key": f'{pin}\n        "tool": cargo-about\n',
+            "flow second step": f"{pin}\n    - {{uses: taiki-e/install-action@v2, with: {{tool: cargo-about}}}}\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name), self.assertRaises(generate.LicenceError) as ctx:
+                self.version_of(text)
+            self.assertEqual(ctx.exception.status, 2)
+            self.assertIn("setup-licences/action.yml", str(ctx.exception))
+
+    def test_negative_missing_file_refused(self):
+        """A missing action file is refused with status 2."""
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(generate.LicenceError) as ctx:
+            generate.cargo_about_version(Path(tmp))
+        self.assertEqual(ctx.exception.status, 2)
+        self.assertIn("setup-licences/action.yml", str(ctx.exception))
+
+    def test_negative_installed_tool_differs(self):
+        """An installed version other than the pinned one is refused, naming both."""
+        with (
+            patch.object(generate, "run_cmd", return_value="cargo-about 0.9.2\n"),
+            self.assertRaises(generate.LicenceError) as ctx,
+        ):
+            generate.collect_rust(Path("."), "0.9.3")
+        self.assertEqual(ctx.exception.status, 2)
+        self.assertIn("expected 'cargo-about 0.9.3', got 'cargo-about 0.9.2'", str(ctx.exception))
+
+    def test_boundary_pinned_tool_accepted(self):
+        """The pinned version is accepted and an empty result gives no packages."""
+        with patch.object(generate, "run_cmd", side_effect=["cargo-about 0.9.3\n", "{}"]):
+            self.assertEqual(generate.collect_rust(Path("."), "0.9.3"), [])
+
+
 class RunCmd(unittest.TestCase):
     """run_cmd: every tool run has a deadline and fails as LicenceError status 2."""
 
