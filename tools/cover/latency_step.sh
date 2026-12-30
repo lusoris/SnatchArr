@@ -6,14 +6,16 @@
 # under -race and under -cover, and a skip exits 0, so the exit status cannot tell a skip from a
 # pass (issue 1297). The step checks the go test -v log for go test's own result line per test,
 # "--- PASS: NAME (1.23s)" as a whole line. Both tests call t.Parallel, so a go test command
-# without -parallel=1 is refused before it runs: their wall-clock workloads must not overlap.
+# that does not run them with -parallel=1 is refused: their wall-clock workloads must not overlap.
+# The check reads a command whose program is named go; another program runs unchecked.
 # Off Linux the step skips with its reason: the bounds are calibrated on the Linux CI runner.
 # LATENCY_STEP_TIMEOUT sets the test command's deadline in seconds (default 1800).
 #
 #   tools/cover/latency_step.sh LOG -- go test -parallel=1 -v -run '^(TestA|TestB)$' ./pkg/
 #
-# Exit status: the command's when it fails, 1 when a test has no PASS line, 2 on a usage error
-# or a go test command without -parallel=1 or with -args, 0 when skipped off Linux.
+# Exit status: 0 when both tests passed or when skipped off Linux, the command's when it fails,
+# 124 or 137 at a deadline, 1 when a test has no PASS line, 2 on a usage error, a bad
+# LATENCY_STEP_TIMEOUT, no uname output or a go test command the step refuses.
 set -eu
 
 tests="TestIdleLongPollLatencyUnderLoad TestLeaseLatencyUnderLoad"
@@ -85,10 +87,13 @@ classify_flag() {
 
 # serial COMMAND...: require the last -parallel flag to be 1. What follows -args goes to the test
 # binary unread by go, and a package may register flags of its own there, so the arity of a flag
-# after -args cannot be known here: the step refuses -args instead of reading past it.
+# after -args cannot be known here: the step refuses -args instead of reading past it. The same
+# holds for an argument that is no flag once a flag has ended the package list: go passes it and
+# all that follows to the test binary (Go 1.27.5, test/testflag.go, testFlags).
 serial() {
   shift "$test_arg"
   parallel=
+  packages=before
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
@@ -99,8 +104,16 @@ serial() {
       ;;
     --) break ;;
     -?*) classify_flag "$arg" ;;
-    *) continue ;;
+    *)
+      if [ "$packages" = ended ]; then
+        echo "latency step: go test argument $arg is refused: it ends the flags go test reads" >&2
+        exit 2
+      fi
+      packages=open
+      continue
+      ;;
     esac
+    [ "$packages" = before ] || packages=ended
     [ "$flag_kind" = bool ] && continue
     # A split value is consumed even when it looks like a flag (cmdflag/flag.go:92-111).
     case "$arg" in

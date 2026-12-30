@@ -4,8 +4,9 @@
 #
 # Planted cases for latency_step.sh. A skipped or missing latency test must fail the step and be
 # named; two passes must be silent; a failing command keeps its status; a bad call is a usage error;
-# go test without -parallel=1 is refused unrun; off Linux the step skips unrun. Stub go and uname
-# commands in the temp folder stand in for the real ones.
+# go test without an effective -parallel=1, or with arguments that go passes to the test binary, is
+# refused unrun; off Linux the step skips unrun. Stub go and uname commands in the temp folder
+# stand in for the real ones.
 #
 #   tools/cover/latency_step_test.sh
 #
@@ -108,7 +109,7 @@ expect() {
   name="$2"
   output="$3"
   shift 3
-  run_step "$tmp/$name.log" -- sh -c 'printf "%s\n" "$1"' sh "$output"
+  run_step "$tmp/$name.log" -- printf '%s\n' "$output"
   check "$want" "$name" "$got" "$out" "$@"
 }
 
@@ -206,6 +207,14 @@ expect_stub 0 args_as_run_value Linux yes -- go test -run -args -parallel=1 ./pk
 expect_stub 2 after_terminator Linux no "$refusal" -- go test -- -parallel=1
 expect_stub 0 after_package Linux yes -- go test ./pkg/ -parallel=1
 expect_stub 2 override_after_package Linux no "$refusal" -- go test -parallel=1 ./pkg/ -parallel=8
+# A flag ends the package list; go passes the next argument that is no flag, and all after it, to
+# the test binary, so the last -parallel below never takes effect.
+late_refusal="is refused: it ends the flags go test reads"
+expect_stub 2 late_argument Linux no "go test argument foo $late_refusal" -- \
+  go test -parallel=4 ./pkg/ -v foo -parallel=1
+expect_stub 2 late_argument_alias Linux no "go test argument foo $late_refusal" -- \
+  go test -parallel=4 ./pkg/ -run X foo -test.parallel=1
+expect_stub 0 two_packages Linux yes -- go test -v ./pkg/ ./other/ -run X -parallel=1
 expect_stub 0 split_run Linux yes -- go test -count=1 -run X -parallel=1 ./pkg/
 expect_stub 2 parallel_as_run_value Linux no "$refusal" -- go test -run -parallel=1 ./pkg/
 expect_stub 0 before_terminator Linux yes -- go test -parallel=1 -- -parallel=8
