@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"regexp/syntax"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -34,6 +35,7 @@ const (
 	cnpgDeploymentDoc = "docs/deployment.md"
 	cnpgImage         = "ghcr.io/cloudnative-pg/postgresql"
 	cnpgUpgradeScript = "tools/e2e/cnpg_pg_upgrade.sh"
+	storetestPins     = "api/internal/store/storetest/storetest.go"
 )
 
 // renovateConfig is the part of renovate.json that decides whether Renovate keeps the source pin of
@@ -760,6 +762,106 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 			}
 			if tc.want != "" && (len(problems) != 1 || !strings.Contains(problems[0], tc.want)) {
 				t.Fatalf("cnpgDeploymentProblems() = %q; want %q", problems, tc.want)
+			}
+		})
+	}
+}
+
+// previousMajorProblems reports an upgrade test that does not start one major below the current one,
+// or a previous-major pin that no package rule keeps on that major.
+func previousMajorProblems(config renovateConfig, pins, upgrade string) []string {
+	numbers := map[string]int{}
+	for name, source := range map[string]string{
+		`	Major = (\d+)`: pins, `	PreviousMajorImage = "postgres:(\d+)-`: pins, `	PreviousMajor = (\d+)`: pins,
+		`NEW_IMAGE=\S+:(\d+)\.`: upgrade, `OLD_IMAGE=\S+:(\d+)\.`: upgrade,
+	} {
+		match := regexp.MustCompile(`(?m)^` + name).FindStringSubmatch(source)
+		if match == nil {
+			return []string{fmt.Sprintf("no pin matches %q", name)}
+		}
+		number, err := strconv.Atoi(match[1])
+		if err != nil {
+			return []string{fmt.Sprintf("pin %q: %v", name, err)}
+		}
+		numbers[name] = number
+	}
+	current := numbers[`	Major = (\d+)`]
+	var problems []string
+	for name, number := range numbers {
+		want := current - 1
+		if name == `	Major = (\d+)` || strings.HasPrefix(name, "NEW_IMAGE") {
+			want = current
+		}
+		if number != want {
+			problems = append(problems, fmt.Sprintf("%q reads major %d; want %d", name, number, want))
+		}
+	}
+	if !majorGuarded(config, storetestPins, "postgres", fmt.Sprintf(`/^%d-/`, current-1)) {
+		problems = append(problems, fmt.Sprintf("no package rule keeps PreviousMajorImage on major %d", current-1))
+	}
+	if !majorGuarded(config, cnpgUpgradeScript, cnpgImage, fmt.Sprintf(`/^%d\./`, current-1)) {
+		problems = append(problems, fmt.Sprintf("no package rule keeps OLD_IMAGE on major %d", current-1))
+	}
+	return problems
+}
+
+// majorGuarded tells whether a package rule holds the dependency in the file on the guarded versions.
+func majorGuarded(config renovateConfig, file, dependency, guard string) bool {
+	return slices.ContainsFunc(config.PackageRules, func(rule packageRule) bool {
+		return slices.Contains(rule.MatchFileNames, file) && slices.Contains(rule.MatchDepNames, dependency) &&
+			rule.MatchCurrentValue == guard && rule.AllowedVersions == guard
+	})
+}
+
+// TestPreviousMajorPinsStayBehind checks that the upgrade tests start one Postgres major below the
+// current one and that Renovate cannot move those pins to another major.
+func TestPreviousMajorPinsStayBehind(t *testing.T) {
+	t.Parallel()
+	raw, _, _ := committed(t)
+	texts := map[string]string{}
+	for _, path := range []string{storetestPins, cnpgUpgradeScript} {
+		text, err := os.ReadFile("../../" + path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		texts[path] = string(text)
+	}
+	unguard := func(file string) func(*renovateConfig) {
+		return func(config *renovateConfig) {
+			for index := range config.PackageRules {
+				if slices.Contains(config.PackageRules[index].MatchFileNames, file) {
+					config.PackageRules[index].AllowedVersions = `/^0/`
+				}
+			}
+		}
+	}
+	cases := []struct {
+		name, old, replacement string
+		change                 func(*renovateConfig)
+		want                   string
+	}{
+		{name: "the committed files"},
+		{name: "the storetest rule allows another major", change: unguard(storetestPins), want: "PreviousMajorImage on major"},
+		{name: "the chart rule allows another major", change: unguard(cnpgUpgradeScript), want: "OLD_IMAGE on major"},
+		{name: "the old chart image is on another major", old: "\nOLD_IMAGE=" + cnpgImage + ":", replacement: "\nOLD_IMAGE=" + cnpgImage + ":9", want: "OLD_IMAGE"},
+		{name: "the new chart image is on another major", old: "\nNEW_IMAGE=" + cnpgImage + ":", replacement: "\nNEW_IMAGE=" + cnpgImage + ":9", want: "NEW_IMAGE"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			config, upgrade := decoded(t, raw), texts[cnpgUpgradeScript]
+			if tc.change != nil {
+				tc.change(config)
+			}
+			if tc.old != "" {
+				upgrade = planted(t, upgrade, tc.old, tc.replacement)
+			}
+			problems := previousMajorProblems(*config, texts[storetestPins], upgrade)
+			if tc.want == "" && len(problems) > 0 {
+				t.Fatalf("previousMajorProblems() = %q; want no problems", problems)
+			}
+			if tc.want != "" && (len(problems) != 1 || !strings.Contains(problems[0], tc.want)) {
+				t.Fatalf("previousMajorProblems() = %q; want one with %q", problems, tc.want)
 			}
 		})
 	}

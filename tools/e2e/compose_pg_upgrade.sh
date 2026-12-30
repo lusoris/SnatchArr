@@ -8,7 +8,8 @@
 # in order and proves
 #   a. the new major serves the database (server major = storetest.Major);
 #   b. every table of the public schema holds the same rows as before (row content hash);
-#   c. the setup stays complete and the admin logs in with the password set before the upgrade.
+#   c. the setup stays complete and the admin logs in with the password set before the upgrade;
+#   d. the documented way back serves the old major with the rows it had before the upgrade.
 #
 # Image overrides (SMOKE_API_IMAGE, SMOKE_WORKER_IMAGE, SMOKE_POSTGRES_MIRROR): compose_lib.sh.
 # UPGRADE_PLANT skips one documented step, and the test must refuse the result:
@@ -37,10 +38,11 @@ sed -e "s#^\( *image: \)postgres:.*#\1$(mirrored "$old_image")#" \
 grep -q "postgres-data:/var/lib/postgresql\$" "$work/compose-old.yaml" ||
     fail "no postgres-data volume line in $compose"
 new_files=("${files[@]}")
-files=(-f "$work/compose-old.yaml")
+old_files=(-f "$work/compose-old.yaml")
 if [ -f "$work/override.yaml" ]; then
-    files+=(-f "$work/override.yaml")
+    old_files+=(-f "$work/override.yaml")
 fi
+files=("${old_files[@]}")
 
 psql_at() { dc exec -T postgres psql -U snatcharr -d snatcharr -v ON_ERROR_STOP=1 -Atc "$1"; }
 
@@ -56,6 +58,51 @@ login() {
         -d "{\"username\":\"admin\",\"password\":\"$password\"}" "$api/api/v1/auth/login"
 }
 
+# in_volume SCRIPT: run SCRIPT in a shell of the postgres image on the data volume, stack down.
+in_volume() { dc run --rm --no-deps --entrypoint sh postgres -c "cd /var/lib/postgresql && $1"; }
+
+# upgrade: steps 1 to 3 of the documentation up to the restore, on the running old install.
+upgrade() {
+    local aside="data-pg$old_major"
+    dc stop api worker >/dev/null
+    fingerprint >"$work/before.txt"
+    dc exec -T postgres pg_dump -U snatcharr --format=custom snatcharr >"$work/snatcharr.dump" ||
+        fail "pg_dump failed"
+    dc exec -T postgres pg_restore --list <"$work/snatcharr.dump" >/dev/null ||
+        fail "pg_dump wrote an unreadable dump"
+    dc down
+    files=("${new_files[@]}")
+    if [ "${UPGRADE_PLANT:-}" != skip-move ]; then
+        in_volume "mkdir $aside &&
+            for entry in *; do [ \"\$entry\" = $aside ] || mv \"\$entry\" $aside/ || exit 1; done" ||
+            fail "moving the old data directory aside failed"
+    fi
+    dc up -d --quiet-pull --wait --wait-timeout 240 postgres ||
+        fail "the new postgres $new_major did not turn healthy"
+    if [ "${UPGRADE_PLANT:-}" != skip-restore ]; then
+        dc exec -T postgres pg_restore -U snatcharr --no-owner --exit-on-error --dbname=snatcharr \
+            <"$work/snatcharr.dump" || fail "pg_restore failed"
+    fi
+}
+
+# go_back: the documented way back to the old major while the old data directory is still there.
+go_back() {
+    local aside="data-pg$old_major"
+    dc down
+    in_volume "test -d $aside && rm -rf $new_major &&
+        for entry in $aside/*; do mv \"\$entry\" . || exit 1; done && rmdir $aside" ||
+        fail "moving the old data directory back failed"
+    files=("${old_files[@]}")
+}
+
+# same_rows MAJOR: the database runs on MAJOR and holds the rows of before.txt (nothing writes yet).
+same_rows() {
+    [ "$(server_major)" = "$1" ] || fail "the install runs Postgres $(server_major), want $1"
+    fingerprint >"$work/after.txt"
+    diff -u "$work/before.txt" "$work/after.txt" >&2 || fail "data read-back differs on Postgres $1"
+    echo "ok   Postgres $1: all $(wc -l <"$work/after.txt") tables read back unchanged"
+}
+
 # 1. An install on the previous major with a completed setup and one login.
 dc config --quiet
 dc up -d --quiet-pull --wait --wait-timeout 240 || fail "services did not turn healthy on $old_major"
@@ -63,37 +110,23 @@ dc up -d --quiet-pull --wait --wait-timeout 240 || fail "services did not turn h
 password="upgrade-$(secret)"
 complete_setup "$password" || fail "setup on $old_major failed"
 login || fail "login on $old_major failed"
-dc stop api worker >/dev/null
-fingerprint >"$work/before.txt"
+echo "ok   Postgres $old_major install: setup done"
+
+# 2. The documented upgrade, read back from the database alone.
+upgrade
 grep -q '^schema_migrations 1 ' "$work/before.txt" || fail "no migration row before the upgrade"
 grep -q '^users 1 ' "$work/before.txt" || fail "no user row before the upgrade"
-echo "ok   Postgres $old_major install: setup done, $(wc -l <"$work/before.txt") tables"
+same_rows "$new_major"
 
-# 2. The documented upgrade steps, in order.
-dc exec -T postgres pg_dump -U snatcharr --format=custom snatcharr >"$work/snatcharr.dump" ||
-    fail "pg_dump failed"
-[ -s "$work/snatcharr.dump" ] || fail "pg_dump wrote an empty dump"
-dc down
-files=("${new_files[@]}")
-if [ "${UPGRADE_PLANT:-}" != skip-move ]; then
-    dc run --rm --no-deps --entrypoint sh postgres -c "cd /var/lib/postgresql &&
-        mkdir data-pg$old_major &&
-        find . -mindepth 1 -maxdepth 1 ! -name data-pg$old_major -exec mv {} data-pg$old_major/ ';'" ||
-        fail "moving the old data directory aside failed"
-fi
-dc up -d --quiet-pull --wait --wait-timeout 240 postgres ||
-    fail "the new postgres $new_major did not turn healthy"
-if [ "${UPGRADE_PLANT:-}" != skip-restore ]; then
-    dc exec -T postgres pg_restore -U snatcharr --no-owner --exit-on-error --dbname=snatcharr \
-        <"$work/snatcharr.dump" || fail "pg_restore failed"
-fi
-
-# 3. Read back, first the database alone (nothing writes yet), then through the API.
-[ "$(server_major)" = "$new_major" ] || fail "the install runs Postgres $(server_major), want $new_major"
-echo "ok   Postgres $new_major serves the database"
-fingerprint >"$work/after.txt"
-diff -u "$work/before.txt" "$work/after.txt" >&2 || fail "data read-back differs after the upgrade"
-echo "ok   all $(wc -l <"$work/after.txt") tables read back unchanged"
+# 3. The documented way back, then the upgrade once more, read back through the API as well.
+go_back
+dc up -d --wait --wait-timeout 240 postgres || fail "postgres $old_major did not turn healthy after going back"
+same_rows "$old_major"
+dc up -d --wait --wait-timeout 240 || fail "services did not turn healthy after going back"
+login || fail "login after going back to $old_major failed"
+echo "ok   back on Postgres $old_major, admin logs in"
+upgrade
+same_rows "$new_major"
 dc up -d --wait --wait-timeout 240 || fail "services did not turn healthy on $new_major"
 status=$(curl -fsS --max-time 10 "$api/api/v1/auth/setup/status") || fail "GET setup/status failed"
 jq -e '.setup_complete == true' >/dev/null <<<"$status" ||

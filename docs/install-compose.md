@@ -50,9 +50,8 @@ Postgres reports its health through `pg_isready`, and the API starts only once P
 healthy. The API and worker images are distroless: they carry no shell and no `curl`, so a
 health check has to be a command of the binary itself. Both binaries answer a `healthcheck`
 subcommand (`/snatcharr-api healthcheck` asks `/readyz`, `/snatch-worker healthcheck` asks
-`/livez`; exit 0 = healthy). The images pinned in `compose.yaml` (0.1.9) predate that
-subcommand, so the bundle gets API and worker health checks with the first release that ships
-it; Renovate moves the pins to that release.
+`/livez`; exit 0 = healthy). `compose.yaml` does not call it yet, so `docker compose up --wait`
+returns once the API and worker containers run, which can be a few seconds before the API answers.
 
 `make e2e-compose-smoke` starts this bundle with images built from the checkout, adds both
 health checks, and checks that every service turns healthy, that `/setup` serves the UI and
@@ -61,6 +60,11 @@ that `/api/v1/auth/setup/status` reports a fresh install. CI runs it on every pu
 ## Upgrade
 
 For installations with Seerr links, follow the [Seerr upgrade and rollback procedure](seerr.md#upgrading-and-rolling-back).
+
+**Check the Postgres major first.** If the `postgres` image of the new `compose.yaml` has another
+major than yours, do not replace the file yet: the steps below do not move the database, and the
+first command of the [Postgres major upgrade](#postgres-major-upgrade) needs your old
+`compose.yaml`. Follow that section instead.
 
 Read the release notes first, then take a backup (below). A bundle that pulls `latest` runs
 0.8.1 and gets no later release: pin it first ([Migrate off latest](deployment.md#migrate-off-latest)). Replace `compose.yaml` with the one
@@ -91,48 +95,71 @@ any earlier major, keeps it at `/var/lib/postgresql/data`. The official image re
 empty by accident. Coming from 18 the mount stays at `/var/lib/postgresql` and only the
 directory on the volume changes, from `18/docker` to `19/docker`; coming from 17 or earlier the
 mount itself moves up from `/var/lib/postgresql/data`. A `compose.yaml` of your own that still
-mounts the `/data` path needs that change first. The steps below leave Postgres 18; replace 18
-with the major you leave.
+mounts the `/data` path needs that change in step 2. The steps below leave Postgres 18; coming
+from another major, replace `pg18` in every command. If you already replaced the old
+`compose.yaml`, take it back from the release tag you ran before.
 
-1. With the old `compose.yaml` still in place, stop the API and worker and dump the database:
+Each block stops at the first command that fails. Fix the cause before you go on: nothing
+removes your old data before step 4.
+
+1. With the old `compose.yaml` still in place, stop the API and worker, dump the database, check
+   that the dump is readable and stop the rest:
 
    ```sh
-   docker compose stop api worker
-   docker compose exec -T postgres pg_dump -U snatcharr --format=custom snatcharr > snatcharr.dump
-   docker compose down
+   docker compose stop api worker &&
+     docker compose exec -T postgres pg_dump -U snatcharr --format=custom snatcharr > snatcharr-pg18.dump &&
+     docker compose exec -T postgres pg_restore --list < snatcharr-pg18.dump > /dev/null &&
+     docker compose down
    ```
 
 2. Put the new `compose.yaml` in place, then move the old data directory aside inside the
    volume. It stays there until you remove it, so you can go back:
 
    ```sh
-   docker compose run --rm --no-deps --entrypoint sh postgres -c "cd /var/lib/postgresql &&
+   docker compose run --rm --no-deps --entrypoint sh postgres -c 'cd /var/lib/postgresql &&
      mkdir data-pg18 &&
-     find . -mindepth 1 -maxdepth 1 ! -name data-pg18 -exec mv {} data-pg18/ ';'"
+     for entry in *; do [ "$entry" = data-pg18 ] || mv "$entry" data-pg18/ || exit 1; done'
    ```
 
 3. Start the new Postgres on the emptied volume, restore the dump and start the rest:
 
    ```sh
-   docker compose up -d --wait postgres
-   docker compose exec -T postgres pg_restore -U snatcharr --no-owner --exit-on-error \
-     --dbname=snatcharr < snatcharr.dump
-   docker compose up -d --wait
+   docker compose up -d --wait postgres &&
+     docker compose exec -T postgres pg_restore -U snatcharr --no-owner --exit-on-error \
+       --dbname=snatcharr < snatcharr-pg18.dump &&
+     docker compose up -d --wait
    ```
 
-4. Once SnatchArr runs and shows your data, remove the old data directory:
+   If `pg_restore` fails, the API stays stopped. Repeat this block with `--clean --if-exists`
+   added to `pg_restore`, so it replaces what the failed run left behind. Do not repeat step 1:
+   it would write over the dump.
+
+4. Once SnatchArr runs and shows your data, remove the old data directory. After that you can
+   only go back with a dump:
 
    ```sh
    docker compose exec -T postgres rm -rf /var/lib/postgresql/data-pg18
    ```
 
-To go back before step 4, put the old `compose.yaml` back, start it on a fresh volume and
-restore `snatcharr.dump` as in [Backup and restore](#backup-and-restore).
+To go back before step 4, move the old data directory back. This drops everything written since
+the upgrade. Do not use `docker compose down --volumes`: it deletes the old data directory too.
+With the new `compose.yaml` still in place, run:
+
+```sh
+docker compose down &&
+  docker compose run --rm --no-deps --entrypoint sh postgres -c 'cd /var/lib/postgresql &&
+    test -d data-pg18 && rm -rf 19 &&
+    for entry in data-pg18/*; do mv "$entry" . || exit 1; done && rmdir data-pg18'
+```
+
+Then put the old `compose.yaml` back and start it with `docker compose up -d --wait`.
 
 `make e2e-compose-pg-upgrade` runs these steps on an install created on the previous major
 (the image `api/internal/store/storetest` pins as `PreviousMajorImage`). It compares every
 table of the database before and after, checks that setup stays complete and that the admin
-logs in with the old password. It also runs twice with a step skipped, once without the move
+logs in with the old password. It then goes back to the old major as described above, compares
+every table again and repeats the upgrade. No test runs the steps from Postgres 17 or earlier.
+It also runs twice with a step skipped, once without the move
 in step 2 and once without the restore in step 3, and must refuse both. CI runs it on every
 pull request.
 
