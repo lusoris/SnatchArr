@@ -13,7 +13,7 @@
 #   tools/cover/latency_step.sh LOG -- go test -parallel=1 -v -run '^(TestA|TestB)$' ./pkg/
 #
 # Exit status: the command's when it fails, 1 when a test has no PASS line, 2 on a usage error
-# or a go test command without -parallel=1, 0 when skipped off Linux.
+# or a go test command without -parallel=1 or with -args, 0 when skipped off Linux.
 set -eu
 
 tests="TestIdleLongPollLatencyUnderLoad TestLeaseLatencyUnderLoad"
@@ -47,56 +47,6 @@ is_go_test() {
   [ "$#" -ge "$test_arg" ] || return 1
   shift "$((test_arg - 1))"
   [ "$1" = test ]
-}
-
-# classify_test_flag ARG: set flag_name and flag_kind for flags accepted by a test binary.
-classify_test_flag() {
-  flag_name=${1%%=*}
-  flag_name=${flag_name#-}
-  flag_name=${flag_name#-}
-  test_flag=0
-  case "$flag_name" in
-  test.*) test_flag=1; flag_name=${flag_name#test.} ;;
-  esac
-  case "$flag_name" in
-  artifacts|benchmem|failfast|fullpath|fuzzworker|paniconexit0|short|v)
-    flag_kind=bool
-    ;;
-  bench|benchtime|blockprofile|blockprofilerate|count|coverprofile|cpu|cpuprofile|gocoverdir|\
-  fuzz|fuzzcachedir|fuzzminimizetime|fuzztime|list|memprofile|memprofilerate|mutexprofile|\
-  mutexprofilefraction|outputdir|parallel|run|shuffle|skip|testlogfile|timeout|trace)
-    flag_kind=value
-    ;;
-  *)
-    printf 'latency step: test binary flag %s is not known to this check\n' "$1" >&2
-    exit 2
-    ;;
-  esac
-}
-
-# scan_test_args: mirror flag.FlagSet parsing for the test-binary arguments after -args.
-scan_test_args() {
-  while [ "$#" -gt 0 ]; do
-    arg=$1
-    shift
-    case "$arg" in
-    --|-) break ;;
-    -?*) classify_test_flag "$arg" ;;
-    *) break ;;
-    esac
-    [ "$flag_kind" = bool ] && continue
-    case "$arg" in
-    *=*) value=${arg#*=} ;;
-    *)
-      [ "$#" -gt 0 ] || return 1
-      value=$1
-      shift
-      ;;
-    esac
-    if [ "$flag_name" = parallel ] && [ "$test_flag" -eq 1 ]; then
-      parallel=$value
-    fi
-  done
 }
 
 # classify_flag ARG: set flag_name and flag_kind, refusing flags of unknown arity.
@@ -133,16 +83,20 @@ classify_flag() {
   esac
 }
 
-# serial COMMAND...: require the last test parallel flag, including after -args, to be 1.
+# serial COMMAND...: require the last -parallel flag to be 1. What follows -args goes to the test
+# binary unread by go, and a package may register flags of its own there, so the arity of a flag
+# after -args cannot be known here: the step refuses -args instead of reading past it.
 serial() {
   shift "$test_arg"
   parallel=
-  after_args=0
   while [ "$#" -gt 0 ]; do
     arg=$1
     shift
     case "$arg" in
-    -args|--args) after_args=1; break ;;
+    -args|--args)
+      echo "latency step: go test $arg is refused: test binary arguments could change -parallel" >&2
+      exit 2
+      ;;
     --) break ;;
     -?*) classify_flag "$arg" ;;
     *) continue ;;
@@ -161,9 +115,6 @@ serial() {
       parallel=$value
     fi
   done
-  if [ "$after_args" -eq 1 ]; then
-    scan_test_args "$@" || return 1
-  fi
   [ "$parallel" = 1 ]
 }
 

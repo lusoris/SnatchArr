@@ -193,32 +193,16 @@ expect_stub 2 last_split Linux no "$refusal" -- go test -parallel=1 --parallel 8
 expect_stub 2 dir_equals_not_serial Linux no "$refusal" -- go -C=api test ./pkg/
 expect_stub 2 long_dir_not_serial Linux no "$refusal" -- go --C api test ./pkg/
 expect_stub 2 long_dir_equals_not_serial Linux no "$refusal" -- go --C=api test ./pkg/
-expect_stub 2 after_args Linux no "$refusal" -- go test -args -parallel=1
-expect_stub 2 after_long_args Linux no "$refusal" -- go test --args -parallel=1
-expect_stub 2 after_args_test_parallel_equals Linux no "$refusal" -- \
-  go test -parallel 1 ./pkg/ -args -test.parallel=4
-expect_stub 0 after_args_test_parallel_split Linux yes -- \
-  go test -parallel 4 ./pkg/ -args -test.parallel 1
-expect_stub 2 after_args_skip_consumes_parallel Linux no "$refusal" -- \
-  go test -parallel=4 ./pkg/ -args -test.skip -test.parallel=1
-expect_stub 0 after_args_run_consumes_parallel Linux yes -- \
-  go test -parallel 1 ./pkg/ -args -test.run X -test.parallel 1
-expect_stub 2 after_args_verbose_then_parallel Linux no "$refusal" -- \
-  go test -parallel 1 ./pkg/ -args -test.v -test.parallel=3
-expect_stub 0 after_args_nonflag_ends_scan Linux yes -- \
-  go test -parallel 1 ./pkg/ -args foo -test.parallel=4
-expect_stub 2 after_args_unknown_flag Linux no \
-  "latency step: test binary flag -test.bogus is not known to this check" -- \
-  go test -parallel 1 ./pkg/ -args -test.bogus
-expect_stub 2 after_args_long_test_parallel_equals Linux no "$refusal" -- \
-  go test -parallel 1 ./pkg/ -args --test.parallel=2
-expect_stub 0 after_args_last_serial Linux yes -- \
-  go test -parallel 4 ./pkg/ -args -test.parallel=2 --test.parallel=1
-expect_stub 2 after_args_last_nonserial Linux no "$refusal" -- \
-  go test -parallel 1 ./pkg/ -args --test.parallel 1 -test.parallel 4
-expect_stub 0 after_args_verbose Linux yes -- go test -parallel 1 ./pkg/ -args -v
-expect_stub 0 after_args_unprefixed_parallel Linux yes -- \
-  go test -parallel 1 ./pkg/ -args -parallel=4
+args_refusal="is refused: test binary arguments could change -parallel"
+expect_stub 2 after_args Linux no "go test -args $args_refusal" -- \
+  go test -parallel=1 ./pkg/ -args -test.parallel=4
+expect_stub 2 after_long_args Linux no "go test --args $args_refusal" -- \
+  go test -parallel=1 ./pkg/ --args -test.parallel=4
+# A package may register a Boolean -run: go test accepts the line and runs with parallelism 4.
+expect_stub 2 after_args_custom_bool Linux no "go test -args $args_refusal" -- \
+  go test -parallel=1 ./pkg/ -args -run -test.parallel=4
+expect_stub 2 after_args_empty Linux no "go test -args $args_refusal" -- go test -parallel=1 ./pkg/ -args
+expect_stub 0 args_as_run_value Linux yes -- go test -run -args -parallel=1 ./pkg/
 expect_stub 2 after_terminator Linux no "$refusal" -- go test -- -parallel=1
 expect_stub 0 after_package Linux yes -- go test ./pkg/ -parallel=1
 expect_stub 2 override_after_package Linux no "$refusal" -- go test -parallel=1 ./pkg/ -parallel=8
