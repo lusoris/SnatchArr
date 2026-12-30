@@ -4,9 +4,10 @@
 #
 # Planted cases for latency_step.sh. A skipped or missing latency test must fail the step and be
 # named; two passes must be silent; a failing command keeps its status; a bad call is a usage error;
-# go test without an effective -parallel=1, with -args, with a late positional argument or behind an
-# option other than -C is refused unrun; off Linux the step skips unrun. Stub go and uname commands
-# in the temp folder stand in for the real ones.
+# go test without an effective -parallel=1, with -args, -exec, -toolexec, an unknown flag or a late
+# positional argument, and any go command with an option other than -C before the subcommand, is
+# refused unrun; off Linux the step skips unrun. Stub go and uname commands in the temp folder stand
+# in for the real ones.
 #
 #   tools/cover/latency_step_test.sh
 #
@@ -208,6 +209,13 @@ expect_stub 2 after_long_args Linux no "go test --args $args_refusal" -- \
 expect_stub 2 after_args_custom_bool Linux no "go test -args $args_refusal" -- \
   go test -parallel=1 ./pkg/ -args -run -test.parallel=4
 expect_stub 2 after_args_empty Linux no "go test -args $args_refusal" -- go test -parallel=1 ./pkg/ -args
+# go starts the test binary through the -exec program, which can append -test.parallel=4; -toolexec
+# wraps the linker that writes the binary.
+exec_refusal="is refused: the program it names could change -parallel"
+expect_stub 2 exec_equals Linux no "go test -exec=./wrap $exec_refusal" -- go test -parallel=1 -exec=./wrap ./pkg/
+expect_stub 2 exec_split Linux no "go test --exec $exec_refusal" -- go test --exec ./wrap -parallel=1 ./pkg/
+expect_stub 2 toolexec Linux no "go test -toolexec $exec_refusal" -- go test -toolexec ./wrap -parallel=1 ./pkg/
+expect_stub 0 exec_as_run_value Linux yes -- go test -run -exec -parallel=1 ./pkg/
 expect_stub 0 args_as_run_value Linux yes -- go test -run -args -parallel=1 ./pkg/
 expect_stub 2 after_terminator Linux no "$refusal" -- go test -- -parallel=1
 expect_stub 0 after_package Linux yes -- go test ./pkg/ -parallel=1

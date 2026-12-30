@@ -7,7 +7,8 @@
 # pass (issue 1297). The step checks the go test -v log for go test's own result line per test,
 # "--- PASS: NAME (1.23s)" as a whole line. Both tests call t.Parallel, so a go test command
 # that does not run them with -parallel=1 is refused: their wall-clock workloads must not overlap.
-# The check reads a command whose program is named go; another program runs unchecked.
+# The check reads the command line of a program named go, and there only go test. It does not see
+# GOFLAGS, a parallelism that the test code sets itself, or another program.
 # Off Linux the step skips with its reason: the bounds are calibrated on the Linux CI runner.
 # LATENCY_STEP_TIMEOUT sets the test command's deadline in seconds (default 1800).
 #
@@ -66,13 +67,17 @@ classify_flag() {
   flag_name=${flag_name#-}
   flag_name=${flag_name#-}
   case "$flag_name" in
+  exec|toolexec)
+    echo "latency step: go test $1 is refused: the program it names could change -parallel" >&2
+    exit 2
+    ;;
   a|asan|buildvcs|c|cover|json|linkshared|modcacherw|msan|n|race|trimpath|work|x)
     flag_kind=bool
     return 0
     ;;
   C|asmflags|buildmode|compiler|covermode|coverpkg|debug-actiongraph|debug-runtime-trace|\
-  debug-trace|exec|gccgoflags|gcflags|installsuffix|ldflags|mod|modfile|o|overlay|p|pgo|\
-  pkgdir|tags|toolexec|vet)
+  debug-trace|gccgoflags|gcflags|installsuffix|ldflags|mod|modfile|o|overlay|p|pgo|\
+  pkgdir|tags|vet)
     flag_kind=value
     return 0
     ;;
