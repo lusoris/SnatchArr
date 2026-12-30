@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/lusoris/SnatchArr/tools/upstreamspec/contract"
 )
 
@@ -60,7 +62,7 @@ func fetchInto(t *testing.T, base, cache string, p pin) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	var out bytes.Buffer
-	err := fetcher{client: &http.Client{Timeout: 10 * time.Second}, base: base, cache: cache, out: &out}.all(ctx, []pin{p})
+	err := fetcher{client: &http.Client{Timeout: 10 * time.Second}, clk: clockwork.NewRealClock(), base: base, cache: cache, out: &out}.all(ctx, []pin{p})
 	return out.String(), err
 }
 
@@ -274,7 +276,7 @@ func TestFetchBounds(t *testing.T) {
 	// An upstream that does not answer ends with the deadline of the caller.
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := fetcher{client: http.DefaultClient, base: up.URL, cache: t.TempDir(), out: &bytes.Buffer{}}.all(ctx, []pin{fetchPin(body)})
+	err := fetcher{client: http.DefaultClient, clk: clockwork.NewRealClock(), base: up.URL, cache: t.TempDir(), out: &bytes.Buffer{}}.all(ctx, []pin{fetchPin(body)})
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("fetch with an ended context = %v, want context.Canceled", err)
 	}

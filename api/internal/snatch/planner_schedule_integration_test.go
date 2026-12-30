@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/metrics/metricstest"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
 	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
@@ -42,7 +44,7 @@ func (r scheduleRow) insert(t *testing.T, f plannerFixture) {
 	if r.capValue > 0 {
 		capValue = &r.capValue
 	}
-	_, err := f.st.Q().CreateSchedule(t.Context(), sqlcgen.CreateScheduleParams{
+	_, err := f.st.Q().CreateSchedule(testctx.Deadline(t, storetest.DBTimeout), sqlcgen.CreateScheduleParams{
 		ID: uuid.New(), InstanceID: r.instance, Name: "test window", DaysMask: 0b1111111, Tz: r.tz,
 		Action: string(r.action), CapValue: capValue, Enabled: !r.disabled,
 		StartTime: pgtype.Time{Valid: true},

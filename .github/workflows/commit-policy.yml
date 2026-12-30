@@ -1,7 +1,17 @@
 name: Commit policy
 
+# Two entry points share this file. ci.yml calls it on every pull request push and runs the
+# commits job, whose result CI success needs. A pull request event of its own runs the Pull
+# request description job, a status of its own, so a description edit without a push reruns the
+# check and cannot keep an earlier green result. A called workflow sees the github context of its
+# caller (GitHub docs, "Reusing workflow configurations", github context), so github.workflow_ref
+# names this file only on the direct entry point. The description step stays in the commits job
+# until .github/rulesets/main.json requires the Pull request description status.
 on:
   workflow_call:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions:
   contents: read
@@ -9,8 +19,12 @@ permissions:
 jobs:
   commits:
     name: Commit messages (Conventional Commits + DCO)
+    if: ${{ !contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') }}
     runs-on: ubuntu-26.04
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read # one step reads the current description
     steps:
       - name: Stop on a draft pull request
         if: github.event.pull_request.draft == true
@@ -30,6 +44,63 @@ jobs:
           persist-credentials: false
       - name: Check the policy against its cases
         run: sh .config/hooks/commit-msg_test.sh
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the description checker against its cases
+        run: MARKDOWN_PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_body_check_test.sh
+      # A rerun replays the event payload of the first attempt, so the description comes from the
+      # API: rerunning the failed job after a correction clears it. It is read once, for the template
+      # check and the scope check below, so one revision must pass both; when a same-repository
+      # automation pull request from a Bot account skips both checks, this read is skipped too, so an
+      # API failure cannot fail the job for a file neither check reads. A failed read fails the step
+      # (bash -e).
+      - name: Read the current pull request description
+        if: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.type != 'Bot' || !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          timeout 60 gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq '.body // ""' > "$RUNNER_TEMP/body.md"
+      # Bot pull requests (Renovate, release-please) carry no template; the body reaches the script
+      # through a file, never the shell line. The template comes from the base commit, so a pull
+      # request that edits it is still judged by the one it would change.
+      - name: Check the pull request description against the template
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.type != 'Bot'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+      # The description must name the changed files, so that a change nobody asked for is easier to
+      # see (PRs 1267, 1293); pr_scope_check.py lists what counts as named or exempt. The exempt
+      # paths come from the base commit's .codacy.yml, so a pull request cannot exempt its own files;
+      # -z keeps every path as it is, without git's quoting, and --no-renames lists the old path of a
+      # moved file too.
+      - name: PyYAML for the scope check (pinned by hash)
+        run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the scope checker against its cases
+        run: PYTHON_BIN="$RUNNER_TEMP/markdown/bin/python" bash tools/ci/pr_scope_check_test.sh
+      # Renovate, release-please and Dependabot write their descriptions from their own templates,
+      # so their pull requests from this repository are exempt. ci.yml already skips this whole job
+      # for Renovate and release-please; for Dependabot, the notice below says what was not checked.
+      # A bot/ branch (ci.yml, commits job), a fork and any other bot account are checked like a
+      # person's.
+      - name: Report the scope check exception
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/') }}
+        env:
+          LOGIN: ${{ github.event.pull_request.user.login }}
+        run: |
+          echo "::notice title=Changed-file scope not checked::$LOGIN writes its description from its own template."
+          echo "Changed-file scope not checked: $LOGIN writes its description from its own template." >> "$GITHUB_STEP_SUMMARY"
+      - name: Check that the description names every changed file
+        if: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
+          git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"
       # The same script the commit-msg hook runs, applied to every commit of the pull request.
       - name: Check every commit of the pull request
         env:
@@ -45,3 +116,43 @@ jobs:
             fi
           done
           exit "$status"
+
+  description:
+    name: Pull request description
+    # A draft waits for ready_for_review. The pull requests exempt from the scope check above are
+    # exempt here too; every other bot's runs it. A job skipped by its condition reports success to
+    # a required status.
+    if: ${{ contains(github.workflow_ref, '/.github/workflows/commit-policy.yml@') && !github.event.pull_request.draft && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]","dependabot[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # The same checks as in the commits job above, with the same exceptions. An edit starts a run
+      # of its own, whose event holds the new body; a rerun of an older run judges the older body
+      # again.
+      - name: markdown-it-py for the description parser (pinned by hash)
+        run: bash tools/ci/markdown_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check the pull request description against the template
+        if: github.event.pull_request.user.type != 'Bot'
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+          git show "$BASE:.github/pull_request_template.md" > "$RUNNER_TEMP/template.md"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_body_check.py --body-file "$RUNNER_TEMP/body.md" --template "$RUNNER_TEMP/template.md"
+      - name: PyYAML for the scope check (pinned by hash)
+        run: bash tools/ci/pyyaml_venv.sh "$RUNNER_TEMP/markdown"
+      - name: Check that the description names every changed file
+        env:
+          BODY: ${{ github.event.pull_request.body }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          printf '%s\n' "$BODY" > "$RUNNER_TEMP/scope-body.md"
+          git show "$BASE:.codacy.yml" > "$RUNNER_TEMP/scope-codacy.yml"
+          git diff -z --no-renames --name-only "$BASE...$HEAD" > "$RUNNER_TEMP/scope-paths"
+          "$RUNNER_TEMP/markdown/bin/python" -I tools/ci/pr_scope_check.py --body-file "$RUNNER_TEMP/scope-body.md" --paths-file "$RUNNER_TEMP/scope-paths" --config "$RUNNER_TEMP/scope-codacy.yml"

@@ -66,9 +66,12 @@ MODELED_RULE_KEYS = SUPPORTED_MATCHERS | frozenset({
 # matching disable would refuse the live config.
 # `pinDigests` only adds or drops digest pin updates (Renovate lookup/index.js); it sets no
 # registry or release age, so it cannot redirect a Docker lookup or shorten the wait.
+# `semanticCommitType` only names the commit and the pull request (updates/generate.js).
+# Renovate 45.57.0 uses versioning for filtering and comparison (config/options/index.js).
+# The Docker datasource still reads tag_last_pushed from the same registry and package.
 INERT_RULE_KEYS = frozenset({
     "allowedVersions", "automerge", "description", "enabled", "groupName", "labels",
-    "pinDigests",
+    "pinDigests", "semanticCommitType", "versioning",
 })
 RULE_REDIRECT_KEYS = (
     "registryUrls", "defaultRegistryUrls", "registryAliases", "registryUrlTemplate",
@@ -589,6 +592,14 @@ def self_test_override_and_aliases() -> None:
     without_digest_rule = judge({}, [pin])
     if without_digest_rule != [pin] or judge({"packageRules": [digest_rule]}, [pin]) != without_digest_rule:
         raise AssertionError("pinDigests: false must not give an undated pin release-age coverage")
+    version_rule = {"matchDepNames": [pin], "versioning": "regex:^(?<major>[0-9]+)$"}
+    if judge({"packageRules": [version_rule]}, [pin]) != [pin]:
+        raise AssertionError("versioning cannot date an undated pin")
+    if judge({"packageRules": [{**to_hub, **version_rule}]}, [pin]) != []:
+        raise AssertionError("versioning must preserve a dated Docker Hub override")
+    typed_rule = {"matchDepNames": [pin], "semanticCommitType": "fix"}
+    if judge({"packageRules": [typed_rule]}, [pin]) != without_digest_rule:
+        raise AssertionError("semanticCommitType must not give an undated pin release-age coverage")
     if judge({"registryAliases": {}, "registryUrls": [], "defaultRegistryUrls": None}, []) != []:
         raise AssertionError("empty or null top-level redirect keys must pass")
     npm_redir = {"matchDatasources": ["npm"], "registryUrls": ["https://registry.npmjs.org"]}

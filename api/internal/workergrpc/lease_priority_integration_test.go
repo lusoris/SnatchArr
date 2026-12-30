@@ -11,15 +11,18 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/golusoris/golusoris/testutil/testctx"
+
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	snatcharrv1 "github.com/lusoris/SnatchArr/api/internal/gen/snatcharr/v1"
 	"github.com/lusoris/SnatchArr/api/internal/instances"
+	"github.com/lusoris/SnatchArr/api/internal/store/storetest"
 )
 
 func newPriorityFixture(t *testing.T) completeFixture {
 	t.Helper()
 	f := newCompleteFixture(t)
-	if _, err := f.st.Q().EnsureSettings(t.Context(), f.clk.Now()); err != nil {
+	if _, err := f.st.Q().EnsureSettings(testctx.Deadline(t, storetest.DBTimeout), f.clk.Now()); err != nil {
 		t.Fatalf("EnsureSettings: %v", err)
 	}
 	if _, err := f.srv.runs.Complete(t.Context(), f.run.ID, "worker", domain.RunDone, 0, "", nil); err != nil {
@@ -168,7 +171,7 @@ func TestLeasePriority(t *testing.T) {
 		if _, err := f.srv.runs.Complete(t.Context(), f.run.ID, "worker", domain.RunDone, 0, "", nil); err != nil {
 			t.Fatalf("Complete initial fixture run: %v", err)
 		}
-		if _, err := f.st.Pool().Exec(t.Context(), "DELETE FROM settings"); err != nil {
+		if _, err := f.st.Pool().Exec(testctx.Deadline(t, storetest.DBTimeout), "DELETE FROM settings"); err != nil {
 			t.Fatalf("delete settings row: %v", err)
 		}
 		whisparrID := seedInstanceOfKind(t, f, domain.KindWhisparrV3, "whisparr-first-nosettings", nil)

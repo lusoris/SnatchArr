@@ -14,7 +14,7 @@ x-linuxserver: &linuxserver
 services:
   qbittorrent:
     <<: *linuxserver
-    image: docker.io/linuxserver/qbittorrent:5.3.0@sha256:e887804fa9de4c60f5f0fb1f3a7e4febe40a8f69fe736f70c4e8589b1f868dab
+    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
     # The WebUI refuses a Host header whose port is not its own (HTTP 401), so it listens on
     # the published port.
     environment:
@@ -24,7 +24,7 @@ services:
 
   transmission:
     <<: *linuxserver
-    image: lscr.io/linuxserver/transmission:4.1.3@sha256:d6caecad406774a18511be7bfa99ba5070c17a3bdd7a5d73091651841603273c
+    image: lscr.io/linuxserver/transmission:4.1.5@sha256:53e08c2847a9208e8b94c554d92c115b1b4f0c72a74918b980ed8e6b1471ed62
     environment:
       <<: *env
       USER: snatch
@@ -33,7 +33,7 @@ services:
 
   deluge:
     <<: *linuxserver
-    image: docker.io/linuxserver/deluge:2.2.0@sha256:1dbf9663387f85bb5805fcb1418a246f877e01374bb2a6cd9e632c72fb2e1ebc
+    image: docker.io/linuxserver/deluge:2.2.0@sha256:be7e2533d8dab5dca054352016393033a333c7162e7a3e5fb2c84104af21dae3
     ports: ["127.0.0.1:${DELUGE_PORT:-18103}:8112"]
 
   rtorrent:
@@ -42,12 +42,12 @@ services:
 
   sabnzbd:
     <<: *linuxserver
-    image: lscr.io/linuxserver/sabnzbd:5.1.3@sha256:7a13af91cf296399e302d2fb6fc709d6e2ea15e3094f220684611fbe1dd43625
+    image: lscr.io/linuxserver/sabnzbd:5.2.0@sha256:361b58afad0cd626c467b70ee96380e8d06b7770146d5013271245fa3cc9590a
     ports: ["127.0.0.1:${SABNZBD_PORT:-18105}:8080"]
 
   nzbget:
     <<: *linuxserver
-    image: lscr.io/linuxserver/nzbget:26.3.20261016@sha256:ab18af1d16027fdf870fc58a39bbc764043b16e9220e06b9d0413e8b56bd622b
+    image: lscr.io/linuxserver/nzbget:26.3.20261225@sha256:481dd915f49ab3f83cc3b139d3b5f9e2464fcac0f20f82fe947263b73b0e9c97
     environment:
       <<: *env
       NZBGET_USER: snatch

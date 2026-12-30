@@ -24,6 +24,7 @@ import (
 	"go.uber.org/fx"
 
 	gconfig "github.com/golusoris/golusoris/core/config"
+	"github.com/golusoris/golusoris/testutil/testctx"
 
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/store"
@@ -140,7 +141,7 @@ func TestLoginProxyTrust(t *testing.T) {
 			router.ServeHTTP(rec, req)
 
 			// Failed login should record a lockout under wantLockedKey
-			row, err := st.Q().GetLoginLockout(t.Context(), tc.wantLockedKey)
+			row, err := st.Q().GetLoginLockout(testctx.Deadline(t, storetest.DBTimeout), tc.wantLockedKey)
 			if err != nil {
 				t.Fatalf("expected lockout for key %q, got err: %v", tc.wantLockedKey, err)
 			}
@@ -149,7 +150,7 @@ func TestLoginProxyTrust(t *testing.T) {
 			}
 
 			// wantNotKey must NOT have a lockout row
-			_, err = st.Q().GetLoginLockout(t.Context(), tc.wantNotKey)
+			_, err = st.Q().GetLoginLockout(testctx.Deadline(t, storetest.DBTimeout), tc.wantNotKey)
 			if !errors.Is(err, pgx.ErrNoRows) {
 				t.Fatalf("expected key %q to have no lockout row, got err: %v", tc.wantNotKey, err)
 			}
