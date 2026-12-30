@@ -20,6 +20,8 @@ if ! command -v timeout >/dev/null 2>&1; then
 fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=tools/ci/test_lib.sh
+. "$HERE/../ci/test_lib.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failed=0
@@ -100,7 +102,7 @@ if [ "${LATENCY_STEP_SKIP_FIXTURE:-}" != 1 ]; then
     fi
   done
   got=0
-  timeout_bin=$(command -v timeout)
+  timeout_bin="$(abs_command timeout)"
   out=$(PATH="$no_timeout" LATENCY_STEP_SKIP_FIXTURE=1 "$timeout_bin" -k 5 15 sh "$0" 2>&1) || got=$?
   check 0 timeout_missing "$got" "$out" \
     'latency_step_test: skipped: timeout(1) not found; the fixtures need a deadline (HISS-02)'
