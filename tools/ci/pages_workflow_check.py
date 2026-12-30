@@ -34,7 +34,8 @@ PATHS_RE = re.compile(
     r"(\n[ \t]*paths:[ \t]*(?:#[^\n]*)?\n(?:[ \t]*#[^\n]*\n)*)([ \t]*-[ \t]+)"
 )
 DEPLOY_PAGES_RE = re.compile(r"(?i:actions/deploy-pages)@")
-MAX_DIFFS, MAX_WALK_STEPS, CASE_FLOOR = 20, 4096, 184
+DEPLOY_STEPS_RE = re.compile(r"(?m)^  deploy:\n(?:(?!  \w).*\n)*?    steps:.*\n")
+MAX_DIFFS, MAX_WALK_STEPS, CASE_FLOOR = 20, 4096, 195
 MISSING_PYYAML = (
     "pages workflow: PyYAML is required; run bash tools/ci/pyyaml_venv.sh DIR "
     "and set PYTHON_BIN=DIR/bin/python"
@@ -339,6 +340,12 @@ def bump_workflow(text: str) -> str:
 def text_cases(base: str) -> tuple[tuple[str, int, str], ...]:
     """Build positive and negative raw-YAML test cases from base workflow text."""
     nl = "" if base.endswith("\n") else "\n"
+    c_step = sub_once(
+        "deploy steps",
+        DEPLOY_STEPS_RE,
+        rf"\g<0>      - uses: Actions/Deploy-Pages@{'b' * 40}\n",
+        base,
+    )
     c_conc = sub_once(
         "deploy", "\n  deploy:\n", "\n  deploy:\n    concurrency: x\n", base
     )
@@ -347,7 +354,7 @@ def text_cases(base: str) -> tuple[tuple[str, int, str], ...]:
         "contents", "  contents: read", "  contents: read\n  contents: write", base
     )
     return (
-        (f"{base}{nl}      - uses: Actions/Deploy-Pages@{'b' * 40}\n", 1, "length 2"),
+        (c_step, 1, "length 2"),
         (f"{base}{nl}\n  x:\n    uses: ./.github/workflows/x.yml\n", 1, "jobs.x"),
         (f"{base}{nl}\n  x:\n    permissions:\n      pages: write\n", 1, "jobs.x"),
         (c_conc, 1, "jobs.deploy.concurrency"),
@@ -379,6 +386,12 @@ def check_sub_once(src: str) -> None:
         raise ValueError(f"sub_once accepted invalid edit {name}")
 
 
+def reverse_jobs(src: str) -> str:
+    """Swap the two job blocks, keeping a line break between them even at EOF."""
+    prefix, first, second = re.split(r"(?m)(?=^  (?:build|deploy):[ \t]*(?:#.*)?\n)", src)
+    return prefix + second.removesuffix("\n") + "\n" + first
+
+
 def self_test(yml: ModuleType, guard: ModuleType, src: str, label: str) -> int:
     """Run real-workflow, data-derived EXPECTED walk, and named text self-tests."""
     rc, msg = evaluate_text(yml, guard, src, label)
@@ -386,7 +399,13 @@ def self_test(yml: ModuleType, guard: ModuleType, src: str, label: str) -> int:
         raise ValueError(f"real workflow failed ({rc}): {msg}")
     check_sub_once(src)
     ok = bump_workflow(src)
-    cases = (*text_cases(src), *text_cases(ok))
+    swapped = reverse_jobs(src)
+    cases = (
+        *text_cases(src),
+        *text_cases(ok),
+        (swapped, 0, "verified"),
+        *text_cases(swapped),
+    )
     for idx, (text, want_rc, word) in enumerate(cases):
         got_rc, out = evaluate_text(yml, guard, text, f"planted-{idx}")
         if got_rc != want_rc or word not in out:

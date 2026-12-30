@@ -4,7 +4,7 @@
 # SnatchArr monorepo verification entrypoint. `make verify-all` is the universal gate praetor
 # audits; every component gate below is also runnable on its own.
 #
-# Recipes run as ONE shell (-e: first failing command aborts the recipe). Without pipefail a
+# Recipes run as ONE shell. Keep checks on separate lines so -e sees each failure. Without pipefail a
 # pipe's status is its last command's, so no gate pipes a check's input from a command that can
 # fail; it writes that input to a file first.
 -include .config/praetor/engine.mk
@@ -775,9 +775,13 @@ roadmap-check: ## docs/roadmap.md milestone table shape (offline) and the schedu
 # event base commit, since origin/main can move on while a run is in progress.
 OPENGREP_BASE_REF ?= origin/main
 
-workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, the release image tags, and the docs publish queue, against their cases
-	python3 -I tools/ci/deploy_filter_check.py --self-test && python3 -I tools/ci/deploy_filter_check.py
-	"$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py --self-test && "$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py
+workflows-verify: ## The rule of "CI success", the Security Scan issue step, the Semgrep scan, generated_files.py, the planted-case runner, touched-function headers, Codacy exclusions of generated code, inline nosec reasons, the devcontainer engine pin, lane judge edits, one digest per image tag, Renovate release-age and preset-closure coverage, the release pull request body, the release image tags, the docs publish queue, and recipe and-lists, against their cases
+	python3 -I tools/ci/deploy_filter_check.py --self-test
+	python3 -I tools/ci/deploy_filter_check.py
+	"$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py --self-test
+	"$${PYTHON_BIN:-python3}" -I tools/ci/pages_workflow_check.py
+	python3 -I tools/ci/recipe_and_list_check.py --self-test
+	python3 -I tools/ci/recipe_and_list_check.py
 	sh tools/ci/status_test.sh
 	sh tools/ci/security_issue_test.sh
 	sh tools/ci/squash_merge_test.sh
