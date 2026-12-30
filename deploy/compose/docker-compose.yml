@@ -7,6 +7,9 @@
 #   docker compose -f deploy/compose/docker-compose.yml up -d postgres
 #   docker compose -f deploy/compose/docker-compose.yml --profile arr up -d
 #   docker compose -f deploy/compose/docker-compose.yml --profile observability up -d
+#
+# The homelab bundle uses the same project name and so the same database volume. On a host that
+# runs or ever ran it, set COMPOSE_PROJECT_NAME=snatcharr-dev for every command above.
 
 name: snatcharr
 

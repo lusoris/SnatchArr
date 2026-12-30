@@ -661,7 +661,7 @@ If the job fails, set `imageName` back to the previous image: the operator remov
 job and starts the old major again, with the data unchanged. With an empty `imageName` the
 operator writes its default image into the cluster when the cluster is created, so an existing
 cluster keeps its major when the operator moves on. A new cluster gets the default of the
-operator at that time, Postgres 19 from CloudNativePG 1.31 on. Set `imageName` to an image of
+operator at that time, Postgres 19 from CloudNativePG 1.30.3 on. Set `imageName` to an image of
 the old major before you recover a cluster from a base backup of that major: a physical backup
 does not start on another one. Afterwards run `ANALYZE` (statistics are not
 carried over) and take a new base backup: point-in-time recovery does not cross the major
@@ -718,15 +718,21 @@ first initialised by an 18 image, or an older one, does not start on 19: the con
 18+, these Docker images are configured to store database data in a format which is
 compatible with "pg_ctlcluster"` and points at the old data it found.
 
-**On a Docker host that also runs the homelab bundle, do not remove this volume.** Both compose
-files use the project name `snatcharr` and the volume `postgres-data`, so it is the same volume
-and holds the homelab database. Move that database with the homelab steps above, and give the dev
+**On a Docker host that runs the homelab bundle, or ever ran it, do not remove this volume.**
+Both compose files use the project name `snatcharr` and the volume `postgres-data`, so it is the same volume
+and holds the homelab database, also while that stack is stopped or its containers are removed.
+Docker keeps no record of which compose file filled a volume, so no command can show that it is
+safe to delete. Move that database with the homelab steps above, and give the dev
 stack its own project and volume with `COMPOSE_PROJECT_NAME=snatcharr-dev make dev`.
 
-`docker compose ls --all` shows which compose files the project `snatcharr` was started from.
-If only the dev stack ever used it, its data is disposable:
+Set the same variable for every other command on that stack, for example
+`COMPOSE_PROJECT_NAME=snatcharr-dev docker compose -f deploy/compose/docker-compose.yml down`.
+Without it the command acts on the homelab project.
+
+Only on a host that never ran the homelab bundle is the data disposable. There
 `docker compose -f deploy/compose/docker-compose.yml down --volumes` removes the volume, and the
-next `make dev` initialises it on 19.
+next `make dev` initialises it on 19. If you are not sure, keep the volume and use the separate
+project.
 
 ### Configarr
 

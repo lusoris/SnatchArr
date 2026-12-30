@@ -121,6 +121,8 @@ removes your old data before step 4.
      for entry in *; do [ "$entry" = data-pg18 ] || mv "$entry" data-pg18/ || exit 1; done'
    ```
 
+   If the move stops partway, run the command under "To go back" below, then repeat this block.
+
 3. Start the new Postgres on the emptied volume, restore the dump and start the rest:
 
    ```sh
@@ -157,8 +159,9 @@ Then put the old `compose.yaml` back and start it with `docker compose up -d --w
 `make e2e-compose-pg-upgrade` runs these steps on an install created on the previous major
 (the image `api/internal/store/storetest` pins as `PreviousMajorImage`). It compares every
 table of the database before and after, checks that setup stays complete and that the admin
-logs in with the old password. It then goes back to the old major as described above, compares
-every table again and repeats the upgrade. No test runs the steps from Postgres 17 or earlier.
+logs in with the old password. It then lets the API and worker run on the new
+major, goes back to the old one as described above, compares every table again and repeats
+the upgrade. No test runs the steps from Postgres 17 or earlier.
 It also runs twice with a step skipped, once without the move
 in step 2 and once without the restore in step 3, and must refuse both. CI runs it on every
 pull request.
