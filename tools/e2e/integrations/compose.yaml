@@ -47,7 +47,7 @@ services:
 
   prowlarr:
     <<: *linuxserver
-    image: ghcr.io/hotio/prowlarr:release@sha256:0ea511af7ffc4bd7bccf20f59c28bb79cf60dbc692e41ebe370dc24271ec9148
+    image: ghcr.io/hotio/prowlarr:release@sha256:6d23297ebdf904c20548cde38f9af15b363604e5f1963221e5266668f7bcceb7
     environment:
       <<: *env
       PROWLARR__AUTH__APIKEY: ${PROWLARR_API_KEY:-}
@@ -80,7 +80,7 @@ services:
 
   qbittorrent:
     <<: *linuxserver
-    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:9bcd82a33cb07a1e22b132f3cc68bb3ac999442da8bed17728d5cf1f4b3eb5af
+    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
     environment:
       <<: *env
       WEBUI_PORT: ${QBITTORRENT_PORT:-18310}
