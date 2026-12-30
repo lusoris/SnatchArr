@@ -13,7 +13,7 @@ import {
 	type APIResponse,
 	type Page
 } from '@playwright/test';
-import { proxyHeaders, proxySecret } from './feature-helpers.js';
+import { proxyHeaders, proxySecret, useThenClose } from './feature-helpers.js';
 import { createInstance, deleteRows, signIn, uniqueSuffix } from './layout-fixtures.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -182,17 +182,18 @@ async function expectResolved(
 // Verify that a proxy-authenticated viewer cannot create a rule.
 async function expectViewerDenied(page: Page, suffix: string, input: RuleInput): Promise<void> {
 	const context = await request.newContext({ storageState: { cookies: [], origins: [] } });
-	try {
-		const csrf = await loginViewer(context, `e2e-viewer-1356-${suffix}`);
-		const res = await context.post('/api/v1/library-processing/rules', {
-			headers: { 'X-CSRF-Token': csrf },
-			data: { ...input, item_id: `${input.item_id}-viewer` },
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expectProblem(res, 403);
-	} finally {
-		await context.dispose();
-	}
+	await useThenClose(
+		() => context.dispose(),
+		async () => {
+			const csrf = await loginViewer(context, `e2e-viewer-1356-${suffix}`);
+			const res = await context.post('/api/v1/library-processing/rules', {
+				headers: { 'X-CSRF-Token': csrf },
+				data: { ...input, item_id: `${input.item_id}-viewer` },
+				timeout: REQUEST_TIMEOUT_MS
+			});
+			expectProblem(res, 403);
+		}
+	);
 }
 
 // Run every cleanup step even when an earlier one throws, then surface all failures.
@@ -205,7 +206,8 @@ async function runCleanup(steps: Array<() => Promise<void>>): Promise<void> {
 			failures.push(error);
 		}
 	}
-	if (failures.length > 0) throw new AggregateError(failures, failures.map(String).join('\n'));
+	if (failures.length === 0) return;
+	throw new AggregateError(failures, failures.map(String).join('\n'));
 }
 
 // Remove what the test created (empty ids were never created) and restore a module state that was read.

@@ -7,7 +7,7 @@
 import http from 'node:http';
 import { expect, request, test, type APIResponse, type Page } from '@playwright/test';
 import { createRow, deleteRows, signIn, uniqueSuffix } from './layout-fixtures.js';
-import { listenStub, proxyHeaders, type StubHandle } from './feature-helpers.js';
+import { listenStub, proxyHeaders, type StubHandle, useThenClose } from './feature-helpers.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
 
@@ -58,16 +58,17 @@ function foreignTitlesUrl(instanceId: string, itemId: number): string {
 // Sign in through the configured proxy as a viewer and assert the admin-only response.
 async function assertViewerForbidden(instanceId: string): Promise<void> {
 	const viewer = await request.newContext({ storageState: { cookies: [], origins: [] } });
-	try {
-		const login = await viewer.post('/api/v1/auth/proxy-session', {
-			headers: proxyHeaders('e2e-viewer-1025', 'e2e-viewers'),
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(login.status()).toBe(200);
-		await expectProblem(await viewer.get(instanceId, { timeout: REQUEST_TIMEOUT_MS }), 403);
-	} finally {
-		await viewer.dispose();
-	}
+	await useThenClose(
+		() => viewer.dispose(),
+		async () => {
+			const login = await viewer.post('/api/v1/auth/proxy-session', {
+				headers: proxyHeaders('e2e-viewer-1025', 'e2e-viewers'),
+				timeout: REQUEST_TIMEOUT_MS
+			});
+			expect(login.status()).toBe(200);
+			await expectProblem(await viewer.get(instanceId, { timeout: REQUEST_TIMEOUT_MS }), 403);
+		}
+	);
 }
 
 // Create one enabled instance on a test-owned stub.

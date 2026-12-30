@@ -81,17 +81,24 @@ async function expectProblem(response: Awaited<ReturnType<typeof putSetting>>): 
 	expect(problem.status).toBe(response.status());
 }
 
-// Restores the values observed before this test changed the runtime registry.
+// Try to restore every setting to its original value, then report all failures together.
 async function restoreSettings(
 	page: Page,
 	csrf: string,
 	original: Map<string, RuntimeSetting>
 ): Promise<void> {
+	const failures: unknown[] = [];
 	for (const setting of original.values()) {
-		const value = setting.source === 'db' ? (setting.value ?? '') : '';
-		const response = await putSetting(page, csrf, setting.key, value);
-		expect(response.status(), `restore ${setting.key}`).toBe(200);
+		try {
+			const value = setting.source === 'db' ? (setting.value ?? '') : '';
+			const response = await putSetting(page, csrf, setting.key, value);
+			expect(response.status(), `restore ${setting.key}`).toBe(200);
+		} catch (error) {
+			failures.push(error);
+		}
 	}
+	if (failures.length === 0) return;
+	throw new AggregateError(failures, failures.map(String).join('\n'));
 }
 
 test.describe.configure({ mode: 'serial' });

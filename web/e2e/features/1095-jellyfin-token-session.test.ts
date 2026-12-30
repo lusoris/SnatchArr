@@ -6,7 +6,7 @@
 
 import http from 'node:http';
 import { expect, test, type Browser } from '@playwright/test';
-import { listenLocal } from './feature-helpers.js';
+import { listenLocal, useThenClose } from './feature-helpers.js';
 import { requireEnv, uniqueSuffix } from './layout-fixtures.js';
 
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -64,22 +64,23 @@ async function startJellyfinStub(
 // Bootstrap a fresh API database in an isolated context; leave completed setup untouched.
 async function ensureSetupComplete(browser: Browser, baseURL: string): Promise<void> {
 	const context = await browser.newContext({ baseURL, storageState: { cookies: [], origins: [] } });
-	try {
-		const status = await context.request.get('/api/v1/auth/setup/status', {
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(status.status()).toBe(200);
-		const body = (await status.json()) as { setup_complete: boolean; secret_required: boolean };
-		if (body.setup_complete) return;
-		expect(body.secret_required).toBe(false);
-		const response = await context.request.post('/api/v1/auth/setup', {
-			data: { username: 'e2e-jellyfin-admin', password: 'e2e-jellyfin-admin-password' },
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(response.status()).toBe(201);
-	} finally {
-		await context.close();
-	}
+	await useThenClose(
+		() => context.close(),
+		async () => {
+			const status = await context.request.get('/api/v1/auth/setup/status', {
+				timeout: REQUEST_TIMEOUT_MS
+			});
+			expect(status.status()).toBe(200);
+			const body = (await status.json()) as { setup_complete: boolean; secret_required: boolean };
+			if (body.setup_complete) return;
+			expect(body.secret_required).toBe(false);
+			const response = await context.request.post('/api/v1/auth/setup', {
+				data: { username: 'e2e-jellyfin-admin', password: 'e2e-jellyfin-admin-password' },
+				timeout: REQUEST_TIMEOUT_MS
+			});
+			expect(response.status()).toBe(201);
+		}
+	);
 }
 
 // Start an anonymous context and verify token sign-in creates only the default-role session.
@@ -90,21 +91,22 @@ async function assertTokenSession(
 ): Promise<void> {
 	const storageState = { cookies: [], origins: [] };
 	const validContext = await browser.newContext({ baseURL, storageState });
-	try {
-		const response = await validContext.request.post('/api/v1/auth/jellyfin', {
-			data: { access_token: VALID_TOKEN },
-			timeout: REQUEST_TIMEOUT_MS
-		});
-		expect(response.status()).toBe(200);
-		const body = (await response.json()) as { user: { role: string; username: string } };
-		expect(body.user.role).toBe('requester');
-		expect(body.user.username).toBe(`jf-${memberName}`);
-		expect(
-			(await validContext.cookies()).some((cookie) => cookie.name === 'snatcharr_session')
-		).toBe(true);
-	} finally {
-		await validContext.close();
-	}
+	await useThenClose(
+		() => validContext.close(),
+		async () => {
+			const response = await validContext.request.post('/api/v1/auth/jellyfin', {
+				data: { access_token: VALID_TOKEN },
+				timeout: REQUEST_TIMEOUT_MS
+			});
+			expect(response.status()).toBe(200);
+			const body = (await response.json()) as { user: { role: string; username: string } };
+			expect(body.user.role).toBe('requester');
+			expect(body.user.username).toBe(`jf-${memberName}`);
+			expect(
+				(await validContext.cookies()).some((cookie) => cookie.name === 'snatcharr_session')
+			).toBe(true);
+		}
+	);
 }
 
 test('1095: Jellyfin access token starts the default-role session and validates input before upstream', async ({

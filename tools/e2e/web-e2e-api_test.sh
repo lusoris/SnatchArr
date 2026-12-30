@@ -59,20 +59,14 @@ fi
 
 CLEANUP_LOG_MARKER="cleanup-log-tail-marker"
 
-# run_cleanup_case MODE EXIT_CODE CASE_DIR: executes extracted cleanup() under a 15 s timeout.
-run_cleanup_case() {
-    local mode=$1 want_code=$2 case_dir=$3 start
-    mkdir -p "$case_dir/logs"
-    printf '%s\n' "$CLEANUP_LOG_MARKER" >"$case_dir/logs/service.log"
-    CLEANUP_STATUS=0
-    CLEANUP_PID=""
-    start=$SECONDS
-    CLEANUP_OUT=$(timeout 15 bash -c '
+# Write the child script once for all cleanup cases, leaving argument expansion to the child.
+write_cleanup_child() {
+    cat >"$work/child.sh" <<'CHILD'
         set -euo pipefail
         cleanup_file=$1 mode=$2 want_code=$3 log_dir=$4 pid_file=$5 ready_file=$6
         LOG_DIR=$log_dir
         PIDS=()
-        # shellcheck disable=SC1090 # the sourced file is the cleanup() text extracted at run time.
+        # The sourced file is the cleanup() text extracted at run time.
         . "$cleanup_file"
         trap cleanup EXIT
         case "$mode" in
@@ -106,7 +100,19 @@ time.sleep(60)" "$mode" "$ready_file" >/dev/null 2>&1 &
             ;;
         esac
         exit "$want_code"
-    ' _ "$work/cleanup.sh" "$mode" "$want_code" "$case_dir/logs" "$case_dir/pid" "$case_dir/ready" 2>&1) || CLEANUP_STATUS=$?
+CHILD
+}
+
+# run_cleanup_case MODE EXIT_CODE CASE_DIR: executes extracted cleanup() under a 15 s timeout.
+run_cleanup_case() {
+    local mode=$1 want_code=$2 case_dir=$3 start
+    mkdir -p "$case_dir/logs"
+    printf '%s\n' "$CLEANUP_LOG_MARKER" >"$case_dir/logs/service.log"
+    CLEANUP_STATUS=0
+    CLEANUP_PID=""
+    start=$SECONDS
+    CLEANUP_OUT=$(timeout 15 bash "$work/child.sh" "$work/cleanup.sh" "$mode" "$want_code" \
+        "$case_dir/logs" "$case_dir/pid" "$case_dir/ready" 2>&1) || CLEANUP_STATUS=$?
     CLEANUP_ELAPSED=$((SECONDS - start))
     if [ -f "$case_dir/pid" ]; then
         CLEANUP_PID=$(cat "$case_dir/pid")
@@ -182,6 +188,7 @@ expect_cleanup() {
     check_cleanup_status "$name" "$mode" "$want_code"
 }
 
+write_cleanup_child
 expect_cleanup "cleanup with empty PIDS under set -u hands on exit 0" empty 0
 expect_cleanup "cleanup with TERM-responsive child gets no KILL line" term 0
 expect_cleanup "cleanup hands on non-zero exit code without KILL line" term 7

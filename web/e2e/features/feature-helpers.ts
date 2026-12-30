@@ -13,6 +13,11 @@ export interface StubHandle {
 	close: () => Promise<void>;
 }
 
+// Run use, then always run close. The returned promise rejects if either rejects.
+export function useThenClose(close: () => Promise<void>, use: () => Promise<void>): Promise<void> {
+	return use().finally(close);
+}
+
 // Switches the MCP route on in runtime settings when it is off. mcp-sweep.test.ts also switches
 // it on and leaves it on; restoring the flag afterwards would race with that project, which runs
 // beside the feature tests.

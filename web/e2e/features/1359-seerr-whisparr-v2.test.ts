@@ -120,14 +120,15 @@ async function createInstance(
 	page: Page,
 	csrf: string,
 	name: string,
-	kind: keyof typeof ARR_API_KEYS,
-	baseURL: string
+	kind: 'sonarr' | 'whisparr_v2',
+	baseURL: string,
+	apiKey: string
 ): Promise<string> {
 	return createRow(page, csrf, 'instances', {
 		kind,
 		name,
 		base_url: baseURL,
-		api_key: ARR_API_KEYS[kind],
+		api_key: apiKey,
 		enabled: true
 	});
 }
@@ -193,10 +194,24 @@ test('1359: a TVDB Seerr request skips Whisparr v2 and queries Sonarr', async ({
 	try {
 		csrf = await signIn(page);
 		instanceIDs.push(
-			await createInstance(page, csrf, `e2e-1359-sonarr-${suffix}`, 'sonarr', sonarr.url)
+			await createInstance(
+				page,
+				csrf,
+				`e2e-1359-sonarr-${suffix}`,
+				'sonarr',
+				sonarr.url,
+				ARR_API_KEYS.sonarr
+			)
 		);
 		instanceIDs.push(
-			await createInstance(page, csrf, `e2e-1359-whisparr-${suffix}`, 'whisparr_v2', whisparr.url)
+			await createInstance(
+				page,
+				csrf,
+				`e2e-1359-whisparr-${suffix}`,
+				'whisparr_v2',
+				whisparr.url,
+				ARR_API_KEYS.whisparr_v2
+			)
 		);
 		linkID = await createSeerrLink(
 			page,

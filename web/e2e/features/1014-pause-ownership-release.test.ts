@@ -263,9 +263,8 @@ async function closeStubs(stubs: readonly StubHandle[]): Promise<void> {
 	for (const result of settled) {
 		if (result.status === 'rejected') reasons.push(result.reason);
 	}
-	if (reasons.length > 0) {
-		throw new AggregateError(reasons, 'failed to close test stubs');
-	}
+	if (reasons.length === 0) return;
+	throw new AggregateError(reasons, 'failed to close test stubs');
 }
 
 // Deletes created rows and closes every stub even when an assertion or close fails.
