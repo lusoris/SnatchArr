@@ -4,7 +4,8 @@
 # SnatchArr monorepo verification entrypoint. `make verify-all` is the universal gate praetor
 # audits; every component gate below is also runnable on its own.
 #
-# Recipes run as ONE shell. Keep checks on separate lines so -e sees each failure. Without pipefail a
+# Recipes run as ONE shell. -e does not stop on a failure inside an and-list, so this file has none
+# (tools/ci/recipe_and_list_check.py); write separate lines. Without pipefail a
 # pipe's status is its last command's, so no gate pipes a check's input from a command that can
 # fail; it writes that input to a file first.
 -include .config/praetor/engine.mk
@@ -116,7 +117,8 @@ settings-parity-check: ## Verify docs/settings-parity.tsv matches config registr
 	go run ./api/cmd/settingsparity -check
 
 api-gen: ## Regenerate the ogen server and the sqlc queries (go generate in api/, pinned versions)
-	cd api && go generate ./...
+	cd api
+	go generate ./...
 
 # gosec loads packages only when it starts in the directory that holds go.mod. Started in api/ it
 # lists the directories, checks no file, prints "Files  : 0" and exits 0. This target is the one
@@ -251,7 +253,7 @@ tools-opengrep: ## Codacy Opengrep Python rules over tracked Python files, again
 	  Linux-x86_64) ;;
 	  *) echo "tools-opengrep: skipped on $$(uname -s)-$$(uname -m): the pinned Opengrep binary is Linux x86_64 only"; exit 0 ;;
 	esac
-	(cd tools/ci/codacy_opengrep && npm ci --ignore-scripts --no-audit)
+	(cd tools/ci/codacy_opengrep; npm ci --ignore-scripts --no-audit)
 	python3 -I tools/ci/codacy_opengrep_scan.py
 
 # ── metadata-proxy/ (Go, root module) ────────────────────────────────────────
@@ -512,17 +514,19 @@ web-verify: ## pnpm lint/typecheck/test(+coverage)/build + OpenAPI type drift
 	python3 -I ../tools/ci/e2e_timeout_check.py --web .
 
 web-gen: ## OpenAPI -> src/lib/api/schema.d.ts
-	cd web && pnpm gen:api
+	cd web
+	pnpm gen:api
 
 web-e2e: ## Playwright + axe-core (zero violations; never suppressed)
-	cd web && pnpm test:e2e
+	cd web
+	pnpm test:e2e
 
 web-e2e-api: ## Postgres + api + fakearr + fakeworker + web e2e Playwright axe sweep (needs Docker unless SMOKE_DSN is set)
 	mkdir -p $(E2E_BIN)
 	go build -o $(E2E_BIN)/snatcharr ./api/cmd/snatcharr
 	go build -o $(E2E_BIN)/fakearr ./api/cmd/fakearr
 	go build -o $(E2E_BIN)/fakeworker ./api/cmd/fakeworker
-	(cd web && pnpm install --frozen-lockfile && pnpm exec playwright install chromium)
+	(cd web; pnpm install --frozen-lockfile; pnpm exec playwright install chromium)
 	E2E_POSTGRES=$(E2E_POSTGRES) tools/e2e/postgres.sh \
 	  env SMOKE_API_BIN=$(E2E_BIN)/snatcharr SMOKE_FAKEARR_BIN=$(E2E_BIN)/fakearr \
 	  SMOKE_FAKEWORKER_BIN=$(E2E_BIN)/fakeworker \
@@ -568,7 +572,8 @@ proto-verify: ## buf lint + breaking (vs main) + generation drift
 	git diff --exit-code -- api/internal/gen
 
 proto-gen: ## buf generate (Go stubs; Rust stubs build via tonic-build)
-	cd proto && $(BUF) generate
+	cd proto
+	$(BUF) generate
 	cd ..
 	# HISS-09 wants a SAFETY proof before every unsafe call; protoc-gen-go emits two. Deterministic post-pass.
 	# If protoc-gen-go changes shape and the sed matches nothing, the CI job semgrep fails on the
@@ -805,7 +810,8 @@ workflows-verify: ## The rule of "CI success", the Security Scan issue step, the
 	python3 -I tools/ci/download_retry_check.py
 	case "$$(uname -s)" in
 	  MINGW*|MSYS*|CYGWIN*|Windows_NT) echo "workflows-verify: shell test path check skipped on $$(uname -s): its fixture needs bash, POSIX tools and the Linux CI runner (HISS-21)" ;;
-	  *) bash tools/ci/shell_test_paths_check_test.sh && python3 -I tools/ci/run_bounded.py 300 "$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py || exit $$? ;;
+	  *) bash tools/ci/shell_test_paths_check_test.sh
+	     python3 -I tools/ci/run_bounded.py 300 "$${SHELL_PARSER_PYTHON_BIN:-.cache/shell-parser-venv/bin/python}" -I tools/ci/shell_test_paths_check.py ;;
 	esac
 	bash tools/ci/engine_pin_check_test.sh
 	python3 -I tools/ci/engine_pin_check.py
@@ -855,6 +861,6 @@ setup: hooks ## First-time developer setup
 dev: ## Local stack: postgres (compose) + api (air) + worker (cargo watch) + web (vite)
 	docker compose -f deploy/compose/docker-compose.yml up -d postgres
 	@echo "Run in three terminals:"
-	echo "  cd api    && air -c ../tools/air.toml"
+	echo "  cd api;   air -c ../tools/air.toml"
 	echo "  cargo watch -x 'run -p snatch-worker'"
-	echo "  cd web    && pnpm dev"
+	echo "  cd web;   pnpm dev"
