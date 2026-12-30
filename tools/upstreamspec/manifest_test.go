@@ -15,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 const (
@@ -487,7 +489,7 @@ func TestReadManifest(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 
-			pins, err := readManifest(ctx, manifestFile, filepath.Join(dir, "cache"), server.URL, server.Client())
+			pins, err := readManifest(ctx, manifestFile, filepath.Join(dir, "cache"), server.URL, server.Client(), clockwork.NewRealClock())
 			switch {
 			case test.want == "" && err != nil:
 				t.Fatalf("readManifest: %v", err)
@@ -502,7 +504,7 @@ func TestReadManifest(t *testing.T) {
 	// Absent local file is refused.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
-	if _, err := readManifest(ctx, filepath.Join(t.TempDir(), "absent.yaml"), "", "https://example.test", nil); err == nil {
+	if _, err := readManifest(ctx, filepath.Join(t.TempDir(), "absent.yaml"), "", "https://example.test", nil, clockwork.NewRealClock()); err == nil {
 		t.Error("an absent manifest was accepted")
 	}
 }
@@ -523,7 +525,7 @@ func TestManifestCaching(t *testing.T) {
 	defer cancel()
 
 	// First read: downloads from server into cache.
-	pins, err := readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client())
+	pins, err := readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client(), clockwork.NewRealClock())
 	if err != nil {
 		t.Fatalf("first readManifest: %v", err)
 	}
@@ -541,7 +543,7 @@ func TestManifestCaching(t *testing.T) {
 
 	// Second read: cache has matching sha, zero new server requests.
 	server.requests.Store(0)
-	pins, err = readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client())
+	pins, err = readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client(), clockwork.NewRealClock())
 	if err != nil {
 		t.Fatalf("second readManifest: %v", err)
 	}
@@ -555,7 +557,7 @@ func TestManifestCaching(t *testing.T) {
 	// Corrupted cache re-downloads.
 	writeFile(t, cachedFile, "corrupted content")
 	server.requests.Store(0)
-	pins, err = readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client())
+	pins, err = readManifest(ctx, manifestFile, cacheDir, server.URL, server.Client(), clockwork.NewRealClock())
 	if err != nil {
 		t.Fatalf("readManifest after corrupted cache: %v", err)
 	}
