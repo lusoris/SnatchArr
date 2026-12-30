@@ -7,8 +7,9 @@
 # pass (issue 1297). The step checks the go test -v log for go test's own result line per test,
 # "--- PASS: NAME (1.23s)" as a whole line. Both tests call t.Parallel, so a go test command
 # that does not run them with -parallel=1 is refused: their wall-clock workloads must not overlap.
-# The check reads the command line of a program named go, and there only go test. It does not see
-# GOFLAGS, a parallelism that the test code sets itself, or another program.
+# The check reads the command line of a program named go, and there only go test. Among what it
+# does not see: GOFLAGS, a go_GOOS_GOARCH_exec program on PATH, an external linker named in
+# -ldflags, a parallelism that the test code sets itself, and any other program.
 # Off Linux the step skips with its reason: the bounds are calibrated on the Linux CI runner.
 # LATENCY_STEP_TIMEOUT sets the test command's deadline in seconds (default 1800).
 #
@@ -143,7 +144,7 @@ serial() {
   [ "$parallel" = 1 ]
 }
 
-# with_timeout SECONDS LABEL COMMAND...: report deadline expiry and preserve the exit status.
+# with_timeout SECONDS LABEL COMMAND...: report deadline expiry or a kill and preserve the exit status.
 with_timeout() {
   seconds=$1
   label=$2
@@ -151,7 +152,8 @@ with_timeout() {
   rc=0
   timeout -k 5 "$seconds" "$@" || rc=$?
   case "$rc" in
-  124|137) echo "latency step: $label timed out after $seconds seconds" >&2 ;;
+  124) echo "latency step: $label timed out after $seconds seconds" >&2 ;;
+  137) echo "latency step: $label was killed: by the $seconds second deadline or by another SIGKILL" >&2 ;;
   esac
   return "$rc"
 }

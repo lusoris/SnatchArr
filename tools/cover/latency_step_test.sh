@@ -23,6 +23,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 failed=0
+# Values from the caller's environment must not reach the cases.
+unset LATENCY_STEP_TIMEOUT STUB_UNAME_SLEEP STUB_GO_SLEEP
 # Every case runs with a uname that prints Linux unless it puts its own stub first, so the cases
 # behave the same on a macOS or Windows host.
 mkdir -p "$tmp/linux"
@@ -126,6 +128,11 @@ expect 1 indented_pass "$pass1$nl    $pass2" "TestLeaseLatencyUnderLoad did not 
 run_step "$tmp/fail.log" -- sh -c 'exit 3'
 check 3 command_fails "$got" "$out" "test command failed (exit 3)"
 
+# Status 137 is any SIGKILL, so the message must not claim that the deadline caused it.
+run_step "$tmp/killed.log" -- sh -c "exit 137"
+check 137 command_killed "$got" "$out" \
+  "gotest.sh was killed: by the 1800 second deadline or by another SIGKILL"
+
 run_step "$tmp/usage.log" go test
 check 2 usage "$got" "$out" "usage: latency_step.sh"
 
@@ -162,7 +169,10 @@ expect_stub() {
   done
   shift
   rm -f "$tmp/ran"
-  PATH="$dir:$PATH" run_step "$tmp/$name.log" -- "$@"
+  old_path=$PATH
+  PATH="$dir:$PATH"
+  run_step "$tmp/$name.log" -- "$@"
+  PATH=$old_path
   if [ "$ran" = yes ] && [ ! -e "$tmp/ran" ]; then
     echo "FAIL $name: the command did not run" >&2
     failed=1
@@ -244,12 +254,20 @@ expect_stub 2 unknown_alias Linux no "latency step: go test flag --test.race=tru
   -- go test -parallel=1 --test.race=true
 expect_stub 2 missing_value Linux no "$refusal" -- go test -parallel=1 --parallel
 expect_stub 2 empty_uname "" no "uname -s returned no output" -- go test -parallel=1 ./pkg/
-STUB_UNAME_SLEEP=12 expect_stub 124 uname_timeout Linux no \
+# These are exported and unset by name: an assignment in front of a function call stays set after the
+# call in some shells (bash 3.2 as sh, the macOS default) and would leak into the next cases.
+export STUB_UNAME_SLEEP=12
+expect_stub 124 uname_timeout Linux no \
   "uname -s timed out after 10 seconds" -- go test -parallel=1 ./pkg/
-LATENCY_STEP_TIMEOUT=2 STUB_GO_SLEEP=4 expect_stub 124 go_timeout Linux yes \
+unset STUB_UNAME_SLEEP
+export LATENCY_STEP_TIMEOUT=2 STUB_GO_SLEEP=4
+expect_stub 124 go_timeout Linux yes \
   "gotest.sh timed out after 2 seconds" -- go test -parallel=1 ./pkg/
-LATENCY_STEP_TIMEOUT=0 expect_stub 2 zero_timeout Linux no \
+unset STUB_GO_SLEEP
+export LATENCY_STEP_TIMEOUT=0
+expect_stub 2 zero_timeout Linux no \
   "LATENCY_STEP_TIMEOUT" -- go test -parallel=1 ./pkg/
+unset LATENCY_STEP_TIMEOUT
 expect_stub 0 skipped_on_darwin Darwin no \
   "latency step: skipped on Darwin: the wall-clock bounds are calibrated on the Linux CI runner" -- go test -parallel=1 ./pkg/
 expect_stub 0 linux_runs Linux yes -- go test -parallel=1 -v ./pkg/
