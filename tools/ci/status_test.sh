@@ -6,7 +6,8 @@
 #
 #   tools/ci/status_test.sh
 #
-# Exit status: 0 every case behaved as recorded, 1 otherwise. Needs awk and cmp.
+# Exit status: 0 every case behaved as recorded, 1 otherwise.
+# Needs awk, cmp, dirname, mktemp, rm, sh and the programs used by status.sh.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -142,6 +143,73 @@ refuses_block "second jobs line" 1 '{ print } END { print "jobs:" }'
 refuses_block "top-level key after jobs" 1 '{ print } END { print "run-name: CI" }'
 refuses_block "document marker after jobs" 1 '{ print } END { print "---" }'
 refuses_block "missing jobs line" 0 '!/^jobs:$/'
+
+REPLACE_HEADER='
+  /^jobs:$/ { print ENVIRON["HEADER"]; jobs = 1 }
+  jobs { print }'
+HEADER='# Triggers
+name: CI # workflow name
+
+on: # events
+  push:
+    branches:
+      - main
+      # Release branches
+      - release/*
+  pull_request:
+    types: [opened, synchronize] # events' awk "$REPLACE_HEADER" "$WORKFLOW" > "$WORK/ci.yml"
+got=0
+out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+check_case "header with comments and lists" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   header with comments and lists"
+
+refuses_header() {
+  HEADER="$3" refuses "$1" "line $2: unreadable line before jobs:" "$REPLACE_HEADER"
+}
+
+# The quoted name consumes the jobs line. YAML sees only the first jobs mapping.
+refuses "indented root with a different status job" "line 1: unreadable line before jobs:" '
+  /^jobs:$/ {
+    print "  jobs: {status: {name: CI success, runs-on: ubuntu-26.04, steps: [{run: exit 0}]}}"
+    print "  name: \""
+    print "jobs:"
+    print "  # \""
+    jobs = 1
+    next
+  }
+  jobs { print }'
+refuses_header "indented root after a comment" 2 '# Workflow
+  name: CI'
+refuses_header "unknown root key" 1 'other: CI'
+refuses_header "quoted jobs key" 1 '"jobs":'
+refuses_header "jobs key with a blank before the colon" 1 'jobs :'
+refuses_header "jobs key with a value" 1 'jobs: {}'
+refuses_header "document marker before jobs" 1 '---'
+refuses_header "double quote before jobs" 2 'env:
+  X: "start'
+refuses_header "single quote before jobs" 1 "name: 'start"
+refuses_header "open flow mapping before jobs" 1 'env: {A: b,'
+refuses_header "open flow list before jobs" 2 'on:
+  push: [a,'
+refuses_header "quoted list entry before jobs" 2 'on:
+  - "start'
+refuses_header "quoted value in a list mapping" 3 'on:
+  schedule:
+    - cron: "start'
+refuses_header "literal block before jobs" 2 'env:
+  X: |'
+refuses_header "folded block before jobs" 1 'name: >-'
+refuses_header "anchor before jobs" 1 'name: &label CI'
+refuses_header "alias before jobs" 1 'name: *label'
+refuses_header "alias inside a flow list" 1 'on: [push, *label]'
+refuses_header "tag before jobs" 1 'name: !!str CI'
+refuses_header "plain value folded across a blank" 3 'name: CI
+
+  - more'
+refuses_header "folded plain list entry" 3 'on:
+  - push
+    - more'
 
 UNREADABLE="jobs: unreadable line:"
 refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \

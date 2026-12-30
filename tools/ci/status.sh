@@ -7,7 +7,7 @@
 #
 #   tools/ci/status.sh WORKFLOW
 #
-# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, grep, cut and sort.
+# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, cat, cut, grep and sort.
 set -eu
 
 # One job per line with what selects it: "always", "commits" (the condition of job commits),
@@ -56,6 +56,41 @@ check_ascii() {
     error) return 1 ;;
     *) echo "line $bad_line: only plain ASCII text is read" >&2; return 1 ;;
   esac
+}
+
+# Keep jobs at the root and outside any header value.
+check_header() {
+  LC_ALL=C awk '
+    function flow_list(value,    items, count, i) {
+      if (!sub(/^ +\[ */, "", value) || !sub(/ *\]$/, "", value)) return 0
+      count = split(value, items, ",")
+      for (i = 1; i <= count; i++)
+        if (items[i] !~ /^ *[A-Za-z0-9_.][A-Za-z0-9_.\/*-]* *$/) return 0
+      return 1
+    }
+    function readable(line,    indent) {
+      sub(/ +#.*/, "", line)
+      sub(/ +$/, "", line)
+      match(line, /^ */)
+      indent = RLENGTH
+      # A deeper line can fold into the previous value.
+      if (indent > previous && !can_indent) return 0
+      previous = indent
+      if (indent == 0) {
+        if (!sub(/^(name|run-name|on|permissions|concurrency|env|defaults):/, "", line)) return 0
+      } else if (!sub(/^ +[A-Za-z_][A-Za-z0-9_-]*:/, "", line) &&
+                 !sub(/^ +- /, " ", line)) return 0
+      can_indent = (line == "")
+      return can_indent || flow_list(line) ||
+             line ~ /^ +[A-Za-z0-9$][A-Za-z0-9_.$\/{}()&|=!\047 *-]*$/
+    }
+    /^jobs:$/ { exit }
+    /^ *(#|$)/ { next }
+    !readable($0) {
+      print "line " NR ": unreadable line before jobs: " $0
+      exit 1
+    }
+  ' "$1" >&2
 }
 
 # Keep every job in view through the end of the file.
@@ -335,6 +370,7 @@ check_workflow() {
   file="$1"
   check_ascii "$file" || return 1
   check_jobs_block "$file" || return 1
+  check_header "$file" || return 1
   jobs="$(workflow_jobs "$file")"
   needs="$(status_needs "$file")"
   steps="$(first_steps "$file")"
