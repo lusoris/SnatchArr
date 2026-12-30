@@ -4,7 +4,7 @@
 # SnatchArr monorepo verification entrypoint. `make verify-all` is the universal gate praetor
 # audits; every component gate below is also runnable on its own.
 #
-# Recipes run as ONE shell. -e does not stop on a failure inside an and-list, so this file has none
+# Recipes run as ONE shell. -e ignores a failure left of an and-list operator, so this file has none
 # (tools/ci/recipe_and_list_check.py); write separate lines. Without pipefail a
 # pipe's status is its last command's, so no gate pipes a check's input from a command that can
 # fail; it writes that input to a file first.
@@ -861,6 +861,6 @@ setup: hooks ## First-time developer setup
 dev: ## Local stack: postgres (compose) + api (air) + worker (cargo watch) + web (vite)
 	docker compose -f deploy/compose/docker-compose.yml up -d postgres
 	@echo "Run in three terminals:"
-	echo "  cd api;   air -c ../tools/air.toml"
+	echo "  in api/:  air -c ../tools/air.toml"
 	echo "  cargo watch -x 'run -p snatch-worker'"
-	echo "  cd web;   pnpm dev"
+	echo "  in web/:  pnpm dev"

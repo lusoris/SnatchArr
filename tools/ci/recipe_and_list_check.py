@@ -9,15 +9,15 @@ them apart needs a shell parser.
 from __future__ import annotations
 
 import argparse
+import io
 import re
 import sys
+from contextlib import chdir, redirect_stderr
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 FILES = (Path("Makefile"), Path(".config/praetor/engine.mk"))
-MESSAGE = (
-    "a failure left of && does not stop a recipe; use separate lines or a nested if"
-)
+MESSAGE = "sh -e ignores a failure left of &&; use separate lines or a nested if"
 # A backslash newline joins the two halves of a split operator; make drops the recipe tab after it.
 AND = re.compile(r"&(?:\\\n\t?)*&")
 
@@ -39,6 +39,13 @@ def check_files(paths: tuple[Path, ...]) -> tuple[int, str]:
     return 0, f"recipe and-lists: {len(paths)} files have none"
 
 
+def report() -> int:
+    """Check the makefiles below the working directory and print the result."""
+    rc, out = check_files(FILES)
+    print(out, file=sys.stdout if rc == 0 else sys.stderr)
+    return rc
+
+
 def self_test() -> int:
     """Check accepted and refused recipes, their line numbers, and missing input."""
     allowed = (
@@ -56,6 +63,7 @@ def self_test() -> int:
         "a&&b",
         "a --self-test \\\n\t&& a",
         "a &\\\n\t& b",
+        "a &\\\n\\\n& b",
         "cd /missing && a",
         "(a && b; c)",
         "a && b || c || exit $$?",
@@ -89,8 +97,27 @@ def self_test() -> int:
             path.write_text(line + "\n", encoding="utf-8")
             if check_files((path,))[0] != 1:
                 raise ValueError(f"{line!r} was accepted")
-    print(f"recipe and-lists self-test: {len(allowed) + len(refused) + 5} cases passed")
+        path.write_bytes(b"x:\n\ta \xff\n")
+        if check_files((path,))[0] != 2:
+            raise ValueError("text that is not UTF-8 was accepted")
+        self_test_report(Path(tmp))
+    print(f"recipe and-lists self-test: {len(allowed) + len(refused) + 9} cases passed")
     return 0
+
+
+def self_test_report(root: Path) -> None:
+    """Check a small tree: every finding of each makefile is reported and fails it."""
+    recipe = "x:\n\ta && b\n\tc && d\n"
+    for bad in (FILES, FILES[:1], FILES[1:]):
+        for path in FILES:
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).write_text(recipe if path in bad else "x:\n\ta\n", "utf-8")
+        err = io.StringIO()
+        with chdir(root), redirect_stderr(err):
+            rc = report()
+        want = [f"{path}:{line}: {MESSAGE}" for path in bad for line in (2, 3)]
+        if rc != 1 or err.getvalue().splitlines() != want:
+            raise ValueError(f"findings in {bad}: rc={rc}, err={err.getvalue()!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -103,9 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as err:
             print(f"recipe and-lists self-test: {err}", file=sys.stderr)
             return 1
-    rc, out = check_files(FILES)
-    print(out, file=sys.stdout if rc == 0 else sys.stderr)
-    return rc
+    return report()
 
 
 if __name__ == "__main__":
