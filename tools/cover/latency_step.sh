@@ -38,7 +38,8 @@ require_pass() {
   return 1
 }
 
-# is_go_test COMMAND...: locate the test subcommand after an optional -C DIR or -C=DIR.
+# is_go_test COMMAND...: locate the test subcommand after an optional -C DIR or -C=DIR. No other
+# option may stand there: go accepts "go -- test", and a form this check cannot read is refused.
 is_go_test() {
   [ "${1##*/}" = go ] || return 1
   case "${2-}" in
@@ -48,6 +49,12 @@ is_go_test() {
   esac
   [ "$#" -ge "$test_arg" ] || return 1
   shift "$((test_arg - 1))"
+  case "$1" in
+  -*)
+    echo "latency step: go $1 before the subcommand is refused: only -C DIR may stand there" >&2
+    exit 2
+    ;;
+  esac
   [ "$1" = test ]
 }
 

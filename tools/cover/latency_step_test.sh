@@ -4,9 +4,9 @@
 #
 # Planted cases for latency_step.sh. A skipped or missing latency test must fail the step and be
 # named; two passes must be silent; a failing command keeps its status; a bad call is a usage error;
-# go test without an effective -parallel=1, or with arguments that go passes to the test binary, is
-# refused unrun; off Linux the step skips unrun. Stub go and uname commands in the temp folder
-# stand in for the real ones.
+# go test without an effective -parallel=1, with -args, with a late positional argument or behind an
+# option other than -C is refused unrun; off Linux the step skips unrun. Stub go and uname commands
+# in the temp folder stand in for the real ones.
 #
 #   tools/cover/latency_step_test.sh
 #
@@ -194,6 +194,11 @@ expect_stub 2 last_split Linux no "$refusal" -- go test -parallel=1 --parallel 8
 expect_stub 2 dir_equals_not_serial Linux no "$refusal" -- go -C=api test ./pkg/
 expect_stub 2 long_dir_not_serial Linux no "$refusal" -- go --C api test ./pkg/
 expect_stub 2 long_dir_equals_not_serial Linux no "$refusal" -- go --C=api test ./pkg/
+# go drops a leading --, so both lines would run the tests at the default parallelism.
+option_refusal="go -- before the subcommand is refused: only -C DIR may stand there"
+expect_stub 2 terminator_before_test Linux no "$option_refusal" -- go -- test ./pkg/
+expect_stub 2 terminator_after_dir Linux no "$option_refusal" -- go -C api -- test ./pkg/
+expect_stub 0 other_subcommand Linux yes -- go version
 args_refusal="is refused: test binary arguments could change -parallel"
 expect_stub 2 after_args Linux no "go test -args $args_refusal" -- \
   go test -parallel=1 ./pkg/ -args -test.parallel=4
