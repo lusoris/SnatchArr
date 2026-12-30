@@ -211,8 +211,16 @@ out=$(distinct_ports "a=1000" "b=1001" "c=1002" 2>&1) || status=$?
 expect "distinct_ports() accepts different ports" 0 '^$' "$status" "$out"
 
 status=0
+out=$(distinct_ports "a=100" "b=1000" 2>&1) || status=$?
+expect "distinct_ports() accepts a port that is a prefix of another" 0 '^$' "$status" "$out"
+
+status=0
 out=$(distinct_ports "a=1000" "b=1001" "c=1000" 2>&1) || status=$?
 expect "distinct_ports() refuses a shared port and names both" 1 '^test-runner: port 1000 is chosen for both a and c$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1001" 2>&1) || status=$?
+expect "distinct_ports() refuses a port shared by the second and third names" 1 '^test-runner: port 1001 is chosen for both b and c$' "$status" "$out"
 
 status=0
 out=$(distinct_ports 2>&1) || status=$?
