@@ -56,11 +56,15 @@ free_port() {
 
 # distinct_ports NAME=PORT...: fails when two names share a port, and names both.
 distinct_ports() {
-    local pair port
-    local -A owner=()
+    local pair port earlier position=0 index
     for pair in "$@"; do
         port=${pair#*=}
-        [ -z "${owner[$port]:-}" ] || fail "port $port is chosen for both ${owner[$port]} and ${pair%%=*}"
-        owner[$port]=${pair%%=*}
+        index=0
+        for earlier in "$@"; do
+            [ "$index" -eq "$position" ] && break
+            [ "${earlier#*=}" != "$port" ] || fail "port $port is chosen for both ${earlier%%=*} and ${pair%%=*}"
+            index=$((index + 1))
+        done
+        position=$((position + 1))
     done
 }
