@@ -94,6 +94,7 @@ echo "ok   matrix after a distinct name"
 
 ASCII="only plain ASCII text is read"
 trivy_line="$(awk '/^    name: Trivy / { print NR; exit }' "$WORKFLOW")"
+# Check the ASCII error and line number (case name, replacement line).
 refuses_byte() {
   expected="line $trivy_line: $ASCII"
   TRIVY_TEXT="$2" refuses "$1" "$expected" \
@@ -111,6 +112,7 @@ refuses_byte "U+2028 in comment" "$(printf '    # x\342\200\250    continue-on-e
 refuses_byte "tab in name" "$(printf '    name: Trivy\011scan')"
 
 workflow_lines="$(awk 'END { print NR }' "$WORKFLOW")"
+# Check the jobs block error (case name, offset from the last line, awk edit).
 refuses_block() {
   expected="line $((workflow_lines + $2)): jobs must be the last top-level key and no value may go on in column 0. Use exactly one jobs: line."
   refuses "$1" "$expected" "$3"
@@ -164,6 +166,7 @@ check_case "header with comments and lists" 0 "$got" "matches the rule table" "$
 accepted=$((accepted + 1))
 echo "ok   header with comments and lists"
 
+# Check the header error (case name, expected line number, replacement header).
 refuses_header() {
   HEADER="$3" refuses "$1" "line $2: unreadable line before jobs:" "$REPLACE_HEADER"
 }

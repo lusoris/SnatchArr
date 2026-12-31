@@ -126,7 +126,9 @@ check_job_keys() {
   awk '
     function refuse(message) { print message; refused = 1 }
     function unreadable(line) { refuse("jobs: unreadable line: " line) }
+    # Report when "name" or "if" lacks a single-line value.
     function one_line() { refuse("job " job ": " key " must be one line") }
+    # Reject jobs with no keys, then clear the job and key.
     function end_job() {
       if (job != "" && key == "") unreadable("  " job ":")
       job = key = ""
@@ -140,8 +142,7 @@ check_job_keys() {
     /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^ *(#|$)/ { next }
     /^  [A-Za-z0-9_-]+:$/ {
-      end_job()
-      job = substr($0, 3, length($0) - 3)
+      end_job(); job = substr($0, 3, length($0) - 3)
       next
     }
     /^     / {
