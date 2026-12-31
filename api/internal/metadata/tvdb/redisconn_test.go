@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/redis/rueidis"
@@ -374,53 +375,28 @@ func newTestDialer(timeout, deadline time.Duration) *net.Dialer {
 	return d
 }
 
-// silentPeer listens on loopback and accepts one connection that never writes, as a Redis host
+// silentPeer returns a dial function whose peer takes every byte and never writes, as a Redis host
 // that accepts TCP but never answers TLS. hello closes once the first byte (the TLS ClientHello)
-// arrives; the listener and the connection close at test end, which also ends the read.
-func silentPeer(t *testing.T) (addr string, hello <-chan struct{}) {
+// arrives; the peer ends when the dialed side closes.
+func silentPeer(t *testing.T) (next dialCtxFn, hello <-chan struct{}) {
 	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	held := make(chan net.Conn, 1)
+	client, peer := net.Pipe()
+	t.Cleanup(func() { _ = errors.Join(client.Close(), peer.Close()) })
 	seen := make(chan struct{})
 	go func() {
-		defer close(held)
-		c, acceptErr := ln.Accept()
-		if acceptErr != nil {
+		if _, err := io.ReadFull(peer, make([]byte, 1)); err != nil {
 			return
 		}
-		held <- c
-		if n, readErr := c.Read(make([]byte, 1)); n > 0 {
-			close(seen)
-		} else if readErr != nil {
-			return
-		}
+		close(seen)
+		_, _ = io.Copy(io.Discard, peer)
 	}()
-	t.Cleanup(func() {
-		_ = ln.Close()
-		if c, ok := <-held; ok {
-			_ = c.Close()
-		}
-	})
-	return ln.Addr().String(), seen
+	return func(context.Context, string, *net.Dialer, *tls.Config) (net.Conn, error) {
+		return client, nil
+	}, seen
 }
 
-// waitHello fails the test unless the silent peer received the TLS ClientHello before the
-// backstop, so a dial that timed out before the handshake started cannot pass as a bounded
-// handshake.
-func waitHello(t *testing.T, hello <-chan struct{}) {
-	t.Helper()
-	timer := time.NewTimer(redisTestBackstop)
-	defer timer.Stop()
-	select {
-	case <-hello:
-	case <-timer.C:
-		t.Fatal("dial returned before the peer saw a TLS ClientHello")
-	}
-}
-
+// The bound runs on the fake clock of a synctest bubble: it passes only once dial and peer are both
+// blocked, so a loaded machine cannot end the dial before the ClientHello is out.
 func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
 	t.Parallel()
 	const bound = 200 * time.Millisecond
@@ -437,30 +413,40 @@ func TestRedisConnsDialTLSSilentPeer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ctx := t.Context()
-			if tc.callerTimeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
-				defer cancel()
-			}
-			set := newRedisConns(nil)
-			addr, hello := silentPeer(t)
-			dialer := newTestDialer(tc.timeout, tc.deadline)
-			done := make(chan error, 1)
-			go func() {
-				c, err := set.dial(nil)(ctx, addr, dialer, &tls.Config{MinVersion: tls.VersionTLS12})
-				if c != nil {
-					_ = c.Close()
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				if tc.callerTimeout > 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
+					defer cancel()
 				}
-				done <- err
-			}()
-			if err := waitDone(t, done); !errors.Is(err, context.DeadlineExceeded) {
-				t.Fatalf("dial: err = %v, want context.DeadlineExceeded", err)
-			}
-			waitHello(t, hello)
-			if got := set.liveCount(); got != 0 {
-				t.Fatalf("liveCount after the failed handshake = %d, want 0", got)
-			}
+				set := newRedisConns(nil)
+				next, hello := silentPeer(t)
+				start := time.Now()
+				done := make(chan error, 1)
+				go func() {
+					c, err := set.dial(next)(ctx, "redis.test:6379", newTestDialer(tc.timeout, tc.deadline),
+						&tls.Config{MinVersion: tls.VersionTLS12})
+					if c != nil {
+						_ = c.Close()
+					}
+					done <- err
+				}()
+				if err := waitDone(t, done); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("dial: err = %v, want context.DeadlineExceeded", err)
+				}
+				if got := time.Since(start); got != bound {
+					t.Fatalf("dial ended after %v, want %v", got, bound)
+				}
+				select {
+				case <-hello:
+				default:
+					t.Fatal("dial returned before the peer saw a TLS ClientHello")
+				}
+				if got := set.liveCount(); got != 0 {
+					t.Fatalf("liveCount after the failed handshake = %d, want 0", got)
+				}
+			})
 		})
 	}
 }
