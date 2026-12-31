@@ -15,6 +15,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/test_lib.sh"
 WORKFLOW="$HERE/../../.github/workflows/ci.yml"
 STATUS_SH="${STATUS_SH:-$HERE/status.sh}"
+# Some cases change the directory, so a relative override is made absolute here.
+case "$STATUS_SH" in
+  /*) ;;
+  *) STATUS_SH="$PWD/$STATUS_SH" ;;
+esac
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
