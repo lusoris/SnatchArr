@@ -205,8 +205,9 @@ def parameter_findings(name: str, functions: Iterable) -> list[dict[str, object]
     raises the value recorded under any identity, so the shrink-only check holds.
     When a group loses a function, a survivor can take over another one's identity;
     compare_base then holds every survivor to the earliest expiry date of the group.
-    Limit: a baseline of names and values cannot tell which function holds a rank, so
-    swapping the functions of one name group at equal values is not detected.
+    Limit: a baseline of names and values cannot tell which function holds a rank. While
+    a group keeps its entries, two functions that swap ranks are not detected, nor is a
+    new function that takes the entry of a fixed one at no higher value.
     """
     over = [f for f in functions if f.parameter_count > LIMITS[PARAM_PATTERN]]
     by_name: dict[str, list] = {}
@@ -373,24 +374,30 @@ def compare_scan(measured: dict, baseline: dict) -> list[str]:
     return problems
 
 
-def name_groups(entries: dict) -> dict[tuple[str, str, str], list[dict]]:
-    """Group baseline entries by pattern, file and function name without its rank."""
-    groups: dict[tuple[str, str, str], list[dict]] = {}
-    for (pattern, path, function), item in entries.items():
-        group = pattern, path, RANK_RE.sub("", function)
-        groups.setdefault(group, []).append(item)
-    return groups
+def name_group(entries: dict, identity: tuple[str, str, str]) -> tuple[str, str, str]:
+    """Return the identity without its ranks; a "#n" that belongs to the name stays."""
+    pattern, path, function = identity
+    for _ in range(function.count("#")):
+        shorter = RANK_RE.sub("", function)
+        if (pattern, path, shorter) not in entries:
+            break
+        function = shorter
+    return pattern, path, function
 
 
 def record_problems(
     identity: tuple[str, str, str], item: dict, sources: list[dict]
 ) -> list[str]:
-    """Refuse a later expiry than any source, or a record that no single source holds."""
+    """Refuse a later expiry than any source, or a record other than the earliest one's."""
     problems = []
     limit = min(date.fromisoformat(source["expires"]) for source in sources)
     if date.fromisoformat(item["expires"]) > limit:
         problems.append(f"baseline expiry moved: {identity} is later than {limit}")
-    records = [[source[field] for field in RECORD_FIELDS] for source in sources]
+    records = [
+        [source[field] for field in RECORD_FIELDS]
+        for source in sources
+        if date.fromisoformat(source["expires"]) == limit
+    ]
     if [item[field] for field in RECORD_FIELDS] not in records:
         problems.append(f"baseline {', '.join(RECORD_FIELDS)} changed: {identity}")
     if problems and len(sources) > 1:
@@ -408,7 +415,9 @@ def compare_base(current: dict, previous: dict) -> list[str]:
     survivor takes the record of the group's earliest expiry: no date moves later.
     """
     problems = []
-    kept, before = name_groups(current), name_groups(previous)
+    groups: dict[tuple[str, str, str], list[tuple[str, str, str]]] = {}
+    for identity in previous:
+        groups.setdefault(name_group(previous, identity), []).append(identity)
     for identity, item in sorted(current.items()):
         old = previous.get(identity)
         if old is None:
@@ -418,9 +427,10 @@ def compare_base(current: dict, previous: dict) -> list[str]:
             problems.append(
                 f"baseline grew: {identity} {old['value']} -> {item['value']}"
             )
-        group = identity[0], identity[1], RANK_RE.sub("", identity[2])
-        lost = len(kept[group]) < len(before[group])
-        problems += record_problems(identity, item, before[group] if lost else [old])
+        group = groups[name_group(previous, identity)]
+        lost = any(member not in current for member in group)
+        sources = [previous[member] for member in group] if lost else [old]
+        problems += record_problems(identity, item, sources)
     return problems
 
 
@@ -742,54 +752,138 @@ def self_test_names_and_files() -> None:
     print("ok   absent tracked file: skipped and counted")
 
 
-def self_test_group_expiry() -> None:
-    """Replay a name group that loses an entry: no survivor keeps a later date."""
-    late = {"entered": "2026-11-15", "expires": "2027-03-15", "issue": "1179"}
-    early = {"entered": "2026-10-15", "expires": "2027-02-12", "issue": "1180"}
-    other = {"path": "other.cpp"}
+def planted_group(*members: tuple[int, dict]) -> dict:
+    """Return a baseline of planted functions, each name ranked in the order given."""
+    items: list[dict] = []
+    ranks: dict[tuple[str, str], int] = {}
+    for value, record in members:
+        entry = {
+            "patternId": PARAM_PATTERN,
+            "filePath": "planted.cpp",
+            "functionName": "f",
+            "value": value,
+            "category": "D",
+            "reason": "valid self-test baseline reason",
+            **record,
+        }
+        name = entry["filePath"], entry["functionName"]
+        ranks[name] = ranks.get(name, 0) + 1
+        entry["functionName"] += "" if ranks[name] == 1 else f"#{ranks[name]}"
+        items.append(entry)
+    return parse_baseline({"version": 1, "findings": items}, None)
 
-    def group(*members: tuple[int, dict]) -> dict:
-        """Return a baseline of functions named f, ranked in the order given."""
-        items = []
-        for value, record in members:
-            path = record.get("path", "planted.cpp")
-            rank = 1 + sum(item["filePath"] == path for item in items)
-            items.append(
-                {
-                    "patternId": PARAM_PATTERN,
-                    "filePath": path,
-                    "functionName": "f" if rank == 1 else f"f#{rank}",
-                    "value": value,
-                    "category": "D",
-                    "reason": "valid self-test baseline reason",
-                    **{k: v for k, v in record.items() if k != "path"},
-                }
-            )
-        return parse_baseline({"version": 1, "findings": items}, None)
 
-    two = group((14, late), (13, early))
-    three = group((15, early), (14, late), (13, late))
-    apart = group((14, late), (13, early | other))
-    for label, before, after, want in (
-        ("larger lost, later date kept", two, group((13, late)), False),
-        ("larger lost, earliest record taken", two, group((13, early)), True),
-        ("smaller lost, later date kept", two, group((14, late)), False),
-        ("smaller lost, earliest record taken", two, group((14, early)), True),
-        ("one of three lost, #2 keeps", three, group((14, early), (13, late)), False),
-        ("one of three lost, both take", three, group((14, early), (13, early)), True),
-        ("group unchanged", two, two, True),
-        (
-            "group unchanged, record swapped",
-            two,
-            group((14, early), (13, early)),
-            False,
-        ),
-        ("same name in another file lost", apart, group((14, late)), True),
-    ):
+def self_test_groups(cases: tuple[tuple[str, dict, dict, bool], ...]) -> None:
+    """Compare each planted baseline with its base and require the stated verdict."""
+    for label, before, after, want in cases:
         problems = compare_base(after, before)
         if (not problems) != want:
             raise CheckError(f"self-test name group, {label}: got {problems}")
         print(f"ok   name group, {label}: {'accepted' if want else 'refused'}")
+
+
+def self_test_group_expiry() -> None:
+    """Replay a name group that loses an entry: no survivor keeps a later date."""
+    late = {"entered": "2026-11-15", "expires": "2027-03-15", "issue": "1179"}
+    early = {"entered": "2026-10-15", "expires": "2027-02-12", "issue": "1180"}
+    group = planted_group
+    two = group((14, late), (13, early))
+    three = group((15, early), (14, late), (13, late))
+    elsewhere = early | {"filePath": "other.cpp"}
+    hashed = {"functionName": "f#1"}
+    self_test_groups(
+        (
+            ("larger lost, later date kept", two, group((13, late)), False),
+            ("larger lost, earliest record taken", two, group((13, early)), True),
+            ("smaller lost, later date kept", two, group((14, late)), False),
+            ("smaller lost, earliest record taken", two, group((14, early)), True),
+            (
+                "one of three lost, #2 keeps",
+                three,
+                group((14, early), (13, late)),
+                False,
+            ),
+            (
+                "one of three lost, all take",
+                three,
+                group((14, early), (13, early)),
+                True,
+            ),
+            ("group unchanged", two, two, True),
+            ("records swapped", two, group((14, early), (13, early)), False),
+            (
+                "same name in another file lost",
+                group((14, late), (13, elsewhere)),
+                group((14, late)),
+                True,
+            ),
+            (
+                "a name that ends in #1 loses one",
+                group((14, late | hashed), (13, early | hashed)),
+                group((13, late | hashed)),
+                False,
+            ),
+            (
+                "names f#3 and f#4 are no ranks without f",
+                group(
+                    (14, late | {"functionName": "f#3"}),
+                    (13, early | {"functionName": "f#4"}),
+                ),
+                group((14, late | {"functionName": "f#3"})),
+                True,
+            ),
+            (
+                "tenth entry lost",
+                group(*[(14, late)] * 9, (13, early)),
+                group(*[(14, late)] * 9),
+                False,
+            ),
+        )
+    )
+
+
+def self_test_group_records() -> None:
+    """Refuse a survivor's record that differs in one field from the earliest one."""
+    early = {"entered": "2026-10-15", "expires": "2027-02-12", "category": "A"}
+    early |= {"issue": "1180", "reason": "reason of the entry that expires first"}
+    late = early | {"expires": "2027-03-15", "issue": "1179"}
+    base = planted_group((14, late), (13, early))
+    changes = {
+        "entered": "2026-10-16",
+        "category": "D",
+        "issue": "1179",
+        "reason": "another valid self-test reason",
+    }
+    self_test_groups(
+        tuple(
+            (
+                f"{field} differs",
+                base,
+                planted_group((13, early | {field: value})),
+                False,
+            )
+            for field, value in changes.items()
+        )
+        + (
+            ("record of the earliest", base, planted_group((13, early)), True),
+            (
+                "later date",
+                base,
+                planted_group((13, early | {"expires": "2027-02-13"})),
+                False,
+            ),
+            (
+                "earlier date",
+                base,
+                planted_group((13, early | {"expires": "2027-02-11"})),
+                True,
+            ),
+        )
+    )
+    refusal = compare_base(planted_group((13, late)), base)[-1]
+    if "group lost an entry" not in refusal or early["expires"] not in refusal:
+        raise CheckError(f"self-test name group hint is missing: {refusal}")
+    print("ok   name group, refusal names the date to take")
 
 
 def self_test_base_compare(recorded: dict[str, object], baseline: dict) -> None:
@@ -837,6 +931,7 @@ def self_test() -> None:
     self_test_metadata(recorded)
     self_test_base_compare(recorded, baseline)
     self_test_group_expiry()
+    self_test_group_records()
     if not compare_scan({identity: planted}, baseline)[0].startswith("grew "):
         raise CheckError("self-test: measured growth was accepted")
     if not compare_scan({}, baseline)[0].startswith("stale "):
