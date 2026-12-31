@@ -32,7 +32,7 @@ GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
 ESCAPE_RE = re.compile(r"\\.", re.DOTALL)
-COMMENT_LINES_RE = re.compile(r"(?<!\\\n)^(?:[ \t]*//[^\n]*\\\n)+", re.MULTILINE)
+COMMENT_LINES_RE = re.compile(r"(?<!\\\n)^(?:[ \t]*//[^\n'\"]*\\\n)+", re.MULTILINE)
 TEST_CALL_RE = re.compile(r"^[ \t]*test\(", re.MULTILINE)
 FEATURE_TEST_RE = re.compile(r"^web/e2e/features/[^/]+\.test\.ts$")
 DEPS_RE = re.compile(r"^fix\(deps\)!?: ")
@@ -199,8 +199,9 @@ def has_test_call(content: str) -> bool:
     comment and a backtick as a template delimiter even inside a string, a regex or a line
     comment. An open `/*` refuses the calls after it. An odd number of backticks in the file
     leaves every template border unknown, so none counts. A backslash at the end of a line
-    continues a string, but not a line that is only a `//` comment; after code on the same
-    line the two look alike, so the next line does not count.
+    continues a string, except on a line that starts with `//` and holds no quote: such a line
+    cannot open a string. On every other line a comment and a string look alike, so the next
+    line does not count.
     Known limits: an even number of backticks before template text that looks like a call
     (two stray ones, or a nested template), and a method named `test`.
     """
@@ -745,7 +746,7 @@ SELF_TEST_CASES = (
 )
 
 
-# A scan that reads the text again for each line needs over 4 s here, one pass about 0.03 s.
+# A scan that reads the text again for each line needs seconds here, one pass about 0.03 s.
 CALL_SCAN_LINES = 60_000
 CALL_SCAN_LIMIT_SECONDS = 1.0
 CALL_SCAN_CASES = (
@@ -774,6 +775,11 @@ CALL_SCAN_CASES = (
     ("call after a division with a comment", "const r = total /* a\n */ / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
     ("call after a comment line ending in a backslash", "// folder C:\\tmp\\\ntest('x', run);\n", 0),
     ("call after two comment lines ending in a backslash", "// a\\\n// b\\\ntest('x', run);\n", 0),
+    ("call after an indented comment line ending in a backslash", "\t // a\\\n\ttest('x', run);\n", 0),
+    ("call after an empty comment", "/**/\ntest('x', run);\n", 0),
+    ("call text in a string opened after a closed comment", "/*\n// */ const a = 'x\\\ntest(';\n", 1),
+    ("call text in a string opened after a closed template", "const a = `\n//b` + \"x\\\ntest(\";\n", 1),
+    ("call text in a string opened after a line separator", "// n\u2028const a = 'x\\\ntest(';\n", 1),
     ("call text in a string continued after a URL", "const a = 'http://a\\\ntest(';\n", 1),
     ("call text in a string with a continued comment look-alike", "const a = 'x\\\n// b\\\ntest(';\n", 1),
     ("call text in a template after a comment look-alike", "const a = `\n// b\\\ntest(`;\n", 1),
