@@ -46,6 +46,10 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
+# Steps that may set continue-on-error, one "job|step name" per line. A missing suite report
+# leaves commits uncovered, and the next step of that job names them.
+STEP_EXCEPTIONS='release-e2e-map|Download the e2e suite report'
+
 # Keep only the first line number. Only grep exit 1 means no match.
 check_ascii() {
   bad_line="$({
@@ -58,7 +62,8 @@ check_ascii() {
   esac
 }
 
-# Keep jobs at the root and outside any header value.
+# Keep jobs at the root and outside any header value. env and defaults reach every job, the
+# status job too: a file named by BASH_ENV runs before each of its steps.
 check_header() {
   LC_ALL=C awk '
     function flow_list(value,    items, count, i) {
@@ -77,7 +82,7 @@ check_header() {
       if (indent > previous && !can_indent) return 0
       previous = indent
       if (indent == 0) {
-        if (!sub(/^(name|run-name|on|permissions|concurrency|env|defaults):/, "", line)) return 0
+        if (!sub(/^(name|run-name|on|permissions|concurrency):/, "", line)) return 0
       } else if (!sub(/^ +[A-Za-z_][A-Za-z0-9_-]*:/, "", line) &&
                  !sub(/^ +- /, " ", line)) return 0
       can_indent = (line == "")
@@ -86,6 +91,10 @@ check_header() {
     }
     /^jobs:$/ { exit }
     /^ *(#|$)/ { next }
+    /^(env|defaults):/ {
+      print "line " NR ": set env and defaults in a job, not for the whole workflow: " $0
+      exit 1
+    }
     !readable($0) {
       print "line " NR ": unreadable line before jobs: " $0
       exit 1
@@ -170,6 +179,109 @@ check_job_keys() {
     }
     END { end_job(); if (refused) exit 1 }
   ' "$1" >&2
+}
+
+# check_steps FILE EXCEPTIONS: read each step key and refuse continue-on-error, which hides a
+# failed step from its job. A step key stands at column 8 or behind "      - ". Deeper lines
+# belong to the key above them. Each exception must match one step that sets the key and has
+# no anchor, so no other job can reuse it.
+check_steps() {
+  EXCEPTIONS="$2" awk '
+    BEGIN {
+      count = split(ENVIRON["EXCEPTIONS"], entries, "\n")
+      for (i = 1; i <= count; i++) allowed[entries[i]] = 1
+    }
+    function refuse(message) { print message; refused = 1 }
+    function unreadable() { refuse("job " job ": unreadable step line: " $0) }
+    function end_step(    entry) {
+      entry = job "|" name
+      if (entry in allowed) { named[entry]++; used[entry] += (hidden && !shared) }
+      else if (hidden) refuse("job " job ": continue-on-error hides a failed step from the job")
+      name = key = ""; hidden = shared = 0; split("", seen)
+    }
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || /^ *(#|$)/ { next }
+    /^  [A-Za-z0-9_-]+:$/ { end_step(); job = substr($0, 3, length($0) - 3); in_steps = 0; next }
+    # An anchor that names a step must not name anything else later.
+    !/^      - &[A-Za-z0-9_-]+$/ {
+      for (label in anchors) if (index($0, "&" label)) unreadable()
+    }
+    /^    [^ ]/ {
+      end_step(); in_steps = ($0 == "    steps:")
+      if (/^    steps/ && !in_steps) unreadable()
+      next
+    }
+    !in_steps { next }
+    /^         / { if (key == "") unreadable(); next }
+    /^      - / { end_step(); in_step = 1 }
+    /^      - &[A-Za-z0-9_-]+$/ { anchors[substr($0, 10)] = shared = 1; next }
+    /^      - \*[A-Za-z0-9_-]+$/ {
+      if (!(substr($0, 10) in anchors)) unreadable()
+      in_step = 0
+      next
+    }
+    !in_step || !/^      (- |  )[a-z][a-z-]*:( |$)/ { unreadable(); next }
+    {
+      line = substr($0, 9); key = substr(line, 1, index(line, ":") - 1)
+      if (key in seen) unreadable()
+      seen[key] = 1
+      if (key == "name") name = substr(line, 7)
+      if (key == "continue-on-error") hidden = 1
+    }
+    END {
+      end_step()
+      for (entry in allowed)
+        if (named[entry] != 1 || used[entry] != 1)
+          refuse("exception \"" entry "\": it must match one step without an anchor that sets continue-on-error")
+      if (refused) exit 1
+    }
+  ' "$1" >&2
+}
+
+# called_workflows FILE: the local workflow files that jobs of FILE call.
+called_workflows() {
+  awk '
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || !/^    uses:/ { next }
+    /^    uses: \.\/\.github\/workflows\/[A-Za-z0-9_.-]+$/ { print substr($0, 13); next }
+    /^    uses: [A-Za-z0-9][^ ]*( +#.*)?$/ { next }
+    { print "jobs: unreadable called workflow: " $0 | "cat >&2"; refused = 1 }
+    END { if (refused) exit 1 }
+  ' "$1"
+}
+
+# check_called_file FILE: a called workflow keeps the layout, header, job and step rules. A
+# further local call is refused, because only one level is read.
+check_called_file() {
+  if [ ! -r "$1" ]; then
+    echo "cannot read the called workflow" >&2
+    return 1
+  fi
+  check_ascii "$1" || return 1
+  check_jobs_block "$1" || return 1
+  check_header "$1" || return 1
+  check_job_keys "$1" || return 1
+  check_steps "$1" "" || return 1
+  deeper="$(called_workflows "$1")" || return 1
+  [ -z "$deeper" ] && return 0
+  echo "a called workflow must not call another local workflow: $deeper" >&2
+  return 1
+}
+
+# check_called FILE: check each local workflow that a job of FILE calls.
+check_called() {
+  called="$(called_workflows "$1")" || return 1
+  [ -n "$called" ] || return 0
+  called_rc=0
+  while read -r called_file; do
+    if ! called_errors="$(check_called_file "$called_file" 2>&1)"; then
+      printf '%s: %s\n' "$called_file" "$called_errors" >&2
+      called_rc=1
+    fi
+  done <<EOF
+$called
+EOF
+  return "$called_rc"
 }
 
 # status_needs FILE: the jobs the status job needs, one per line.
@@ -379,6 +491,8 @@ check_workflow() {
   release_expr="$(job_condition "$jobs" release-e2e-map)"
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
+  check_steps "$file" "$STEP_EXCEPTIONS" || wf_rc=1
+  check_called "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then
     echo "job commits: has no if condition" >&2
     wf_rc=1

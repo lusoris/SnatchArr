@@ -7,7 +7,7 @@
 #   tools/ci/status_test.sh
 #
 # Exit status: 0 every case behaved as recorded, 1 otherwise.
-# Needs awk, cmp, dirname, mktemp, rm, sh and the programs used by status.sh.
+# Needs awk, cmp, cp, dirname, mkdir, mktemp, rm, sh and the programs used by status.sh.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -189,10 +189,10 @@ refuses_header "quoted jobs key" 1 '"jobs":'
 refuses_header "jobs key with a blank before the colon" 1 'jobs :'
 refuses_header "jobs key with a value" 1 'jobs: {}'
 refuses_header "document marker before jobs" 1 '---'
-refuses_header "double quote before jobs" 2 'env:
+refuses_header "double quote before jobs" 2 'permissions:
   X: "start'
 refuses_header "single quote before jobs" 1 "name: 'start"
-refuses_header "open flow mapping before jobs" 1 'env: {A: b,'
+refuses_header "open flow mapping before jobs" 1 'permissions: {A: b,'
 refuses_header "open flow list before jobs" 2 'on:
   push: [a,'
 refuses_header "quoted list entry before jobs" 2 'on:
@@ -200,7 +200,7 @@ refuses_header "quoted list entry before jobs" 2 'on:
 refuses_header "quoted value in a list mapping" 3 'on:
   schedule:
     - cron: "start'
-refuses_header "literal block before jobs" 2 'env:
+refuses_header "literal block before jobs" 2 'permissions:
   X: |'
 refuses_header "folded block before jobs" 1 'name: >-'
 refuses_header "anchor before jobs" 1 'name: &label CI'
@@ -213,6 +213,21 @@ refuses_header "plain value folded across a blank" 3 'name: CI
 refuses_header "folded plain list entry" 3 'on:
   - push
     - more'
+
+# Check the env and defaults error (case name, header, its first line).
+refuses_whole_workflow() {
+  HEADER="$2" refuses "$1" \
+    "line 1: set env and defaults in a job, not for the whole workflow: $3" "$REPLACE_HEADER"
+}
+refuses_whole_workflow "BASH_ENV for every job" 'env:
+  BASH_ENV: tools/ci/x.sh' "env:"
+refuses_whole_workflow "empty env for every job" 'env: {}' "env: {}"
+refuses_whole_workflow "shell for every job" 'defaults:
+  run:
+    shell: bash' "defaults:"
+refuses_header "quoted env key" 1 '"env":
+  BASH_ENV: x'
+refuses_header "env key with a blank before the colon" 1 'env : {}'
 
 UNREADABLE="jobs: unreadable line:"
 refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \
@@ -421,5 +436,153 @@ refuses "allowed-skips not a folded block" "$JOB" \
   '{ sub(/^          allowed-skips: >-$/, "          allowed-skips: |"); print }'
 refuses "unexpected input passed to action" "$JOB" \
   '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          extra-input: x" }'
+
+STEP="job trivy: continue-on-error hides a failed step from the job"
+STEP_LINE="job trivy: unreadable step line:"
+export PLANT
+# Put PLANT behind the first step of the trivy job, or behind the last one.
+# shellcheck disable=SC2016 # an awk program: $0 is the awk record.
+FIRST_STEP='{ print } /^  trivy:$/ { trivy = 1 }
+  trivy && /^      - \*stop-draft$/ { print ENVIRON["PLANT"]; trivy = 0 }'
+# shellcheck disable=SC2016 # an awk program: $0 is the awk record.
+LAST_STEP='/^  trivy:$/ { trivy = 1; print; next }
+  trivy && /^(  [A-Za-z0-9_-]+:|  #.*)$/ { print ENVIRON["PLANT"]; trivy = 0 }
+  { print }'
+
+PLANT='      - run: exit 1
+        continue-on-error: true' refuses "step with continue-on-error" "$STEP" "$FIRST_STEP"
+PLANT='      - continue-on-error: true
+        run: exit 1' refuses "continue-on-error as the first step key" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error: true' refuses "last step with continue-on-error" "$STEP" "$LAST_STEP"
+# shellcheck disable=SC2016 # a workflow expression
+PLANT='      - run: exit 1
+        continue-on-error: ${{ always() }}' refuses "continue-on-error from an expression" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error:
+          true' refuses "continue-on-error with its value on the next line" "$STEP" "$FIRST_STEP"
+PLANT='      - run: |
+          echo text
+        continue-on-error: true' refuses "continue-on-error behind a run block" "$STEP" "$FIRST_STEP"
+PLANT='      - &hidden
+        run: exit 1
+        continue-on-error: true' refuses "anchored step with continue-on-error" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        "continue-on-error": true' refuses "quoted step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - "continue-on-error": true
+        run: exit 1' refuses "quoted first step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        "continue\u002don-error": true' refuses "escaped step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        ? continue-on-error
+        : true' refuses "explicit step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        !!str continue-on-error: true' refuses "tagged step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        &k continue-on-error: true' refuses "anchored step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error : true' refuses "step key with a blank before the colon" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        <<: {continue-on-error: true}' refuses "merged step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - {run: exit 1, continue-on-error: true}' \
+  refuses "step as a flow mapping" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      -   run: exit 1
+          continue-on-error: true' refuses "step keys at column 10" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - &hidden
+          run: exit 1
+          continue-on-error: true' refuses "keys at column 10 behind an anchor" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      -
+        run: exit 1
+        continue-on-error: true' refuses "dash alone on its line" "$STEP_LINE" "$FIRST_STEP"
+PLANT='        - run: exit 1
+          continue-on-error: true' refuses "step list at column 8" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 0
+        run: exit 1' refuses "step key twice" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: &hidden {run: exit 1, continue-on-error: true}
+      - *hidden' refuses "alias of a mapping that is no step" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - &hidden
+        run: exit 0
+      - run: exit 0
+        env: &hidden {run: exit 1, continue-on-error: true}
+      - *hidden' refuses "step anchor given to a mapping" "$STEP_LINE" "$FIRST_STEP"
+refuses "steps as a flow list" "$STEP_LINE     steps: [{run: exit 1, continue-on-error: true}]" \
+  '/^  trivy:$/ { trivy = 1 } /^  [^ ]/ && !/^  trivy:$/ { trivy = 0 }
+   trivy && /^    steps:$/ { print "    steps: [{run: exit 1, continue-on-error: true}]"; next }
+   trivy && /^      / { next } { print }'
+
+EXCEPTION="exception \"release-e2e-map|Download the e2e suite report\": it must match one step without an anchor that sets continue-on-error"
+refuses "exception without the key" "$EXCEPTION" '!/^        continue-on-error: true$/'
+refuses "exception without its step" "$EXCEPTION" \
+  '{ sub(/^      - name: Download the e2e suite report$/, "      - name: Other"); print }'
+refuses "another step takes the key of the exception" \
+  "job release-e2e-map: continue-on-error hides a failed step from the job" \
+  '/^        continue-on-error: true$/ { next } { print }
+   /^      - name: Check that every release feat\/fix maps/ { print "        continue-on-error: true" }'
+refuses "two steps with the name of the exception" "$EXCEPTION" \
+  '/^      - name: Download the e2e suite report$/ { print; print "        run: exit 1" } { print }'
+refuses "exception with an anchor" "$EXCEPTION" \
+  '/^      - name: Download the e2e suite report$/ {
+     print "      - &report"; print "        name: Download the e2e suite report"; next } { print }'
+PLANT='      - name: Download the e2e suite report
+        run: exit 1
+        continue-on-error: true' refuses "step of the exception in another job" "$STEP" "$FIRST_STEP"
+
+# Words in a script, in a comment and in an input are no step key.
+PLANT='      - name: Words only
+        # continue-on-error: true
+        uses: docker://alpine
+        with:
+          continue-on-error: true
+      - run: |
+          echo text
+
+          continue-on-error: true
+         continue-on-error: true
+      - *stop-draft' awk "$FIRST_STEP" "$WORKFLOW" > "$WORK/ci.yml"
+if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
+  echo "FAIL continue-on-error as text: the planted edit changed nothing" >&2
+  exit 1
+fi
+got=0
+out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+check_case "continue-on-error as text" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   continue-on-error as text"
+
+# refuses_called NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, the workflow it calls is edited.
+CALLED=.github/workflows/commit-policy.yml
+mkdir -p "$WORK/tree/.github/workflows"
+cp "$WORKFLOW" "$WORK/tree/.github/workflows/ci.yml"
+refuses_called() {
+  awk "$3" "$HERE/../../$CALLED" > "$WORK/tree/$CALLED"
+  if cmp -s "$HERE/../../$CALLED" "$WORK/tree/$CALLED"; then
+    echo "FAIL $1: the planted edit changed nothing" >&2
+    exit 1
+  fi
+  got=0
+  out="$(cd "$WORK/tree" && sh "$STATUS_SH" .github/workflows/ci.yml 2>&1)" || got=$?
+  check_case "$1" 1 "$got" "$CALLED: $2" "$out" "refused without"
+  refused=$((refused + 1))
+  echo "ok   $1"
+}
+refuses_called "called workflow: step with continue-on-error" \
+  "job commits: continue-on-error hides a failed step from the job" \
+  '{ print } /^      - name: Check the policy against its cases$/ { print "        continue-on-error: true" }'
+refuses_called "called workflow: job with continue-on-error" \
+  "job commits: continue-on-error hides its failure from the status job" \
+  '{ print } /^  commits:$/ { print "    continue-on-error: true" }'
+refuses_called "called workflow: BASH_ENV for every job" \
+  "line 1: set env and defaults in a job, not for the whole workflow: env:" \
+  'NR == 1 { print "env:"; print "  BASH_ENV: x" } { print }'
+refuses_called "called workflow: another local call" \
+  "a called workflow must not call another local workflow: .github/workflows/other.yml" \
+  '{ print } END { print "  other:"; print "    uses: ./.github/workflows/other.yml" }'
+refuses_called "called workflow: second jobs line" "line " '{ print } END { print "jobs:" }'
+refuses "called workflow that is missing" \
+  ".github/workflows/nonexistent.yml: cannot read the called workflow" \
+  '{ sub(/commit-policy\.yml$/, "nonexistent.yml"); print }'
+refuses "quoted called workflow" "jobs: unreadable called workflow:" \
+  '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml$/, "uses: \"./.github/workflows/commit-policy.yml\""); print }'
 
 echo "status rule: $accepted accepted, $refused refused"
