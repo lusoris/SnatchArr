@@ -304,6 +304,41 @@ edit_46() {
     printf '%s\n' '' 'name()' "$backslash" 'iffy(1)' >>lib.sh
 }
 
+# edit_48: a Python call in a heredoc that continues with a conditional expression is not a function definition.
+edit_48() {
+    printf '%s\n' '' "python3 <<'PY'" "proc.kill() $backslash" '    if proc.returncode is None else None' 'PY' >>lib.sh
+}
+
+# edit_49: the text of a tab-indented heredoc is no shell code either.
+edit_49() {
+    printf '%s\n' '' 'cat <<-EOF' 'inner()' '{' $'\tEOF' >>lib.sh
+}
+
+# edit_50: a function after a heredoc needs a header.
+edit_50() {
+    printf '%s\n' '' "cat <<'EOF'" 'text' 'EOF' 'after_doc()' '{' '    :' '}' >>lib.sh
+}
+
+# edit_51: a shift by a variable opens no heredoc, so the function after it needs a header.
+edit_51() {
+    printf '%s\n' '' '((mask = 1 << bits))' 'after_shift()' '{' '    :' '}' >>lib.sh
+}
+
+# edit_52: the texts of two heredocs opened on one line are both skipped.
+edit_52() {
+    printf '%s\n' '' 'paste /dev/fd/3 - 3<<A <<B' 'one' 'A' 'inner()' '{' 'B' >>lib.sh
+}
+
+# edit_53: a heredoc start in a comment opens nothing, even when its word is on a later line.
+edit_53() {
+    printf '%s\n' '' '# like cat <<EOF' '' 'after_note()' '{' '    :' '}' 'EOF' >>lib.sh
+}
+
+# edit_54: a function of a shell script written through a heredoc still needs a header.
+edit_54() {
+    printf '%s\n' '' "cat >helper.sh <<'EOF'" 'inner() {' '    :' '}' 'EOF' >>lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -351,6 +386,13 @@ expect "comment with a final backslash before brace refused" 1 "shell function a
 expect "bare call before two backslashes is not a function" 0 "func_headers_check: ok (" edit_45
 expect "bare call before if and two backslashes is not a function" 0 "func_headers_check: ok (" edit_47
 expect "bare call before an escaped newline and iffy is not a function" 0 "func_headers_check: ok (" edit_46
+expect "continued Python call in a heredoc is not a function" 0 "func_headers_check: ok (" edit_48
+expect "text of a tab-indented heredoc is not a function" 0 "func_headers_check: ok (" edit_49
+expect "function after a heredoc without header refused" 1 "shell function after_doc has no header comment" edit_50
+expect "function after a shift without header refused" 1 "shell function after_shift has no header comment" edit_51
+expect "text of a second heredoc is not a function" 0 "func_headers_check: ok (" edit_52
+expect "function after a heredoc start in a comment refused" 1 "shell function after_note has no header comment" edit_53
+expect "function of an embedded shell script without header refused" 1 "shell function inner has no header comment" edit_54
 
 if [ "$failed" -ne 0 ]; then
     exit 1

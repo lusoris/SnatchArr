@@ -322,10 +322,17 @@ valid_pid() {
     [[ $1 =~ ^0*([2-9]|[1-9][0-9]+)$ ]]
 }
 
-# wait_gone PID SECONDS: true once kill -s 0 finds no process PID, polling at most SECONDS.
+# is_zombie PID: true when ps shows PID as ended but not yet reaped. A failed ps is no proof, so it is false.
+is_zombie() {
+    local state
+    state=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+    [[ $state =~ ^[[:space:]]*Z ]]
+}
+
+# wait_gone PID SECONDS: true once process PID is gone or a zombie, polling at most SECONDS.
 wait_gone() {
     local pid=$1 limit=$2 waited=0
-    while kill -s 0 "$pid" 2>/dev/null; do
+    while kill -s 0 "$pid" 2>/dev/null && ! is_zombie "$pid"; do
         if [ "$waited" -ge "$limit" ]; then
             return 1
         fi
@@ -379,6 +386,53 @@ expect_hangchild() {
     fi
 }
 
+# expect_wait_gone NAME WANT PID: wait_gone PID with a 1 s limit ends as WANT, gone or alive.
+expect_wait_gone() {
+    local name=$1 want=$2 pid=$3 got=alive
+    if wait_gone "$pid" 1; then
+        got=gone
+    fi
+    if [ "$got" = "$want" ]; then
+        echo "ok   $name"
+    else
+        echo "FAIL $name: wait_gone reports $got, want $want" >&2
+        failed=1
+    fi
+}
+
+# check_wait_gone: a zombie counts as gone, a live process and one whose state cannot be read do not.
+check_wait_gone() {
+    local holder zombie="" tries=0
+    # The sleep that replaces this shell never reaps the child, so the child stays a zombie.
+    bash -c 'sleep 0 & printf "%s\n" "$!" >"$1"; exec sleep 60' _ "$work/zombie.pid" &
+    holder=$!
+    while [ "$tries" -lt 10 ] && ! { [ -s "$work/zombie.pid" ] && is_zombie "$(cat "$work/zombie.pid")"; }; do
+        sleep 1
+        tries=$((tries + 1))
+    done
+    if [ -s "$work/zombie.pid" ]; then
+        zombie=$(cat "$work/zombie.pid")
+    fi
+    if ! valid_pid "$zombie" || ! kill -s 0 "$zombie" 2>/dev/null; then
+        echo "FAIL a zombie counts as gone: no zombie to test, pid '$zombie'" >&2
+        failed=1
+    else
+        expect_wait_gone "a zombie counts as gone" gone "$zombie"
+        # ps: stub that fails, so the process state cannot be read.
+        # shellcheck disable=SC2329 # is_zombie calls this ps
+        ps() { return 1; }
+        expect_wait_gone "an unreadable process state is no proof of the end" alive "$zombie"
+        unset -f ps
+    fi
+    expect_wait_gone "a live process is not gone" alive "$holder"
+    kill -s KILL "$holder"
+    if wait "$holder" 2>/dev/null; then
+        echo "FAIL a live process is not gone: the holder ended by itself" >&2
+        failed=1
+    fi
+}
+
+check_wait_gone
 expect "refused plant, clean pass" 0 "planted case bad refused: refused bad" -- "bad:refused bad"
 expect "a plant that passes is refused" 1 "case quiet passed" -- "quiet:anything"
 expect "a wrong message is refused" 1 "failed without 'other text'" -- "bad:other text"

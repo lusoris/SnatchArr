@@ -107,22 +107,41 @@ def shell_header_ok(lines: list[str], def_idx: int) -> bool:
     return i >= 0 and lines[i].lstrip().startswith("#") and not lines[i].startswith("#!")
 
 
+def heredoc_end(lines: list[str], idx: int) -> int:
+    """Return the index of the line that ends the last heredoc opened on line idx, or idx when none is ended.
+
+    A shift such as `1 << bits` also looks like a start. It has no closing line, so it hides nothing.
+    """
+    end = idx
+    if lines[idx].lstrip().startswith("#"):
+        return end
+    for start in HEREDOC_START.finditer(lines[idx]):
+        for j in range(end + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
+            if (lines[j].lstrip("\t") if start.group(1) else lines[j]) == start.group(2):
+                end = j
+                break
+    return end
+
+
+def heredoc_lines(lines: list[str]) -> set[int]:
+    """Return the indexes of all heredoc content and closing lines, which may hold another language."""
+    inside: set[int] = set()
+    last = -1
+    for idx in range(len(lines)):
+        if idx > last:
+            last = heredoc_end(lines, idx)
+            inside.update(range(idx + 1, last + 1))
+    return inside
+
+
 def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
     """Find the closing line index (0-based) for a multiline shell function starting at idx."""
-    heredoc: str | None = None
-    heredoc_dash = False
+    last = idx
     for j in range(idx + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
+        if j <= last:
+            continue
+        last = heredoc_end(lines, j)
         line = lines[j]
-        if heredoc is not None:
-            target = line.lstrip("\t") if heredoc_dash else line
-            if target == heredoc:
-                heredoc = None
-            continue
-        m_hero = HEREDOC_START.search(line)
-        if m_hero:
-            heredoc_dash = bool(m_hero.group(1))
-            heredoc = m_hero.group(2)
-            continue
         r = line.rstrip()
         if r in (f"{indent}}}", f"{indent}}};") or line.startswith((f"{indent}}} ", f"{indent}}}; ")):
             return j
@@ -151,9 +170,11 @@ def shell_function_has_body(lines: list[str], idx: int) -> bool:
 def shell_functions(lines: list[str]) -> list[tuple[str, int, int]]:
     """Return (name, first line, last line), 1-based, for each shell function definition."""
     funcs = []
+    heredocs = heredoc_lines(lines)
     for idx, text in enumerate(lines):
         m = SHELL_DEF.match(text.removesuffix("\\"))
-        if not m or not shell_function_has_body(lines, idx):
+        # In a heredoc only a brace on the same line shows a shell function: `call()` before `if` can be Python.
+        if not m or not shell_function_has_body(lines[:idx + 1] if idx in heredocs else lines, idx):
             continue
         indent = m.group(1) if m.group(1) is not None else m.group(4)
         name = m.group(2) or m.group(5)
