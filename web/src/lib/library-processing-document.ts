@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 // SPDX-License-Identifier: EUPL-1.2
 
-import { dump, JSON_SCHEMA, loadAll } from 'js-yaml';
+import { dump, JSON_SCHEMA, loadAll, type DumpOptions, type LoadOptions } from 'js-yaml';
 import { findDuplicateKeys } from './json-duplicate-keys.js';
 import {
 	parseRuleInput,
@@ -15,14 +15,13 @@ export type RuleDocumentFormat = 'json' | 'yaml';
 /** Upper bound on accepted document size, in UTF-16 code units. */
 export const MAX_RULE_DOCUMENT_CHARS = 262_144;
 
-// Inferred (not annotated) so that options newer than @types/js-yaml, such as
-// maxDepth and maxTotalMergeKeys, are still passed through to js-yaml 4.3.2.
+// Checked against the types that js-yaml ships, so a renamed option fails the type check.
 const yamlLoadOptions = {
 	schema: JSON_SCHEMA,
 	json: false,
 	maxDepth: 32,
 	maxTotalMergeKeys: 0
-};
+} satisfies LoadOptions;
 
 const yamlDumpOptions = {
 	schema: JSON_SCHEMA,
@@ -31,7 +30,7 @@ const yamlDumpOptions = {
 	noRefs: true,
 	forceQuotes: true,
 	sortKeys: false
-};
+} satisfies DumpOptions;
 
 function decodeJson(text: string): unknown {
 	const duplicates = findDuplicateKeys(text);
