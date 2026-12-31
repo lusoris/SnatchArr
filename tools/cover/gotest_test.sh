@@ -61,4 +61,17 @@ if [ "$got" -ne 2 ]; then
 else
   echo "ok   usage: exit $got"
 fi
+# Inspect the expanded coverage recipe without starting the PostgreSQL fleet.
+check_jobs() {
+  want="$1"
+  shift
+  env -u API_TEST_PARALLEL MAKEFLAGS= "$@" make -C "$HERE/../.." --no-print-directory -n api-cover > "$tmp/recipe"
+  if ! grep -Fq -- "gotest.sh tmp/cover-test.log -- go test -p=$want " "$tmp/recipe"; then
+    echo "FAIL api-cover: missing package limit $want" >&2
+    failed=1
+  fi
+}
+check_jobs 1 GOMAXPROCS=1
+check_jobs 16 GOMAXPROCS=32
+check_jobs 3 GOMAXPROCS=8 API_TEST_PARALLEL=3
 exit "$failed"
