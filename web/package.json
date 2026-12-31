@@ -30,7 +30,6 @@
 		"@sveltesentio/testing": "0.4.4",
 		"@tailwindcss/vite": "^4.3.0",
 		"@testing-library/svelte": "catalog:sveltesentio",
-		"@types/js-yaml": "^4.0.9",
 		"@types/node": "catalog:sveltesentio",
 		"@vitest/coverage-v8": "catalog:sveltesentio",
 		"eslint": "catalog:sveltesentio",
