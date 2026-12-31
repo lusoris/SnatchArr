@@ -154,3 +154,40 @@ describe('parse failures', () => {
 		expect(() => readRuleDocument('- a', 'yaml')).toThrow();
 	});
 });
+
+describe('YAML limits', () => {
+	const nested = (depth: number) => `${'['.repeat(depth)}${']'.repeat(depth)}`;
+	const ruleLines = ['rule:', '  track:', "    languages: ['no']", ''];
+	const itemRule = (itemId: string) =>
+		[
+			'scope: item_override',
+			'instance_id: 123e4567-e89b-12d3-a456-426614174000',
+			`item_id: ${itemId}`,
+			...ruleLines
+		].join('\n');
+
+	it('accepts nesting depth 31 and stops at 32 and 33 before the rule validator runs', () => {
+		for (const depth of [32, 33]) {
+			expect(() => readRuleDocument(nested(depth), 'yaml')).toThrow(
+				/nesting exceeded maxDepth \(32\)/
+			);
+		}
+		expect(() => readRuleDocument(nested(31), 'yaml')).not.toThrow(/maxDepth/);
+	});
+
+	it('refuses one merge key', () => {
+		const text = ['<<: { user_language: en }', 'scope: user_language', ...ruleLines].join('\n');
+		expect(() => readRuleDocument(text, 'yaml')).toThrow(/Unrecognized key: \\"<<\\"/);
+	});
+
+	it.each(['0x1f', '0o7', '2026-01-01'])('reads the plain scalar %s as text', (itemId) => {
+		expect(readRuleDocument(itemRule(itemId), 'yaml').item_id).toBe(itemId);
+	});
+
+	it.each(['31', 'true', 'null', '~', 'Null', 'NULL', ''])(
+		'refuses the non-string item_id "%s"',
+		(itemId) => {
+			expect(() => readRuleDocument(itemRule(itemId), 'yaml')).toThrow();
+		}
+	);
+});

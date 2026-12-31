@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 // SPDX-License-Identifier: EUPL-1.2
 
-import { dump, JSON_SCHEMA, loadAll, type DumpOptions, type LoadOptions } from 'js-yaml';
+import {
+	dump,
+	JSON_SCHEMA,
+	loadAll,
+	nullCoreTag,
+	type DumpOptions,
+	type LoadOptions
+} from 'js-yaml';
 import { findDuplicateKeys } from './json-duplicate-keys.js';
 import {
 	parseRuleInput,
@@ -15,16 +22,22 @@ export type RuleDocumentFormat = 'json' | 'yaml';
 /** Upper bound on accepted document size, in UTF-16 code units. */
 export const MAX_RULE_DOCUMENT_CHARS = 262_144;
 
-// Checked against the types that js-yaml ships, so a renamed option fails the type check.
+// js-yaml 5 reads only the word `null` as null under JSON_SCHEMA. Without the core tag an item_id
+// of `~`, `Null` or `NULL` would become an override for an item of that name.
+const documentSchema = JSON_SCHEMA.withTags(nullCoreTag);
+
+// `satisfies` makes a renamed or removed js-yaml option a type error instead of a lost limit.
+// JSON_SCHEMA has no merge tag, so `<<` stays an ordinary key that the rule validator refuses;
+// maxTotalMergeKeys counts only under a schema that merges.
 const yamlLoadOptions = {
-	schema: JSON_SCHEMA,
+	schema: documentSchema,
 	json: false,
 	maxDepth: 32,
 	maxTotalMergeKeys: 0
 } satisfies LoadOptions;
 
 const yamlDumpOptions = {
-	schema: JSON_SCHEMA,
+	schema: documentSchema,
 	indent: 2,
 	lineWidth: -1,
 	noRefs: true,
@@ -41,7 +54,7 @@ function decodeJson(text: string): unknown {
 }
 
 function decodeYaml(text: string): unknown {
-	const documents = loadAll(text, null, yamlLoadOptions);
+	const documents = loadAll(text, yamlLoadOptions);
 	if (documents.length !== 1) {
 		throw new Error(`Expected exactly one YAML document, found ${documents.length}`);
 	}
