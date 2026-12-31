@@ -46,8 +46,8 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
-# Steps that may set continue-on-error, one "job|step name" per line. A missing suite report
-# leaves commits uncovered, and the next step of that job names them.
+# Steps that may set continue-on-error, one "job|step name" per line. Without the suite report
+# the next step of that job fails for each fix(deps) commit and names it.
 STEP_EXCEPTIONS='release-e2e-map|Download the e2e suite report'
 
 # Keep only the first line number. Only grep exit 1 means no match.
@@ -181,6 +181,72 @@ check_job_keys() {
   ' "$1" >&2
 }
 
+# check_values FILE: refuse a quoted or bracketed value that goes on in the next line. Some
+# parsers accept its next line in any column, so it could pass for a job or a job key here
+# and take the lines after it out of the step rules. The text of a | or > block is skipped.
+# A block must open behind its key or dash, or its base column is unknown. A key or value
+# behind a "?" or ":" of its own is refused for the same reason.
+check_values() {
+  awk '
+    function quoted(text) {
+      if (match(text, /^"([^"\\]|\\.)*"/)) return RLENGTH
+      return match(text, /^\047([^\047]|\047\047)*\047/) ? RLENGTH : 0
+    }
+    # Length of the bracketed value that opens text, or 0 if it does not end in this line.
+    function bracketed(text,    i, char, size, depth, before) {
+      for (i = 1; i <= length(text); i += size) {
+        char = substr(text, i, 1); size = 1
+        if (char == "#" && before ~ / $/) return 0
+        if (char ~ /["\047]/) {
+          size = quoted(substr(text, i))
+          if (!size || before !~ /([[{,]|: ) *$/) return 0
+        }
+        if (char ~ /[[{]/) depth++
+        if (char ~ /[]}]/ && --depth == 0) return i
+        before = before char
+      }
+      return 0
+    }
+    # Drop the first count characters of rest.
+    function skip(count) { rest = substr(rest, count + 1); at += count }
+    # Read past dashes, anchors, tags and one key; base is the column a block must exceed.
+    function ends_here(    size, keys, opened) {
+      for (keys = 0; keys <= 1; keys++) {
+        while (match(rest, /^(-|[&!][^ ]*) +/)) {
+          if (rest ~ /^-/) { base = at; opened = 1 }
+          skip(RLENGTH)
+        }
+        if (rest ~ /^[?:]( |$)/ || (rest ~ /^[|>]/ && !keys && !opened)) { unread = 1; return 0 }
+        if (rest ~ /^[|>]/) { block = 1; return 1 }
+        if (rest ~ /^["\047[{]/) {
+          size = rest ~ /^["\047]/ ? quoted(rest) : bracketed(rest)
+          if (!size) return 0
+          if (substr(rest, size + 1) ~ /^ *(#|$)/) return 1
+          if (keys || substr(rest, size + 1) !~ /^ *:( |$)/) return 0
+          base = at; skip(size)
+        } else {
+          if (keys || !match(rest, /:( |$)/)) return 1
+          base = at; skip(RSTART - 1)
+        }
+        match(rest, /^ *: */); skip(RLENGTH)
+      }
+      return 1
+    }
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || /^ *$/ { next }
+    { match($0, /^ */); at = RLENGTH; rest = substr($0, at + 1) }
+    block && at > base { next }
+    { block = 0 }
+    /^ *#/ { next }
+    { unread = 0 }
+    !ends_here() {
+      print "jobs: " (unread ? "unreadable value line: " : "a quoted or bracketed value must end in its line: ") $0
+      refused = 1
+    }
+    END { if (refused) exit 1 }
+  ' "$1" >&2
+}
+
 # check_steps FILE EXCEPTIONS: read each step key and refuse continue-on-error, which hides a
 # failed step from its job. A step key stands at column 8 or behind "      - ". Deeper lines
 # belong to the key above them. Each exception must match one step that sets the key and has
@@ -261,6 +327,7 @@ check_called_file() {
   check_jobs_block "$1" || return 1
   check_header "$1" || return 1
   check_job_keys "$1" || return 1
+  check_values "$1" || return 1
   check_steps "$1" "" || return 1
   deeper="$(called_workflows "$1")" || return 1
   [ -z "$deeper" ] && return 0
@@ -491,6 +558,7 @@ check_workflow() {
   release_expr="$(job_condition "$jobs" release-e2e-map)"
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
+  check_values "$file" || wf_rc=1
   check_steps "$file" "$STEP_EXCEPTIONS" || wf_rc=1
   check_called "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then

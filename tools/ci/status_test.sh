@@ -511,6 +511,104 @@ refuses "steps as a flow list" "$STEP_LINE     steps: [{run: exit 1, continue-on
    trivy && /^    steps:$/ { print "    steps: [{run: exit 1, continue-on-error: true}]"; next }
    trivy && /^      / { next } { print }'
 
+# Some parsers let a quoted or bracketed value go on in any column. Its next line then passes
+# for a job or a job key, and the step key after it for text outside the steps.
+VALUE_LINE="jobs: a quoted or bracketed value must end in its line:"
+PLANT='      - run: exit 1
+        name: "a
+    env: b"
+        continue-on-error: true' refuses "open double quote in a step" "$VALUE_LINE         name: \"a" "$FIRST_STEP"
+PLANT="      - run: exit 1
+        name: 'it''s a
+    env: b'
+        continue-on-error: true" refuses "open single quote in a step" "$VALUE_LINE         name: 'it''s a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b,
+    env: c}
+        continue-on-error: true' refuses "open bracket in a step" "$VALUE_LINE         env: {A: b," "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "}", B: [c],
+    env: d}
+        continue-on-error: true' refuses "open bracket behind closed values" "$VALUE_LINE         env: {A: \"}\"" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: [b]
+    env: c}
+        continue-on-error: true' refuses "open bracket behind an inner one" "$VALUE_LINE         env: {A: [b]" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b #}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment" "$VALUE_LINE         env: {A: b #}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "} #"
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a quoted text" "$VALUE_LINE         env: {A: \"} #\"" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - !!str "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind dash and tag" "$VALUE_LINE           - !!str \"a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          "k": &x "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a quoted key and an anchor" "$VALUE_LINE           \"k\": &x \"a" "$FIRST_STEP"
+PLANT='      - name: |
+          text
+        env: "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a text block" "$VALUE_LINE         env: \"a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - |
+            text
+          - "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a text block in a list" "$VALUE_LINE           - \"a" "$FIRST_STEP"
+
+# The column of a "?", a ":" or a "|" on its own does not tell how far its block reaches.
+UNREAD_LINE="jobs: unreadable value line:"
+PLANT='      - run: exit 1
+        env:
+          ?
+            |-
+              A
+          : "open
+    env: b"
+        continue-on-error: true' refuses "question mark on its own line" "$UNREAD_LINE           ?" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          ? A
+          : B: "open
+    env: b"
+        continue-on-error: true' refuses "key behind a question mark" "$UNREAD_LINE           ? A" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          : B: "open
+    env: b"
+        continue-on-error: true' refuses "mapping behind a colon" "$UNREAD_LINE           : B: \"open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          -
+            |-
+              A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "text block below a bare dash" "$UNREAD_LINE             |-" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          -
+            &x >-
+              A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "text block with an anchor below a bare dash" "$UNREAD_LINE             &x >-" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - ? A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "question mark behind a dash" "$UNREAD_LINE           - ? A" "$FIRST_STEP"
+
 EXCEPTION="exception \"release-e2e-map|Download the e2e suite report\": it must match one step without an anchor that sets continue-on-error"
 refuses "exception without the key" "$EXCEPTION" '!/^        continue-on-error: true$/'
 refuses "exception without its step" "$EXCEPTION" \
@@ -534,6 +632,9 @@ PLANT='      - name: Words only
         uses: docker://alpine
         with:
           continue-on-error: true
+          list:
+            - |
+              continue-on-error: true
       - run: |
           echo text
 
@@ -569,6 +670,11 @@ refuses_called() {
 refuses_called "called workflow: step with continue-on-error" \
   "job commits: continue-on-error hides a failed step from the job" \
   '{ print } /^      - name: Check the policy against its cases$/ { print "        continue-on-error: true" }'
+# The rule table does not list the jobs of a called workflow, so only the value rule stops this.
+refuses_called "called workflow: open quote that hides a job line" \
+  "jobs: a quoted or bracketed value must end in its line:         shell: \"a" \
+  '{ print } /^      - name: Check the policy against its cases$/ {
+     print "        shell: \"a"; print "  more:"; print "    env: b\""; print "        continue-on-error: true" }'
 refuses_called "called workflow: job with continue-on-error" \
   "job commits: continue-on-error hides its failure from the status job" \
   '{ print } /^  commits:$/ { print "    continue-on-error: true" }'
