@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -31,6 +32,7 @@ GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
 ESCAPE_RE = re.compile(r"\\.", re.DOTALL)
+COMMENT_LINES_RE = re.compile(r"(?<!\\\n)^(?:[ \t]*//[^\n]*\\\n)+", re.MULTILINE)
 TEST_CALL_RE = re.compile(r"^[ \t]*test\(", re.MULTILINE)
 FEATURE_TEST_RE = re.compile(r"^web/e2e/features/[^/]+\.test\.ts$")
 DEPS_RE = re.compile(r"^fix\(deps\)!?: ")
@@ -196,18 +198,24 @@ def has_test_call(content: str) -> bool:
     never has to tell a regex from a division. It refuses in doubt: `/*` counts as an open
     comment and a backtick as a template delimiter even inside a string, a regex or a line
     comment. An open `/*` refuses the calls after it. An odd number of backticks in the file
-    leaves every template border unknown, so none counts.
+    leaves every template border unknown, so none counts. A backslash at the end of a line
+    continues a string, but not a line that is only a `//` comment; after code on the same
+    line the two look alike, so the next line does not count.
     Known limits: an even number of backticks before template text that looks like a call
     (two stray ones, or a nested template), and a method named `test`.
     """
-    text = ESCAPE_RE.sub("  ", content)
+    kept_lines = COMMENT_LINES_RE.sub(lambda lines: lines[0].replace("\\\n", " \n"), content)
+    text = ESCAPE_RE.sub("  ", kept_lines)
     if text.count("`") % 2:
         return False
+    seen, backticks, opened, closed = 0, 0, -1, -1
     for call in TEST_CALL_RE.finditer(text):
-        before = text[: call.start()]
-        opened = before.rfind("/*")
-        in_comment = opened >= 0 and "*/" not in before[opened + 2 :]
-        if not in_comment and before.count("`") % 2 == 0:
+        start = call.start()
+        backticks += text.count("`", seen, start)
+        opened = max(opened, text.rfind("/*", seen, start))
+        closed = max(closed, text.rfind("*/", seen, start))
+        seen = start
+        if backticks % 2 == 0 and (opened < 0 or closed >= opened + 2):
             return True
     return False
 
@@ -737,6 +745,9 @@ SELF_TEST_CASES = (
 )
 
 
+# A scan that reads the text again for each line needs over 4 s here, one pass about 0.03 s.
+CALL_SCAN_LINES = 60_000
+CALL_SCAN_LIMIT_SECONDS = 1.0
 CALL_SCAN_CASES = (
     ("only a line-commented call", "// test('x', run);\n", 1),
     ("only a block-commented call", "/*\n test('x', run);\n*/\n", 1),
@@ -761,6 +772,11 @@ CALL_SCAN_CASES = (
     ("call after an escaped backtick regex", "const tick = /\\`/;\ntest('x', run);\n", 0),
     ("call after a division split over lines", "const r = total\n / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
     ("call after a division with a comment", "const r = total /* a\n */ / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
+    ("call after a comment line ending in a backslash", "// folder C:\\tmp\\\ntest('x', run);\n", 0),
+    ("call after two comment lines ending in a backslash", "// a\\\n// b\\\ntest('x', run);\n", 0),
+    ("call text in a string continued after a URL", "const a = 'http://a\\\ntest(';\n", 1),
+    ("call text in a string with a continued comment look-alike", "const a = 'x\\\n// b\\\ntest(';\n", 1),
+    ("call text in a template after a comment look-alike", "const a = `\n// b\\\ntest(`;\n", 1),
     ("call after a property named return", "const r = counts.return / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
 )
 SELF_TEST_CASES += tuple(
@@ -770,6 +786,16 @@ SELF_TEST_CASES += tuple(
     ], want_exit, "covered " if want_exit == 0 else "UNCOVERED ")
     for index, (label, body, want_exit) in enumerate(CALL_SCAN_CASES)
 )
+
+
+def check_call_scan_time() -> None:
+    """Verify that the scan of a long text stays linear in the number of call-like lines."""
+    content = "`\n" + "test('x', run);\n" * CALL_SCAN_LINES + "`\n"
+    begin = time.process_time()
+    found = has_test_call(content)
+    spent = time.process_time() - begin
+    if found or spent > CALL_SCAN_LIMIT_SECONDS:
+        raise SelfTestError(f"call scan of {CALL_SCAN_LINES} lines: found={found}, {spent:.2f} s CPU")
 
 
 COMMIT_ID_MARKER_CASES = (
@@ -933,8 +959,10 @@ def self_test() -> None:
                 check_path_change_case(root, name, source, destination, want_exit)
             except (CheckError, SelfTestError) as error:
                 raise SelfTestError(f"self-test '{name}': {error}") from error
+    check_call_scan_time()
     count = (
-        len(SELF_TEST_CASES)
+        1
+        + len(SELF_TEST_CASES)
         + len(COMMIT_ID_MARKER_CASES)
         + len(PATH_CHANGE_CASES)
         + exception_count
