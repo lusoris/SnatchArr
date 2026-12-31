@@ -501,11 +501,16 @@ PLANT='      - run: exit 0
 PLANT='      - run: exit 1
         env: &hidden {run: exit 1, continue-on-error: true}
       - *hidden' refuses "alias of a mapping that is no step" "$STEP_LINE" "$FIRST_STEP"
+ANCHOR_LINE="job trivy: the name of a step anchor may not stand again:"
 PLANT='      - &hidden
         run: exit 0
       - run: exit 0
         env: &hidden {run: exit 1, continue-on-error: true}
-      - *hidden' refuses "step anchor given to a mapping" "$STEP_LINE" "$FIRST_STEP"
+      - *hidden' refuses "step anchor given to a mapping" "$ANCHOR_LINE         env: &hidden {run" "$FIRST_STEP"
+refuses "step anchor given to the env of a job" "$ANCHOR_LINE     env: &stop-draft" \
+  '{ print } /^  trivy:$/ { print "    env: &stop-draft"; print "      A: b" }'
+refuses "step anchor given to an entry of runs-on" "$ANCHOR_LINE       - &stop-draft" \
+  '{ print } /^  trivy:$/ { print "    runs-on:"; print "      - &stop-draft"; print "        ubuntu-26.04" }'
 refuses "steps as a flow list" "$STEP_LINE     steps: [{run: exit 1, continue-on-error: true}]" \
   '/^  trivy:$/ { trivy = 1 } /^  [^ ]/ && !/^  trivy:$/ { trivy = 0 }
    trivy && /^    steps:$/ { print "    steps: [{run: exit 1, continue-on-error: true}]"; next }
@@ -513,7 +518,7 @@ refuses "steps as a flow list" "$STEP_LINE     steps: [{run: exit 1, continue-on
 
 # Some parsers let a quoted or bracketed value go on in any column. Its next line then passes
 # for a job or a job key, and the step key after it for text outside the steps.
-VALUE_LINE="jobs: a quoted or bracketed value must end in its line:"
+VALUE_LINE="jobs: quoted or bracketed value not read to its end:"
 PLANT='      - run: exit 1
         name: "a
     env: b"
@@ -538,6 +543,26 @@ PLANT='      - run: exit 1
         env: {A: b #}
     env: c}
         continue-on-error: true' refuses "bracket closed only in a comment" "$VALUE_LINE         env: {A: b #}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b,#}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind a comma" "$VALUE_LINE         env: {A: b,#}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: [#]
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind the opening bracket" "$VALUE_LINE         env: [#]" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "x",#}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind a quoted text" "$VALUE_LINE         env: {A: \"x\",#}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: [!<]> b}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a tag" "$VALUE_LINE         env: {A: [!<]> b}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: [a"[", b]
+    env: c]
+        continue-on-error: true' refuses "bracket opened inside a plain text with quotes" "$VALUE_LINE         env: [a\"[\", b]" "$FIRST_STEP"
 PLANT='      - run: exit 1
         env: {A: "} #"
     env: c}
@@ -609,6 +634,53 @@ PLANT='      - run: exit 1
     env: b"
         continue-on-error: true' refuses "question mark behind a dash" "$UNREAD_LINE           - ? A" "$FIRST_STEP"
 
+# A comment behind an anchor, a tag or a plain value opens no block, so the quote below it counts.
+PLANT='      - run: exit 1
+        env:
+          !!str # y: |
+                    "open
+    env: b"
+        continue-on-error: true' refuses "open quote behind a tag and a comment" "$VALUE_LINE                     \"open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          &x # y: |
+                    "open
+    env: b"
+        continue-on-error: true' refuses "open quote behind an anchor and a comment" "$VALUE_LINE                     \"open" "$FIRST_STEP"
+PLANT="      - run: exit 1
+        env:
+          !!str # y: |
+                    'open
+    env: b'
+        continue-on-error: true" refuses "open single quote behind a tag and a comment" "$VALUE_LINE                     'open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - a # y: |' refuses "text block in the comment of a plain value" "$UNREAD_LINE           - a # y: |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          k: |x' refuses "text block with unknown marks" "$UNREAD_LINE           k: |x" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          k: !<a> |' refuses "text block behind an unknown tag" "$UNREAD_LINE           k: !<a> |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          [a]: |' refuses "text block behind a bracketed key" "$UNREAD_LINE           [a]: |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: g++}' refuses "sign outside the plain characters" "$VALUE_LINE         env: {A: g++}" "$FIRST_STEP"
+
+# From "jobs:" on, the name of the key is refused in each line but a comment and the excepted step.
+WORD_LINE="jobs: continue-on-error may stand only on a comment line:"
+PLANT='      - uses: docker://alpine
+        with:
+          continue-on-error: true' refuses "continue-on-error as an input" "$WORD_LINE           continue-on-error: true" "$FIRST_STEP"
+PLANT='      - run: |
+          continue-on-error: true' refuses "continue-on-error in a script" "$WORD_LINE           continue-on-error: true" "$FIRST_STEP"
+PLANT='      - run: |
+          "continue\x2don-error": true' refuses "escape code in a script" \
+  "jobs: an escape code can spell a key:           \"continue\\x2don-error\": true" "$FIRST_STEP"
+PLANT='      - run: exit 0 # continue-on-error' refuses "continue-on-error behind a command" \
+  "$WORD_LINE       - run: exit 0 # continue-on-error" "$FIRST_STEP"
+
 EXCEPTION="exception \"release-e2e-map|Download the e2e suite report\": it must match one step without an anchor that sets continue-on-error"
 refuses "exception without the key" "$EXCEPTION" '!/^        continue-on-error: true$/'
 refuses "exception without its step" "$EXCEPTION" \
@@ -626,20 +698,27 @@ PLANT='      - name: Download the e2e suite report
         run: exit 1
         continue-on-error: true' refuses "step of the exception in another job" "$STEP" "$FIRST_STEP"
 
-# Words in a script, in a comment and in an input are no step key.
+# The name in a comment, and text that looks like a value in a script, are no step key.
 PLANT='      - name: Words only
         # continue-on-error: true
         uses: docker://alpine
         with:
-          continue-on-error: true
           list:
             - |
-              continue-on-error: true
+              text: "open
+            - # text: |
+              plain
+          more: >- # text
+            ? {open
       - run: |
-          echo text
+          echo "a
 
-          continue-on-error: true
-         continue-on-error: true
+          b: [
+         last"
+      - &build
+        name: Named step
+        run: make first &&build
+        env: &build-env {A: b}
       - *stop-draft' awk "$FIRST_STEP" "$WORKFLOW" > "$WORK/ci.yml"
 if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
   echo "FAIL continue-on-error as text: the planted edit changed nothing" >&2
@@ -672,7 +751,7 @@ refuses_called "called workflow: step with continue-on-error" \
   '{ print } /^      - name: Check the policy against its cases$/ { print "        continue-on-error: true" }'
 # The rule table does not list the jobs of a called workflow, so only the value rule stops this.
 refuses_called "called workflow: open quote that hides a job line" \
-  "jobs: a quoted or bracketed value must end in its line:         shell: \"a" \
+  "jobs: quoted or bracketed value not read to its end:         shell: \"a" \
   '{ print } /^      - name: Check the policy against its cases$/ {
      print "        shell: \"a"; print "  more:"; print "    env: b\""; print "        continue-on-error: true" }'
 refuses_called "called workflow: job with continue-on-error" \

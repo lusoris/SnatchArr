@@ -181,51 +181,55 @@ check_job_keys() {
   ' "$1" >&2
 }
 
-# check_values FILE: refuse a quoted or bracketed value that goes on in the next line. Some
-# parsers accept its next line in any column, so it could pass for a job or a job key here
-# and take the lines after it out of the step rules. The text of a | or > block is skipped.
-# A block must open behind its key or dash, or its base column is unknown. A key or value
-# behind a "?" or ":" of its own is refused for the same reason.
+# check_values FILE: refuse a quoted or bracketed value unless this rule reads it to its end in
+# its own line. Outside quotes only plain characters may stand between brackets, since parsers
+# differ on where # opens a comment. Some parsers accept its next line in any column, so it
+# could pass for a job or a job key here and take the lines after it out of the step rules. The
+# text of a | or > block is skipped. A block must open behind its key or dash, or its base
+# column is unknown. A key or value behind a "?" or ":" of its own is refused for the same
+# reason. Before a block only dashes, plain anchors and tags and one plain or quoted key may
+# stand, so a comment opens no block.
 check_values() {
   awk '
     function quoted(text) {
       if (match(text, /^"([^"\\]|\\.)*"/)) return RLENGTH
       return match(text, /^\047([^\047]|\047\047)*\047/) ? RLENGTH : 0
     }
-    # Length of the bracketed value that opens text, or 0 if it does not end in this line.
+    # Length of the bracketed value that opens text, or 0 if it is not read to its end here.
+    # A quoted text opens only behind "[", "{", "," or ": "; elsewhere a quote may be plain text.
     function bracketed(text,    i, char, size, depth, before) {
       for (i = 1; i <= length(text); i += size) {
         char = substr(text, i, 1); size = 1
-        if (char == "#" && before ~ / $/) return 0
         if (char ~ /["\047]/) {
           size = quoted(substr(text, i))
           if (!size || before !~ /([[{,]|: ) *$/) return 0
-        }
+        } else if (char !~ /[][{} A-Za-z0-9_.,:\/-]/) return 0
         if (char ~ /[[{]/) depth++
         if (char ~ /[]}]/ && --depth == 0) return i
         before = before char
       }
       return 0
     }
-    # Drop the first count characters of rest.
-    function skip(count) { rest = substr(rest, count + 1); at += count }
+    function skip(count) { rest = substr(rest, count + 1); at += count } # Drop count characters.
     # Read past dashes, anchors, tags and one key; base is the column a block must exceed.
     function ends_here(    size, keys, opened) {
       for (keys = 0; keys <= 1; keys++) {
-        while (match(rest, /^(-|[&!][^ ]*) +/)) {
+        while (match(rest, /^(-|[&!][A-Za-z0-9_!-]*) +/)) {
           if (rest ~ /^-/) { base = at; opened = 1 }
           skip(RLENGTH)
         }
-        if (rest ~ /^[?:]( |$)/ || (rest ~ /^[|>]/ && !keys && !opened)) { unread = 1; return 0 }
-        if (rest ~ /^[|>]/) { block = 1; return 1 }
+        if (rest ~ /^#/) return 1
+        block = (keys || opened) && rest ~ /^[|>][+-]?( +#.*| *)$/; if (block) return 1
+        if (rest ~ /^([|>]|[?:]( |$))/ || rest ~ /^[&!].*[^A-Za-z0-9_!-]/) { unread = 1; return 0 }
         if (rest ~ /^["\047[{]/) {
-          size = rest ~ /^["\047]/ ? quoted(rest) : bracketed(rest)
-          if (!size) return 0
+          size = rest ~ /^["\047]/ ? quoted(rest) : bracketed(rest); if (!size) return 0
           if (substr(rest, size + 1) ~ /^ *(#|$)/) return 1
           if (keys || substr(rest, size + 1) !~ /^ *:( |$)/) return 0
+          if (rest ~ /^[[{]/) { unread = 1; return 0 }
           base = at; skip(size)
         } else {
           if (keys || !match(rest, /:( |$)/)) return 1
+          if (rest !~ /^[A-Za-z0-9_.\/-]+ *:( |$)/) { unread = 1; return 0 }
           base = at; skip(RSTART - 1)
         }
         match(rest, /^ *: */); skip(RLENGTH)
@@ -236,11 +240,10 @@ check_values() {
     !in_jobs || /^ *$/ { next }
     { match($0, /^ */); at = RLENGTH; rest = substr($0, at + 1) }
     block && at > base { next }
-    { block = 0 }
+    { block = unread = 0 }
     /^ *#/ { next }
-    { unread = 0 }
     !ends_here() {
-      print "jobs: " (unread ? "unreadable value line: " : "a quoted or bracketed value must end in its line: ") $0
+      print "jobs: " (unread ? "unreadable value line: " : "quoted or bracketed value not read to its end: ") $0
       refused = 1
     }
     END { if (refused) exit 1 }
@@ -251,6 +254,9 @@ check_values() {
 # failed step from its job. A step key stands at column 8 or behind "      - ". Deeper lines
 # belong to the key above them. Each exception must match one step that sets the key and has
 # no anchor, so no other job can reuse it.
+# A second rule does not depend on columns: from "jobs:" on, the name of the key may stand only on
+# a comment line or as the key of an excepted step. An escape code that can spell it may stand
+# only on a comment line.
 check_steps() {
   EXCEPTIONS="$2" awk '
     BEGIN {
@@ -267,10 +273,14 @@ check_steps() {
     }
     /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^ *(#|$)/ { next }
+    /\\[xuU][0-9A-Fa-f]/ { refuse("jobs: an escape code can spell a key: " $0) }
+    index($0, "continue-on-error") { words[NR] = $0 }
     /^  [A-Za-z0-9_-]+:$/ { end_step(); job = substr($0, 3, length($0) - 3); in_steps = 0; next }
-    # An anchor that names a step must not name anything else later.
-    !/^      - &[A-Za-z0-9_-]+$/ {
-      for (label in anchors) if (index($0, "&" label)) unreadable()
+    # After an anchor on a step, only another step may set its name again, or an alias could name
+    # something else. The text of a script counts too. &&name and a longer name are no such anchor.
+    !(in_steps && /^      - &[A-Za-z0-9_-]+$/) {
+      for (label in anchors) if ($0 ~ ("(^|[^&])&" label "([^A-Za-z0-9_-]|$)"))
+        refuse("job " job ": the name of a step anchor may not stand again: " $0)
     }
     /^    [^ ]/ {
       end_step(); in_steps = ($0 == "    steps:")
@@ -292,10 +302,11 @@ check_steps() {
       if (key in seen) unreadable()
       seen[key] = 1
       if (key == "name") name = substr(line, 7)
-      if (key == "continue-on-error") hidden = 1
+      if (key == "continue-on-error") { hidden = 1; delete words[NR] }
     }
     END {
       end_step()
+      for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
       for (entry in allowed)
         if (named[entry] != 1 || used[entry] != 1)
           refuse("exception \"" entry "\": it must match one step without an anchor that sets continue-on-error")
