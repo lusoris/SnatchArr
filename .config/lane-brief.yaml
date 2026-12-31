@@ -18,16 +18,20 @@
 # follows it.
 # "prettier" counts before an option, a path, a dot or a file name wherever it stands. Before bare words
 # (prettier src, prettier lib tests) it counts only as a command: at the start of a line, after one of ; ( & | or
-# a backtick, or behind npx or exec, and only when the words run up to a line end or one of ; ) & | > or a
-# backtick (at most nine words). The word "than" makes it prose.
+# an opening backtick, or behind npx or exec, and only when the words run up to a line end or one of ; ) & | >
+# or a backtick (at most nine words). A backtick opens when the word touches it, or when a space or a line
+# start stands before it (before the first one of ``). After a closing one that follows a character, with a
+# space behind it ("`a.svelte` prettier without changes"), the word is prose. The word "than" makes it prose
+# as well.
 # The value of an assignment is plain characters, a quoted string, or a parenthesis with one nested level, such
 # as $(dirname $(pwd)). The checker refuses another form after a plain "=" (ASSIGNMENT_VALUE); "[=]" marks a
 # pattern that ends at the sign and holds no value.
 # A brief may not make the launcher return file .tmp/lane-return.md conditional ("if", "when", "unless",
-# "whether", "in case", "optional"). The condition may stand up to 120 characters before or after the name. It
-# also counts on the neighbouring line: up to 60 characters into the line after the name (the name at most 80
-# before the line end), or on the line before (at most 120 before the line end, the name at most 80 into its
-# line), unless the second of the two lines starts a list item, a heading, a table row or a code fence.
+# "whether", "in case", "optional"). A word right after a hyphen (git --no-optional-locks) is no condition. The
+# condition may stand up to 120 characters before or after the name. It also counts on the neighbouring line: up
+# to 60 characters into the line after the name (the name at most 80 before the line end), or on the line before
+# (at most 120 before the line end, the name at most 80 into its line), unless the second of the two lines
+# starts a list item, a heading, a table row or a code fence.
 # A condition counts only inside the sentence or clause that names the file: ". ", ": " and "; " end it. A colon
 # at the end of a condition line does not: "If you changed code:" governs the line below it.
 # The checker measures the search time at the runner's size cap and fails when it is over 50 ms and grew more
@@ -40,14 +44,14 @@ forbidden_by_stage:
     - '\bmake(?:[ \t]+-[^\s`]+){0,8}+[ \t]+\b(?:verify-all|[\w-]+-verify)\b'
     - '\b(?:praetorctl[ \t]+(?:audit|gate)|lefthook[ \t]+run|pre-commit[ \t]+run)\b'
     - '(?m)(?:^[ \t]*+(?:\$ )?+|(?:&&|\|\||[;(])\s*+)(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S{1,99}|\d+\w?)[ \t]+){0,9}+(?:[\w./-]*/)?g?make[ \t]*+(?:$|[);&|>]|\d>|(?:and|then)\b)'
-    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,120}?\b(?i:if|when|unless|whether|in case|optional\w*)\b|(?<!-)\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,120}?lane-return\.md'
+    - 'lane-return\.md(?:[^\n.:;]|[.:;]\S){0,120}(?<!-)\b(?i:if|when|unless|whether|in case|optional\w*)\b|(?<!-)\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,120}?lane-return\.md'
     - '(?<!\.)\b(?:ruff[ \t]+format|cargo[ \t]+fmt|go[ \t]+fmt|golangci-lint[ \t]+fmt|gofmt|gofumpt|goimports|rustfmt|shfmt(?![ \t]+--to-json))\b(?![.-][a-z])'
     - '(?m)(?<![\w.-])g?make(?:[ \t]++(?:(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test)|\w+(?:-\w+)+(?<!only|free|side))(?![\w-]))++[ \t]*+(?:$|[^\w\s]|\d|(?:and|then)\b)'
     - '\bprettier\b[^\n`]{0,80}?[ \t]-\S|(?<!\.)\b(?:yapf|autopep8|isort|clang-format|stylua|dprint[ \t]+fmt|deno[ \t]+fmt|biome[ \t]+format)\b(?![.-][a-z])|\bblack[ \t]+(?:-|\.|[\w./-]+(?:/|\.pyi?\b))'
     - '\b(?:pnpm|npm|yarn|bun)(?:[ \t]++-[\w-]++(?:[ \t=]++(?!(?:run|format)\b)[^\s`-]\S*+)?+){0,8}+[ \t]++(?:run[ \t]++(?:-[\w-]++[ \t]++){0,4}+)?+format\b'
-    - '(?m)\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*(?:/|\.[a-z]{2}))|-m[ \t]++black\b|(?:^[ \t]*|[;(&|`]\s*|(?:npx|exec)[ \t]+)prettier(?:[ \t]++(?!than\b)[\w-]++){1,9}+[ \t]*(?:$|[;)&|>`])'
-    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}(?<![.:;])\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,60}?\b(?i:if|when|unless|whether|in case|optional\w*)\b'
-    - '\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,120}:?\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,80}?lane-return\.md'
+    - '(?m)\bprettier[ \t]++(?:<|\.(?=[\s`/]|$)|[\w*.-]*(?:/|\.[a-z]{2}))|-m[ \t]++black\b|(?:^[ \t]*|[;(&|]\s*|`|(?<!\S)`+ +|(?:npx|exec)[ \t]+)prettier(?:[ \t]++(?!than\b)[\w-]++){1,9}+[ \t]*(?:$|[;)&|>`])'
+    - 'lane-return\.md\b(?:[^\n.:;]|[.:;]\S){0,80}(?<![.:;])\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,60}?(?<!-)\b(?i:if|when|unless|whether|in case|optional\w*)\b'
+    - '(?<!-)\b(?i:if|when|unless|whether|in case|optional\w*)\b(?:[^\n.:;]|[.:;]\S){0,120}:?\n[ \t]*+(?!(?:[-*+]|\d+[.)])[ \t]|[#|]|```)(?:[^\n.:;]|[.:;]\S){0,80}?lane-return\.md'
     - '(?m)\S=(?:[^\s&|;()"''=]|"[^"\n]*"|''[^''\n]*''|\((?:[^()\n]|\([^()\n]*\))*+\))*+\s++(?:(?:env|sudo|exec|time(?:out)?|nice|nohup|command|-[uC] +\S+|-\S+|\d+\w?)\s+){,9}+(?:\S*/)?g?make\s*(?:$|[);&|>]|\d>)'
     - '(?m)(?<![\w.-])g?make[ \t]+(?:-{1,2}\w|[A-Z_][A-Z\d_]*[=])|(?:^[ \t]*+(?:[-*+]|\d+[.)])[ \t]++(?:\[[ xX]] +)?+|(?<!not )(?<![Nn]ever )\b[Rr]un[ \t]++)g?make\s*(?:$|\d?[&>|]|[.,;](?!\S)|(?:and|then)\b)'
     - '(?<![\w.-])g?make(?:[ \t]++(?:all|build|check|dev|help|hooks|images|licences|lint|logos|setup|test|\w+(?:-\w+)+(?<!only|free|side)))++[ \t]++(?:to|in|on|or|with|for|before|after|first|locally)\b'

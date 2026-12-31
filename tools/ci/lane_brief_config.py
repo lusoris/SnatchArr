@@ -66,6 +66,27 @@ CASE_MAX_PATTERNS = 17
 MAX_CASES = 360
 # Targets read from the Makefile for the target cases.
 MAX_MAKE_TARGETS = 200
+# Rule heads with a meaning of their own (GNU make manual, "Special Built-in Target Names"), not checked as targets.
+SPECIAL_MAKE_TARGETS = frozenset(
+    (
+        ".DEFAULT",
+        ".DELETE_ON_ERROR",
+        ".EXPORT_ALL_VARIABLES",
+        ".IGNORE",
+        ".INTERMEDIATE",
+        ".LOW_RESOLUTION_TIME",
+        ".NOTINTERMEDIATE",
+        ".NOTPARALLEL",
+        ".ONESHELL",
+        ".PHONY",
+        ".POSIX",
+        ".PRECIOUS",
+        ".SECONDARY",
+        ".SECONDEXPANSION",
+        ".SILENT",
+        ".SUFFIXES",
+    )
+)
 MAX_PATTERN_LENGTH = 200
 MAX_TIMING_CASES = 38
 MAX_TIMING_LENGTHS = 2
@@ -241,11 +262,18 @@ def match_indexes(patterns: list[re.Pattern[str]], text: str) -> list[int]:
 
 
 def makefile_targets(text: str) -> list[str]:
-    """Return the explicit target names of a Makefile, each name of a rule that lists several."""
+    """Return the target names of a Makefile, each name of a rule that lists several, special targets left out.
+
+    Raise ValueError for a name with a character other than letters, digits and _ . / + -, such as a pattern
+    rule or a variable: the word a brief would write after make is not known then, so no pattern can be checked.
+    """
     joined = text.replace("\\\n", " ")
     heads = re.findall(r"(?m)^([^\s#:=][^#:=\n]*)::?(?![:=])", joined)
     words = {word for head in heads for word in head.split()}
-    names = sorted(word for word in words if re.fullmatch(r"[A-Za-z0-9][\w-]*", word))
+    names = sorted(words - SPECIAL_MAKE_TARGETS)
+    unreadable = [name for name in names if not re.fullmatch(r"[\w./+-]+", name)]
+    if unreadable:
+        raise ValueError(f"make target {unreadable[0]!r} cannot be checked")
     if not 0 < len(names) <= MAX_MAKE_TARGETS:
         raise ValueError(f"{len(names)} make targets, wanted 1 to {MAX_MAKE_TARGETS}")
     return names
@@ -784,6 +812,26 @@ def makefile_target_check(patterns: list[str]) -> int:
         passed = targets == ["frobnicate", "lint"] and bool(failures)
         passed = passed and all("frobnicate" in failure for failure in failures)
         print(f"{'ok   ' if passed else 'FAIL '} unknown Makefile target reported: {name}")
+        failed += int(not passed)
+    return failed + makefile_name_check(compiled)
+
+
+def makefile_name_check(compiled: dict[str, list[re.Pattern[str]]]) -> int:
+    """Prove a dotted or path target is reported, a special one left out and an unreadable one refused."""
+    failed = 0
+    for name in ("frob.nicate", "frob/nicate", ".frobnicate", "_frobnicate"):
+        targets = makefile_targets(f".PHONY: lint\n.ONESHELL:\nlint {name}: api-lint\n")
+        failures = makefile_failures(compiled, targets)
+        passed = targets == sorted(("lint", name)) and len(failures) == 3
+        passed = passed and all(name in failure for failure in failures)
+        print(f"{'ok   ' if passed else 'FAIL '} unknown Makefile target reported: {name}")
+        failed += int(not passed)
+    for name in ("%.o", "$(OUT)"):
+        try:
+            passed = not makefile_targets(f"lint {name}: api-lint\n")
+        except ValueError as err:
+            passed = repr(name) in str(err)
+        print(f"{'ok   ' if passed else 'FAIL '} Makefile target that cannot be checked refused: {name}")
         failed += int(not passed)
     return failed
 
