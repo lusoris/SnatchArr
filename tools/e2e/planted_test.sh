@@ -403,10 +403,15 @@ expect_wait_gone() {
 # check_wait_gone: a zombie counts as gone, a live process and one whose state cannot be read do not.
 check_wait_gone() {
     local holder zombie="" tries=0
-    # The sleep that replaces this shell never reaps the child, so the child stays a zombie.
-    bash -c 'sleep 0 & printf "%s\n" "$!" >"$1"; exec sleep 60' _ "$work/zombie.pid" &
+    # The sleep that replaces this shell never reaps the child, so the child stays a zombie. A shell could still reap
+    # it, so the child ends only after zombie.go exists, and that is written once ps shows the holder as sleep.
+    bash -c 'for ((i = 0; i < 60; i++)); do [ -e "$2" ] && break; sleep 1; done &
+        printf "%s\n" "$!" >"$1"; exec sleep 120' _ "$work/zombie.pid" "$work/zombie.go" &
     holder=$!
-    while [ "$tries" -lt 10 ] && ! { [ -s "$work/zombie.pid" ] && is_zombie "$(cat "$work/zombie.pid")"; }; do
+    while [ "$tries" -lt 50 ] && ! { [ -s "$work/zombie.pid" ] && is_zombie "$(cat "$work/zombie.pid")"; }; do
+        if [[ $(ps -o comm= -p "$holder" 2>/dev/null) == *sleep* ]]; then
+            : >"$work/zombie.go"
+        fi
         sleep 1
         tries=$((tries + 1))
     done

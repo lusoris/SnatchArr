@@ -111,6 +111,7 @@ def heredoc_end(lines: list[str], idx: int) -> int:
     """Return the index of the line that ends the last heredoc opened on line idx, or idx when none is ended.
 
     A shift such as `1 << bits` also looks like a start. It has no closing line, so it hides nothing.
+    Known limit: a start in quoted text or in a trailing comment is taken as real when a later line is only its word.
     """
     end = idx
     if lines[idx].lstrip().startswith("#"):

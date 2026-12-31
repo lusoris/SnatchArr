@@ -339,6 +339,21 @@ edit_54() {
     printf '%s\n' '' "cat >helper.sh <<'EOF'" 'inner() {' '    :' '}' 'EOF' >>lib.sh
 }
 
+# edit_55: two heredocs opened on one line with the same word end at two different lines.
+edit_55() {
+    printf '%s\n' '' 'paste /dev/fd/3 - 3<<A <<A' 'one' 'A' 'inner()' '{' 'A' >>lib.sh
+}
+
+# edit_56: a heredoc ends at the first line with its word, not at the end of a later heredoc.
+edit_56() {
+    printf '%s\n' '' 'cat <<EOF' 'one' 'EOF' 'between()' '{' '    :' '}' 'cat <<EOF' 'two' 'EOF' >>lib.sh
+}
+
+# edit_57: a heredoc start in the text of another heredoc opens nothing.
+edit_57() {
+    printf '%s\n' '' 'cat <<OUT' 'cat <<IN' 'OUT' 'after_nested()' '{' '    :' '}' 'IN' >>lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -393,6 +408,9 @@ expect "function after a shift without header refused" 1 "shell function after_s
 expect "text of a second heredoc is not a function" 0 "func_headers_check: ok (" edit_52
 expect "function after a heredoc start in a comment refused" 1 "shell function after_note has no header comment" edit_53
 expect "function of an embedded shell script without header refused" 1 "shell function inner has no header comment" edit_54
+expect "text of a second heredoc with the same word is not a function" 0 "func_headers_check: ok (" edit_55
+expect "function between two heredocs without header refused" 1 "shell function between has no header comment" edit_56
+expect "function after a nested heredoc start refused" 1 "shell function after_nested has no header comment" edit_57
 
 if [ "$failed" -ne 0 ]; then
     exit 1
