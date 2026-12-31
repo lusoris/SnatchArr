@@ -24,8 +24,8 @@ jobs:
     # sign-off for them. Only their pull requests from a branch in this repository skip the
     # check: a fork or any other bot account runs it (#1069). A bot/ branch is written by this
     # repository's own workflows (tools/ci/roadmap_refresh_pr.sh), which sign off every commit,
-    # so its pull request is checked like a person's (#1036). The status job's COMMITS_EXPECTED
-    # repeats this condition word for word (tools/ci/status.sh mirror).
+    # so its pull request is checked like a person's (#1036). The status job's allowed-skips
+    # repeats this condition word for word (tools/ci/status.sh).
     if: github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))
     # A called workflow cannot hold more than its caller grants.
     permissions:
@@ -61,8 +61,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: The aggregate rule refuses its planted cases
-        run: sh tools/ci/status_test.sh
+      - name: The status job matches the rule table, after its planted cases
+        run: sh tools/ci/status_test.sh && sh tools/ci/status.sh .github/workflows/ci.yml
       - name: The Security Scan issue step behaves on its planted cases
         run: sh tools/ci/security_issue_test.sh
       - name: The landing helper and the main commit check refuse their planted cases
@@ -1266,10 +1266,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: make release-closes-check
 
-  # The required check that stands for every job of this workflow. A job the change filter
-  # leaves out ends as skipped, and a skipped job satisfies a required check on its own, so this
-  # job reads every result (tools/ci/status.sh). A new job needs a line here and a rule there;
-  # the workflows job fails until both exist.
+  # The required check that stands for every job of this workflow. A skipped job satisfies a
+  # required check on its own, so this job passes every result in needs to re-actors/alls-green
+  # and allows a skip only when a job's condition is false. A new job needs a line in needs and a
+  # rule in tools/ci/status.sh; a job with a condition also needs a line in allowed-skips.
+  # re-actors/alls-green: BSD-3-Clause, https://github.com/re-actors/alls-green.
   status:
     name: CI success
     if: always()
@@ -1306,15 +1307,35 @@ jobs:
       - release-e2e-map
     runs-on: ubuntu-26.04
     timeout-minutes: 5
+    permissions: {}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Check every job result
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          # The condition of the commits job, word for word.
-          COMMITS_EXPECTED: ${{ github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/')) }}
-          # The release-please branch condition, word for word.
-          RELEASE_EXPECTED: ${{ startsWith(github.head_ref, 'release-please--') }}
-        run: sh tools/ci/status.sh
+        uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
+        with:
+          jobs: ${{ toJSON(needs) }}
+          allowed-skips: >-
+            ${{ !(github.event_name == 'pull_request' && !(github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["renovate[bot]","snatcharr-release[bot]"]'), github.event.pull_request.user.login) && !startsWith(github.head_ref, 'bot/'))) && 'commits,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'api-lint,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'api-test,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'api-security,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'api-openapi,' || '' }}
+            ${{ !(needs.changes.outputs.metadata_proxy == 'true') && 'metadata-proxy,' || '' }}
+            ${{ !(needs.changes.outputs.worker == 'true') && 'worker,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true') && 'e2e,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true' || needs.changes.outputs.worker == 'true' || needs.changes.outputs.proto == 'true' || needs.changes.outputs.web == 'true' || needs.changes.outputs.deploy == 'true') && 'image-smoke,' || '' }}
+            ${{ !(needs.changes.outputs.deploy == 'true') && 'dev-compose,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'dlclients-live,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'arr-forceimport-live,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true') && 'arr-pushtitle-live,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true' || needs.changes.outputs.web == 'true') && 'integrations-live,' || '' }}
+            ${{ !(needs.changes.outputs.web == 'true') && 'web,' || '' }}
+            ${{ !(needs.changes.outputs.api == 'true' || needs.changes.outputs.web == 'true' || startsWith(github.head_ref, 'release-please--')) && 'web-e2e-api,' || '' }}
+            ${{ !(needs.changes.outputs.web == 'true') && 'web-visual,' || '' }}
+            ${{ !(needs.changes.outputs.proto == 'true') && 'proto,' || '' }}
+            ${{ !(needs.changes.outputs.deploy == 'true') && 'deploy,' || '' }}
+            ${{ !(needs.changes.outputs.contracts == 'true') && 'contracts,' || '' }}
+            ${{ !(needs.changes.outputs.governance == 'true') && 'governance,' || '' }}
+            ${{ !(needs.changes.outputs.docs == 'true') && 'docs,' || '' }}
+            ${{ !(needs.changes.outputs.licences == 'true') && 'licences,' || '' }}
+            ${{ !(needs.changes.outputs.logos == 'true') && 'logos,' || '' }}
+            ${{ !(startsWith(github.head_ref, 'release-please--')) && 'release-e2e-map,' || '' }}

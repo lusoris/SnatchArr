@@ -661,7 +661,7 @@ func testQueueResourceNotFound(t *testing.T, f *mcpFixture, token string) {
 func testPromptArgValidation(t *testing.T, f *mcpFixture, token string) {
 	t.Helper()
 	noArgs := getPromptRPC(t, f, token, "why_not_snatched", nil)
-	if noArgs.Error == nil || !strings.Contains(noArgs.Error.Message, "missing required argument instance_id") {
+	if noArgs.Error == nil || !strings.Contains(noArgs.Error.Message, `missing required argument "instance_id"`) {
 		t.Fatalf("noArgs error = %+v, want missing instance_id", noArgs.Error)
 	}
 
@@ -676,7 +676,7 @@ func testPromptArgValidation(t *testing.T, f *mcpFixture, token string) {
 	missingItem := getPromptRPC(t, f, token, "why_not_snatched", map[string]any{
 		"instance_id": uuid.New().String(),
 	})
-	if missingItem.Error == nil || !strings.Contains(missingItem.Error.Message, "missing required argument item") {
+	if missingItem.Error == nil || !strings.Contains(missingItem.Error.Message, `missing required argument "item"`) {
 		t.Fatalf("missingItem error = %+v, want missing item", missingItem.Error)
 	}
 }
