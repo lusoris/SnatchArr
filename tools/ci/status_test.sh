@@ -730,10 +730,10 @@ check_case "continue-on-error as text" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   continue-on-error as text"
 
-# refuses_called NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, the workflow it calls is edited.
 CALLED=.github/workflows/commit-policy.yml
 mkdir -p "$WORK/tree/.github/workflows"
 cp "$WORKFLOW" "$WORK/tree/.github/workflows/ci.yml"
+# refuses_called NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, the workflow it calls is edited.
 refuses_called() {
   awk "$3" "$HERE/../../$CALLED" > "$WORK/tree/$CALLED"
   if cmp -s "$HERE/../../$CALLED" "$WORK/tree/$CALLED"; then

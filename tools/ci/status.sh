@@ -264,7 +264,9 @@ check_steps() {
       for (i = 1; i <= count; i++) allowed[entries[i]] = 1
     }
     function refuse(message) { print message; refused = 1 }
+    # unreadable: refuse the current line, whose shape the check does not know.
     function unreadable() { refuse("job " job ": unreadable step line: " $0) }
+    # end_step: judge the step that ends here, then clear what is known about it.
     function end_step(    entry) {
       entry = job "|" name
       if (entry in allowed) { named[entry]++; used[entry] += (hidden && !shared) }
@@ -305,6 +307,7 @@ check_steps() {
       if (key == "continue-on-error") { hidden = 1; delete words[NR] }
     }
     END {
+      # The last step ends with the file.
       end_step()
       for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
       for (entry in allowed)
