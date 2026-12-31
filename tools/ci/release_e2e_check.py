@@ -5,14 +5,15 @@
 Every non-merge `feat` or `fix` commit between the previous `v*` tag and HEAD must
 either add or modify a `web/e2e/features/*.test.ts` file in its own diff, or be
 named by a `covers: ... #N` line in a `web/e2e/features/*.test.ts` file at HEAD
-that contains at least one `test(` call outside comments and string literals. A `fix(deps)` commit or a fix touching only
+in which at least one line starts with a `test(` call (see has_test_call). A `fix(deps)` commit or a fix touching only
 tools/release/, tools/ci/, docs/ or an allowed lockfile counts as covered by the
 suite only when the Playwright JSON report of the full web e2e suite shows every
 configured project passed on the release head commit.
 Exceptions in tools/ci/release_e2e_exceptions.json match the full commit id and
 the PR number of the commit subject; `"pr": null` declares a subject without one.
 They count through their expiry date; stale exceptions fail the gate.
-A no-PR commit may be covered by a `covers:` line containing its full 40-hex commit id as a standalone hexadecimal token.
+A no-PR commit may be covered by a `covers:` line containing its full 40-hex commit id,
+in either letter case, as a standalone hexadecimal token.
 """
 
 import argparse
@@ -29,23 +30,8 @@ from pathlib import Path
 GIT_TIMEOUT_SECONDS = 60
 COUNTED_RE = re.compile(r"^(feat|fix)(\([^)]*\))?!?: ")
 PR_NUMBER_RE = re.compile(r"\(#([0-9]+)\)")
-# Linear tokens: comments and strings precede slash classification. The bounded
-# scanner treats templates (including interpolations) as opaque, not parsed code.
-# Regex literals start at a line boundary or after REGEX_PREFIXES; identifiers,
-# numbers, ')' and ']' make '/' division. This is a lexical heuristic, not a TS
-# parser. Unterminated literals end at their line boundary (templates: EOF).
-TOKEN_RE = re.compile(
-    r"(?P<comment>//[^\r\n]*|/\*.*?(?:\*/|\Z))"
-    r"""|(?P<literal>'(?:\\.|[^'\\\r\n])*(?:'|(?=[\r\n]|\Z))"""
-    r'''|"(?:\\.|[^"\\\r\n])*(?:"|(?=[\r\n]|\Z))'''
-    r"|`(?:\\.|[^`\\])*(?:`|\Z)|\\.)"
-    r"|(?P<word>[$\w]+)|(?P<space>\s+)|(?P<code>.)",
-    re.DOTALL,
-)
-REGEX_PREFIXES = frozenset((
-    "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", ">",
-    "return", "typeof", "case",
-))
+ESCAPE_RE = re.compile(r"\\.", re.DOTALL)
+TEST_CALL_RE = re.compile(r"^[ \t]*test\(", re.MULTILINE)
 FEATURE_TEST_RE = re.compile(r"^web/e2e/features/[^/]+\.test\.ts$")
 DEPS_RE = re.compile(r"^fix\(deps\)!?: ")
 NO_SUITE_REPORT = "no full e2e suite report"
@@ -203,74 +189,31 @@ def default_base_tag(repository: Path) -> str:
     return tag
 
 
-def regex_flags_end(content: str, start: int) -> int:
-    """Consume optional ASCII flags without examining any subsequent code."""
-    for index in range(start, len(content)):
-        if content[index] not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ":
-            return index
-    return len(content)
+def has_test_call(content: str) -> bool:
+    """Report whether a line starts with a `test(` call outside comments and templates.
 
-
-def regex_literal_end(content: str, start: int) -> int:
-    """Consume a regex once, respecting escapes, classes with slashes, and newlines."""
-    escaped = False
-    in_class = False
-    for index in range(start + 1, len(content)):
-        char = content[index]
-        if char in "\r\n":
-            return index
-        if escaped:
-            escaped = False
-        elif char == "\\":
-            escaped = True
-        elif char == "[":
-            in_class = True
-        elif char == "]":
-            in_class = False
-        elif char == "/" and not in_class:
-            return regex_flags_end(content, index + 1)
-    return len(content)
-
-
-def regex_context(token: str, previous: bool) -> bool:
-    """Allow regex at a new line or after a declared expression prefix."""
-    if token.isspace():
-        return previous or "\n" in token or "\r" in token
-    return token in REGEX_PREFIXES
-
-
-def code_without_literals(content: str) -> str:
-    """Mask comments, strings and context-sensitive regex tokens in bounded linear work."""
-    parts: list[str] = []
-    position = 0
-    regex_allowed = True
-    for _ in range(len(content)):
-        if position == len(content):
-            break
-        match = TOKEN_RE.match(content, position)
-        if match is None:
-            raise CheckError(f"cannot scan TypeScript at offset {position}")
-        token = match.group()
-        if match.lastgroup == "comment":
-            regex_allowed = regex_allowed or "\n" in token
-            parts.append(" ")
-        elif match.lastgroup == "literal":
-            regex_allowed = False
-            parts.append(" ")
-        elif token == "/" and regex_allowed:
-            position = regex_literal_end(content, position)
-            regex_allowed = False
-            parts.append(" ")
-            continue
-        else:
-            parts.append(token)
-            regex_allowed = regex_context(token, regex_allowed)
-        position = match.end()
-    return "".join(parts)
+    Formatted test files start each call on its own line, so this reads no other form and
+    never has to tell a regex from a division. It refuses in doubt: `/*` counts as an open
+    comment and a backtick as a template delimiter even inside a string, a regex or a line
+    comment. An open `/*` refuses the calls after it. An odd number of backticks in the file
+    leaves every template border unknown, so none counts.
+    Known limits: an even number of backticks before template text that looks like a call
+    (two stray ones, or a nested template), and a method named `test`.
+    """
+    text = ESCAPE_RE.sub("  ", content)
+    if text.count("`") % 2:
+        return False
+    for call in TEST_CALL_RE.finditer(text):
+        before = text[: call.start()]
+        opened = before.rfind("/*")
+        in_comment = opened >= 0 and "*/" not in before[opened + 2 :]
+        if not in_comment and before.count("`") % 2 == 0:
+            return True
+    return False
 
 
 def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list[str]]]:
-    """Return (path, covers_Fragments) for head feature tests that call test(."""
+    """Return (path, covers_Fragments) for head feature tests with a test( line."""
     listing = run_git(repository, "ls-tree", "--name-only", head, "--", "web/e2e/features/")
     paths = sorted(
         line.strip()
@@ -280,7 +223,7 @@ def load_head_feature_tests(repository: Path, head: str) -> list[tuple[str, list
     loaded: list[tuple[str, list[str]]] = []
     for path in paths:
         content = run_git(repository, "show", f"{head}:{path}")
-        if "test(" not in code_without_literals(content):
+        if not has_test_call(content):
             continue
         covers = [
             line.split("covers:", 1)[1]
@@ -325,9 +268,9 @@ def find_covering_commit_file(
     sha: str, feature_tests: list[tuple[str, list[str]]]
 ) -> str | None:
     """Return the first feature test file naming the full SHA as a hex token."""
-    token_re = re.compile(rf"(?<![0-9a-fA-F]){re.escape(sha)}(?![0-9a-fA-F])")
+    marker_re = re.compile(rf"(?<![0-9a-f]){re.escape(sha)}(?![0-9a-f])", re.IGNORECASE)
     for path, covers_lines in feature_tests:
-        if any(token_re.search(line) for line in covers_lines):
+        if any(marker_re.search(line) for line in covers_lines):
             return path
     return None
 
@@ -601,7 +544,10 @@ def commit_id_marker_case(
     marker = {
         "full": sha,
         "prefix": sha[:12],
+        "upper": sha.upper(),
         "embedded": f"0{sha}0",
+        "hex_before": f"A{sha.upper()}",
+        "hex_after": f"{sha.upper()}A",
     }[marker_form]
     path = "web/e2e/features/commit-marker.test.ts"
     write_commit(
@@ -794,16 +740,28 @@ SELF_TEST_CASES = (
 CALL_SCAN_CASES = (
     ("only a line-commented call", "// test('x', run);\n", 1),
     ("only a block-commented call", "/*\n test('x', run);\n*/\n", 1),
-    ("real call after a URL string", "const u = 'http://127.0.0.1'; test('x', run);\n", 0),
+    ("block comment opened as /*/", "/*/\ntest('x', run);\n/* end */\n", 1),
+    ("call in the second block comment", "/* a */\n/*\ntest('x', run);\n*/\n", 1),
+    ("block comment opened after code", "run(); /*\ntest('x', run);\n*/\n", 1),
     ("call text only in strings", "const a = 'test(', b = \"test(\", c = `\ntest(`;\n", 1),
-    ("real call after a backtick regex", "const backtick = /`/; test('backtick', async () => { expect('`').toMatch(backtick); });\n", 0),
-    ("real call after a quote regex", "const quotes = /['\"]/; test('quotes', run);\n", 0),
-    ("real call after a slash and backtick class", "const chars = /[/`]/g; test('chars', run);\n", 0),
-    ("call text only in a regex", r"const pattern = /test\(/;" + "\n", 1),
-    ("division around a string with call text", "const x = a / b; const text = 'test('; const y = c / d;\n", 1),
-    ("real call on the line after division", "const x = a / b;\ntest('division', run);\n", 0),
-    ("real call between two divisions on one line", "const x = a / b; test('division', run); const y = c / d;\n", 0),
-    ("real call after a regex with an escaped slash and a backtick", "const tick = /\\/`/; test('tick', run);\n", 0),
+    ("call text only in a continued string", "const a = 'x\\\ntest(';\n", 1),
+    ("call text in a template after a backtick regex", "const tick = /`/; const a = `\ntest(`;\n", 1),
+    ("call text in a template after an escaped backtick", "const a = `\\`\ntest(`;\n", 1),
+    ("call text only in a regex", "const pattern = /test\\(/;\n", 1),
+    ("another function with the same ending", "latest('x', run);\n", 1),
+    ("only a modified call", "test.skip('x', run);\n", 1),
+    ("call that does not start its line", "const x = 1; test('x', run);\n", 1),
+    ("call at the start of the file's code", "test('x', run);\n", 0),
+    ("indented call in a describe block", "test.describe('d', () => {\n\ttest('x', run);\n});\n", 0),
+    ("call after a closed comment and template", "/* a */\nconst a = `b`;\ntest('x', run);\n", 0),
+    ("call between two comments", "/* a */\ntest('x', run);\n/* b */\n", 0),
+    ("call after a commented call", "/*\ntest('a', run);\n*/\ntest('x', run);\n", 0),
+    ("call after a URL string", "const u = 'http://127.0.0.1';\ntest('x', run);\n", 0),
+    ("call after a quote regex", "const quotes = /['\"]/;\ntest('x', run);\n", 0),
+    ("call after an escaped backtick regex", "const tick = /\\`/;\ntest('x', run);\n", 0),
+    ("call after a division split over lines", "const r = total\n / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
+    ("call after a division with a comment", "const r = total /* a\n */ / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
+    ("call after a property named return", "const r = counts.return / 2;\ntest('x', run);\nconst o = 4 / 2;\n", 0),
 )
 SELF_TEST_CASES += tuple(
     (label, f"call_scan_{index}", [
@@ -817,8 +775,12 @@ SELF_TEST_CASES += tuple(
 COMMIT_ID_MARKER_CASES = (
     ("full commit id marker", "feat(api): add endpoint", "full", 0),
     ("12-hex prefix marker", "feat(api): add endpoint", "prefix", 1),
+    ("uppercase commit id marker", "feat(api): add endpoint", "upper", 0),
     ("embedded commit id marker", "feat(api): add endpoint", "embedded", 1),
+    ("commit id marker after a hex digit", "feat(api): add endpoint", "hex_before", 1),
+    ("commit id marker before a hex digit", "feat(api): add endpoint", "hex_after", 1),
     ("PR commit id marker", "feat(api): add endpoint (#15)", "full", 1),
+    ("uppercase PR commit id marker", "feat(api): add endpoint (#15)", "upper", 1),
 )
 
 
