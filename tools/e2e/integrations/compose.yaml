@@ -47,7 +47,7 @@ services:
 
   prowlarr:
     <<: *linuxserver
-    image: ghcr.io/hotio/prowlarr:release@sha256:6d23297ebdf904c20548cde38f9af15b363604e5f1963221e5266668f7bcceb7
+    image: ghcr.io/hotio/prowlarr:release@sha256:765ab0a24e7d8751758f31b53ee1930017a744b31fca4fc28ef1888ae569df3f
     environment:
       <<: *env
       PROWLARR__AUTH__APIKEY: ${PROWLARR_API_KEY:-}
@@ -69,18 +69,18 @@ services:
 
   seerr:
     <<: *linuxserver
-    image: ghcr.io/hotio/seerr:release@sha256:c9dfe0aab635d1af5a5de3ae5dc5d0a654b5c50251ba3acec5a1064566ae7aee
+    image: ghcr.io/hotio/seerr:release@sha256:33d0148d1ea3c2b2b64798c759f244d30ac5c168fcf05fcdd52cf6c76232e7a3
     volumes: ["${INTEGRATIONS_CONFIG_DIR:-/tmp}/seerr:/config"]
     ports: ["127.0.0.1:${SEERR_PORT:-18308}:5055"]
 
   sabnzbd:
     <<: *linuxserver
-    image: lscr.io/linuxserver/sabnzbd:5.2.0@sha256:361b58afad0cd626c467b70ee96380e8d06b7770146d5013271245fa3cc9590a
+    image: lscr.io/linuxserver/sabnzbd:5.2.1@sha256:dfadf85afbfbc13e93454e6f281cfdfc0ede61f91430274c095d35905862466b
     ports: ["127.0.0.1:${SABNZBD_PORT:-18309}:8080"]
 
   qbittorrent:
     <<: *linuxserver
-    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:5f60c84225b8798b5e5d80773b5f9788858062ae925984be76718bea912f32a7
+    image: docker.io/linuxserver/qbittorrent:5.3.2@sha256:868760f6cfd3c2c5ecb759ddf95767f054cd2d04a4bae5bc5968274b171c6754
     environment:
       <<: *env
       WEBUI_PORT: ${QBITTORRENT_PORT:-18310}
