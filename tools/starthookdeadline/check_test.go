@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/tools/go/packages"
@@ -344,27 +345,33 @@ func TestAwaitScanPrefersEndedContext(t *testing.T) {
 	}
 }
 
-// TestAwaitScanEndsWithoutResult covers a scan that never finishes: the ended context alone ends
-// the wait, so blocked scan I/O cannot hold Scan past the deadline of the caller. The goroutine that
-// runs the scan may still live until its read returns.
+// TestAwaitScanEndsWithoutResult covers a scan that never finishes and a context that ends while
+// the wait runs: the ended context alone ends the wait, so blocked scan I/O cannot hold Scan past
+// the deadline of the caller. The goroutine that runs the scan may still live until its read
+// returns.
 func TestAwaitScanEndsWithoutResult(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	ended := make(chan error, 1)
-	never := make(chan scanResult)
-	go func() {
-		_, err := awaitScan(ctx, "root", never)
-		ended <- err
-	}()
-	select {
-	case err := <-ended:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("awaitScan() err = %v, want context.Canceled", err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		never := make(chan scanResult)
+		ended := make(chan error, 1)
+		go func() {
+			_, err := awaitScan(ctx, "root", never)
+			ended <- err
+		}()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-ended:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("awaitScan() err = %v, want context.Canceled", err)
+			}
+		default:
+			close(never)
+			t.Fatal("awaitScan() still waits after its context ended")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("awaitScan() still waits after its context ended")
-	}
+	})
 }
 
 // TestDedupe covers the key: a repeat of file, line, column and message is dropped, a second
