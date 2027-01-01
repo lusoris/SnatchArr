@@ -432,15 +432,7 @@ edit_69() {
 
 # edit_70: a real heredoc beside arithmetic expansion still hides its content.
 edit_70() {
-    cat >>lib.sh <<'CASE'
-
-cat <<EOF $((1 << 2))
-inner()
-{
-    :
-}
-EOF
-CASE
+    printf '%s\n' '' "cat <<EOF \$((1 << 2))" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
 }
 
 # edit_71: a quoted let arithmetic shift cannot hide a following function.
@@ -450,14 +442,7 @@ edit_71() {
 
 # edit_72: a same-line brace identifies a shell function inside a non-script heredoc.
 edit_72() {
-    cat >>lib.sh <<'CASE'
-
-cat <<EOF
-inner() {
-    :
-}
-EOF
-CASE
+    printf '%s\n' '' 'cat <<EOF' 'inner() {' '    :' '}' 'EOF' >>lib.sh
 }
 
 # edit_73: a body-only edit before a pipe-closed function is refused.
@@ -514,6 +499,40 @@ edit_80() {
     printf '%s\n' '' 'undoc_fd_file() {' '    :' '} 2>/dev/null' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
     git add lib.sh && git commit -q -m fd-file-close-next
     sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_81: a body-only edit before a redirection to a named descriptor is refused.
+edit_81() {
+    printf '%s\n' '' 'undoc_named() {' '    echo old_named' '} {fd}>out' '' '# next documented.' 'next_doc() {' '    :' '}' >>lib.sh
+    git add lib.sh && git commit -q -m named-close
+    sed_edit 's/old_named/changed_named/' lib.sh
+}
+
+# edit_82: a documented function after a redirection to a named descriptor is not blamed.
+edit_82() {
+    printf '%s\n' '' 'undoc_named() {' '    :' '} {fd}>out' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m named-close-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_83: the command of a heredoc is joined from continued lines.
+edit_83() {
+    printf '%s\n' '' "ssh h $backslash" "  bash -s $backslash" '  <<EOF' 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
+}
+
+# edit_heredoc: $heredoc_command opens a heredoc whose text defines inner with the brace on the next line.
+edit_heredoc() {
+    printf '%s\n' '' "$heredoc_command" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
+}
+
+# expect_heredocs KIND WANT_STATUS WANT_TEXT COMMAND...: check the same heredoc text behind each COMMAND.
+expect_heredocs() {
+    local kind=$1 want=$2 text=$3 number=0
+    shift 3
+    for heredoc_command in "$@"; do
+        number=$((number + 1))
+        expect "$kind heredoc $number: $heredoc_command" "$want" "$text" edit_heredoc
+    done
 }
 
 expect "untouched bare function passes" 0 "ok (" edit_1
@@ -596,6 +615,21 @@ expect "body-only edit before fd-redirected function refused" 1 "shell function 
 expect "documented function after fd-redirected function passes" 0 "func_headers_check: ok (" edit_78
 expect "body-only edit before fd-file-redirected function refused" 1 "shell function undoc_fd_file has no header comment" edit_79
 expect "documented function after fd-file-redirected function passes" 0 "func_headers_check: ok (" edit_80
+expect "body-only edit before named-descriptor redirect refused" 1 "shell function undoc_named has no header comment" edit_81
+expect "documented function after named-descriptor redirect passes" 0 "func_headers_check: ok (" edit_82
+expect "heredoc command on continued lines refused" 1 "shell function inner has no header comment" edit_83
+
+# shellcheck disable=SC2016 # the commands are text of the checked file
+expect_heredocs shell 1 "shell function inner has no header comment" \
+    '/bin/bash <<EOF' '/usr/bin/env bash <<EOF' 'env bash <<EOF' '"$BASH" <<EOF' 'dash <<EOF' 'fish <<EOF' 'tcsh <<EOF' 'sudo bash <<EOF' \
+    'timeout 5 bash <<EOF' 'PLANT=1 bash <<EOF' 'if ! bash <<EOF' '(bash <<EOF' 'x=$(bash <<EOF' 'ssh h bash <<EOF' \
+    "ssh h 'bash -s' <<EOF" 'docker exec -i c sh <<EOF' 'docker exec -i node sh <<EOF' 'cat <<EOF | bash' \
+    'tee x.sh <<EOF' 'tee -a "$work/ps" <<EOF' 'cat >"$work/x y.sh" <<EOF' 'cat >"$(dirname "$0")/run.sh" <<EOF' \
+    'cat >"$work/stub-bin/ps" <<EOF' "cat >'pre push' <<EOF" 'cat >"$hook" <<EOF' 'cat <<EOF >helper.bash' 'cat <<EOF >>helper'
+# shellcheck disable=SC2016 # the commands are text of the checked file
+expect_heredocs text 0 "func_headers_check: ok (" \
+    'cat <<EOF' 'cat <<EOF >&2' 'cat 2>/dev/null <<EOF' 'cat >notes.txt <<EOF' 'cat >"$work/x y.json" <<EOF' \
+    'cat >"$work/a.py" <<EOF' 'python3 - "$work/x.sh" <<EOF' 'awk -f- x <<EOF >out' 'psql "$dsn" <<EOF'
 
 if [ "$failed" -ne 0 ]; then
     exit 1

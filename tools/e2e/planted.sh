@@ -128,6 +128,9 @@ bounded_signal() {
 # bounded records timeout's PID (the process group ID) and sends KILL to the whole group before
 # returning. If the direct child exits on TERM, timeout returns 124 and the group receives KILL
 # immediately.
+# The keeper proves that the recorded group still exists. It waits 30 seconds past the last signal
+# of timeout, so slow ps calls in bounded_signal still find it. It ends earlier by end-of-file when
+# bounded closes the FIFO.
 bounded() {
     local name=$1 status=0
     shift
@@ -144,7 +147,7 @@ bounded() {
             keeper=$!; printf "%s\n" "$PPID" >"$1"; printf "%s\n" "$keeper" >"$2";
             if [ -n "${PLANTED_KEEPER_PID_FILE:-}" ]; then cp "$2" "$PLANTED_KEEPER_PID_FILE"; fi
             exec 8<&- 9>&-; shift 4; exec "$@"' \
-        planted "$bounded_group_file" "$bounded_keeper_file" "$bounded_fifo" "$((seconds + grace + 1))" "$@" || status=$?
+        planted "$bounded_group_file" "$bounded_keeper_file" "$bounded_fifo" "$((seconds + grace + 30))" "$@" || status=$?
     if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then
         bounded_signal "$bounded_group_file" "$bounded_keeper_file"
         echo "planted: $name of $script did not end within ${seconds}s" >&2

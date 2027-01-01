@@ -20,12 +20,21 @@ fi
 # HANG_CLEAN=1 sleep past the bound, PLANT=hangchild spawns a TERM-ignoring child that holds
 # stdout open before hanging itself, PLANT=labelled, spaced, traceback, gotest, gobuild, gosetup,
 # slashlabel, and gomod print reasons followed by container noise, and PLANT=hanglabelled prints a
-# reason before hanging. The clean run passes.
+# reason before hanging. PLANT=fds tells whether a descriptor of the keeper reached the script. The
+# clean run passes.
 cat >"$work/check.sh" <<'SCRIPT'
 case "${PLANT:-}" in
 bad) echo "refused bad" >&2; exit 1 ;;
 quiet) exit 0 ;;
 hang) sleep 120 ;;
+fds)
+    if { : <&8; } 2>/dev/null || { : >&9; } 2>/dev/null; then
+        echo "keeper descriptor open" >&2
+    else
+        echo "keeper descriptors closed" >&2
+    fi
+    exit 1
+    ;;
 hangchild)
     trap '' TERM
     bash -c 'trap "" TERM; i=0; while [ "$i" -lt 40 ]; do sleep 1; i=$((i + 1)); done' &
@@ -535,6 +544,7 @@ fi
 expect "refused plant, clean pass" 0 "planted case bad refused: refused bad" -- "bad:refused bad"
 expect "a plant that passes is refused" 1 "case quiet passed" -- "quiet:anything"
 expect "a wrong message is refused" 1 "failed without 'other text'" -- "bad:other text"
+expect "a case inherits no keeper descriptor" 0 "refused: keeper descriptors closed" -- "fds:keeper descriptors closed"
 expect "a hung planted case ends at the bound" 1 "case hang of $work/check.sh did not end within 2s" -- "hang:never"
 expect "a hung clean run ends at the bound" 1 "clean run of $work/check.sh did not end within 2s" HANG_CLEAN=1 -- "bad:refused bad"
 # A script that reports through compose_lib.sh fail() prints "<label>: <reason>"; a wrong
@@ -570,6 +580,13 @@ expect "a hung case keeps its reason line" 1 "check: the hang reason" -- "hangla
 expect_hangchild "a hung grandchild ignoring TERM ends under uutils-like timeout" 1 \
     PATH="$work/stub-bin:$PATH"
 expect_hangchild "a hung grandchild ignoring TERM ends under host timeout" 0
+# Each ps call takes a second, so the checks before the group signal outlast the grace of 1 second.
+mkdir "$work/slow-bin"
+real_ps=$(command -v ps)
+printf '%s\n' '#!/usr/bin/env bash' 'sleep 1' "exec '$real_ps' \"\$@\"" >"$work/slow-bin/ps"
+chmod +x "$work/slow-bin/ps"
+expect_hangchild "a hung grandchild ignoring TERM ends though ps is slow" 1 \
+    PATH="$work/slow-bin:$work/stub-bin:$PATH"
 expect_group_text "" "unreadable or empty group file /" "" "an empty group file is reported on stderr"
 expect_group_text 0 "invalid process group" ""
 expect_group_text 1 "invalid process group '1'" "" "process group 1 is refused without signalling"
@@ -598,6 +615,24 @@ chmod +x "$work/stub-bin/ps"
 expect_group_text 2 "process group 2 was already gone" "-s KILL -- -2" "live keeper permits group signal" 12345
 expect_group_text 4194305 "process group 4194305 was already gone" "-s KILL -- -4194305"
 expect_group_text 2 "process group 2 was already gone" "" "gone keeper prevents group signal" 12345 stub 0
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+case "${2-}" in
+pid=) printf '%s\n' "${4-12345}" ;;
+stat=) printf '%s\n' S ;;
+pgid=) [ "${4-}" = "${STUB_KEEPER_FILE_TEXT:-99999999}" ] && printf '%s\n' 5 || printf '%s\n' 3 ;;
+esac
+STUB
+expect_group_text 2 "process group 2 was already gone" "" "keeper in another group prevents group signal" 12345
+cat >"$work/stub-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+case "${2-}" in
+pid=) printf '%s\n' "${4-12345}" ;;
+stat=) printf '%s\n' Z+ ;;
+pgid=) [ "${4-}" = "${STUB_KEEPER_FILE_TEXT:-99999999}" ] && printf '%s\n' "${STUB_PGID:-2}" || printf '%s\n' 3 ;;
+esac
+STUB
+expect_group_text 2 "process group 2 was already gone" "" "ended keeper not yet reaped prevents group signal" 12345
 cat >"$work/stub-bin/ps" <<'STUB'
 #!/usr/bin/env bash
 case "${2-}" in

@@ -31,6 +31,11 @@ HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)[
 ARITHMETIC = re.compile(r"\$\(\(.*?\)\)|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1")
 # A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
+# Evidence on the command line that opens a heredoc: a shell name, a shell file, an output file, another interpreter.
+SHELL_WORD = re.compile(r"(?<![\w.-])(?:bash|dash|ksh|zsh|ash|sh|fish|tcsh|csh|yash|mksh)(?![\w-])", re.IGNORECASE)
+SHELL_FILE = re.compile(r"\.(?:sh|bash)(?![\w-])")
+OUTPUT_FILE = re.compile(r"""(?:>>|>\|?|\btee\s+(?:-a\s+)?)\s*(?!&|/dev/)("[^"]*"|'[^']*'|[^\s;|&<>"']+)""")
+OTHER_INTERPRETER = re.compile(r"(?<![\w-])(?:python[0-9.]*|perl|ruby|node|awk|jq|psql|sqlite3)(?![\w-])")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
 ESCAPE_MAP = {
@@ -140,7 +145,7 @@ def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
         last = heredoc_end(lines, j)
         line = lines[j]
         at_indent = re.match(
-            rf"^{re.escape(indent)}{re.escape(token)}(?=\s*(?:$|;|[<>#|&]|\d+\s*[<>]))", line
+            rf"^{re.escape(indent)}{re.escape(token)}(?=\s*(?:$|;|[<>#|&]|(?:\d+|\{{\w+\}})\s*[<>]))", line
         )
         inline = j == body_line and shell_inline_close(line, indent, kind, token)
         if at_indent or inline:
@@ -193,6 +198,31 @@ def shell_function_has_body(lines: list[str], idx: int) -> bool:
     return bool(shell_function_body_kind(lines, idx))
 
 
+def joined_command(lines: list[str], idx: int) -> str:
+    """Return line idx with the lines before it that continue into it by a final backslash."""
+    parts = [lines[idx]]
+    for line in reversed(lines[:idx]):
+        if not line.endswith("\\"):
+            break
+        parts.insert(0, line.removesuffix("\\"))
+    return " ".join(parts)
+
+
+def heredoc_is_shell(command: str) -> bool:
+    """Report whether the command line that opens a heredoc shows its text to be a shell script.
+
+    A shell name, a shell file or an output file without a suffix shows it. Another interpreter that reads the
+    heredoc decides against it, unless a shell name stands beside it.
+    Known limit: text that is only printed or stored in a variable counts as no shell script.
+    """
+    reader = re.split(r"[;|&]", command.split("<<", 1)[0])[-1]
+    if OTHER_INTERPRETER.search(reader) and not SHELL_WORD.search(reader):
+        return False
+    if SHELL_WORD.search(command) or SHELL_FILE.search(command):
+        return True
+    return any("." not in target.strip("\"'").rsplit("/", 1)[-1] for target in OUTPUT_FILE.findall(command))
+
+
 def heredoc_shell_lines(lines: list[str]) -> tuple[set[int], set[int]]:
     """Return heredoc lines and those whose command evidence identifies shell-script content."""
     inside: set[int] = set()
@@ -201,11 +231,8 @@ def heredoc_shell_lines(lines: list[str]) -> tuple[set[int], set[int]]:
     while idx < len(lines):
         end = heredoc_end(lines, idx)
         if end > idx:
-            command = lines[idx]
-            shell_target = bool(re.search(r">\s*['\"]?[^\s;<>\"']+\.(?:sh|bash)['\"]?(?:\s|$|>)", command))
-            shell_command = bool(re.search(r"(?:^|[;&|]\s*)(?:bash|sh)(?:\s|$)", command))
             inside.update(range(idx + 1, end + 1))
-            if shell_target or shell_command:
+            if heredoc_is_shell(joined_command(lines, idx)):
                 shell_script.update(range(idx + 1, end))
             idx = end
         idx += 1
