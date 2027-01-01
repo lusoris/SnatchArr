@@ -5,7 +5,7 @@
 # Unit tests for tools/e2e/live_lib.sh: fail() caller prefix formatting and exit code,
 # answers() against reachable and closed endpoints with bounded timeout, free_port()
 # allocation and exhaustion bounds, qbit_password() retrieval, add_image() parsing, and
-# distinct_ports() against a shared port.
+# distinct_ports() against shared and invalid ports.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

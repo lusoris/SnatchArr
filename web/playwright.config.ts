@@ -51,8 +51,9 @@ const servedProject = {
 	}
 };
 
-// Feature tests that write shared settings or a shared module switch run one at a time in
-// features-settings; a new writer belongs in this list.
+// Feature tests that PUT /api/v1/settings, which replaces the whole object, or that switch the
+// library_processing module run one at a time in features-settings. Adult tests stay out of this
+// list: features-adult runs them.
 const settingsWriters =
 	/(^|\/)features\/(559-instance-priority|854-mcp-config|883-mcp-schema-enums|940-notify-update-keeps-config|943-update-keeps-optional|1172-user-agent-setting|1356-library-processing-rules)\.test\.ts/;
 

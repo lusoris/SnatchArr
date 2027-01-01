@@ -54,9 +54,9 @@ free_port() {
     echo "$port"
 }
 
-# distinct_ports NAME=PORT...: fails when two names share a port, and names both.
+# distinct_ports NAME=PORT...: fails for invalid ports or when two names share a port, and names both.
 distinct_ports() {
-    local pair port port_number earlier_index index
+    local pair port port_number earlier_port index
     local -a port_numbers=() port_names=()
     for pair in "$@"; do
         port=${pair#*=}
@@ -67,8 +67,8 @@ distinct_ports() {
         [ "$port_number" -ge 1 ] && [ "$port_number" -le 65535 ] ||
             fail "invalid port in $pair (expected 1..65535)"
         index=0
-        for earlier_index in "${port_numbers[@]}"; do
-            [ "$earlier_index" -ne "$port_number" ] ||
+        for earlier_port in ${port_numbers[@]+"${port_numbers[@]}"}; do
+            [ "$earlier_port" -ne "$port_number" ] ||
                 fail "port $port_number is chosen for both ${port_names[$index]} and ${pair%%=*}"
             index=$((index + 1))
         done
