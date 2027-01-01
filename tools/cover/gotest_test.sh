@@ -65,7 +65,7 @@ fi
 check_jobs() {
   want="$1"
   shift
-  (unset API_TEST_PARALLEL; env MAKEFLAGS='' "$@" make -C "$HERE/../.." --no-print-directory -n api-cover) > "$tmp/recipe"
+  (unset API_TEST_PARALLEL; env MAKEFLAGS='' GNUMAKEFLAGS='' "$@" make -C "$HERE/../.." --no-print-directory -n api-cover) > "$tmp/recipe"
   if ! grep -Fq -- "gotest.sh tmp/cover-test.log -- go test -p=$want " "$tmp/recipe"; then
     echo "FAIL api-cover: missing package limit $want" >&2
     failed=1
@@ -141,7 +141,8 @@ EOF
   chmod +x "$stub_path"
 }
 
-# check_fallback runs status-controlled nproc and getconf stubs.
+# check_fallback runs /bin/sh with only the stub directory on PATH.
+# An absent nproc_status omits the nproc stub; other statuses control its exit.
 check_fallback() {
   want="$1"
   name="$2"
@@ -150,10 +151,12 @@ check_fallback() {
   getconf_value="$5"
   getconf_status="$6"
   mkdir -p "$tmp/$name"
-  write_stub "$tmp/$name/nproc" "$nproc_value" "$nproc_status"
+  if [ "$nproc_status" != absent ]; then
+    write_stub "$tmp/$name/nproc" "$nproc_value" "$nproc_status"
+  fi
   write_stub "$tmp/$name/getconf" "$getconf_value" "$getconf_status" _NPROCESSORS_ONLN
   got=0
-  out=$(unset GOMAXPROCS; PATH="$tmp/$name:$PATH" sh "$HERE/test_parallel.sh" 2>"$tmp/$name.err") || got=$?
+  out=$(unset GOMAXPROCS; PATH="$tmp/$name" /bin/sh "$HERE/test_parallel.sh" 2>"$tmp/$name.err") || got=$?
   if [ "$got" -ne 0 ] || [ "$out" != "$want" ]; then
     echo "FAIL $name: exit $got, output '$out', want '$want'" >&2
     failed=1
@@ -162,17 +165,26 @@ check_fallback() {
   fi
 }
 check_fallback 6 getconf-fallback 9 1 6 0
+check_fallback 6 nproc-absent 9 absent 6 0
+check_fallback 6 nproc-junk abc 0 6 0
+check_fallback 6 nproc-zero 0 0 6 0
 check_fallback 1 cpu-fallback-failure 9 1 invalid 0
 check_fallback 1 cpu-fallback-status 9 1 9 1
-for name in cpu-fallback-failure cpu-fallback-status; do
-  if ! grep -Fq 'CPU count unavailable' "$tmp/$name.err"; then
-    echo "FAIL $name: missing stderr diagnostic" >&2
+for file in "$tmp"/*.err; do
+  out=$(cat "$file"; printf '.')
+  want='.'
+  case "$file" in
+    "$tmp"/cpu-fallback-*) want=$(printf '%s\n.' 'test_parallel.sh: CPU count unavailable; using 1') ;;
+  esac
+  if [ "$out" != "$want" ]; then
+    echo "FAIL $file: stderr '${out%.}', want '${want%.}'" >&2
     failed=1
   fi
 done
 
 # The api-verify shared test recipe uses the same package limit.
-if ! grep -Fq "env GOFLAGS=\"\$\$(go env GOFLAGS) -p=\$(API_TEST_PARALLEL)\"" "$HERE/../../Makefile"; then
+tab=$(printf '\t')
+if ! grep -Fxq "${tab}env GOFLAGS=\"\$\$(go env GOFLAGS) -p=\$(API_TEST_PARALLEL)\" \$(MAKE) -C api -f \"\$(GOLUSORIS_SHARED)\" test" "$HERE/../../Makefile"; then
   echo 'FAIL api-verify-race: missing shared test parallelism' >&2
   failed=1
 else
@@ -184,7 +196,7 @@ cat > "$tmp/bin/nproc" <<'EOF'
 #!/bin/sh
 printf '%s\n' 4
 EOF
-(unset GOMAXPROCS API_TEST_PARALLEL; env MAKEFLAGS='' PATH="$tmp/bin:$PATH" make -C "$HERE/../.." --no-print-directory -n api-cover) > "$tmp/default-recipe"
+(unset GOMAXPROCS API_TEST_PARALLEL; env MAKEFLAGS='' GNUMAKEFLAGS='' PATH="$tmp/bin:$PATH" make -C "$HERE/../.." --no-print-directory -n api-cover) > "$tmp/default-recipe"
 if ! grep -Fq -- 'gotest.sh tmp/cover-test.log -- go test -p=4 ' "$tmp/default-recipe"; then
   echo 'FAIL api-cover-default: missing package limit 4' >&2
   failed=1

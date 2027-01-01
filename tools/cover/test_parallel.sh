@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Use valid GOMAXPROCS as given, else CPUs this process may use; never exceed 16.
+# Print the package limit: a valid GOMAXPROCS, else the CPU count of nproc, else of getconf; never above 16.
 
 set -eu
 
