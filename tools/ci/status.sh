@@ -5,9 +5,12 @@
 # Check the complete "CI success" job against the rule table below.
 # Check its dependencies, their conditions and their first steps separately.
 #
-#   tools/ci/status.sh WORKFLOW
+#   tools/ci/status.sh [--root DIR] WORKFLOW
 #
-# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, cat, cut, grep and sort.
+# Called workflows and local actions are read below DIR, by default the repository of this
+# script, so the result does not depend on the current directory.
+#
+# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, cat, cut, dirname, grep and sort.
 set -eu
 
 # One job per line with what selects it: "always", "commits" (the condition of job commits),
@@ -46,9 +49,35 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
-# Steps that may set continue-on-error, one "job|step name" per line. Without the suite report
-# the next step of that job fails for each fix(deps) commit and names it.
-STEP_EXCEPTIONS='release-e2e-map|Download the e2e suite report'
+# A uses: value that is read to its end in its own line: a path in this repository without a
+# ".." part, or another action. A comment may follow.
+READABLE_USES='^([.](/[A-Za-z0-9_.-]*[A-Za-z0-9_-])+|[A-Za-z0-9][^ ]*)( +#.*)?$'
+
+# Most levels of local actions that call each other, as on GitHub.
+ACTION_LEVELS=10
+
+# excepted_steps: the one step that may set continue-on-error, behind the name of its job and
+# followed by the next step. Without the suite report that next step fails for each fix(deps)
+# commit and names it. Both must stand word for word, so no other command can take the name and
+# the next step cannot be switched off. Comments, blank lines and the pin may differ.
+excepted_steps() {
+  cat <<'EOF'
+release-e2e-map
+      - name: Download the e2e suite report
+        continue-on-error: true
+        uses: actions/download-artifact@PIN
+        with:
+          name: e2e-report-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/suite
+      - name: Check that every release feat/fix maps to an e2e test
+        env:
+          RELEASE_E2E_SUITE_REPORT: ${{ runner.temp }}/suite/e2e-report.json
+          RELEASE_E2E_SUITE_COMMIT: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --tags --force
+          make release-e2e-check
+EOF
+}
 
 # Keep only the first line number. Only grep exit 1 means no match.
 check_ascii() {
@@ -250,29 +279,48 @@ check_values() {
   ' "$1" >&2
 }
 
-# check_steps FILE EXCEPTIONS: read each step key and refuse continue-on-error, which hides a
+# STEP_RECORDS: the awk functions of check_steps that keep each step and judge the exception.
+# They call refuse of check_steps.
+STEP_RECORDS='
+  # end_step: keep the step that ends here, then clear what is known about it.
+  function end_step() {
+    if (text != "") { steps++; owner[steps] = job; texts[steps] = text; hides[steps] = hidden }
+    text = key = ""; hidden = 0; split("", seen)
+  }
+  # folded: LINE with a full action pin and its comment as a marker.
+  function folded(line,    pin) {
+    if (line !~ /^      (- |  )uses: [^ ]+@/) return line
+    pin = substr(line, index(line, "@") + 1)
+    sub(/ # [^ ]+$/, "", pin)
+    if (length(pin) != 40 || pin !~ /^[0-9a-f]+$/) return line
+    return substr(line, 1, index(line, "@")) "PIN"
+  }
+  # judge_steps: accept continue-on-error only on the excepted step before its next step.
+  function judge_steps(    i, both, used) {
+    for (i = 1; i <= steps; i++) {
+      if (!hides[i]) continue
+      both = owner[i] "\n" texts[i] (owner[i + 1] == owner[i] ? texts[i + 1] : "")
+      if (both == ENVIRON["EXCEPTION"] "\n") used++
+      else refuse("job " owner[i] ": continue-on-error hides a failed step from the job")
+    }
+    if (ENVIRON["EXCEPTION"] != "" && used != 1)
+      refuse("the excepted step and its next step must stand once, word for word as in tools/ci/status.sh")
+  }
+'
+
+# check_steps FILE EXCEPTION: read each step key and refuse continue-on-error, which hides a
 # failed step from its job. A step key stands at column 8 or behind "      - ". Deeper lines
-# belong to the key above them. Each exception must match one step that sets the key and has
-# no anchor, so no other job can reuse it.
+# belong to the key above them. A step that sets the key must stand with its job and the next
+# step as in EXCEPTION, and EXCEPTION must stand once. An anchor changes that text, so no other
+# job can reuse the step.
 # A second rule does not depend on columns: from "jobs:" on, the name of the key may stand only on
 # a comment line or as the key of an excepted step. An escape code that can spell it may stand
 # only on a comment line.
 check_steps() {
-  EXCEPTIONS="$2" awk '
-    BEGIN {
-      count = split(ENVIRON["EXCEPTIONS"], entries, "\n")
-      for (i = 1; i <= count; i++) allowed[entries[i]] = 1
-    }
+  EXCEPTION="$2" READABLE_USES="$READABLE_USES" awk "$STEP_RECORDS"'
     function refuse(message) { print message; refused = 1 }
     # unreadable: refuse the current line, whose shape the check does not know.
     function unreadable() { refuse("job " job ": unreadable step line: " $0) }
-    # end_step: judge the step that ends here, then clear what is known about it.
-    function end_step(    entry) {
-      entry = job "|" name
-      if (entry in allowed) { named[entry]++; used[entry] += (hidden && !shared) }
-      else if (hidden) refuse("job " job ": continue-on-error hides a failed step from the job")
-      name = key = ""; hidden = shared = 0; split("", seen)
-    }
     /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^ *(#|$)/ { next }
     /\\[xuU][0-9A-Fa-f]/ { refuse("jobs: an escape code can spell a key: " $0) }
@@ -290,9 +338,10 @@ check_steps() {
       next
     }
     !in_steps { next }
-    /^         / { if (key == "") unreadable(); next }
     /^      - / { end_step(); in_step = 1 }
-    /^      - &[A-Za-z0-9_-]+$/ { anchors[substr($0, 10)] = shared = 1; next }
+    { text = text folded($0) "\n" }
+    /^         / { if (key == "" || key == "uses") unreadable(); next }
+    /^      - &[A-Za-z0-9_-]+$/ { anchors[substr($0, 10)] = 1; next }
     /^      - \*[A-Za-z0-9_-]+$/ {
       if (!(substr($0, 10) in anchors)) unreadable()
       in_step = 0
@@ -303,16 +352,13 @@ check_steps() {
       line = substr($0, 9); key = substr(line, 1, index(line, ":") - 1)
       if (key in seen) unreadable()
       seen[key] = 1
-      if (key == "name") name = substr(line, 7)
+      if (key == "uses" && substr(line, 7) !~ ENVIRON["READABLE_USES"]) unreadable()
       if (key == "continue-on-error") { hidden = 1; delete words[NR] }
     }
     END {
       # The last step ends with the file.
-      end_step()
+      end_step(); judge_steps()
       for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
-      for (entry in allowed)
-        if (named[entry] != 1 || used[entry] != 1)
-          refuse("exception \"" entry "\": it must match one step without an anchor that sets continue-on-error")
       if (refused) exit 1
     }
   ' "$1" >&2
@@ -328,6 +374,11 @@ called_workflows() {
     { print "jobs: unreadable called workflow: " $0 | "cat >&2"; refused = 1 }
     END { if (refused) exit 1 }
   ' "$1"
+}
+
+# prefixed NAME: standard input with NAME in front of each line.
+prefixed() {
+  NAME="$1" awk '{ print ENVIRON["NAME"] ": " $0 }'
 }
 
 # check_called_file FILE: a called workflow keeps the layout, header, job and step rules. A
@@ -355,14 +406,97 @@ check_called() {
   [ -n "$called" ] || return 0
   called_rc=0
   while read -r called_file; do
-    if ! called_errors="$(check_called_file "$called_file" 2>&1)"; then
-      printf '%s: %s\n' "$called_file" "$called_errors" >&2
+    if ! called_errors="$(check_called_file "$ROOT/$called_file" 2>&1)"; then
+      printf '%s\n' "$called_errors" | prefixed "$called_file" >&2
       called_rc=1
     fi
   done <<EOF
 $called
 EOF
   return "$called_rc"
+}
+
+# local_actions FILE START: the actions of this repository that FILE uses. START matches the text
+# before such a path.
+local_actions() {
+  START="$2" awk '
+    match($0, ENVIRON["START"]) && substr($0, RLENGTH + 1) ~ /^[.]\// {
+      path = substr($0, RLENGTH + 1); sub(/ .*/, "", path); print path
+    }
+  ' "$1"
+}
+
+# check_action_file FILE: a local action must not hide a failed step either. Its layout is free,
+# so this rule does not depend on columns: continue-on-error may stand only on a comment line,
+# and the word uses only there or as the key of a readable value. A key that may be spelled
+# another way is refused.
+check_action_file() {
+  if [ ! -r "$1" ]; then
+    echo "cannot read the local action" >&2
+    return 1
+  fi
+  check_ascii "$1" || return 1
+  READABLE_USES="$READABLE_USES" awk '
+    # refuse: print MESSAGE with the current line.
+    function refuse(message) { print message ": " $0; refused = 1 }
+    /^ *(#|$)/ { next }
+    { match($0, /^ *(- )?/) }
+    column && RLENGTH > column { refuse("the value of uses goes on") }
+    { column = 0 }
+    index($0, "continue-on-error") { refuse("continue-on-error may stand only on a comment line") }
+    /\\[xuU][0-9A-Fa-f]/ || /[^ ]\\$/ || /^ *(- +)*[?]( |$)/ { refuse("a key may be spelled here") }
+    !/(^|[^A-Za-z0-9_-])uses([^A-Za-z0-9_-]|$)/ { next }
+    substr($0, RLENGTH + 1, 6) == "uses: " && substr($0, RLENGTH + 7) ~ ENVIRON["READABLE_USES"] {
+      column = RLENGTH
+      next
+    }
+    { refuse("unreadable uses line") }
+    END { if (refused) exit 1 }
+  ' "$1" >&2
+}
+
+# workflow_actions FILE: the local actions in the steps of FILE and of the workflows it calls.
+workflow_actions() {
+  local_actions "$1" '^      (- |  )uses: '
+  called_workflows "$1" 2>/dev/null | while read -r called_file; do
+    [ ! -r "$ROOT/$called_file" ] || local_actions "$ROOT/$called_file" '^      (- |  )uses: '
+  done
+}
+
+# check_actions FILE: check each local action that FILE reaches, also through other local actions.
+check_actions() {
+  todo="$(workflow_actions "$1" | sort -u)"
+  checked=""
+  actions_rc=0
+  level=0
+  while [ -n "$todo" ]; do
+    level=$((level + 1))
+    if [ "$level" -gt "$ACTION_LEVELS" ]; then
+      echo "local actions call each other more than $ACTION_LEVELS levels deep" >&2
+      return 1
+    fi
+    found=""
+    while read -r action; do
+      action_file="${action#./}/action.yml"
+      if ! action_errors="$(check_action_file "$ROOT/$action_file" 2>&1)"; then
+        printf '%s\n' "$action_errors" | prefixed "$action_file" >&2
+        actions_rc=1
+        continue
+      fi
+      found="$found
+$(local_actions "$ROOT/$action_file" '^ *(- )?uses: ')"
+    done <<EOF
+$todo
+EOF
+    checked="$checked
+$todo"
+    # Read each action once, so actions that call each other end the loop too.
+    todo="$(printf '%s\n' "$found" | CHECKED="$checked" awk '
+      BEGIN { count = split(ENVIRON["CHECKED"], paths, "\n"); for (i = 1; i <= count; i++) seen[paths[i]] = 1 }
+      $0 != "" && !seen[$0]++
+    ')"
+  done
+  return "$actions_rc"
 }
 
 # status_needs FILE: the jobs the status job needs, one per line.
@@ -379,12 +513,12 @@ status_needs() {
 
 # first_steps FILE: "<job>|<name of its first step>" per job of the workflow.
 first_steps() {
-  awk '
+  ROOT="$ROOT" awk '
     /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^#/ { next }
     /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_steps = 0; seen = 0; next }
     job != "" && !seen && /^    uses: \.\// {
-      file = substr($0, 13)
+      file = ENVIRON["ROOT"] "/" substr($0, 13)
       while ((getline line < file) > 0) {
         if (line ~ /^      - /) {
           step = line; sub(/^      - (name: )?/, "", step)
@@ -573,8 +707,9 @@ check_workflow() {
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
   check_values "$file" || wf_rc=1
-  check_steps "$file" "$STEP_EXCEPTIONS" || wf_rc=1
+  check_steps "$file" "$(excepted_steps)" || wf_rc=1
   check_called "$file" || wf_rc=1
+  check_actions "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then
     echo "job commits: has no if condition" >&2
     wf_rc=1
@@ -595,9 +730,15 @@ check_workflow() {
   return "$wf_rc"
 }
 
+ROOT="$(dirname "$0")/../.."
+if [ "$#" -eq 3 ] && [ "$1" = --root ]; then
+  ROOT="$2"
+  shift 2
+fi
+
 case "$#:${1:-}" in
   1:-* | 1:)
-    echo "usage: ${0##*/} WORKFLOW" >&2
+    echo "usage: ${0##*/} [--root DIR] WORKFLOW" >&2
     exit 2
     ;;
   1:*)
@@ -608,7 +749,7 @@ case "$#:${1:-}" in
     check_workflow "$1"
     ;;
   *)
-    echo "usage: ${0##*/} WORKFLOW" >&2
+    echo "usage: ${0##*/} [--root DIR] WORKFLOW" >&2
     exit 2
     ;;
 esac

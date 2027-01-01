@@ -7,13 +7,14 @@
 #   tools/ci/status_test.sh
 #
 # Exit status: 0 every case behaved as recorded, 1 otherwise.
-# Needs awk, cmp, cp, dirname, mkdir, mktemp, rm, sh and the programs used by status.sh.
+# Needs awk, cmp, cp, dirname, grep, mkdir, mktemp, rm, sh and the programs used by status.sh.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh disable=SC1091
 . "$HERE/test_lib.sh"
-WORKFLOW="$HERE/../../.github/workflows/ci.yml"
+ROOT="$(cd "$HERE/../.." && pwd)"
+WORKFLOW="$ROOT/.github/workflows/ci.yml"
 STATUS_SH="${STATUS_SH:-$HERE/status.sh}"
 # Some cases change the directory, so a relative override is made absolute here.
 case "$STATUS_SH" in
@@ -46,14 +47,14 @@ refuses() {
     exit 1
   fi
   got=0
-  out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+  out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
   check_case "$1" 1 "$got" "$2" "$out" "refused without"
   refused=$((refused + 1))
   echo "ok   $1"
 }
 
 clean_rc=0
-clean_out="$(sh "$STATUS_SH" "$WORKFLOW" 2>&1)" || clean_rc=$?
+clean_out="$(sh "$STATUS_SH" --root "$ROOT" "$WORKFLOW" 2>&1)" || clean_rc=$?
 check_case "the CI workflow matches the rule table" 0 "$clean_rc" "matches the rule table" "$clean_out"
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
@@ -69,7 +70,7 @@ awk '
   END { print ""; print "  # Other jobs"; printf "%s", other }
 ' "$WORKFLOW" > "$WORK/ci.yml"
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "status before another job without a pin comment" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   status before another job without a pin comment"
@@ -80,7 +81,7 @@ if cmp -s "$WORK/ci.yml" "$WORK/comment.yml"; then
   exit 1
 fi
 got=0
-out="$(sh "$STATUS_SH" "$WORK/comment.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/comment.yml" 2>&1)" || got=$?
 check_case "column 0 comment between jobs" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   column 0 comment between jobs"
@@ -92,7 +93,7 @@ if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
   exit 1
 fi
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "matrix after a distinct name" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   matrix after a distinct name"
@@ -166,7 +167,7 @@ on: # events
   pull_request:
     types: [opened, synchronize] # events' awk "$REPLACE_HEADER" "$WORKFLOW" > "$WORK/ci.yml"
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "header with comments and lists" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   header with comments and lists"
@@ -686,22 +687,57 @@ PLANT='      - run: |
 PLANT='      - run: exit 0 # continue-on-error' refuses "continue-on-error behind a command" \
   "$WORD_LINE       - run: exit 0 # continue-on-error" "$FIRST_STEP"
 
-EXCEPTION="exception \"release-e2e-map|Download the e2e suite report\": it must match one step without an anchor that sets continue-on-error"
+EXCEPTION="the excepted step and its next step must stand once, word for word as in tools/ci/status.sh"
+HIDES="job release-e2e-map: continue-on-error hides a failed step from the job"
 refuses "exception without the key" "$EXCEPTION" '!/^        continue-on-error: true$/'
 refuses "exception without its step" "$EXCEPTION" \
   '{ sub(/^      - name: Download the e2e suite report$/, "      - name: Other"); print }'
-refuses "another step takes the key of the exception" \
-  "job release-e2e-map: continue-on-error hides a failed step from the job" \
+refuses "another step takes the key of the exception" "$HIDES" \
   '/^        continue-on-error: true$/ { next } { print }
    /^      - name: Check that every release feat\/fix maps/ { print "        continue-on-error: true" }'
-refuses "two steps with the name of the exception" "$EXCEPTION" \
-  '/^      - name: Download the e2e suite report$/ { print; print "        run: exit 1" } { print }'
+refuses "another step takes the name of the exception" "$HIDES" \
+  '/^      - name: Download the e2e suite report$/ {
+     print; print "        continue-on-error: true"; print "        run: exit 1"
+     print "      - name: Get the e2e suite report"; next }
+   /^        continue-on-error: true$/ { next } { print }'
+refuses "excepted step with another action" "$HIDES" \
+  '{ sub(/uses: actions\/download-artifact@/, "uses: actions/upload-artifact@"); print }'
+refuses "excepted step with a short pin" "$HIDES" \
+  '{ sub(/uses: actions\/download-artifact@.*/, "uses: actions/download-artifact@v8"); print }'
+refuses "excepted step with another input" "$HIDES" \
+  '{ sub(/^          path: .*\/suite$/, "          path: other"); print }'
+refuses "name of the exception that goes on" "$HIDES" \
+  '{ print } /^      - name: Download the e2e suite report$/ { print "          and more" }'
+refuses "step behind the exception switched off" "$HIDES" \
+  '{ print } /^      - name: Check that every release feat\/fix maps/ { print "        if: false" }'
+refuses "step behind the exception with another command" "$HIDES" \
+  '{ sub(/^          make release-e2e-check$/, "          make release-e2e-check || true"); print }'
+refuses "step between the exception and its check" "$HIDES" \
+  '/^      - name: Check that every release feat\/fix maps/ { print "      - run: exit 0" } { print }'
+# shellcheck disable=SC2016 # $0 is the awk record.
+refuses "excepted steps that stand twice" "$EXCEPTION" \
+  '/^      - name: Download the e2e suite report$/ { copy = 1 }
+   /^      # A fork head runs its own code here/ { printf "%s", saved; copy = 0 }
+   copy { saved = saved $0 "\n" } { print }'
 refuses "exception with an anchor" "$EXCEPTION" \
   '/^      - name: Download the e2e suite report$/ {
      print "      - &report"; print "        name: Download the e2e suite report"; next } { print }'
 PLANT='      - name: Download the e2e suite report
         run: exit 1
         continue-on-error: true' refuses "step of the exception in another job" "$STEP" "$FIRST_STEP"
+
+# The path of a local action must be read to its end, or its file goes unread.
+PLANT='      - uses: "./.github/actions/setup-go"' refuses "quoted local action" \
+  "unreadable step line:       - uses: \"./.github/actions/setup-go\"" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/../setup-go' refuses "local action outside its directory" \
+  "unreadable step line:       - uses: ./.github/actions/../setup-go" "$FIRST_STEP"
+PLANT='      - uses:
+          ./.github/actions/setup-go' refuses "local action below its key" \
+  "unreadable step line:       - uses:" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/setup
+          go' refuses "local action that goes on" "unreadable step line:           go" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/nonexistent' refuses "local action that is missing" \
+  ".github/actions/nonexistent/action.yml: cannot read the local action" "$FIRST_STEP"
 
 # The name in a comment, and text that looks like a value in a script, are no step key.
 PLANT='      - name: Words only
@@ -719,7 +755,7 @@ PLANT='      - name: Words only
           echo "a
 
           b: [
-         last"
+          last"
       - &build
         name: Named step
         run: make first &&build
@@ -730,27 +766,40 @@ if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
   exit 1
 fi
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "continue-on-error as text" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   continue-on-error as text"
 
 CALLED=.github/workflows/commit-policy.yml
-mkdir -p "$WORK/tree/.github/workflows"
-cp "$WORKFLOW" "$WORK/tree/.github/workflows/ci.yml"
-# refuses_called NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, the workflow it calls is edited.
-refuses_called() {
-  awk "$3" "$HERE/../../$CALLED" > "$WORK/tree/$CALLED"
-  if cmp -s "$HERE/../../$CALLED" "$WORK/tree/$CALLED"; then
-    echo "FAIL $1: the planted edit changed nothing" >&2
+mkdir -p "$WORK/tree/.github/workflows" "$WORK/tree/tools/ci"
+cp "$WORKFLOW" "$ROOT/$CALLED" "$WORK/tree/.github/workflows/"
+cp -R "$ROOT/.github/actions" "$WORK/tree/.github/actions"
+cp "$STATUS_SH" "$WORK/tree/tools/ci/status.sh"
+
+# Without --root the called files are those beside the script, whatever the current directory is.
+got=0
+out="$(cd / && sh "$WORK/tree/tools/ci/status.sh" "$WORK/tree/.github/workflows/ci.yml" 2>&1)" || got=$?
+check_case "run from another directory" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   run from another directory"
+
+# refuses_file FILE NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, FILE of the tree is edited.
+refuses_file() {
+  awk "$4" "$ROOT/$1" > "$WORK/tree/$1"
+  if cmp -s "$ROOT/$1" "$WORK/tree/$1"; then
+    echo "FAIL $2: the planted edit changed nothing" >&2
     exit 1
   fi
   got=0
-  out="$(cd "$WORK/tree" && sh "$STATUS_SH" .github/workflows/ci.yml 2>&1)" || got=$?
-  check_case "$1" 1 "$got" "$CALLED: $2" "$out" "refused without"
+  out="$(sh "$STATUS_SH" --root "$WORK/tree" "$WORKFLOW" 2>&1)" || got=$?
+  cp "$ROOT/$1" "$WORK/tree/$1"
+  check_case "$2" 1 "$got" "$1: $3" "$out" "refused without"
   refused=$((refused + 1))
-  echo "ok   $1"
+  echo "ok   $2"
 }
+# refuses_called NAME NEEDLE AWK_PROGRAM: the workflow that ci.yml calls is edited.
+refuses_called() { refuses_file "$CALLED" "$@"; }
 refuses_called "called workflow: step with continue-on-error" \
   "job commits: continue-on-error hides a failed step from the job" \
   '{ print } /^      - name: Check the policy against its cases$/ { print "        continue-on-error: true" }'
@@ -769,6 +818,69 @@ refuses_called "called workflow: another local call" \
   "a called workflow must not call another local workflow: .github/workflows/other.yml" \
   '{ print } END { print "  other:"; print "    uses: ./.github/workflows/other.yml" }'
 refuses_called "called workflow: second jobs line" "line " '{ print } END { print "jobs:" }'
+# Each line of a message names its file, here the last one.
+refuses_called "called workflow: two errors" \
+  "jobs: continue-on-error may stand only on a comment line:       - run: exit 0 # continue-on-error" \
+  '{ print } END { print "        continue-on-error: true"; print "      - run: exit 0 # continue-on-error" }'
+if printf '%s\n' "$out" | grep -qv "^$CALLED: "; then
+  printf 'FAIL called workflow: two errors: a line does not name its file\n%s\n' "$out" >&2
+  exit 1
+fi
+
+# setup-go is used by ci.yml and by setup-licences, build-e2e-images by ci.yml alone.
+ACTION=.github/actions/setup-go/action.yml
+ACTION_WORD="continue-on-error may stand only on a comment line: "
+SPELLED="a key may be spelled here: "
+USES_LINE="unreadable uses line: "
+refuses_file "$ACTION" "local action: step with continue-on-error" \
+  "$ACTION_WORD      continue-on-error: true" '{ print } END { print "      continue-on-error: true" }'
+refuses_file "$ACTION" "local action: escaped key" "$SPELLED      \"continue\\x2don-error\": true" \
+  '{ print } END { print "      \"continue\\x2don-error\": true" }'
+refuses_file "$ACTION" "local action: key behind a question mark" "$SPELLED      ? \"continue-on" \
+  '{ print } END { print "      ? \"continue-on"; print "        -error\""; print "      : true" }'
+refuses_file "$ACTION" "local action: key across two lines" "$SPELLED    - {\"continue-on-\\" \
+  '{ print } END { print "    - {\"continue-on-\\"; print "      error\": true}" }'
+refuses_file "$ACTION" "local action: carriage return" "line 1: $ASCII" 'NR == 1 { printf "# x\r" } { print }'
+refuses_file "$ACTION" "local action: quoted action" "$USES_LINE    - uses: \"./.github/actions/x\"" \
+  '{ print } END { print "    - uses: \"./.github/actions/x\"" }'
+refuses_file "$ACTION" "local action: quoted uses key" "$USES_LINE    - \"uses\": ./x" \
+  '{ print } END { print "    - \"uses\": ./x" }'
+refuses_file "$ACTION" "local action: bracketed step" "$USES_LINE    - {uses: ./x}" \
+  '{ print } END { print "    - {uses: ./x}" }'
+refuses_file "$ACTION" "local action: action that goes on" "the value of uses goes on:         more" \
+  '{ print } END { print "    - uses: ./x"; print "        more" }'
+
+# An action that only another local action uses is read too.
+cp "$WORK/tree/$ACTION" "$WORK/setup-go.yml"
+printf '    - uses: ./planted/1 # nested\n' >> "$WORK/tree/$ACTION"
+# planted_rc NAME WANT_RC NEEDLE: check ci.yml against the tree with the planted actions.
+planted_rc() {
+  got=0
+  out="$(sh "$STATUS_SH" --root "$WORK/tree" "$WORKFLOW" 2>&1)" || got=$?
+  check_case "$1" "$2" "$got" "$3" "$out"
+  if [ "$2" -eq 0 ]; then accepted=$((accepted + 1)); else refused=$((refused + 1)); fi
+  echo "ok   $1"
+}
+# plant_chain LAST END: planted/1 uses planted/2 and so on up to LAST, whose step is END.
+plant_chain() {
+  link=1
+  while [ "$link" -le "$1" ]; do
+    mkdir -p "$WORK/tree/planted/$link"
+    step="uses: ./planted/$((link + 1))"
+    [ "$link" -lt "$1" ] || step="$2"
+    printf 'runs:\n  using: composite\n  steps:\n    - %s\n' "$step" > "$WORK/tree/planted/$link/action.yml"
+    link=$((link + 1))
+  done
+}
+plant_chain 2 'continue-on-error: true'
+planted_rc "local action: nested step with continue-on-error" 1 "planted/2/action.yml: $ACTION_WORD"
+plant_chain 2 'uses: ./planted/1'
+planted_rc "local action: two that use each other" 0 "matches the rule table"
+plant_chain 9 'run: exit 0'
+planted_rc "local action: ten levels" 0 "matches the rule table"
+plant_chain 10 'run: exit 0'
+planted_rc "local action: eleven levels" 1 "local actions call each other more than 10 levels deep"
+cp "$WORK/setup-go.yml" "$WORK/tree/$ACTION"
 refuses "called workflow that is missing" \
   ".github/workflows/nonexistent.yml: cannot read the called workflow" \
   '{ sub(/commit-policy\.yml$/, "nonexistent.yml"); print }'
