@@ -309,9 +309,9 @@ edit_48() {
     printf '%s\n' '' "python3 <<'PY'" "proc.kill() $backslash" '    if proc.returncode is None else None' 'PY' >>lib.sh
 }
 
-# edit_49: the text of a tab-indented heredoc is no shell code either.
+# edit_49: a program in a tab-indented heredoc is no shell code either.
 edit_49() {
-    printf '%s\n' '' 'cat <<-EOF' 'inner()' '{' $'\tEOF' >>lib.sh
+    printf '%s\n' '' 'python3 <<-EOF' 'inner()' 'if ready:' $'\tEOF' >>lib.sh
 }
 
 # edit_50: a function after a heredoc needs a header.
@@ -324,9 +324,9 @@ edit_51() {
     printf '%s\n' '' '((mask = 1 << bits))' 'after_shift()' '{' '    :' '}' >>lib.sh
 }
 
-# edit_52: the texts of two heredocs opened on one line are both skipped.
+# edit_52: the programs of two heredocs opened on one line are both skipped.
 edit_52() {
-    printf '%s\n' '' 'paste /dev/fd/3 - 3<<A <<B' 'one' 'A' 'inner()' '{' 'B' >>lib.sh
+    printf '%s\n' '' 'python3 - 3<<A <<B' 'one' 'A' 'inner()' 'if ready:' 'B' >>lib.sh
 }
 
 # edit_53: a heredoc start in a comment opens nothing, even when its word is on a later line.
@@ -341,7 +341,7 @@ edit_54() {
 
 # edit_55: two heredocs opened on one line with the same word end at two different lines.
 edit_55() {
-    printf '%s\n' '' 'paste /dev/fd/3 - 3<<A <<A' 'one' 'A' 'inner()' '{' 'A' >>lib.sh
+    printf '%s\n' '' 'python3 - 3<<A <<A' 'one' 'A' 'inner()' 'if ready:' 'A' >>lib.sh
 }
 
 # edit_56: a heredoc ends at the first line with its word, not at the end of a later heredoc.
@@ -369,7 +369,7 @@ edit_60() {
     printf '%s\n' '' "cat >helper.sh <<'EOF'" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
 }
 
-# edit_61: a Python call and conditional expression in a non-script heredoc remain ignored.
+# edit_61: a Python call before a conditional statement in a heredoc is ignored.
 edit_61() {
     printf '%s\n' '' "python3 <<'PY'" 'inner()' 'if ready:' '    pass' 'PY' >>lib.sh
 }
@@ -430,9 +430,9 @@ edit_69() {
     sed_edit 's/old_loop/new_loop/' lib.sh
 }
 
-# edit_70: a real heredoc beside arithmetic expansion still hides its content.
+# edit_70: a program in a heredoc beside arithmetic expansion is still no shell code.
 edit_70() {
-    printf '%s\n' '' "cat <<EOF \$((1 << 2))" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
+    printf '%s\n' '' "python3 - <<EOF \$((1 << 2))" 'inner()' 'if ready:' '    pass' 'EOF' >>lib.sh
 }
 
 # edit_71: a quoted let arithmetic shift cannot hide a following function.
@@ -440,9 +440,9 @@ edit_71() {
     printf '%s\n' '' 'let "mask = 1 << bits"' 'after_let()' '{' '    :' '}' 'bits' >>lib.sh
 }
 
-# edit_72: a same-line brace identifies a shell function inside a non-script heredoc.
+# edit_72: a same-line brace is a shell function in the program of another language too.
 edit_72() {
-    printf '%s\n' '' 'cat <<EOF' 'inner() {' '    :' '}' 'EOF' >>lib.sh
+    printf '%s\n' '' 'python3 <<EOF' 'inner() {' '    :' '}' 'EOF' >>lib.sh
 }
 
 # edit_73: a body-only edit before a pipe-closed function is refused.
@@ -520,18 +520,35 @@ edit_83() {
     printf '%s\n' '' "ssh h $backslash" "  bash -s $backslash" '  <<EOF' 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
 }
 
+# edit_84: a body-only edit before a closing brace followed by a parenthesis is refused.
+edit_84() {
+    printf '%s\n' '' '(' 'undoc_paren() {' '    echo old_paren' '} )' >>lib.sh
+    git add lib.sh && git commit -q -m paren-close
+    sed_edit 's/old_paren/changed_paren/' lib.sh
+}
+
+# edit_85: one of two heredocs on a line read by something else than an interpreter is shell text.
+edit_85() {
+    printf '%s\n' '' 'python3 - <<A; ssh host <<B' 'pass' 'A' 'inner()' '{' '    :' '}' 'B' >>lib.sh
+}
+
+# edit_program: $heredoc_command opens a heredoc whose text is a Python call before a conditional statement.
+edit_program() {
+    printf '%s\n' '' "$heredoc_command" 'main()' 'if ready:' '    pass' 'EOF' >>lib.sh
+}
+
 # edit_heredoc: $heredoc_command opens a heredoc whose text defines inner with the brace on the next line.
 edit_heredoc() {
     printf '%s\n' '' "$heredoc_command" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
 }
 
-# expect_heredocs KIND WANT_STATUS WANT_TEXT COMMAND...: check the same heredoc text behind each COMMAND.
+# expect_heredocs KIND WANT_STATUS WANT_TEXT EDIT COMMAND...: check the heredoc text of EDIT behind each COMMAND.
 expect_heredocs() {
-    local kind=$1 want=$2 text=$3 number=0
-    shift 3
+    local kind=$1 want=$2 text=$3 edit=$4 number=0
+    shift 4
     for heredoc_command in "$@"; do
         number=$((number + 1))
-        expect "$kind heredoc $number: $heredoc_command" "$want" "$text" edit_heredoc
+        expect "$kind heredoc $number: $heredoc_command" "$want" "$text" "$edit"
     done
 }
 
@@ -618,18 +635,31 @@ expect "documented function after fd-file-redirected function passes" 0 "func_he
 expect "body-only edit before named-descriptor redirect refused" 1 "shell function undoc_named has no header comment" edit_81
 expect "documented function after named-descriptor redirect passes" 0 "func_headers_check: ok (" edit_82
 expect "heredoc command on continued lines refused" 1 "shell function inner has no header comment" edit_83
+expect "body-only edit before a brace closed by a parenthesis refused" 1 "shell function undoc_paren has no header comment" edit_84
+expect "second heredoc read by another command refused" 1 "shell function inner has no header comment" edit_85
 
 # shellcheck disable=SC2016 # the commands are text of the checked file
-expect_heredocs shell 1 "shell function inner has no header comment" \
-    '/bin/bash <<EOF' '/usr/bin/env bash <<EOF' 'env bash <<EOF' '"$BASH" <<EOF' 'dash <<EOF' 'fish <<EOF' 'tcsh <<EOF' 'sudo bash <<EOF' \
-    'timeout 5 bash <<EOF' 'PLANT=1 bash <<EOF' 'if ! bash <<EOF' '(bash <<EOF' 'x=$(bash <<EOF' 'ssh h bash <<EOF' \
-    "ssh h 'bash -s' <<EOF" 'docker exec -i c sh <<EOF' 'docker exec -i node sh <<EOF' 'cat <<EOF | bash' \
-    'tee x.sh <<EOF' 'tee -a "$work/ps" <<EOF' 'cat >"$work/x y.sh" <<EOF' 'cat >"$(dirname "$0")/run.sh" <<EOF' \
-    'cat >"$work/stub-bin/ps" <<EOF' "cat >'pre push' <<EOF" 'cat >"$hook" <<EOF' 'cat <<EOF >helper.bash' 'cat <<EOF >>helper'
+expect_heredocs shell 1 "shell function inner has no header comment" edit_heredoc \
+    '/bin/bash <<EOF' '/usr/bin/env bash <<EOF' '"$BASH" <<EOF' 'fish <<EOF' 'sudo bash <<EOF' 'sudo -s <<EOF' 'su - user <<EOF' \
+    'timeout 5 bash <<EOF' 'PLANT=1 bash <<EOF' 'if ! bash <<EOF' '(bash <<EOF' 'x=$(bash <<EOF' '"$SHELL" -s <<EOF' \
+    'ssh h <<EOF' 'ssh node <<EOF' "ssh h 'bash -s' <<EOF" 'ssh "$(jq -r .host c)" <<EOF' 'ssh "$(python3 -)" <<EOF' 'ssh "$(python3 <f $(id))" <<EOF' \
+    'docker exec -i c sh <<EOF' 'docker run --rm -i python <<EOF' 'chroot /mnt <<EOF' '. /dev/stdin <<EOF' 'source /dev/stdin <<EOF' \
+    'cat <<EOF' 'cat <<EOF | bash' 'cat >&2 <<EOF' 'tee x.sh <<EOF' 'cat >"$work/x y.sh" <<EOF' 'cat > ~/.bashrc <<EOF' \
+    'install -m755 /dev/stdin "$d/run" <<EOF' 'echo python3 - <<EOF' 'python3 gen.py | ssh h <<EOF' 'python3 gen.py && bash <<EOF' \
+    'python3 gen.py & bash <<EOF' 'python3 gen.py; bash <<EOF' 'python3 filter.py <<EOF >run' 'perl -pe "s/a/b/" <<EOF >run' \
+    'python3 -cpass <<EOF' 'python3 -mfoo <<EOF' 'perl -e1 <<EOF' 'ruby -eexit <<EOF' 'node --eval=0 <<EOF' \
+    'env bash <<EOF' 'dash <<EOF' 'tcsh <<EOF' 'ssh h bash <<EOF' 'docker exec -i node sh <<EOF' \
+    'tee -a "$work/ps" <<EOF' 'cat >"$(dirname "$0")/run.sh" <<EOF' 'cat >"$work/stub-bin/ps" <<EOF' \
+    "cat >'pre push' <<EOF" 'cat >"$hook" <<EOF' 'cat <<EOF >helper.bash' 'cat <<EOF >>helper' \
+    'cat <<EOF >&2' 'cat 2>/dev/null <<EOF' 'cat >notes.txt <<EOF' 'cat >"$work/x y.json" <<EOF' \
+    'cat >"$work/a.py" <<EOF' 'awk -f- x <<EOF >out' 'psql "$dsn" <<EOF'
 # shellcheck disable=SC2016 # the commands are text of the checked file
-expect_heredocs text 0 "func_headers_check: ok (" \
-    'cat <<EOF' 'cat <<EOF >&2' 'cat 2>/dev/null <<EOF' 'cat >notes.txt <<EOF' 'cat >"$work/x y.json" <<EOF' \
-    'cat >"$work/a.py" <<EOF' 'python3 - "$work/x.sh" <<EOF' 'awk -f- x <<EOF >out' 'psql "$dsn" <<EOF'
+expect_heredocs program 0 "func_headers_check: ok (" edit_program \
+    'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
+    'python3 - &>out <<EOF' '/usr/bin/python3.14 - <<EOF' '"$python" -I - "$1" <<EOF' 'if ! python3 - <<EOF' 'x=$(python3 - <<EOF' \
+    'out="$(run_bounded 30 env PATH="$work/bin:$PATH" python3 -I - "$1" 2>&1 <<EOF' 'timeout 5 python3 - "$(pwd)" <<EOF' \
+    'perl <<EOF' 'ruby - <<EOF' 'node --input-type=module - <<EOF' 'python3 - <<EOF | bash' \
+    'python3 >|out <<EOF' 'python3 - "$work/x.sh" <<EOF'
 
 if [ "$failed" -ne 0 ]; then
     exit 1

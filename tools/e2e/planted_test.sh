@@ -183,34 +183,21 @@ cat >"$work/kill-guard.sh" <<'STUB'
 if [ -n "${PREVIOUS_BASH_ENV:-}" ]; then
     . "$PREVIOUS_BASH_ENV"
 fi
+# guard_group_number TEXT: true for a decimal process group number from 2 to 999999999.
+guard_group_number() {
+    [[ $1 =~ ^[0123456789]{1,9}$ ]] && [ "$1" -ge 2 ]
+}
+# guard_form ARGUMENTS...: true only for -s SIGNAL -- -TARGET with a real signal and one target.
+guard_form() {
+    [ "$#" -eq 4 ] && [ "$1" = -s ] && [ "$2" != 0 ] && [ "$3" = -- ] && [[ $4 == -* ]]
+}
 # Refuse targets outside the bounded decimal process group range and the guard's own group.
 kill() {
-    local target=${4-} digits="" own_group=""
-    if [ "$#" -ne 4 ] || [ "$1" != -s ] || [ "$2" = 0 ] || [ "$3" != -- ]; then
-        echo "planted_test: refusing unsafe kill target '$target'" >&2
-        return 1
-    fi
-    if [[ ! $target =~ ^-[0-9]+$ ]]; then
-        echo "planted_test: refusing unsafe kill target '$target'" >&2
-        return 1
-    fi
-    digits=${target#-}
-    case "$digits" in
-    '' | *[!0123456789]*) echo "planted_test: refusing unsafe kill target '$target'" >&2; return 1 ;;
-    esac
-    if [ "${#digits}" -gt 9 ] || [ "$digits" -lt 2 ]; then
-        echo "planted_test: refusing unsafe kill target '$target'" >&2
-        return 1
-    fi
-    if ! own_group=$(ps -o pgid= -p $$ 2>/dev/null); then
-        echo "planted_test: refusing unsafe kill target '$target'" >&2
-        return 1
-    fi
+    local target=${4-} own_group=""
+    own_group=$(ps -o pgid= -p $$ 2>/dev/null) || own_group=""
     own_group=${own_group//[[:space:]]/}
-    case "$own_group" in
-    '' | *[!0123456789]*) echo "planted_test: refusing unsafe kill target '$target'" >&2; return 1 ;;
-    esac
-    if [ "${#own_group}" -gt 9 ] || [ "$own_group" -lt 2 ] || [ "$digits" -eq "$own_group" ]; then
+    if ! guard_form "$@" || ! guard_group_number "${target#-}" || ! guard_group_number "$own_group" ||
+        [ "${target#-}" -eq "$own_group" ]; then
         echo "planted_test: refusing unsafe kill target '$target'" >&2
         return 1
     fi
@@ -415,9 +402,41 @@ wait_gone() {
     return 1
 }
 
+# hangchild_run_problem WANT_STUB: print what is wrong with the last run of the hangchild case, or nothing.
+hangchild_run_problem() {
+    local want_stub=$1 ran=0
+    [ ! -f "$work/stub.ran" ] || ran=1
+    if [ "$ran" != "$want_stub" ]; then
+        echo "stub timeout ran=$ran, want $want_stub"
+    elif [ "$RUN_STATUS" = 0 ]; then
+        echo "passed, want a refusal"
+    elif [ "$RUN_TOOK" -gt 15 ]; then
+        echo "took ${RUN_TOOK}s, want within 15s"
+    elif [[ $RUN_OUTPUT != *"case hangchild of $work/check.sh did not end within 2s"* ]]; then
+        echo "output lacks 'did not end within 2s': $RUN_OUTPUT"
+    fi
+}
+
+# hangchild_pid_problem PID: print what is wrong with the grandchild of the hangchild case, or nothing.
+hangchild_pid_problem() {
+    local child_pid=$1
+    if ! valid_pid "$child_pid"; then
+        echo "grandchild wrote no valid pid: '$child_pid'"
+    elif ! wait_gone "$child_pid" 5; then
+        echo "grandchild $child_pid still alive after 5s"
+    fi
+}
+
+# end_grandchild PID: end a grandchild that outlived its case.
+end_grandchild() {
+    if valid_pid "$1" && [ -n "$(ps -o pid= -p "$1" 2>/dev/null)" ] && ! command kill -s KILL "$1" 2>/dev/null; then
+        echo "planted_test: grandchild $1 exited before cleanup" >&2
+    fi
+}
+
 # expect_hangchild NAME WANT_STUB [ENV=VALUE...]: assert a TERM-ignoring grandchild ends and dies.
 expect_hangchild() {
-    local name=$1 want_stub=$2 child_pid=""
+    local name=$1 want_stub=$2 child_pid="" problem=""
     shift 2
     rm -f "$work/child.pid" "$work/stub.ran"
     run_planted PLANTED_GRACE=1 CHILD_PID_FILE="$work/child.pid" STUB_MARKER="$work/stub.ran" \
@@ -425,38 +444,15 @@ expect_hangchild() {
     if [ -r "$work/child.pid" ]; then
         child_pid=$(cat "$work/child.pid")
     fi
-    if [ "$want_stub" = 1 ] && [ ! -f "$work/stub.ran" ]; then
-        echo "FAIL $name: stub timeout did not run" >&2
-        failed=1
-    elif [ "$want_stub" = 0 ] && [ -f "$work/stub.ran" ]; then
-        echo "FAIL $name: stub timeout ran instead of host timeout" >&2
-        failed=1
-    elif [ "$RUN_STATUS" = 0 ]; then
-        echo "FAIL $name: passed, want a refusal" >&2
-        failed=1
-    elif [ "$RUN_TOOK" -gt 15 ]; then
-        echo "FAIL $name: took ${RUN_TOOK}s, want within 15s" >&2
-        failed=1
-    elif [[ $RUN_OUTPUT != *"case hangchild of $work/check.sh did not end within 2s"* ]]; then
-        echo "FAIL $name: output lacks 'did not end within 2s': $RUN_OUTPUT" >&2
-        failed=1
-    elif [ -z "$child_pid" ]; then
-        echo "FAIL $name: grandchild wrote no pid" >&2
-        failed=1
-    elif ! valid_pid "$child_pid"; then
-        echo "FAIL $name: grandchild wrote invalid pid '$child_pid'" >&2
-        failed=1
-    elif ! wait_gone "$child_pid" 5; then
-        echo "FAIL $name: grandchild $child_pid still alive after 5s" >&2
+    problem=$(hangchild_run_problem "$want_stub")
+    [ -n "$problem" ] || problem=$(hangchild_pid_problem "$child_pid")
+    if [ -n "$problem" ]; then
+        echo "FAIL $name: $problem" >&2
         failed=1
     else
         echo "ok   $name"
     fi
-    if valid_pid "$child_pid" && [ -n "$(ps -o pid= -p "$child_pid" 2>/dev/null)" ]; then
-        if ! command kill -s KILL "$child_pid" 2>/dev/null; then
-            echo "planted_test: grandchild $child_pid exited before cleanup" >&2
-        fi
-    fi
+    end_grandchild "$child_pid"
 }
 
 # expect_wait_gone NAME WANT PID: wait_gone PID with a 1 s limit ends as WANT, gone or alive.
@@ -525,6 +521,21 @@ if [ -n "$(find "$work/bounded-tmp" -mindepth 1 -print -quit)" ]; then
     failed=1
 else
     echo "ok   bounded hang removes its directory"
+fi
+# mkfifo stub: ends the shell that runs bounded, its direct parent, after the temporary directory exists.
+mkdir "$work/mkfifo-bin"
+# shellcheck disable=SC2016 # the variables belong to the stub
+printf '%s\n' '#!/usr/bin/env bash' ': >"$MKFIFO_MARKER"' 'command kill -s TERM "$PPID"' >"$work/mkfifo-bin/mkfifo"
+chmod +x "$work/mkfifo-bin/mkfifo"
+run_planted TMPDIR="$work/bounded-tmp" MKFIFO_MARKER="$work/mkfifo.ran" PATH="$work/mkfifo-bin:$PATH" -- "quiet:anything"
+if [ ! -f "$work/mkfifo.ran" ] || [ "$RUN_STATUS" = 0 ]; then
+    echo "FAIL bounded ended by a signal: stub did not run or the run passed" >&2
+    failed=1
+elif [ -n "$(find "$work/bounded-tmp" -mindepth 1 -print -quit)" ]; then
+    echo "FAIL bounded ended by a signal: TMPDIR contains a leftover directory" >&2
+    failed=1
+else
+    echo "ok   bounded ended by a signal removes its directory"
 fi
 keeper_pid_file="$work/keeper.pid"
 run_planted TMPDIR="$work/bounded-tmp" PLANTED_KEEPER_PID_FILE="$keeper_pid_file" -- "quiet:anything"

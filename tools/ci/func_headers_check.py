@@ -31,11 +31,19 @@ HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)[
 ARITHMETIC = re.compile(r"\$\(\(.*?\)\)|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1")
 # A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
-# Evidence on the command line that opens a heredoc: a shell name, a shell file, an output file, another interpreter.
-SHELL_WORD = re.compile(r"(?<![\w.-])(?:bash|dash|ksh|zsh|ash|sh|fish|tcsh|csh|yash|mksh)(?![\w-])", re.IGNORECASE)
-SHELL_FILE = re.compile(r"\.(?:sh|bash)(?![\w-])")
-OUTPUT_FILE = re.compile(r"""(?:>>|>\|?|\btee\s+(?:-a\s+)?)\s*(?!&|/dev/)("[^"]*"|'[^']*'|[^\s;|&<>"']+)""")
-OTHER_INTERPRETER = re.compile(r"(?<![\w-])(?:python[0-9.]*|perl|ruby|node|awk|jq|psql|sqlite3)(?![\w-])")
+# The command that reads a heredoc as the program of another language: the interpreter is the command word, after shell
+# keywords, assignments and known wrappers only, and takes the program from standard input.
+COMMAND_BREAK = re.compile(r"[;(]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
+SUBSTITUTION = re.compile(r"\$\([^()]*\)")
+PROGRAM_READER = re.compile(
+    r"\s*(?:(?:[!{]|if|elif|while|until|then|do|else|time|exec|command|env|sudo|nohup)\s+"
+    r"|[A-Za-z_]\w*=(?:\"[^\"`]*\"|'[^']*'|[\w./:$+-]*)\s+"
+    r"|(?:timeout|run_bounded)\s+[\d.]+[smhd]?\s+)*"
+    r"(?:(?:\"?\$\{?python\}?\"?|(?:[\w./-]*/)?python[\d.]*)(?:\s+-[bBdEiIOPqsSuvx]+)*"
+    r"|(?:\"?\$\{?(?:perl|ruby)\}?\"?|(?:[\w./-]*/)?(?:perl|ruby))"
+    r"|(?:\"?\$\{?node\}?\"?|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
+    r"(?:\s+-(?=\s|$)|\s*(?=\d?[<>]|$))"
+)
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
 ESCAPE_MAP = {
@@ -145,7 +153,7 @@ def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
         last = heredoc_end(lines, j)
         line = lines[j]
         at_indent = re.match(
-            rf"^{re.escape(indent)}{re.escape(token)}(?=\s*(?:$|;|[<>#|&]|(?:\d+|\{{\w+\}})\s*[<>]))", line
+            rf"^{re.escape(indent)}{re.escape(token)}(?=\s*(?:$|;|[<>#|&)]|(?:\d+|\{{\w+\}})\s*[<>]))", line
         )
         inline = j == body_line and shell_inline_close(line, indent, kind, token)
         if at_indent or inline:
@@ -208,58 +216,51 @@ def joined_command(lines: list[str], idx: int) -> str:
     return " ".join(parts)
 
 
-def heredoc_is_shell(command: str) -> bool:
-    """Report whether the command line that opens a heredoc shows its text to be a shell script.
+def heredoc_is_other_program(command: str) -> bool:
+    """Report whether every heredoc the command line opens is read as a program by an interpreter that is no shell.
 
-    A shell name, a shell file or an output file without a suffix shows it. Another interpreter that reads the
-    heredoc decides against it, unless a shell name stands beside it.
-    Known limit: text that is only printed or stored in a variable counts as no shell script.
+    Anything unclear is not: text that is stored, printed or sent elsewhere may be a shell script.
+    Known limit: a Python file written by cat counts as shell text; a comment above the line settles a finding.
     """
-    reader = re.split(r"[;|&]", command.split("<<", 1)[0])[-1]
-    if OTHER_INTERPRETER.search(reader) and not SHELL_WORD.search(reader):
-        return False
-    if SHELL_WORD.search(command) or SHELL_FILE.search(command):
-        return True
-    return any("." not in target.strip("\"'").rsplit("/", 1)[-1] for target in OUTPUT_FILE.findall(command))
+    line = SUBSTITUTION.sub("_", ARITHMETIC.sub("", command))
+    readers = [COMMAND_BREAK.split(line[:start.start()])[-1] for start in HEREDOC_START.finditer(line)]
+    return bool(readers) and all(")" not in reader and PROGRAM_READER.match(reader) for reader in readers)
 
 
-def heredoc_shell_lines(lines: list[str]) -> tuple[set[int], set[int]]:
-    """Return heredoc lines and those whose command evidence identifies shell-script content."""
+def other_program_lines(lines: list[str]) -> set[int]:
+    """Return the indexes of heredoc lines that are the program of an interpreter other than a shell."""
     inside: set[int] = set()
-    shell_script: set[int] = set()
     idx = 0
     while idx < len(lines):
         end = heredoc_end(lines, idx)
-        if end > idx:
-            inside.update(range(idx + 1, end + 1))
-            if heredoc_is_shell(joined_command(lines, idx)):
-                shell_script.update(range(idx + 1, end))
-            idx = end
-        idx += 1
-    return inside, shell_script
+        if end > idx and heredoc_is_other_program(joined_command(lines, idx)):
+            inside.update(range(idx + 1, end))
+        idx = end + 1
+    return inside
+
+
+def shell_function_is_explicit(match: re.Match[str], text: str) -> bool:
+    """Report whether a candidate uses the function keyword or a same-line brace, even inside another program."""
+    return match.group(4) is not None or "{" in text.split("#", 1)[0]
 
 
 def shell_functions(lines: list[str]) -> list[tuple[str, int, int]]:
     """Return (name, first line, last line), 1-based, for each shell function definition."""
     funcs = []
-    heredocs, shell_script_lines = heredoc_shell_lines(lines)
+    other_program = other_program_lines(lines)
     for idx, text in enumerate(lines):
         m = SHELL_DEF.match(text.removesuffix("\\"))
-        # A `function` keyword is explicit shell; `name()` needs same-line body unless script target proves shell.
         if not m:
             continue
-        explicit = bool(m.group(4) is not None)
-        in_script = idx in shell_script_lines
+        # In the program of another language a bare `name()` is a call; `function` or a brace on the line is shell.
         one_line_body = bool(m.group(3) or m.group(6))
-        same_line_brace = "{" in text.split("#", 1)[0]
-        if idx in heredocs and not (explicit or one_line_body or same_line_brace or in_script):
+        if idx in other_program and not shell_function_is_explicit(m, text):
             continue
         if not shell_function_has_body(lines, idx):
             continue
         indent = m.group(1) if m.group(1) is not None else m.group(4)
         name = m.group(2) or m.group(5)
-        is_one_line = bool(m.group(3) or m.group(6))
-        end = idx if is_one_line else shell_function_end(lines, idx, indent)
+        end = idx if one_line_body else shell_function_end(lines, idx, indent)
         funcs.append((name, idx + 1, end + 1))
     return funcs
 
