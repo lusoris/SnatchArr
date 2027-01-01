@@ -8,7 +8,7 @@
   ],
   "timezone": "Europe/Berlin",
   "schedule": [
-    "before 6am on monday"
+    "* 0-5 * * *"
   ],
   "lockFileMaintenance": {
     "enabled": true,
@@ -257,7 +257,7 @@
   ],
   "packageRules": [
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "gomod"
       ],
@@ -271,7 +271,7 @@
       "groupName": "gomod non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "cargo"
       ],
@@ -285,7 +285,7 @@
       "groupName": "cargo non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "npm"
       ],
@@ -299,7 +299,7 @@
       "groupName": "npm non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "github-actions"
       ],
@@ -313,7 +313,7 @@
       "groupName": "github-actions non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "dockerfile"
       ],
@@ -327,7 +327,7 @@
       "groupName": "dockerfile non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "docker-compose"
       ],
@@ -341,7 +341,7 @@
       "groupName": "docker-compose non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "helm-values"
       ],
@@ -355,7 +355,7 @@
       "groupName": "helm-values non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "helmv3"
       ],
@@ -369,7 +369,7 @@
       "groupName": "helmv3 non-major"
     },
     {
-      "description": "One weekly pull request per manager for non-major updates, so the strict up-to-date rule reruns CI once per group (HISS-18)",
+      "description": "Group non-major updates by manager to run CI once per group (HISS-18)",
       "matchManagers": [
         "devcontainer"
       ],
