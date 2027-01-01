@@ -66,7 +66,7 @@ verify-all: governance-verify hooks-verify workflows-verify semgrep-scan secret-
 # after the 10 s stop timeout, and the store upgrade test, whose two containers start in
 # that window, took 89 s of the 120 s package budget. At -p 16 under the same host load
 # (2026-10-31): 2 forced stops, upgrade test 24 s, whole run 77 s instead of 104 s.
-# At most 16, fewer when nproc or getconf reports fewer CPUs. Keep the measured numbers above.
+# At most 16: a valid GOMAXPROCS, else the CPU count of nproc or getconf. Keep the measured numbers above.
 API_TEST_PARALLEL ?= $(shell sh tools/cover/test_parallel.sh)
 
 api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + generated-code drift + spectral + tools-verify

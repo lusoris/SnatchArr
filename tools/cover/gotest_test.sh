@@ -124,7 +124,7 @@ printf '%s\n' 32
 EOF
 check_parallel 16 nproc-cap
 
-# write_stub writes a command stub that prints VALUE and exits STATUS.
+# write_stub writes a command stub that prints VALUE, reports nonzero STATUS on stderr, and exits STATUS.
 write_stub() {
   stub_path="$1"
   stub_value="$2"
@@ -136,6 +136,7 @@ if [ -n '$stub_key' ] && [ "\${1-}" != '$stub_key' ]; then
   exit 1
 fi
 printf '%s\\n' '$stub_value'
+[ '$stub_status' -eq 0 ] || echo 'stub: failed' >&2
 exit '$stub_status'
 EOF
   chmod +x "$stub_path"
