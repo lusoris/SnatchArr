@@ -829,6 +829,11 @@ refuses_file "$ACTION" "local action: action behind a quoted text that goes on" 
 refuses_file "$ACTION" "local action: quoted text before its steps that goes on" \
   "${OPEN}description: \"a" \
   '/^description:/ { print "description: \"a"; print "  #\""; next } { print }'
+# A document marker, a directive or a tag is no plain text, so no value opens behind one.
+for start in '---' '--- !!map' '--- &x' '...' '%x'; do
+  START="$start" refuses_file "$ACTION" "local action: text that goes on behind $start" "unreadable value line: $start {\"a" \
+    'END { print ENVIRON["START"] " {\"a"; print "#\", runs: {steps: [{uses: ./x, continue-on-error: true}]}}" }'
+done
 # Each line of a message names its file, here the last one.
 refuses_file "$ACTION" "local action: two errors" "$USES_LINE    - {uses: ./x}" \
   '{ print } END { print "      continue-on-error: true"; print "    - {uses: ./x}" }'

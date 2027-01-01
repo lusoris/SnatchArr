@@ -195,7 +195,8 @@ check_job_keys() {
 # | or > block is skipped. A block must open behind its key or dash, or its base column is
 # unknown. A key or value behind a "?" or ":" of its own is refused for the same reason. Before
 # a block only dashes, plain anchors and tags and one plain or quoted key may stand, so a
-# comment opens no block.
+# comment opens no block. Any other text may open only with a character that is listed here as
+# the start of plain text. So nothing stands behind a document marker, where a value could open.
 check_values() {
   START="$1" awk '
     function quoted(text) {
@@ -227,7 +228,7 @@ check_values() {
         }
         if (rest ~ /^#/) return 1
         block = (keys || opened) && rest ~ /^[|>][+-]?( +#.*| *)$/; if (block) return 1
-        if (rest ~ /^([|>]|[?:]( |$))/ || rest ~ /^[&!].*[^A-Za-z0-9_!-]/) { unread = 1; return 0 }
+        if (rest !~ /^(["\047[{A-Za-z0-9_$*\/(]|[.]([\/A-Za-z0-9]|$)|--?[A-Za-z0-9]|[&!][A-Za-z0-9_!-]*$|---( +#.*)?$|$)/) { unread = 1; return 0 }
         if (rest ~ /^["\047[{]/) {
           size = rest ~ /^["\047]/ ? quoted(rest) : bracketed(rest); if (!size) return 0
           if (substr(rest, size + 1) ~ /^ *(#|$)/) return 1
