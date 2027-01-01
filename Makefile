@@ -66,8 +66,8 @@ verify-all: governance-verify hooks-verify workflows-verify semgrep-scan secret-
 # after the 10 s stop timeout, and the store upgrade test, whose two containers start in
 # that window, took 89 s of the 120 s package budget. At -p 16 under the same host load
 # (2026-10-31): 2 forced stops, upgrade test 24 s, whole run 77 s instead of 104 s.
-# A builder can grant fewer workers. Keep the measured ceiling when it grants more.
-API_TEST_PARALLEL ?= $(shell awk 'BEGIN { n = ENVIRON["GOMAXPROCS"]; print (n ~ /^[1-9][0-9]*$$/ && n + 0 < 16) ? n : 16 }')
+# At most 16, fewer on a host or builder with fewer CPUs. Keep the measured numbers above.
+API_TEST_PARALLEL ?= $(shell sh tools/cover/test_parallel.sh)
 
 api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + generated-code drift + spectral + tools-verify
 	# go.mod and go.sum hold exactly what the code needs: prints the missing changes and fails.
