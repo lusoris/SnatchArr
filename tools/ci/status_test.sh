@@ -815,6 +815,20 @@ refuses_file "$ACTION" "local action: bracketed step" "$USES_LINE    - {uses: ./
   '{ print } END { print "    - {uses: ./x}" }'
 refuses_file "$ACTION" "local action: action that goes on" "the value of uses goes on:         more" \
   '{ print } END { print "    - uses: ./x"; print "        more" }'
+# In text that goes on in the next line, a line that starts with # is no comment.
+OPEN="quoted or bracketed value not read to its end: "
+refuses_file "$ACTION" "local action: key behind a quoted text that goes on" \
+  "$OPEN    - {shell: bash, run: \"exit 1" \
+  '{ print } END { print "    - {shell: bash, run: \"exit 1"; print "      #\", continue-on-error: true}" }'
+refuses_file "$ACTION" "local action: key behind a single-quoted text that goes on" \
+  "$OPEN    - {shell: bash, run: '" \
+  '{ print } END { print "    - {shell: bash, run: \047exit 1"; print "      # x\047, continue-on-error: true}" }'
+refuses_file "$ACTION" "local action: action behind a quoted text that goes on" \
+  "$OPEN    - {name: \"a" \
+  '{ print } END { print "    - {name: \"a"; print "      #\", uses: ./planted}" }'
+refuses_file "$ACTION" "local action: quoted text before its steps that goes on" \
+  "${OPEN}description: \"a" \
+  '/^description:/ { print "description: \"a"; print "  #\""; next } { print }'
 # Each line of a message names its file, here the last one.
 refuses_file "$ACTION" "local action: two errors" "$USES_LINE    - {uses: ./x}" \
   '{ print } END { print "      continue-on-error: true"; print "    - {uses: ./x}" }'
@@ -862,6 +876,8 @@ cp "$ROOT/$CALLED" "$WORK/tree/$CALLED"
 refuses "called workflow that is missing" \
   ".github/workflows/nonexistent.yml: cannot read the called workflow" \
   '{ sub(/commit-policy\.yml$/, "nonexistent.yml"); print }'
+refuses "called workflow that goes on" "job commits: uses must be one line" \
+  '{ print } /^    uses: \.\/\.github\/workflows\/commit-policy\.yml$/ { print "      x.yml" }'
 refuses "quoted called workflow" "jobs: unreadable called workflow:" \
   '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml$/, "uses: \"./.github/workflows/commit-policy.yml\""); print }'
 

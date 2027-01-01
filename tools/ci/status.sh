@@ -141,7 +141,7 @@ check_job_keys() {
   awk '
     function refuse(message) { print message; refused = 1 }
     function unreadable(line) { refuse("jobs: unreadable line: " line) }
-    # Report when "name" or "if" lacks a single-line value.
+    # Report when "name", "if" or "uses" lacks a single-line value.
     function one_line() { refuse("job " job ": " key " must be one line") }
     # Reject jobs with no keys, then clear the job and key.
     function end_job() {
@@ -162,7 +162,7 @@ check_job_keys() {
     }
     /^     / {
       if (key == "") unreadable($0)
-      else if (key == "name" || key == "if") one_line()
+      else if (key == "name" || key == "if" || key == "uses") one_line()
       next
     }
     /^    continue-on-error *:/ {
@@ -187,16 +187,17 @@ check_job_keys() {
   ' "$1" >&2
 }
 
-# check_values FILE: refuse a quoted or bracketed value unless this rule reads it to its end in
-# its own line. Outside quotes only plain characters may stand between brackets, since parsers
-# differ on where # opens a comment. Some parsers accept its next line in any column, so it
-# could pass for a job or a job key here and take the lines after it out of the step rules. The
-# text of a | or > block is skipped. A block must open behind its key or dash, or its base
-# column is unknown. A key or value behind a "?" or ":" of its own is refused for the same
-# reason. Before a block only dashes, plain anchors and tags and one plain or quoted key may
-# stand, so a comment opens no block.
+# check_values START FILE: from the line START on, or in the whole file if START is empty,
+# refuse a quoted or bracketed value unless this rule reads it to its end in its own line.
+# Outside quotes only plain characters may stand between brackets, since parsers differ on
+# where # opens a comment. Some parsers accept its next line in any column, so it could pass
+# for a job or a job key here and take the lines after it out of the step rules. The text of a
+# | or > block is skipped. A block must open behind its key or dash, or its base column is
+# unknown. A key or value behind a "?" or ":" of its own is refused for the same reason. Before
+# a block only dashes, plain anchors and tags and one plain or quoted key may stand, so a
+# comment opens no block.
 check_values() {
-  awk '
+  START="$1" awk '
     function quoted(text) {
       if (match(text, /^"([^"\\]|\\.)*"/)) return RLENGTH
       return match(text, /^\047([^\047]|\047\047)*\047/) ? RLENGTH : 0
@@ -242,18 +243,18 @@ check_values() {
       }
       return 1
     }
-    /^jobs:$/ { in_jobs = 1; next }
-    !in_jobs || /^ *$/ { next }
+    BEGIN { where = ENVIRON["START"]; reading = (where == ""); if (!reading) where = where " " }
+    !reading || /^ *$/ { reading = reading || $0 == ENVIRON["START"]; next }
     { match($0, /^ */); at = RLENGTH; rest = substr($0, at + 1) }
     block && at > base { next }
     { block = unread = 0 }
     /^ *#/ { next }
     !ends_here() {
-      print "jobs: " (unread ? "unreadable value line: " : "quoted or bracketed value not read to its end: ") $0
+      print where (unread ? "unreadable value line: " : "quoted or bracketed value not read to its end: ") $0
       refused = 1
     }
     END { if (refused) exit 1 }
-  ' "$1" >&2
+  ' "$2" >&2
 }
 
 # check_steps FILE: read each step key and refuse continue-on-error, which hides a failed step
@@ -339,7 +340,7 @@ check_called_file() {
   check_jobs_block "$1" || return 1
   check_header "$1" || return 1
   check_job_keys "$1" || return 1
-  check_values "$1" || return 1
+  check_values jobs: "$1" || return 1
   check_steps "$1" || return 1
   deeper="$(called_workflows "$1")" || return 1
   [ -z "$deeper" ] && return 0
@@ -376,7 +377,8 @@ local_actions() {
 # check_action_file FILE: a local action must not hide a failed step either. Its layout is free,
 # so this rule does not depend on columns: continue-on-error may stand only on a comment line,
 # and the word uses only there or as the key of a readable value. A key that may be spelled
-# another way is refused.
+# another way is refused. A value that goes on in the next line is refused too, because a line
+# that starts with # is text and not a comment there.
 check_action_file() {
   if [ ! -r "$1" ]; then
     echo "cannot read the local action" >&2
@@ -399,7 +401,8 @@ check_action_file() {
     }
     { refuse("unreadable uses line") }
     END { if (refused) exit 1 }
-  ' "$1" >&2
+  ' "$1" >&2 || return 1
+  check_values "" "$1"
 }
 
 # workflow_actions FILE: the local actions in the steps of FILE and of the workflows it calls.
@@ -653,7 +656,7 @@ check_workflow() {
   release_expr="$(job_condition "$jobs" release-e2e-map)"
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
-  check_values "$file" || wf_rc=1
+  check_values jobs: "$file" || wf_rc=1
   check_steps "$file" || wf_rc=1
   check_called "$file" || wf_rc=1
   check_actions "$file" || wf_rc=1
