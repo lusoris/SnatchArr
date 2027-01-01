@@ -93,9 +93,15 @@ check_parallel() {
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/nproc" <<'EOF'
 #!/bin/sh
-printf '%s\n' "${NPROC_VALUE-4}"
+if [ "${OMP_NUM_THREADS+x}" = x ] || [ "${OMP_THREAD_LIMIT+x}" = x ]; then
+  printf '%s\n' 64
+else
+  printf '%s\n' 4
+fi
 EOF
 chmod +x "$tmp/bin/nproc"
+check_parallel 4 omp-threads OMP_NUM_THREADS=64
+check_parallel 4 omp-limit OMP_THREAD_LIMIT=64
 for value in 1 15 16 17 99999999999999999999; do
   want="$value"
   [ "${#value}" -le 2 ] && [ "$value" -le 16 ] || want=16
@@ -103,32 +109,49 @@ for value in 1 15 16 17 99999999999999999999; do
 done
 for value in unset empty zero negative alpha mixed leading-zero; do
   case "$value" in
-    unset) check_parallel 4 "gomax-$value" "NPROC_VALUE=4" ;;
-    empty) check_parallel 4 "gomax-$value" "GOMAXPROCS=" "NPROC_VALUE=4" ;;
-    zero) check_parallel 4 "gomax-$value" "GOMAXPROCS=0" "NPROC_VALUE=4" ;;
-    negative) check_parallel 4 "gomax-$value" "GOMAXPROCS=-1" "NPROC_VALUE=4" ;;
-    alpha) check_parallel 4 "gomax-$value" "GOMAXPROCS=abc" "NPROC_VALUE=4" ;;
-    mixed) check_parallel 4 "gomax-$value" "GOMAXPROCS=4x" "NPROC_VALUE=4" ;;
-    leading-zero) check_parallel 4 "gomax-$value" "GOMAXPROCS=04" "NPROC_VALUE=4" ;;
+    unset) check_parallel 4 "gomax-$value" ;;
+    empty) check_parallel 4 "gomax-$value" "GOMAXPROCS=" ;;
+    zero) check_parallel 4 "gomax-$value" "GOMAXPROCS=0" ;;
+    negative) check_parallel 4 "gomax-$value" "GOMAXPROCS=-1" ;;
+    alpha) check_parallel 4 "gomax-$value" "GOMAXPROCS=abc" ;;
+    mixed) check_parallel 4 "gomax-$value" "GOMAXPROCS=4x" ;;
+    leading-zero) check_parallel 4 "gomax-$value" "GOMAXPROCS=04" ;;
   esac
 done
-check_parallel 16 nproc-cap NPROC_VALUE=32
+cat > "$tmp/bin/nproc" <<'EOF'
+#!/bin/sh
+printf '%s\n' 32
+EOF
+check_parallel 16 nproc-cap
 
-# check_fallback runs with a missing nproc stub and a selected getconf stub.
+# write_stub writes a command stub that prints VALUE and exits STATUS.
+write_stub() {
+  stub_path="$1"
+  stub_value="$2"
+  stub_status="$3"
+  stub_key="${4-}"
+  cat > "$stub_path" <<EOF
+#!/bin/sh
+if [ -n '$stub_key' ] && [ "\${1-}" != '$stub_key' ]; then
+  exit 1
+fi
+printf '%s\\n' '$stub_value'
+exit '$stub_status'
+EOF
+  chmod +x "$stub_path"
+}
+
+# check_fallback runs status-controlled nproc and getconf stubs.
 check_fallback() {
   want="$1"
   name="$2"
-  getconf_value="$3"
+  nproc_value="$3"
+  nproc_status="$4"
+  getconf_value="$5"
+  getconf_status="$6"
   mkdir -p "$tmp/$name"
-  cat > "$tmp/$name/nproc" <<'EOF'
-#!/bin/sh
-exit 127
-EOF
-  cat > "$tmp/$name/getconf" <<EOF
-#!/bin/sh
-printf '%s\\n' '$getconf_value'
-EOF
-  chmod +x "$tmp/$name/nproc" "$tmp/$name/getconf"
+  write_stub "$tmp/$name/nproc" "$nproc_value" "$nproc_status"
+  write_stub "$tmp/$name/getconf" "$getconf_value" "$getconf_status" _NPROCESSORS_ONLN
   got=0
   out=$(unset GOMAXPROCS; PATH="$tmp/$name:$PATH" sh "$HERE/test_parallel.sh" 2>"$tmp/$name.err") || got=$?
   if [ "$got" -ne 0 ] || [ "$out" != "$want" ]; then
@@ -138,11 +161,22 @@ EOF
     echo "ok   $name: $out"
   fi
 }
-check_fallback 6 getconf-fallback 6
-check_fallback 1 cpu-fallback-failure invalid
-if ! grep -Fq 'CPU count unavailable' "$tmp/cpu-fallback-failure.err"; then
-  echo 'FAIL cpu-fallback-failure: missing stderr diagnostic' >&2
+check_fallback 6 getconf-fallback 9 1 6 0
+check_fallback 1 cpu-fallback-failure 9 1 invalid 0
+check_fallback 1 cpu-fallback-status 9 1 9 1
+for name in cpu-fallback-failure cpu-fallback-status; do
+  if ! grep -Fq 'CPU count unavailable' "$tmp/$name.err"; then
+    echo "FAIL $name: missing stderr diagnostic" >&2
+    failed=1
+  fi
+done
+
+# The api-verify shared test recipe uses the same package limit.
+if ! grep -Fq "env GOFLAGS=\"\$\$(go env GOFLAGS) -p=\$(API_TEST_PARALLEL)\"" "$HERE/../../Makefile"; then
+  echo 'FAIL api-verify-race: missing shared test parallelism' >&2
   failed=1
+else
+  echo 'ok   api-verify-race: shared test parallelism'
 fi
 
 # The unset GOMAXPROCS make expansion uses the same nproc fallback as the script.

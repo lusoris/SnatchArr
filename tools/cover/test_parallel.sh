@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Select a positive package parallelism no greater than the CPUs available, capped at 16.
+# Use valid GOMAXPROCS as given, else CPUs this process may use; never exceed 16.
 
 set -eu
 
@@ -34,7 +34,8 @@ fi
 
 cpus=''
 if command -v nproc >/dev/null 2>&1; then
-  cpus=$(nproc 2>/dev/null) || cpus=''
+  # GNU nproc reads both variables as its answer.
+  cpus=$(unset OMP_NUM_THREADS OMP_THREAD_LIMIT; nproc 2>/dev/null) || cpus=''
 fi
 if ! valid_positive "$cpus"; then
   cpus=''
