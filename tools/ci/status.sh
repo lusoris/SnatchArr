@@ -56,29 +56,6 @@ READABLE_USES='^([.](/[A-Za-z0-9_.-]*[A-Za-z0-9_-])+|[A-Za-z0-9][^ ]*)( +#.*)?$'
 # Most levels of local actions that call each other, as on GitHub.
 ACTION_LEVELS=10
 
-# excepted_steps: the one step that may set continue-on-error, behind the name of its job and
-# followed by the next step. Without the suite report that next step fails for each fix(deps)
-# commit and names it. Both must stand word for word, so no other command can take the name and
-# the next step cannot be switched off. Comments, blank lines and the pin may differ.
-excepted_steps() {
-  cat <<'EOF'
-release-e2e-map
-      - name: Download the e2e suite report
-        continue-on-error: true
-        uses: actions/download-artifact@PIN
-        with:
-          name: e2e-report-${{ github.event.pull_request.head.sha }}
-          path: ${{ runner.temp }}/suite
-      - name: Check that every release feat/fix maps to an e2e test
-        env:
-          RELEASE_E2E_SUITE_REPORT: ${{ runner.temp }}/suite/e2e-report.json
-          RELEASE_E2E_SUITE_COMMIT: ${{ github.event.pull_request.head.sha }}
-        run: |
-          git fetch --tags --force
-          make release-e2e-check
-EOF
-}
-
 # Keep only the first line number. Only grep exit 1 means no match.
 check_ascii() {
   bad_line="$({
@@ -279,45 +256,15 @@ check_values() {
   ' "$1" >&2
 }
 
-# STEP_RECORDS: the awk functions of check_steps that keep each step and judge the exception.
-# They call refuse of check_steps.
-STEP_RECORDS='
-  # end_step: keep the step that ends here, then clear what is known about it.
-  function end_step() {
-    if (text != "") { steps++; owner[steps] = job; texts[steps] = text; hides[steps] = hidden }
-    text = key = ""; hidden = 0; split("", seen)
-  }
-  # folded: LINE with a full action pin and its comment as a marker.
-  function folded(line,    pin) {
-    if (line !~ /^      (- |  )uses: [^ ]+@/) return line
-    pin = substr(line, index(line, "@") + 1)
-    sub(/ # [^ ]+$/, "", pin)
-    if (length(pin) != 40 || pin !~ /^[0-9a-f]+$/) return line
-    return substr(line, 1, index(line, "@")) "PIN"
-  }
-  # judge_steps: accept continue-on-error only on the excepted step before its next step.
-  function judge_steps(    i, both, used) {
-    for (i = 1; i <= steps; i++) {
-      if (!hides[i]) continue
-      both = owner[i] "\n" texts[i] (owner[i + 1] == owner[i] ? texts[i + 1] : "")
-      if (both == ENVIRON["EXCEPTION"] "\n") used++
-      else refuse("job " owner[i] ": continue-on-error hides a failed step from the job")
-    }
-    if (ENVIRON["EXCEPTION"] != "" && used != 1)
-      refuse("the excepted step and its next step must stand once, word for word as in tools/ci/status.sh")
-  }
-'
-
-# check_steps FILE EXCEPTION: read each step key and refuse continue-on-error, which hides a
-# failed step from its job. A step key stands at column 8 or behind "      - ". Deeper lines
-# belong to the key above them. A step that sets the key must stand with its job and the next
-# step as in EXCEPTION, and EXCEPTION must stand once. An anchor changes that text, so no other
-# job can reuse the step.
-# A second rule does not depend on columns: from "jobs:" on, the name of the key may stand only on
-# a comment line or as the key of an excepted step. An escape code that can spell it may stand
-# only on a comment line.
+# check_steps FILE: read each step key and refuse continue-on-error, which hides a failed step
+# from its job. A step key stands at column 8 or behind "      - ". Deeper lines belong to the
+# key above them.
+# A second rule does not depend on columns: from "jobs:" on, the name of the key may stand only
+# on a comment line. An escape code that can spell it may stand only there too.
 check_steps() {
-  EXCEPTION="$2" READABLE_USES="$READABLE_USES" awk "$STEP_RECORDS"'
+  READABLE_USES="$READABLE_USES" awk '
+    # end_step: clear what is known about the step that ends here.
+    function end_step() { key = ""; split("", seen) }
     function refuse(message) { print message; refused = 1 }
     # unreadable: refuse the current line, whose shape the check does not know.
     function unreadable() { refuse("job " job ": unreadable step line: " $0) }
@@ -339,7 +286,6 @@ check_steps() {
     }
     !in_steps { next }
     /^      - / { end_step(); in_step = 1 }
-    { text = text folded($0) "\n" }
     /^         / { if (key == "" || key == "uses") unreadable(); next }
     /^      - &[A-Za-z0-9_-]+$/ { anchors[substr($0, 10)] = 1; next }
     /^      - \*[A-Za-z0-9_-]+$/ {
@@ -353,11 +299,12 @@ check_steps() {
       if (key in seen) unreadable()
       seen[key] = 1
       if (key == "uses" && substr(line, 7) !~ ENVIRON["READABLE_USES"]) unreadable()
-      if (key == "continue-on-error") { hidden = 1; delete words[NR] }
+      if (key == "continue-on-error") {
+        refuse("job " job ": continue-on-error hides a failed step from the job")
+        delete words[NR]
+      }
     }
     END {
-      # The last step ends with the file.
-      end_step(); judge_steps()
       for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
       if (refused) exit 1
     }
@@ -393,7 +340,7 @@ check_called_file() {
   check_header "$1" || return 1
   check_job_keys "$1" || return 1
   check_values "$1" || return 1
-  check_steps "$1" "" || return 1
+  check_steps "$1" || return 1
   deeper="$(called_workflows "$1")" || return 1
   [ -z "$deeper" ] && return 0
   echo "a called workflow must not call another local workflow: $deeper" >&2
@@ -707,7 +654,7 @@ check_workflow() {
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
   check_values "$file" || wf_rc=1
-  check_steps "$file" "$(excepted_steps)" || wf_rc=1
+  check_steps "$file" || wf_rc=1
   check_called "$file" || wf_rc=1
   check_actions "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then

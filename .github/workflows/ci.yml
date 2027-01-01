@@ -1244,12 +1244,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # A missing report leaves fix(deps) commits uncovered, which the check reports by name.
+      # By pattern, a missing report does not fail this step, but a broken download does. Without
+      # the report fix(deps) commits stay uncovered, and the next step names them.
       - name: Download the e2e suite report
-        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: e2e-report-${{ github.event.pull_request.head.sha }}
+          pattern: e2e-report-${{ github.event.pull_request.head.sha }}
           path: ${{ runner.temp }}/suite
       - name: Check that every release feat/fix maps to an e2e test
         env:

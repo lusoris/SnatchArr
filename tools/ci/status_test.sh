@@ -674,7 +674,7 @@ PLANT='      - run: exit 1
 PLANT='      - run: exit 1
         env: {A: g++}' refuses "sign outside the plain characters" "$VALUE_LINE         env: {A: g++}" "$FIRST_STEP"
 
-# From "jobs:" on, the name of the key is refused in each line but a comment and the excepted step.
+# From "jobs:" on, the name of the key is refused in each line but a comment.
 WORD_LINE="jobs: continue-on-error may stand only on a comment line:"
 PLANT='      - uses: docker://alpine
         with:
@@ -687,44 +687,10 @@ PLANT='      - run: |
 PLANT='      - run: exit 0 # continue-on-error' refuses "continue-on-error behind a command" \
   "$WORD_LINE       - run: exit 0 # continue-on-error" "$FIRST_STEP"
 
-EXCEPTION="the excepted step and its next step must stand once, word for word as in tools/ci/status.sh"
-HIDES="job release-e2e-map: continue-on-error hides a failed step from the job"
-refuses "exception without the key" "$EXCEPTION" '!/^        continue-on-error: true$/'
-refuses "exception without its step" "$EXCEPTION" \
-  '{ sub(/^      - name: Download the e2e suite report$/, "      - name: Other"); print }'
-refuses "another step takes the key of the exception" "$HIDES" \
-  '/^        continue-on-error: true$/ { next } { print }
-   /^      - name: Check that every release feat\/fix maps/ { print "        continue-on-error: true" }'
-refuses "another step takes the name of the exception" "$HIDES" \
-  '/^      - name: Download the e2e suite report$/ {
-     print; print "        continue-on-error: true"; print "        run: exit 1"
-     print "      - name: Get the e2e suite report"; next }
-   /^        continue-on-error: true$/ { next } { print }'
-refuses "excepted step with another action" "$HIDES" \
-  '{ sub(/uses: actions\/download-artifact@/, "uses: actions/upload-artifact@"); print }'
-refuses "excepted step with a short pin" "$HIDES" \
-  '{ sub(/uses: actions\/download-artifact@.*/, "uses: actions/download-artifact@v8"); print }'
-refuses "excepted step with another input" "$HIDES" \
-  '{ sub(/^          path: .*\/suite$/, "          path: other"); print }'
-refuses "name of the exception that goes on" "$HIDES" \
-  '{ print } /^      - name: Download the e2e suite report$/ { print "          and more" }'
-refuses "step behind the exception switched off" "$HIDES" \
-  '{ print } /^      - name: Check that every release feat\/fix maps/ { print "        if: false" }'
-refuses "step behind the exception with another command" "$HIDES" \
-  '{ sub(/^          make release-e2e-check$/, "          make release-e2e-check || true"); print }'
-refuses "step between the exception and its check" "$HIDES" \
-  '/^      - name: Check that every release feat\/fix maps/ { print "      - run: exit 0" } { print }'
-# shellcheck disable=SC2016 # $0 is the awk record.
-refuses "excepted steps that stand twice" "$EXCEPTION" \
-  '/^      - name: Download the e2e suite report$/ { copy = 1 }
-   /^      # A fork head runs its own code here/ { printf "%s", saved; copy = 0 }
-   copy { saved = saved $0 "\n" } { print }'
-refuses "exception with an anchor" "$EXCEPTION" \
-  '/^      - name: Download the e2e suite report$/ {
-     print "      - &report"; print "        name: Download the e2e suite report"; next } { print }'
-PLANT='      - name: Download the e2e suite report
-        run: exit 1
-        continue-on-error: true' refuses "step of the exception in another job" "$STEP" "$FIRST_STEP"
+# The download of the suite report once needed the key. By pattern it does not.
+refuses "e2e suite report with continue-on-error" \
+  "job release-e2e-map: continue-on-error hides a failed step from the job" \
+  '{ print } /^      - name: Download the e2e suite report$/ { print "        continue-on-error: true" }'
 
 # The path of a local action must be read to its end, or its file goes unread.
 PLANT='      - uses: "./.github/actions/setup-go"' refuses "quoted local action" \
@@ -849,6 +815,13 @@ refuses_file "$ACTION" "local action: bracketed step" "$USES_LINE    - {uses: ./
   '{ print } END { print "    - {uses: ./x}" }'
 refuses_file "$ACTION" "local action: action that goes on" "the value of uses goes on:         more" \
   '{ print } END { print "    - uses: ./x"; print "        more" }'
+# Each line of a message names its file, here the last one.
+refuses_file "$ACTION" "local action: two errors" "$USES_LINE    - {uses: ./x}" \
+  '{ print } END { print "      continue-on-error: true"; print "    - {uses: ./x}" }'
+if printf '%s\n' "$out" | grep -qv "^$ACTION: "; then
+  printf 'FAIL local action: two errors: a line does not name its file\n%s\n' "$out" >&2
+  exit 1
+fi
 
 # An action that only another local action uses is read too.
 cp "$WORK/tree/$ACTION" "$WORK/setup-go.yml"
@@ -881,6 +854,11 @@ planted_rc "local action: ten levels" 0 "matches the rule table"
 plant_chain 10 'run: exit 0'
 planted_rc "local action: eleven levels" 1 "local actions call each other more than 10 levels deep"
 cp "$WORK/setup-go.yml" "$WORK/tree/$ACTION"
+# An action that only the called workflow uses is read too.
+plant_chain 1 'continue-on-error: true'
+awk '{ print } /^    steps:$/ { print "      - uses: ./planted/1" }' "$ROOT/$CALLED" > "$WORK/tree/$CALLED"
+planted_rc "called workflow: its local action with continue-on-error" 1 "planted/1/action.yml: $ACTION_WORD"
+cp "$ROOT/$CALLED" "$WORK/tree/$CALLED"
 refuses "called workflow that is missing" \
   ".github/workflows/nonexistent.yml: cannot read the called workflow" \
   '{ sub(/commit-policy\.yml$/, "nonexistent.yml"); print }'
