@@ -345,7 +345,8 @@ func TestAwaitScanPrefersEndedContext(t *testing.T) {
 }
 
 // TestAwaitScanEndsWithoutResult covers a scan that never finishes: the ended context alone ends
-// the wait, so blocked scan I/O cannot outlive the deadline of the caller.
+// the wait, so blocked scan I/O cannot hold Scan past the deadline of the caller. The goroutine that
+// runs the scan may still live until its read returns.
 func TestAwaitScanEndsWithoutResult(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
