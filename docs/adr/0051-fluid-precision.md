@@ -9,6 +9,12 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 - Date: 2026-12-30
 - Amends [ADR-0017](0017-anatomical-brand-mark.md) and [ADR-0042](0042-brand-mark-choice-and-sfw-mode.md) for default presentation.
 
+## Implementation status
+
+The README and guide use the S. The application still uses its previous
+marks. Browser icons, sign-in and the application shell will switch in
+a separate change.
+
 ## Decision
 
 Use the abstract S for the README, guide, browser icons, sign-in and the
@@ -19,7 +25,7 @@ keeps the shape legible.
 Keep saved choices and the existing display policy. When that policy hides
 a private mark, show the S. A user who chose the hand still sees the hand.
 This decision leaves permissions and stored settings unchanged. The display
-variant lives in `web/src/lib/brand-mark.ts` and never enters an API payload.
+variant will live in `web/src/lib/brand-mark.ts` and stay out of API payloads.
 
 ## Distribution
 

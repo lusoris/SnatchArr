@@ -139,4 +139,5 @@ nav:
       - "ADR-0009: Detect Cleanuparr Seeker": adr/0009-detect-cleanuparr-seeker.md
       - "ADR-0010: Keep the api and worker split": adr/0010-keep-api-worker-split.md
       - "ADR-0011: Product definition": adr/0011-product-definition.md
+      - "ADR-0051: Fluid Precision on public surfaces": adr/0051-fluid-precision.md
       - Template: adr/0000-template.md
