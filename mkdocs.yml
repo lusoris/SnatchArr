@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 
 site_name: SnatchArr
-site_description: Keeps your *arr libraries complete without hammering your indexers. Gentle, cloud-native, a little naughty.
+site_description: Find missing media and quality upgrades with hourly search limits. Install SnatchArr with Docker Compose or Kubernetes.
 site_url: https://lusoris.github.io/SnatchArr/
 site_author: lusoris
 repo_url: https://github.com/lusoris/SnatchArr
@@ -18,8 +18,8 @@ validation:
 
 theme:
   name: material
-  favicon: assets/mark.svg
-  logo: assets/mark.svg
+  favicon: assets/fluid/favicon.svg
+  logo: assets/fluid/mark.svg
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
@@ -37,7 +37,6 @@ theme:
         name: Switch to light mode
   features:
     - navigation.instant
-    - navigation.tracking
     - navigation.sections
     - navigation.top
     - content.code.copy

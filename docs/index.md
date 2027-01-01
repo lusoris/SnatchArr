@@ -5,16 +5,19 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 # SnatchArr
 
-**Keeps your \*arr libraries complete without hammering your indexers.**
-Gentle by default, cloud-native from day one, and yes, the name means exactly what you
-think it means.
+![Get what you're missing.](assets/fluid/readme-dark.png#only-dark)
+![Get what you're missing.](assets/fluid/readme-light.png#only-light)
 
-SnatchArr asks Sonarr, Radarr, Lidarr, Whisparr (v2 and v3) and Readarr
-([legacy](readarr.md)) to search for
-**missing** items and **cutoff-unmet upgrades** in small batches. Every search is a
-*snatch*. It remembers what it already snatched (the *afterglow*), never exceeds an
-instance's hourly *stamina*, and slows down (*foreplay*) when your download client is
-busy, paused or gone.
+SnatchArr asks your media managers to find missing releases and upgrades within a search budget you control.
+
+[Install with Docker Compose](install-compose.md){ .md-button .md-button--primary }
+[Deploy on Kubernetes](deployment.md){ .md-button }
+
+[How searches work](concepts.md)
+
+Connect Sonarr, Radarr, Lidarr, Whisparr or [Readarr](readarr.md). Set an hourly
+limit for each instance. SnatchArr sends searches in small batches, waits before
+retrying an item and slows down when your download client is busy.
 
 It is a from-scratch rewrite of the Huntarr lineage ([newtarr](https://github.com/elfhosted/newtarr)):
 same intent, none of the code.
@@ -24,8 +27,8 @@ same intent, none of the code.
 | Huntarr / newtarr | SnatchArr |
 | --- | --- |
 | One setting set per app, shared by all instances | A snatch policy **per instance** |
-| Hourly cap checked once per cycle | Stamina debited **per dispatch**, shared across workers |
-| Processed items never expire | Afterglow with a TTL per item, separate for missing and upgrades |
+| Hourly cap checked once per cycle | Search budget debited **per dispatch**, shared across workers |
+| Processed items never expire | Retry cooldown per item, separate for missing and upgrades |
 | Looks at the *arr queue size only | Watches qBittorrent, Transmission, Deluge, rTorrent, SABnzbd and NZBGet for backpressure |
 | Python, single process, JSON files | Go control plane, Rust worker, Postgres, Helm, OpenAPI 3.1 |
 

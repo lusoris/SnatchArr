@@ -7,41 +7,30 @@ SPDX-License-Identifier: CC-BY-SA-4.0
 
 <div align="center">
 
-<img src="docs/assets/snatcharr-readme-banner.svg" alt="SnatchArr — rate-capped missing and cutoff snatching across *arr" height="120" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fluid/readme-dark.png" />
+  <img src="docs/assets/fluid/readme-light.png" alt="SnatchArr — Get what you're missing." width="1200" />
+</picture>
 
-<!-- README-STANDARD badge block -->
-<!-- 1 release/version -->
+SnatchArr asks your media managers to find missing releases and upgrades within a search budget you control.
+
+[Install with Docker Compose](https://lusoris.github.io/SnatchArr/install-compose/) · [Deploy on Kubernetes](https://lusoris.github.io/SnatchArr/deployment/)
+
+[Read the guide](https://lusoris.github.io/SnatchArr/) · [Download a release](https://github.com/lusoris/SnatchArr/releases)
+
 [![Release](https://img.shields.io/static/v1?label=release&message=v0.8.1&style=for-the-badge&color=b295ff&labelColor=141229)](https://github.com/lusoris/SnatchArr/releases) <!-- x-release-please-version -->
-<!-- 2 CI/build + 3 security/scorecard: added by engine-readme-badges-renderer-facet-20261118 -->
-<!-- 4 standards -->
-[![HISS-21](https://img.shields.io/static/v1?label=standards&message=HISS-21&style=for-the-badge&color=b295ff&labelColor=141229)](AGENTS.md)
-[![Conventional Commits](https://img.shields.io/static/v1?label=commits&message=Conventional%20Commits&style=for-the-badge&color=b295ff&labelColor=141229)](CONTRIBUTING.md)
-[![REUSE](https://img.shields.io/static/v1?label=REUSE&message=compliant&style=for-the-badge&color=71c1f7&labelColor=141229)](https://api.reuse.software/info/github.com/lusoris/SnatchArr)
-[![WCAG 2.2 AA](https://img.shields.io/static/v1?label=a11y&message=WCAG%202.2%20AA&style=for-the-badge&color=71c1f7&labelColor=141229)](docs/adr/0015-ui-design-system-and-layout.md)
-<!-- 5 licence -->
 [![Licence](https://img.shields.io/static/v1?label=licence&message=EUPL-1.2%20%C2%B7%20CC%20BY-SA%204.0&style=for-the-badge&color=e2a000&labelColor=141229)](LICENSES/)
-<!-- 6 support -->
 [![Docs](https://img.shields.io/static/v1?label=docs&message=GitHub%20Pages&style=for-the-badge&color=71c1f7&labelColor=141229)](https://lusoris.github.io/SnatchArr/)
-[![Issues](https://img.shields.io/static/v1?label=issues&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/issues)
-[![Discussions](https://img.shields.io/static/v1?label=discussions&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/discussions)
-[![Security policy](https://img.shields.io/static/v1?label=security&message=policy&style=for-the-badge&color=e2a000&labelColor=141229)](SECURITY.md)
-[![Discord](https://img.shields.io/static/v1?label=Discord&message=join&style=for-the-badge&color=71c1f7&labelColor=141229&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
-
-**Keeps your \*arr libraries complete without hammering your indexers.**
-
-*Rate-capped missing and cutoff-unmet snatching across Sonarr, Radarr, Lidarr, Whisparr and Readarr.*
 
 </div>
 
-SnatchArr asks Sonarr, Radarr, Lidarr, Whisparr (v2 and v3) and Readarr ([legacy](https://lusoris.github.io/SnatchArr/readarr/)) to search for **missing** items and **cutoff-unmet upgrades** in small batches. Every search is a *snatch*: it remembers what it already snatched (the *afterglow*), never exceeds an instance's hourly *stamina*, and slows down (*foreplay*) while your download client is busy, paused or gone. Yes, the name means what you think it means.
-
-**Docs: <https://lusoris.github.io/SnatchArr/>**
+Connect Sonarr, Radarr, Lidarr, Whisparr or [Readarr](https://lusoris.github.io/SnatchArr/readarr/). SnatchArr sends searches in small batches, waits before retrying an item and slows down when your download client is busy.
 
 ## 🏷️ The name
 
 - **Meaning:** To *snatch* is to acquire a missing or cutoff-unmet item, and “Arr” refers to the family of \*arr applications ([ADR-0020](docs/adr/0020-snatch-policy-defaults-and-presets.md), [ADR-0049](docs/adr/0049-metadata-proxy.md)).
 - **Origin:** Combines *snatch* with the **\*arr** suite naming convention from Sonarr and Radarr, following the Huntarr ([newtarr](https://github.com/elfhosted/newtarr)) lineage.
-- **Double meaning:** The innuendo is intended across the pacing vocabulary (*snatch*, *afterglow*, *stamina*, *foreplay*, *quickie*) and the anatomical brand mark ([ADR-0017](docs/adr/0017-anatomical-brand-mark.md)).
+- **Mark:** The two strokes of the [Fluid Precision S](docs/adr/0051-fluid-precision.md) trace the first letter of SnatchArr. The original mark remains available in settings.
 - **Pronunciation:** "snatch-arr" ([ADR-0020](docs/adr/0020-snatch-policy-defaults-and-presets.md), [ADR-0049](docs/adr/0049-metadata-proxy.md)).
 
 ## 🎯 Why SnatchArr
@@ -138,9 +127,9 @@ It is a from-scratch, cloud-native rewrite of the Huntarr lineage ([newtarr](htt
 
 | Component | Stack |
 | :--- | :--- |
-| `api/` | Go 1.27 control plane on [golusoris](https://github.com/golusoris/golusoris) with [goenvoy](https://github.com/golusoris/goenvoy) *arr clients, OpenAPI 3.1, RFC 9457, SSE |
+| `api/` | Go 1.27 control plane on [golusoris](https://github.com/plurano/golusoris) with [goenvoy](https://github.com/plurano/goenvoy) *arr clients, OpenAPI 3.1, RFC 9457, SSE |
 | `worker/` | Rust snatch-worker (tokio + tonic) that leases snatch runs from the API over gRPC |
-| `web/` | SvelteKit SPA on [sveltesentio](https://github.com/golusoris/sveltesentio), WCAG 2.2 AA / EN 301 549, en + de |
+| `web/` | SvelteKit SPA on [sveltesentio](https://github.com/plurano/sveltesentio), WCAG 2.2 AA / EN 301 549, en + de |
 | `deploy/` | Distroless OCI images, Helm chart, CloudNativePG, ArgoCD |
 
 ## 📚 Guides and reference
@@ -181,17 +170,30 @@ Releases are cut by Release Please (`.github/workflows/release-please.yml`) and 
 
 ## ⚖️ Upstream and licence
 
-<img src="web/static/brand/mark.svg" alt="" width="72" align="right" />
+<img src="web/static/brand/fluid/favicon-dark.svg" alt="" width="72" align="right" />
 
-SnatchArr is a from-scratch, cloud-native rewrite of the Huntarr lineage ([newtarr](https://github.com/elfhosted/newtarr)), built on [golusoris](https://github.com/golusoris/golusoris), [goenvoy](https://github.com/golusoris/goenvoy) and [sveltesentio](https://github.com/golusoris/sveltesentio).
+SnatchArr is a from-scratch, cloud-native rewrite of the Huntarr lineage ([newtarr](https://github.com/elfhosted/newtarr)), built on [golusoris](https://github.com/plurano/golusoris), [goenvoy](https://github.com/plurano/goenvoy) and [sveltesentio](https://github.com/plurano/sveltesentio).
 
 Code: [EUPL-1.2](LICENSES/EUPL-1.2.txt). Documentation: [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt). REUSE-compliant.
 
-The brand mark is derived from ["Female vulva.svg"](https://commons.wikimedia.org/wiki/File:Female_vulva.svg) by T. Kebert, Wikimedia Commons, [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt), modified: cropped to the vulva, clitoral glans enlarged, vaginal opening shaded, recoloured ([ADR-0017](docs/adr/0017-anatomical-brand-mark.md)).
+The [Fluid Precision artwork](LICENSES/LicenseRef-SnatchArr-Brand.txt) may be distributed with SnatchArr.
+
+The legacy mark is derived from ["Female vulva.svg"](https://commons.wikimedia.org/wiki/File:Female_vulva.svg) by T. Kebert, Wikimedia Commons, [CC BY-SA 4.0](LICENSES/CC-BY-SA-4.0.txt), modified: cropped to the vulva, clitoral glans enlarged, vaginal opening shaded, recoloured ([ADR-0017](docs/adr/0017-anatomical-brand-mark.md)).
+
+## Project checks and community
+
+[![HISS-21](https://img.shields.io/static/v1?label=standards&message=HISS-21&style=for-the-badge&color=b295ff&labelColor=141229)](AGENTS.md)
+[![Conventional Commits](https://img.shields.io/static/v1?label=commits&message=Conventional%20Commits&style=for-the-badge&color=b295ff&labelColor=141229)](CONTRIBUTING.md)
+[![REUSE](https://img.shields.io/static/v1?label=REUSE&message=compliant&style=for-the-badge&color=71c1f7&labelColor=141229)](https://api.reuse.software/info/github.com/lusoris/SnatchArr)
+[![WCAG 2.2 AA](https://img.shields.io/static/v1?label=a11y&message=WCAG%202.2%20AA&style=for-the-badge&color=71c1f7&labelColor=141229)](docs/adr/0015-ui-design-system-and-layout.md)
+[![Issues](https://img.shields.io/static/v1?label=issues&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/issues)
+[![Discussions](https://img.shields.io/static/v1?label=discussions&message=GitHub&style=for-the-badge&color=71c1f7&labelColor=141229)](https://github.com/lusoris/SnatchArr/discussions)
+[![Security policy](https://img.shields.io/static/v1?label=security&message=policy&style=for-the-badge&color=e2a000&labelColor=141229)](SECURITY.md)
+[![Discord](https://img.shields.io/static/v1?label=Discord&message=join&style=for-the-badge&color=71c1f7&labelColor=141229&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
 
 ## Standards & Governance
 
-Governance: [praetor](https://github.com/cordanaLLM/praetor) (HISS invariants, canonical `AGENTS.md`).
+Governance: [praetor](https://github.com/tekmora/praetor) (HISS invariants, canonical `AGENTS.md`).
 
 <!-- praetor:readme-governance:start -->
 [![HISS Adopted][praetor-hiss-badge]][praetor-hiss-agents]
