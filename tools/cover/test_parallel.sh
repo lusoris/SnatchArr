@@ -7,16 +7,17 @@
 set -eu
 
 cap=16
+# valid_positive VALUE: pass when VALUE is a count without sign, leading zero or non-decimal digit.
 valid_positive() {
-  # A valid count has no sign, leading zero, or non-decimal digit.
   case "$1" in
     ''|0*|*[!0-9]*) return 1 ;;
     *) return 0 ;;
   esac
 }
 
+# limit VALUE: print VALUE, or the cap when it is higher. Long values are compared by length,
+# because shell arithmetic can overflow on them.
 limit() {
-  # Compare long decimal values by length before using shell arithmetic.
   value="$1"
   if [ "${#value}" -gt 2 ]; then
     printf '%s\n' "$cap"
@@ -34,7 +35,7 @@ fi
 
 cpus=''
 if command -v nproc >/dev/null 2>&1; then
-  # GNU nproc reads both variables as its answer.
+  # OMP_NUM_THREADS replaces the CPU count of GNU nproc, and OMP_THREAD_LIMIT caps it.
   cpus=$(unset OMP_NUM_THREADS OMP_THREAD_LIMIT; nproc 2>/dev/null) || cpus=''
 fi
 if ! valid_positive "$cpus"; then
