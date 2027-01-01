@@ -23,7 +23,3 @@ extend-select = ["DTZ011", "S101"]
 # refuses an entry without that comment, an expired entry, and an entry whose
 # rules no longer fire (stale).
 [lint.per-file-ignores]
-# category A, entered 2026-11-01, expires 2026-12-31: written by praetorctl adopt, refreshed only while unedited; engine fix cordanaLLM/praetor#1204
-".config/agent/hooks/block_evasion.py" = ["EXE001", "ISC004", "TRY004"]
-# category A, entered 2026-11-01, expires 2026-12-31: written by praetorctl adopt, refreshed only while unedited; engine fix cordanaLLM/praetor#1204
-".config/lefthook/scripts/checkpoint.py" = ["EXE001", "PIE810"]
