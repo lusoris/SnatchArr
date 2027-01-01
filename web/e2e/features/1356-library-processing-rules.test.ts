@@ -255,7 +255,8 @@ test('1356: library rules edit, resolve precedence, conflict, and viewer denial'
 	let originalEnabled: boolean | undefined;
 	try {
 		originalEnabled = (await getModule(page)).enabled;
-		expect(originalEnabled, 'library processing is disabled by default').toBe(false);
+		if (originalEnabled) await setModule(page, csrf, false);
+		expect((await getModule(page)).enabled).toBe(false);
 		instanceId = await createInstance(page, csrf, instanceName);
 		await enableModuleInUi(page);
 		await openRulesEditor(page);

@@ -223,6 +223,20 @@ out=$(distinct_ports "a=1000" "b=1001" "c=1001" 2>&1) || status=$?
 expect "distinct_ports() refuses a port shared by the second and third names" 1 '^test-runner: port 1001 is chosen for both b and c$' "$status" "$out"
 
 status=0
+out=$(distinct_ports "api=18080" "jellyfin_api=018080" 2>&1) || status=$?
+expect "distinct_ports() refuses a leading-zero collision" 1 '^test-runner: port 18080 is chosen for both api and jellyfin_api$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "api=65535" 2>&1) || status=$?
+expect "distinct_ports() accepts port 65535" 0 '^$' "$status" "$out"
+
+for invalid_port in 65536 0 '' 'not-a-port'; do
+    status=0
+    out=$(distinct_ports "api=$invalid_port" 2>&1) || status=$?
+    expect "distinct_ports() refuses port '$invalid_port'" 1 '^test-runner: invalid port in api=.* \(expected 1\.\.65535\)$' "$status" "$out"
+done
+
+status=0
 out=$(distinct_ports 2>&1) || status=$?
 expect "distinct_ports() accepts an empty list" 0 '^$' "$status" "$out"
 

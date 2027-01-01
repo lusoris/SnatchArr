@@ -51,10 +51,10 @@ const servedProject = {
 	}
 };
 
-// Feature tests that PUT /api/v1/settings. The route replaces the whole object, so they run one at
-// a time in features-settings; a new writer belongs in this list.
+// Feature tests that write shared settings or a shared module switch run one at a time in
+// features-settings; a new writer belongs in this list.
 const settingsWriters =
-	/(^|\/)features\/(559-instance-priority|854-mcp-config|883-mcp-schema-enums|940-notify-update-keeps-config|943-update-keeps-optional|1172-user-agent-setting)\.test\.ts/;
+	/(^|\/)features\/(559-instance-priority|854-mcp-config|883-mcp-schema-enums|940-notify-update-keeps-config|943-update-keeps-optional|1172-user-agent-setting|1356-library-processing-rules)\.test\.ts/;
 
 // Project patterns name files directly under e2e/, so a feature test's slug cannot pull it into
 // a project that runs without the features session.
