@@ -354,6 +354,168 @@ edit_57() {
     printf '%s\n' '' 'cat <<OUT' 'cat <<IN' 'OUT' 'after_nested()' '{' '    :' '}' 'IN' >>lib.sh
 }
 
+# edit_58: arithmetic shift punctuation cannot hide a later function before a matching word.
+edit_58() {
+    printf '%s\n' '' '((mask = 1 << bits))' 'after_shift()' '{' '    :' '}' 'bits' >>lib.sh
+}
+
+# edit_59: an explicit function declaration in a heredoc accepts a brace on the next line.
+edit_59() {
+    printf '%s\n' '' "cat <<'EOF'" 'function inner' '{' '    :' '}' 'EOF' >>lib.sh
+}
+
+# edit_60: a shell script heredoc recognizes a multiline name declaration.
+edit_60() {
+    printf '%s\n' '' "cat >helper.sh <<'EOF'" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
+}
+
+# edit_61: a Python call and conditional expression in a non-script heredoc remain ignored.
+edit_61() {
+    printf '%s\n' '' "python3 <<'PY'" 'inner()' 'if ready:' '    pass' 'PY' >>lib.sh
+}
+
+# edit_62: editing an undocumented subshell body is refused without spanning its next function.
+edit_62() {
+    printf '%s\n' '' 'undoc_subshell()' '(' '    echo old_subshell' ')' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m subshell
+    sed_edit 's/old_subshell/changed_subshell/' lib.sh
+}
+
+# edit_63: editing the documented function after a subshell does not blame its predecessor.
+edit_63() {
+    printf '%s\n' '' 'undoc_subshell()' '(' '    :' ')' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m subshell-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_64: editing an undocumented keyword body ends at fi, not at a later brace.
+edit_64() {
+    printf '%s\n' '' 'undoc_if()' 'if true; then' '    echo old_if' 'fi' '' '# next documented.' 'next_doc() {' '    :' '}' >>lib.sh
+    git add lib.sh && git commit -q -m keyword
+    sed_edit 's/old_if/changed_if/' lib.sh
+}
+
+# edit_65: editing the documented function after a keyword body does not blame its predecessor.
+edit_65() {
+    printf '%s\n' '' 'undoc_if()' 'if true; then' '    :' 'fi' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m keyword-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_66: an arithmetic command body ends at its doubled closing parenthesis.
+edit_66() {
+    printf '%s\n' '' 'undoc_math()' '(( mask = 1 ))' >>lib.sh
+    git add lib.sh && git commit -q -m arithmetic-body
+    sed_edit 's/mask = 1/mask = 2/' lib.sh
+}
+
+# edit_67: a double-bracket body ends on its inline closing token.
+edit_67() {
+    printf '%s\n' '' 'undoc_test()' '[[ -n old_test ]]' >>lib.sh
+    git add lib.sh && git commit -q -m bracket-body
+    sed_edit 's/old_test/new_test/' lib.sh
+}
+
+# edit_68: a case body ends at its esac token before later documented code.
+edit_68() {
+    printf '%s\n' '' 'undoc_case()' 'case x in' 'x) echo old_case ;;' 'esac' >>lib.sh
+    git add lib.sh && git commit -q -m case-body
+    sed_edit 's/old_case/new_case/' lib.sh
+}
+
+# edit_69: a loop body ends at done before later documented code.
+edit_69() {
+    printf '%s\n' '' 'undoc_loop()' 'for x in a; do' '    echo old_loop' 'done' >>lib.sh
+    git add lib.sh && git commit -q -m loop-body
+    sed_edit 's/old_loop/new_loop/' lib.sh
+}
+
+# edit_70: a real heredoc beside arithmetic expansion still hides its content.
+edit_70() {
+    cat >>lib.sh <<'CASE'
+
+cat <<EOF $((1 << 2))
+inner()
+{
+    :
+}
+EOF
+CASE
+}
+
+# edit_71: a quoted let arithmetic shift cannot hide a following function.
+edit_71() {
+    printf '%s\n' '' 'let "mask = 1 << bits"' 'after_let()' '{' '    :' '}' 'bits' >>lib.sh
+}
+
+# edit_72: a same-line brace identifies a shell function inside a non-script heredoc.
+edit_72() {
+    cat >>lib.sh <<'CASE'
+
+cat <<EOF
+inner() {
+    :
+}
+EOF
+CASE
+}
+
+# edit_73: a body-only edit before a pipe-closed function is refused.
+edit_73() {
+    printf '%s\n' '' 'undoc_pipe() {' '    echo old_pipe' '} | cat' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m pipe-close
+    sed_edit 's/old_pipe/changed_pipe/' lib.sh
+}
+
+# edit_74: a documented function after a pipe-closed function is not blamed.
+edit_74() {
+    printf '%s\n' '' 'undoc_pipe() {' '    :' '} | cat' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m pipe-close-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_75: a body-only edit before an and-closed function is refused.
+edit_75() {
+    printf '%s\n' '' 'undoc_and() {' '    echo old_and' '} && true' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m and-close
+    sed_edit 's/old_and/changed_and/' lib.sh
+}
+
+# edit_76: a documented function after an and-closed function is not blamed.
+edit_76() {
+    printf '%s\n' '' 'undoc_and() {' '    :' '} && true' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m and-close-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_77: a body-only edit before a file-descriptor redirect is refused.
+edit_77() {
+    printf '%s\n' '' 'undoc_fd() {' '    echo old_fd' '} 2>&1' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m fd-close
+    sed_edit 's/old_fd/changed_fd/' lib.sh
+}
+
+# edit_78: a documented function after an fd-redirected function is not blamed.
+edit_78() {
+    printf '%s\n' '' 'undoc_fd() {' '    :' '} 2>&1' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m fd-close-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
+# edit_79: a body-only edit before a file-numbered output redirect is refused.
+edit_79() {
+    printf '%s\n' '' 'undoc_fd_file() {' '    echo old_fd_file' '} 2>/dev/null' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m fd-file-close
+    sed_edit 's/old_fd_file/changed_fd_file/' lib.sh
+}
+
+# edit_80: a documented function after a file-numbered redirect is not blamed.
+edit_80() {
+    printf '%s\n' '' 'undoc_fd_file() {' '    :' '} 2>/dev/null' '' '# next documented.' 'next_doc() {' '    echo steady' '}' >>lib.sh
+    git add lib.sh && git commit -q -m fd-file-close-next
+    sed_edit 's/echo steady/echo changed/' lib.sh
+}
+
 expect "untouched bare function passes" 0 "ok (" edit_1
 expect "new shell function without header refused" 1 "shell function new_fn has no header comment" edit_2
 expect "edit inside a bare shell function refused" 1 "shell function bare_fn has no header comment" edit_3
@@ -411,6 +573,29 @@ expect "function of an embedded shell script without header refused" 1 "shell fu
 expect "text of a second heredoc with the same word is not a function" 0 "func_headers_check: ok (" edit_55
 expect "function between two heredocs without header refused" 1 "shell function between has no header comment" edit_56
 expect "function after a nested heredoc start refused" 1 "shell function after_nested has no header comment" edit_57
+expect "arithmetic shift followed by its word does not hide a function" 1 "shell function after_shift has no header comment" edit_58
+expect "explicit function in heredoc with next-line brace refused" 1 "shell function inner has no header comment" edit_59
+expect "multiline function in shell script heredoc refused" 1 "shell function inner has no header comment" edit_60
+expect "Python conditional in non-script heredoc remains ignored" 0 "func_headers_check: ok (" edit_61
+expect "body-only edit of undocumented subshell refused" 1 "shell function undoc_subshell has no header comment" edit_62
+expect "documented function after subshell is not blamed" 0 "func_headers_check: ok (" edit_63
+expect "body-only edit of undocumented if refused" 1 "shell function undoc_if has no header comment" edit_64
+expect "documented function after keyword body is not blamed" 0 "func_headers_check: ok (" edit_65
+expect "body-only edit of undocumented arithmetic body refused" 1 "shell function undoc_math has no header comment" edit_66
+expect "body-only edit of undocumented bracket body refused" 1 "shell function undoc_test has no header comment" edit_67
+expect "body-only edit of undocumented case body refused" 1 "shell function undoc_case has no header comment" edit_68
+expect "body-only edit of undocumented loop body refused" 1 "shell function undoc_loop has no header comment" edit_69
+expect "heredoc beside arithmetic expansion still hides body text" 0 "func_headers_check: ok (" edit_70
+expect "let arithmetic shift cannot hide a function" 1 "shell function after_let has no header comment" edit_71
+expect "same-line function in non-script heredoc is found" 1 "shell function inner has no header comment" edit_72
+expect "body-only edit before pipe-closed function refused" 1 "shell function undoc_pipe has no header comment" edit_73
+expect "documented function after pipe-closed function passes" 0 "func_headers_check: ok (" edit_74
+expect "body-only edit before and-closed function refused" 1 "shell function undoc_and has no header comment" edit_75
+expect "documented function after and-closed function passes" 0 "func_headers_check: ok (" edit_76
+expect "body-only edit before fd-redirected function refused" 1 "shell function undoc_fd has no header comment" edit_77
+expect "documented function after fd-redirected function passes" 0 "func_headers_check: ok (" edit_78
+expect "body-only edit before fd-file-redirected function refused" 1 "shell function undoc_fd_file has no header comment" edit_79
+expect "documented function after fd-file-redirected function passes" 0 "func_headers_check: ok (" edit_80
 
 if [ "$failed" -ne 0 ]; then
     exit 1

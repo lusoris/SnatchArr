@@ -11,6 +11,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
+if ! command -v ps >/dev/null 2>&1; then
+    echo "FAIL wait_gone: ps command is unavailable" >&2
+    exit 1
+fi
 
 # The script under test: PLANT=bad fails with "refused bad", PLANT=quiet passes, PLANT=hang and
 # HANG_CLEAN=1 sleep past the bound, PLANT=hangchild spawns a TERM-ignoring child that holds
@@ -140,7 +144,11 @@ def main() -> int:
     override = os.environ.get("STUB_GROUP_FILE_TEXT")
     if override is not None and len(cmd) > 4:
         with open(cmd[4], "w", encoding="utf-8") as fh:
-            fh.write(override)
+            fh.write(override + "\n")
+    keeper_text = os.environ.get("STUB_KEEPER_FILE_TEXT")
+    if keeper_text is not None and len(cmd) > 5:
+        with open(cmd[5], "w", encoding="utf-8") as fh:
+            fh.write(keeper_text + "\n")
     return status
 
 
@@ -166,15 +174,34 @@ cat >"$work/kill-guard.sh" <<'STUB'
 if [ -n "${PREVIOUS_BASH_ENV:-}" ]; then
     . "$PREVIOUS_BASH_ENV"
 fi
-# Refuse targets outside the bounded decimal process group range.
+# Refuse targets outside the bounded decimal process group range and the guard's own group.
 kill() {
-    local target="" digits=""
-    for target in "$@"; do :; done
+    local target=${4-} digits="" own_group=""
+    if [ "$#" -ne 4 ] || [ "$1" != -s ] || [ "$2" = 0 ] || [ "$3" != -- ]; then
+        echo "planted_test: refusing unsafe kill target '$target'" >&2
+        return 1
+    fi
+    if [[ ! $target =~ ^-[0-9]+$ ]]; then
+        echo "planted_test: refusing unsafe kill target '$target'" >&2
+        return 1
+    fi
     digits=${target#-}
     case "$digits" in
     '' | *[!0123456789]*) echo "planted_test: refusing unsafe kill target '$target'" >&2; return 1 ;;
     esac
     if [ "${#digits}" -gt 9 ] || [ "$digits" -lt 2 ]; then
+        echo "planted_test: refusing unsafe kill target '$target'" >&2
+        return 1
+    fi
+    if ! own_group=$(ps -o pgid= -p $$ 2>/dev/null); then
+        echo "planted_test: refusing unsafe kill target '$target'" >&2
+        return 1
+    fi
+    own_group=${own_group//[[:space:]]/}
+    case "$own_group" in
+    '' | *[!0123456789]*) echo "planted_test: refusing unsafe kill target '$target'" >&2; return 1 ;;
+    esac
+    if [ "${#own_group}" -gt 9 ] || [ "$own_group" -lt 2 ] || [ "$digits" -eq "$own_group" ]; then
         echo "planted_test: refusing unsafe kill target '$target'" >&2
         return 1
     fi
@@ -208,7 +235,7 @@ check_kill_env guard "$work/kill-guard.sh"
 cat >"$work/check-kill-guard.sh" <<'STUB'
 # builtin records attempted signals without sending them.
 builtin() { printf "%s\n" "$*" >>"$BUILTIN_LOG"; }
-for target in 0 1 -1 -0 01 "" 1x; do
+for target in 0 1 -1 -0 01 "" 1x 2; do
     : >"$BUILTIN_LOG"
     if kill -s KILL -- "$target" 2>"$GUARD_ERR"; then
         echo "FAIL guard: accepted unsafe target $target" >&2; exit 1
@@ -217,12 +244,41 @@ for target in 0 1 -1 -0 01 "" 1x; do
         echo "FAIL guard: unsafe target $target reached builtin or lacked refusal" >&2; exit 1
     fi
 done
+if kill -s 0 -- -2 2>"$GUARD_ERR"; then
+    echo "FAIL guard: accepted signal-zero probe" >&2; exit 1
+fi
+if [ -s "$BUILTIN_LOG" ] || ! grep -q "refusing unsafe kill target" "$GUARD_ERR"; then
+    echo "FAIL guard: signal-zero probe reached builtin or lacked refusal" >&2; exit 1
+fi
+for target in -2 -3; do
+    : >"$BUILTIN_LOG"
+    if kill -s KILL -- "$target" -4 2>"$GUARD_ERR"; then
+        echo "FAIL guard: accepted multiple targets $target" >&2; exit 1
+    fi
+    if [ -s "$BUILTIN_LOG" ] || ! grep -q "refusing unsafe kill target" "$GUARD_ERR"; then
+        echo "FAIL guard: multiple targets reached builtin or lacked refusal" >&2; exit 1
+    fi
+done
+own_group=77
+: >"$BUILTIN_LOG"
+if kill -s KILL -- "-$own_group" 2>"$GUARD_ERR"; then
+    echo "FAIL guard: accepted own process group" >&2; exit 1
+fi
+if [ -s "$BUILTIN_LOG" ] || ! grep -q "refusing unsafe kill target" "$GUARD_ERR"; then
+    echo "FAIL guard: own process group reached builtin or lacked refusal" >&2; exit 1
+fi
 : >"$BUILTIN_LOG"
 if ! kill -s KILL -- -2 || [ "$(cat "$BUILTIN_LOG")" != "kill -s KILL -- -2" ]; then
     echo "FAIL guard: target -2 was not recorded" >&2; exit 1
 fi
 STUB
-env -u POSIXLY_CORRECT PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-guard.sh" \
+mkdir "$work/guard-bin"
+cat >"$work/guard-bin/ps" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' 77
+STUB
+chmod +x "$work/guard-bin/ps"
+env -u POSIXLY_CORRECT PATH="$work/guard-bin:$PATH" PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-guard.sh" \
     BUILTIN_LOG="$work/builtin.log" GUARD_ERR="$work/guard.err" bash "$work/check-kill-guard.sh"
 
 # run_planted [ENV=VALUE...] -- CASE...: run planted.sh and retain its output, status, and time.
@@ -280,9 +336,11 @@ expect_absent() {
     fi
 }
 
-# expect_group_text TEXT WANT_MESSAGE WANT_LOG [NAME]: check a timeout with a stubbed kill.
+# expect_group_text TEXT WANT_MESSAGE WANT_LOG [NAME [KEEPER [GUARD [ALIVE [OWN_GROUP]]]]]: check group validation.
 expect_group_text() {
     local group_text=$1 want_message=$2 want_log=$3 name=${4:-"group text '$1'"}
+    local keeper_text=${5:-99999999} guard=${6:-stub}
+    local keeper_alive=${7:-1} own_group=${8:-3}
     local kill_log="$work/kill.log" want_file="$work/kill.want"
     rm -f "$kill_log" "$work/stub.ran"
     if [ -n "$want_log" ]; then
@@ -290,8 +348,11 @@ expect_group_text() {
     else
         : >"$want_file"
     fi
-    run_planted STUB_GROUP_FILE_TEXT="$group_text" KILL_LOG="$kill_log" \
-        PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-stub.sh" \
+    run_planted STUB_GROUP_FILE_TEXT="$group_text" STUB_KEEPER_FILE_TEXT="$keeper_text" \
+        STUB_KEEPER_ALIVE="$keeper_alive" \
+        STUB_OWN_PGID="$own_group" \
+        STUB_PGID="$group_text" KILL_LOG="$kill_log" \
+        PREVIOUS_BASH_ENV="${BASH_ENV-}" BASH_ENV="$work/kill-$guard.sh" \
         STUB_MARKER="$work/stub.ran" PATH="$work/stub-bin:$PATH" -- "hang:never"
     if [ ! -f "$work/stub.ran" ]; then
         echo "FAIL $name: stub timeout did not run" >&2
@@ -330,16 +391,19 @@ is_zombie() {
 }
 
 # wait_gone PID SECONDS: true once process PID is gone or a zombie, polling at most SECONDS.
+# Empty output proves the end only while ps can still show this shell.
 wait_gone() {
-    local pid=$1 limit=$2 waited=0
-    while kill -s 0 "$pid" 2>/dev/null && ! is_zombie "$pid"; do
-        if [ "$waited" -ge "$limit" ]; then
-            return 1
+    local pid=$1 limit=$2 waited=0 process=""
+    while [ "$waited" -le "$limit" ]; do
+        process=$(ps -o pid= -p "$pid" 2>/dev/null) || process=""
+        if [ -z "$process" ] && [ -n "$(ps -o pid= -p "$$" 2>/dev/null)" ]; then
+            return 0
         fi
-        sleep 1
+        is_zombie "$pid" && return 0
         waited=$((waited + 1))
+        [ "$waited" -gt "$limit" ] || sleep 1
     done
-    return 0
+    return 1
 }
 
 # expect_hangchild NAME WANT_STUB [ENV=VALUE...]: assert a TERM-ignoring grandchild ends and dies.
@@ -379,8 +443,8 @@ expect_hangchild() {
     else
         echo "ok   $name"
     fi
-    if valid_pid "$child_pid" && kill -s 0 "$child_pid" 2>/dev/null; then
-        if ! kill -s KILL "$child_pid" 2>/dev/null; then
+    if valid_pid "$child_pid" && [ -n "$(ps -o pid= -p "$child_pid" 2>/dev/null)" ]; then
+        if ! command kill -s KILL "$child_pid" 2>/dev/null; then
             echo "planted_test: grandchild $child_pid exited before cleanup" >&2
         fi
     fi
@@ -418,7 +482,7 @@ check_wait_gone() {
     if [ -s "$work/zombie.pid" ]; then
         zombie=$(cat "$work/zombie.pid")
     fi
-    if ! valid_pid "$zombie" || ! kill -s 0 "$zombie" 2>/dev/null; then
+    if ! valid_pid "$zombie" || [ -z "$(ps -o pid= -p "$zombie" 2>/dev/null)" ]; then
         echo "FAIL a zombie counts as gone: no zombie to test, pid '$zombie'" >&2
         failed=1
     else
@@ -430,7 +494,7 @@ check_wait_gone() {
         unset -f ps
     fi
     expect_wait_gone "a live process is not gone" alive "$holder"
-    kill -s KILL "$holder"
+    command kill -s KILL "$holder"
     if wait "$holder" 2>/dev/null; then
         echo "FAIL a live process is not gone: the holder ended by itself" >&2
         failed=1
@@ -438,6 +502,36 @@ check_wait_gone() {
 }
 
 check_wait_gone
+mkdir "$work/bounded-tmp"
+run_planted TMPDIR="$work/bounded-tmp" -- "quiet:anything"
+if [ -n "$(find "$work/bounded-tmp" -mindepth 1 -print -quit)" ]; then
+    echo "FAIL bounded normal end: TMPDIR contains a leftover directory" >&2
+    failed=1
+else
+    echo "ok   bounded normal end removes its directory"
+fi
+run_planted TMPDIR="$work/bounded-tmp" -- "hang:never"
+if [ -n "$(find "$work/bounded-tmp" -mindepth 1 -print -quit)" ]; then
+    echo "FAIL bounded hang: TMPDIR contains a leftover directory" >&2
+    failed=1
+else
+    echo "ok   bounded hang removes its directory"
+fi
+keeper_pid_file="$work/keeper.pid"
+run_planted TMPDIR="$work/bounded-tmp" PLANTED_KEEPER_PID_FILE="$keeper_pid_file" -- "quiet:anything"
+keeper_pid=""
+if [ -r "$keeper_pid_file" ]; then
+    keeper_pid=$(cat "$keeper_pid_file")
+fi
+if ! valid_pid "$keeper_pid"; then
+    echo "FAIL bounded immediate end: keeper pid is missing or invalid '$keeper_pid'" >&2
+    failed=1
+elif ! wait_gone "$keeper_pid" 5; then
+    echo "FAIL bounded immediate end: keeper $keeper_pid remains after 5s" >&2
+    failed=1
+else
+    echo "ok   bounded immediate end leaves no keeper process"
+fi
 expect "refused plant, clean pass" 0 "planted case bad refused: refused bad" -- "bad:refused bad"
 expect "a plant that passes is refused" 1 "case quiet passed" -- "quiet:anything"
 expect "a wrong message is refused" 1 "failed without 'other text'" -- "bad:other text"
@@ -485,29 +579,50 @@ expect_group_text 1x "invalid process group" ""
 expect_group_text "2 3" "invalid process group" ""
 cat >"$work/stub-bin/ps" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' 3
+case "${2-}" in
+pid=) [ "${STUB_KEEPER_ALIVE:-1}" = 1 ] || exit 1; printf '%s\n' "${4-99999999}" ;;
+stat=) [ "${STUB_KEEPER_ALIVE:-1}" = 1 ] || exit 1; printf '%s\n' S ;;
+pgid=)
+    if [ "${4-}" = "${STUB_KEEPER_FILE_TEXT:-99999999}" ]; then
+        printf '%s\n' "${STUB_PGID:-3}"
+    elif [ "${STUB_OWN_PGID:-3}" = error ]; then
+        exit 1
+    else
+        printf '%s\n' "${STUB_OWN_PGID:-3}"
+    fi
+    ;;
+*) printf '%s\n' "${STUB_PGID:-3}" ;;
+esac
 STUB
 chmod +x "$work/stub-bin/ps"
-expect_group_text 2 "process group 2 was already gone" "-s KILL -- -2"
+expect_group_text 2 "process group 2 was already gone" "-s KILL -- -2" "live keeper permits group signal" 12345
 expect_group_text 4194305 "process group 4194305 was already gone" "-s KILL -- -4194305"
+expect_group_text 2 "process group 2 was already gone" "" "gone keeper prevents group signal" 12345 stub 0
 cat >"$work/stub-bin/ps" <<'STUB'
 #!/usr/bin/env bash
-exit 1
+case "${2-}" in
+pid=) printf '%s\n' "${4-12345}" ;;
+stat=) printf '%s\n' S ;;
+pgid=) [ "${4-}" = "${STUB_KEEPER_FILE_TEXT:-99999999}" ] && printf '%s\n' "${STUB_PGID:-4194305}" || exit 1 ;;
+esac
 STUB
 expect_group_text 4194305 "cannot read own process group" "" \
-    "unreadable own process group is refused without signalling"
+    "unreadable own process group is refused without signalling" 12345 stub 1 error
 cat >"$work/stub-bin/ps" <<'STUB'
 #!/usr/bin/env bash
-printf '%s\n' x
+case "${2-}" in
+pid=) printf '%s\n' "${4-12345}" ;;
+stat=) printf '%s\n' S ;;
+pgid=) [ "${4-}" = "${STUB_KEEPER_FILE_TEXT:-99999999}" ] && printf '%s\n' "${STUB_PGID:-4194305}" || printf '%s\n' x ;;
+esac
 STUB
-expect_group_text 4194305 "invalid own process group" "" \
-    "nondecimal own process group is refused without signalling"
-# A fixed number: the group this test runs in can be 1, which is refused earlier as invalid.
+expect_group_text 4194305 "invalid own process group 'x'" "" \
+    "nondecimal own process group is refused without signalling" 12345 stub 1 x
 cat >"$work/stub-bin/ps" <<'STUB'
 #!/usr/bin/env bash
 printf '  %s\n' 3
 STUB
-expect_group_text 3 "refusing own process group 3" "" "own process group is refused without signalling"
+expect_group_text 3 "refusing own process group 3" "" "own process group is refused without signalling" 12345 stub 1 3
 rm -f "$work/stub-bin/ps"
 expect "PLANTED_GRACE 0 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=0 -- "bad:refused bad"
 expect "PLANTED_GRACE 601 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=601 -- "bad:refused bad"

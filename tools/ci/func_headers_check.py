@@ -28,6 +28,7 @@ SHELL_DEF = re.compile(
     r"^(\s*)function\s+([A-Za-z_][A-Za-z0-9_:.-]*)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))"
 )
 HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+ARITHMETIC = re.compile(r"\$\(\(.*?\)\)|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1")
 # A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
@@ -110,13 +111,14 @@ def shell_header_ok(lines: list[str], def_idx: int) -> bool:
 def heredoc_end(lines: list[str], idx: int) -> int:
     """Return the index of the line that ends the last heredoc opened on line idx, or idx when none is ended.
 
-    A shift such as `1 << bits` also looks like a start. It has no closing line, so it hides nothing.
+    Arithmetic shifts and starts in a comment line open no heredoc.
     Known limit: a start in quoted text or in a trailing comment is taken as real when a later line is only its word.
     """
     end = idx
     if lines[idx].lstrip().startswith("#"):
         return end
-    for start in HEREDOC_START.finditer(lines[idx]):
+    line = ARITHMETIC.sub("", lines[idx])
+    for start in HEREDOC_START.finditer(line):
         for j in range(end + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
             if (lines[j].lstrip("\t") if start.group(1) else lines[j]) == start.group(2):
                 end = j
@@ -124,29 +126,63 @@ def heredoc_end(lines: list[str], idx: int) -> int:
     return end
 
 
-def heredoc_lines(lines: list[str]) -> set[int]:
-    """Return the indexes of all heredoc content and closing lines, which may hold another language."""
-    inside: set[int] = set()
-    last = -1
-    for idx in range(len(lines)):
-        if idx > last:
-            last = heredoc_end(lines, idx)
-            inside.update(range(idx + 1, last + 1))
-    return inside
-
-
 def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
-    """Find the closing line index (0-based) for a multiline shell function starting at idx."""
+    """Find the matching closing token for a multiline shell function, or its start if absent."""
+    kind = shell_function_body_kind(lines, idx)
+    closing = {"{": "}", "(": ")", "((": "))", "[[": "]]", "if": "fi",
+               "for": "done", "while": "done", "until": "done", "select": "done", "case": "esac"}
+    token = closing.get(kind, "}")
+    body_line = shell_function_body_line(lines, idx)
     last = idx
     for j in range(idx + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
         if j <= last:
             continue
         last = heredoc_end(lines, j)
         line = lines[j]
-        r = line.rstrip()
-        if r in (f"{indent}}}", f"{indent}}};") or line.startswith((f"{indent}}} ", f"{indent}}}; ")):
+        at_indent = re.match(
+            rf"^{re.escape(indent)}{re.escape(token)}(?=\s*(?:$|;|[<>#|&]|\d+\s*[<>]))", line
+        )
+        inline = j == body_line and shell_inline_close(line, indent, kind, token)
+        if at_indent or inline:
             return j
     return idx
+
+
+def shell_function_body_line(lines: list[str], idx: int) -> int:
+    """Return the line that starts a function body, joining continued lines within the file bound."""
+    if "{" in lines[idx].split("#", 1)[0]:
+        return idx
+    for j in range(idx + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
+        text = lines[j].split("#", 1)[0].lstrip()
+        if text and not text.endswith("\\"):
+            return j
+    return idx
+
+
+def shell_inline_close(line: str, indent: str, kind: str, token: str) -> bool:
+    """Recognize a body opener and its matching closer on one line at the definition indent."""
+    opener = re.escape(kind)
+    if not re.match(rf"^{re.escape(indent)}{opener}(?=\s|$)", line):
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(token)}(?!\w)", line))
+
+
+def shell_function_body_kind(lines: list[str], idx: int) -> str:
+    """Return the leading compound body token after joining continued definition lines."""
+    if "{" in lines[idx].split("#", 1)[0]:
+        return "{"
+    text = ""
+    for line in lines[idx + 1:idx + 1 + MAX_FILE_LINES]:
+        part = line.split("#", 1)[0]
+        if not part.strip() and not text:
+            continue
+        text = (text + part).lstrip()
+        if text.endswith("\\"):
+            text = text[:-1]
+        elif text:
+            break
+    match = re.match(r"(\(\(|\[\[|\{|\(|if|for|while|until|select|case)(?=[\s(<>]|$)", text)
+    return match.group(1) if match else ""
 
 
 def shell_function_has_body(lines: list[str], idx: int) -> bool:
@@ -154,28 +190,44 @@ def shell_function_has_body(lines: list[str], idx: int) -> bool:
 
     A final backslash joins a line to the next one. Of an escaped backslash one is left, which starts no body.
     """
-    if "{" in lines[idx].split("#", 1)[0]:
-        return True
-    text = ""
-    for line in lines[idx + 1:idx + 1 + MAX_FILE_LINES]:
-        text = (text + line).lstrip()
-        if text.startswith("#"):
-            text = ""
-        elif text.endswith("\\"):
-            text = text[:-1]
-        elif text:
-            break
-    return bool(SHELL_BODY.match(text))
+    return bool(shell_function_body_kind(lines, idx))
+
+
+def heredoc_shell_lines(lines: list[str]) -> tuple[set[int], set[int]]:
+    """Return heredoc lines and those whose command evidence identifies shell-script content."""
+    inside: set[int] = set()
+    shell_script: set[int] = set()
+    idx = 0
+    while idx < len(lines):
+        end = heredoc_end(lines, idx)
+        if end > idx:
+            command = lines[idx]
+            shell_target = bool(re.search(r">\s*['\"]?[^\s;<>\"']+\.(?:sh|bash)['\"]?(?:\s|$|>)", command))
+            shell_command = bool(re.search(r"(?:^|[;&|]\s*)(?:bash|sh)(?:\s|$)", command))
+            inside.update(range(idx + 1, end + 1))
+            if shell_target or shell_command:
+                shell_script.update(range(idx + 1, end))
+            idx = end
+        idx += 1
+    return inside, shell_script
 
 
 def shell_functions(lines: list[str]) -> list[tuple[str, int, int]]:
     """Return (name, first line, last line), 1-based, for each shell function definition."""
     funcs = []
-    heredocs = heredoc_lines(lines)
+    heredocs, shell_script_lines = heredoc_shell_lines(lines)
     for idx, text in enumerate(lines):
         m = SHELL_DEF.match(text.removesuffix("\\"))
-        # In a heredoc only a brace on the same line shows a shell function: `call()` before `if` can be Python.
-        if not m or not shell_function_has_body(lines[:idx + 1] if idx in heredocs else lines, idx):
+        # A `function` keyword is explicit shell; `name()` needs same-line body unless script target proves shell.
+        if not m:
+            continue
+        explicit = bool(m.group(4) is not None)
+        in_script = idx in shell_script_lines
+        one_line_body = bool(m.group(3) or m.group(6))
+        same_line_brace = "{" in text.split("#", 1)[0]
+        if idx in heredocs and not (explicit or one_line_body or same_line_brace or in_script):
+            continue
+        if not shell_function_has_body(lines, idx):
             continue
         indent = m.group(1) if m.group(1) is not None else m.group(4)
         name = m.group(2) or m.group(5)
