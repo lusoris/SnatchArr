@@ -674,7 +674,7 @@ PLANT='      - run: exit 1
         env: {A: g++}' refuses "sign outside the plain characters" "$VALUE_LINE         env: {A: g++}" "$FIRST_STEP"
 
 # From "jobs:" on, the name of the key is refused in each line but a comment and the excepted step.
-WORD_LINE="jobs: continue-on-error may stand only on a comment line:"
+WORD_LINE="jobs: continue-on-error may stand only on a comment line or as the key of an excepted step:"
 PLANT='      - uses: docker://alpine
         with:
           continue-on-error: true' refuses "continue-on-error as an input" "$WORD_LINE           continue-on-error: true" "$FIRST_STEP"

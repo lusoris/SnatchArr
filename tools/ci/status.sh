@@ -309,7 +309,7 @@ check_steps() {
     END {
       # The last step ends with the file.
       end_step()
-      for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
+      for (line in words) refuse("jobs: continue-on-error may stand only on a comment line or as the key of an excepted step: " words[line])
       for (entry in allowed)
         if (named[entry] != 1 || used[entry] != 1)
           refuse("exception \"" entry "\": it must match one step without an anchor that sets continue-on-error")
