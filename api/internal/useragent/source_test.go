@@ -21,7 +21,6 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
-	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
 
 type reader struct {
@@ -31,14 +30,15 @@ type reader struct {
 	err   error
 }
 
-func (r *reader) Get(ctx context.Context) (domain.Settings, error) {
+// UserAgent returns the configured value unless its read context has ended.
+func (r *reader) UserAgent(ctx context.Context) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
 	if err := ctx.Err(); err != nil {
-		return domain.Settings{}, err
+		return "", err
 	}
-	return domain.Settings{UserAgent: r.value}, r.err
+	return r.value, r.err
 }
 
 func (r *reader) set(value string, err error) {
@@ -63,7 +63,8 @@ type blockingReader struct {
 	later       string
 }
 
-func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
+// UserAgent blocks its first read until released or canceled.
+func (r *blockingReader) UserAgent(ctx context.Context) (string, error) {
 	n := r.calls.Add(1)
 	if n == 1 {
 		r.entered <- struct{}{}
@@ -71,11 +72,11 @@ func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
 		case <-r.release:
 		case <-ctx.Done():
 			r.ctxCanceled.Store(true)
-			return domain.Settings{}, ctx.Err()
+			return "", ctx.Err()
 		}
-		return domain.Settings{UserAgent: r.first}, nil
+		return r.first, nil
 	}
-	return domain.Settings{UserAgent: r.later}, nil
+	return r.later, nil
 }
 
 // pauseCtx parks the first Err call. golusoris v0.22.3 DoCancelable calls ctx.Err before it

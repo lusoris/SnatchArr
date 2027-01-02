@@ -36,12 +36,7 @@ func TestModuleWithoutUserAgentProviderLeasesDefault(t *testing.T) {
 	info := buildinfo.Info{Version: "4.2.0"}
 	var srv *Server
 	app := fxtest.New(t,
-		fx.Supply(f.srv.runs, f.srv.workers, f.srv.memory, f.srv.rec, f.srv.instances,
-			f.srv.policies, f.srv.seerr, f.srv.m, f.st, info, config.Options{},
-			slog.New(slog.DiscardHandler),
-			// The server never listens, so it needs no certificate.
-			grpc.NewServer(grpc.Creds(insecure.NewCredentials())),
-			new(snatch.Budget), new(snatch.Planner)),
+		workerModuleSupplies(f, info),
 		fx.Provide(func() clock.Clock { return f.clk }, settings.New),
 		Module,
 		fx.Populate(&srv),
@@ -52,6 +47,29 @@ func TestModuleWithoutUserAgentProviderLeasesDefault(t *testing.T) {
 	got, _ := leaseInstanceUserAgent(t, completeFixture{srv: srv, st: f.st, clk: f.clk}, instID)
 	if want := useragent.Default(info); got != want {
 		t.Errorf("lease User-Agent = %q, want %q", got, want)
+	}
+}
+
+// TestModuleWiresUserAgentProviderLeasesOverride checks the production modules as one graph.
+func TestModuleWiresUserAgentProviderLeasesOverride(t *testing.T) {
+	t.Parallel()
+	f := newPriorityFixture(t)
+	info := buildinfo.Info{Version: "4.2.0"}
+	var srv *Server
+	var svc *settings.Service
+	app := fxtest.New(t,
+		workerModuleSupplies(f, info),
+		fx.Provide(func() clock.Clock { return f.clk }),
+		settings.Module, useragent.Module, Module,
+		fx.Populate(&srv, &svc),
+	)
+	app.RequireStart()
+	t.Cleanup(app.RequireStop)
+	updateUserAgentSetting(t, svc, userAgentSettingCase{name: "override", apply: true, value: "custom/module-lease"})
+	instID := seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-module-ua", nil)
+	got, _ := leaseInstanceUserAgent(t, completeFixture{srv: srv, st: f.st, clk: f.clk}, instID)
+	if got != "custom/module-lease" {
+		t.Fatalf("lease User-Agent = %q, want custom/module-lease", got)
 	}
 }
 
@@ -176,6 +194,16 @@ func wireUserAgentSetting(t *testing.T, f completeFixture, info buildinfo.Info) 
 	t.Cleanup(app.RequireStop)
 	f.srv.userAgentProvider = src
 	return svc
+}
+
+// workerModuleSupplies returns the dependency values shared by worker module integration tests.
+func workerModuleSupplies(f completeFixture, info buildinfo.Info) fx.Option {
+	return fx.Supply(f.srv.runs, f.srv.workers, f.srv.memory, f.srv.rec, f.srv.instances,
+		f.srv.policies, f.srv.seerr, f.srv.m, f.st, info, config.Options{},
+		slog.New(slog.DiscardHandler),
+		// The server never listens, so it needs no certificate.
+		grpc.NewServer(grpc.Creds(insecure.NewCredentials())),
+		new(snatch.Budget), new(snatch.Planner))
 }
 
 // leaseUserAgent queues one Sonarr run, leases it and returns the User-Agent of the lease.

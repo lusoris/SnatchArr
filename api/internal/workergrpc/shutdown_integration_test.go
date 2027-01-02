@@ -44,6 +44,12 @@ func leaseServer(t *testing.T) (*Server, *clockwork.FakeClock, *store.Store) {
 	return srv, clk, st
 }
 
+// leaseTestContext gives each database operation its own deadline.
+func leaseTestContext(t *testing.T) (context.Context, context.CancelFunc) {
+	t.Helper()
+	return context.WithTimeout(t.Context(), leaseWait)
+}
+
 // A LeaseRun that waits for a run ends with the stop of the control plane, with the caller's
 // context, or with the wait it asked for (#146).
 func TestWaitingLeaseRunEnds(t *testing.T) {
@@ -94,22 +100,30 @@ func TestLeaseRunAroundShutdown(t *testing.T) {
 	srv, clk, st := leaseServer(t)
 	req := &snatcharrv1.LeaseRunRequest{WorkerId: "worker"}
 
-	resp, err := srv.LeaseRun(t.Context(), req)
+	ctx, cancel := leaseTestContext(t)
+	resp, err := srv.LeaseRun(ctx, req)
+	cancel()
 	if err != nil || resp.GetRun() != nil {
 		t.Fatalf("serving, empty queue: LeaseRun() = %v, %v; want an empty answer", resp, err)
 	}
 
-	queued, _, err := srv.runs.Enqueue(t.Context(), storetest.Instance(t, st, clk.Now()), domain.SnatchMissing)
+	ctx, cancel = leaseTestContext(t)
+	queued, _, err := srv.runs.Enqueue(ctx, storetest.Instance(t, st, clk.Now()), domain.SnatchMissing)
+	cancel()
 	if err != nil {
 		t.Fatalf("Enqueue() = %v", err)
 	}
 	srv.Shutdown()
 	srv.Shutdown() // a second stop is a no-op
-	_, err = srv.LeaseRun(t.Context(), req)
+	ctx, cancel = leaseTestContext(t)
+	_, err = srv.LeaseRun(ctx, req)
+	cancel()
 	if st := status.Convert(err); st.Code() != codes.Unavailable || st.Message() != stoppingMessage {
 		t.Fatalf("stopping: LeaseRun() = %v, want Unavailable %q", err, stoppingMessage)
 	}
-	run, err := srv.runs.Lease(t.Context(), "worker")
+	ctx, cancel = leaseTestContext(t)
+	run, err := srv.runs.Lease(ctx, "worker")
+	cancel()
 	if err != nil || run.ID != queued.ID {
 		t.Fatalf("the queued run was handed out while stopping: Lease() = %v, %v; want run %s", run.ID, err, queued.ID)
 	}
@@ -172,10 +186,17 @@ func TestLeaseRunLeavesHangingUserAgentLookup(t *testing.T) {
 				t.Error("LeaseRun waits for the hanging lookup")
 			}
 			close(provider.release)
-			if !<-provider.ended {
-				t.Error("the lookup's context outlived the call")
+			select {
+			case ended := <-provider.ended:
+				if !ended {
+					t.Error("the lookup's context outlived the call")
+				}
+			case <-time.After(leaseWait):
+				t.Fatal("the hanging lookup did not end before the timeout")
 			}
-			run, err := f.srv.runs.Lease(t.Context(), "worker")
+			leaseCtx, stopLease := leaseTestContext(t)
+			run, err := f.srv.runs.Lease(leaseCtx, "worker")
+			stopLease()
 			if err != nil || run.ID != queued.ID {
 				t.Fatalf("Lease() afterwards = %v, %v; want the unclaimed run %s", run.ID, err, queued.ID)
 			}
@@ -205,7 +226,9 @@ func TestLeaseRunAfterSlowUserAgentLookup(t *testing.T) {
 			close(release) // the lookup answers as soon as the clock has moved
 			f.srv.userAgentProvider = &heldLookup{begin: func() { f.clk.Advance(tc.took) }, release: release, ended: make(chan bool, 1)}
 			queued := enqueuePriorityRun(t, f, seedInstanceOfKind(t, f, domain.KindSonarr, "sonarr-slow-ua", nil))
-			resp, err := f.srv.LeaseRun(t.Context(), &snatcharrv1.LeaseRunRequest{WorkerId: "worker", WaitSeconds: tc.wait})
+			ctx, cancel := leaseTestContext(t)
+			resp, err := f.srv.LeaseRun(ctx, &snatcharrv1.LeaseRunRequest{WorkerId: "worker", WaitSeconds: tc.wait})
+			cancel()
 			if err != nil {
 				t.Fatalf("LeaseRun() = %v", err)
 			}

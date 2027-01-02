@@ -59,7 +59,7 @@ func ValidFieldValue(value string) bool { return domain.ValidHeaderValue(value) 
 
 // Reader is the settings read needed by Source; it avoids a settings import cycle.
 type Reader interface {
-	Get(context.Context) (domain.Settings, error)
+	UserAgent(context.Context) (string, error)
 }
 
 // Provider supplies an effective identity at the point of use.
@@ -130,14 +130,14 @@ func (s *Source) load(ctx context.Context, gen uint64) (string, error) {
 
 	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), readTimeout)
 	defer cancel()
-	cfg, err := s.reader.Get(readCtx)
+	setting, err := s.reader.UserAgent(readCtx)
 	if err != nil {
 		wrapped := fmt.Errorf("useragent: read settings: %w", err)
 		s.logger.ErrorContext(readCtx, "useragent: settings read failed", slog.Any("error", wrapped))
 		s.store(gen, s.fallback)
 		return "", wrapped
 	}
-	resolved := effective(cfg.UserAgent, s.fallback)
+	resolved := effective(setting, s.fallback)
 	s.store(gen, resolved)
 	return resolved, nil
 }
