@@ -580,6 +580,11 @@ edit_program() {
     printf '%s\n' '' "$heredoc_command" 'main()' 'if ready:' '    pass' 'EOF' >>lib.sh
 }
 
+# edit_program_name: like edit_program, and the heredoc ends with the name that $heredoc_command gives.
+edit_program_name() {
+    printf '%s\n' '' "$heredoc_command" 'main()' 'if ready:' '    pass' "${heredoc_command##*<<}" >>lib.sh
+}
+
 # edit_heredoc: $heredoc_command opens a heredoc whose text defines inner with the brace on the next line.
 edit_heredoc() {
     printf '%s\n' '' "$heredoc_command" 'inner()' '{' '    :' '}' 'EOF' >>lib.sh
@@ -724,7 +729,24 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
     'echo \" # "" ; python3 <<EOF' 'python3 - <<EOF"x"' \
     "echo \$'\\'' # '; python3 <<EOF" "grep \$'\\'; python3 - <<EOF" "grep '; python3 - <<EOF" \
     "python3 - <<EOF \$'\\'' <gen.py \\'" "python3 - {a[']']}<<EOF" 'python3 - {a["]"]}<<EOF' \
-    "python3 - 'cat <<EOF '" 'python3 >"a <<EOF "' "python3 >'a <<EOF '" 'X="a <<EOF " python3' "X='a <<EOF ' python3" 'python3 <<EOF &>out gen.py'
+    "python3 - 'cat <<EOF '" 'python3 >"a <<EOF "' "python3 >'a <<EOF '" 'X="a <<EOF " python3' "X='a <<EOF ' python3" 'python3 <<EOF &>out gen.py' \
+    'python3 >"a(b)" <<EOF' 'python3 >"`id`" <<EOF' 'python3 >"a\\" <<EOF' \
+    'true ;# ; python3 <<EOF' 'true |# ; python3 <<EOF' 'true &# ; python3 <<EOF' '(true)# ; python3 <<EOF' '(# ; python3 <<EOF' \
+    'echo "`date` #1" # ; python3 <<EOF' 'x=${y#a} # ; python3 <<EOF' \
+    '"$python" - # - "$1" <<EOF' '(bash <<EOF))' '0X=1 python3 <<EOF' 'X="a"b" python3 <<EOF' \
+    'X="a\" python3 <<EOF' 'X="a`b" python3 <<EOF' "X='a'b' python3 <<EOF" 'apython3 <<EOF' 'bash <<"EOF"' \
+    'bash <<EOF&' 'bash <<EOF<in' 'bash <<EOF>out' 'bash <<EOF|cat' "echo \$'\\'' #\$''; python3 <<EOF" 'echo $[ <<EOF' \
+    'echo `echo "a" #`";$( python3 <<EOF' 'grep "; $python <<EOF' 'jruby <<EOF' 'outlet "a << EOF "; python3 <<EOF' \
+    'perl3<in <<EOF' 'python3 - "a"<in"b" <<EOF' 'python3 - "a(b" <<EOF' 'python3 - "a)b" <<EOF' \
+    'python3 - "a\b" <<EOF' 'python3 - "a`b" <<EOF' 'python3 - $["1" << 2] <<EOF' 'python3 - $[1 << `echo 2`] <<EOF' \
+    'python3 - $[] << 2] <<EOF' 'python3 - $[a["1"] << 2] <<EOF' "python3 - \$[a['1'] << 2] <<EOF" \
+    'python3 - $[a[`echo 1`] << 2] <<EOF' "python3 - 'a' <in 'b' <<EOF" "python3 - 'a(b' <<EOF" "python3 - 'a)b' <<EOF" \
+    'python3 - <<EOF a(b' 'python3 - >3<<EOF' 'python3 - `cat` <<EOF' 'python3 - a3<in <<EOF' 'python3 - {Fd_1}<<EOF' \
+    'python3 - {_fD}<<EOF' 'python3 - {a[""]}<<EOF' "python3 - {a['']}<<EOF" 'python3 - {a[]}<<EOF' 'python3 0>x <<EOF' \
+    'python3 <<<<EOF' 'python3 >"a"b" <<EOF' 'python3 >"a(b" <<EOF' 'python3 >"a)b" <<EOF' "python3 >'a(b' <<EOF" \
+    "python3 >'a)b' <<EOF" 'python3 >0<<EOF' 'python3 {}<in <<EOF' 'sshnode <<EOF' \
+    "x=\"it's \`date \$( (true); python3 <<EOF" 'x=${y#a # ; python3 <<EOF' 'x=${y#{ # } ; python3 <<EOF' \
+    'echo `echo.a" #`";$( python3 <<EOF' 'python3 - $[a[12]] << 2] <<EOF' 'x=${y#basha } # } 1 << 2; python3 <<EOF'
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
@@ -742,7 +764,32 @@ expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 - "a<b" <<EOF' 'python3 - 3<in x <<EOF' 'python3 - <<EOF {fd}<&0 x' 'python3 - x0>y <<EOF' 'python3 - 10>y <<EOF' \
     'python3 {_0}>out <<EOF' 'python3 - "a;b" <<EOF' 'X=$((1 << 2)) python3 <<EOF' "python3 - \"\$1\"'x' <<EOF" \
     'python3 - $[1 << 2] <<EOF' 'echo "a\" # b"; python3 <<EOF' "echo '\"'; python3 <<EOF" \
-    "echo \$'\\' # '; python3 <<EOF" 'echo "`echo '\''"'\''`"; python3 <<EOF'
+    "echo \$'\\' # '; python3 <<EOF" 'echo "`echo '\''"'\''`"; python3 <<EOF' \
+    'echo "`date` #1"; python3 <<EOF' 'echo "`echo "a" #`"; python3 <<EOF' 'x=${y% #*}; python3 <<EOF' 'x=a#b; python3 <<EOF' \
+    "x=\"it's \$( (true); python3 <<EOF" \
+    '"$node" <<EOF' '"$perl" <<EOF' '"$ruby" <<EOF' '"${node}" <<EOF' '"${perl}" <<EOF' '"${python}" <<EOF' \
+    '"${ruby}" <<EOF' '$node <<EOF' '$perl <<EOF' '$python <<EOF' '$ruby <<EOF' '${node} <<EOF' '${perl} <<EOF' \
+    '${python} <<EOF' '${ruby} <<EOF' './python3 <<EOF' '/opt/a-b.c/node <<EOF' '/opt/a-b.c/ruby <<EOF' \
+    '/opt/a-b/python3 <<EOF' 'X0=1 python3 <<EOF' "X='a b' python3 <<EOF" 'X=1  python3 <<EOF' \
+    'X=a/b.c:$d+e-f python3 <<EOF' 'X_Y=1 python3 <<EOF' 'Xx=1 python3 <<EOF' '_X=1 python3 <<EOF' \
+    'do exec python3 <<EOF' 'echo "`echo a" #`"; python3 <<EOF' "echo '\\'' # '; python3 <<EOF" \
+    'elif command python3 <<EOF' 'else while python3 <<EOF' 'let  "x = a << EOF "; python3 <<EOF' \
+    "let 'x = a << EOF '; python3 <<EOF" 'node  --input-type=module <<EOF' 'nohup python3 <<EOF' 'python3  -I <<EOF' \
+    'python3 &>>-e1 <<EOF' 'python3 - $[a[12] << 2] <<EOF' "python3 - '' <<EOF" 'python3 - 0 <<EOF' "python3 - <<'EOF'" \
+    'python3 - <<EOF 3<<X' 'python3 - {Fd_1}<in <<EOF' 'python3 - {_fD}<in <<EOF' 'python3 - {a[[]}<<EOF' \
+    'python3 - {a[b]c]}<<EOF' 'python3 - {}<<EOF' 'python3 -bBdEiIOPqsSuvx <<EOF' 'python3 00<<EOF' \
+    'python3 3<>in <<EOF' 'python3 <<EOF -' "python3 <<EOF >'a' #b'" 'python3 > a.b <<EOF' 'python3 >${out} <<EOF' \
+    'python3 >a+b <<EOF' 'python3 >a:b <<EOF' 'python3 >out~ <<EOF' 'python3 {FD}>y <<EOF' 'python3 {Fd_1}<in <<EOF' \
+    'python3 {Fd_1}>y <<EOF' 'python3 {_fd}<in <<EOF' 'python3 {fD2}<in <<EOF' 'python3>>out <<EOF' \
+    'sudo python3 <<EOF' 'then until python3 <<EOF' 'time  python3 <<EOF' 'timeout  5 python3 - <<EOF' \
+    'timeout 1.5 python3 <<EOF' 'timeout 1d python3 <<EOF' 'timeout 5  python3 - <<EOF' 'timeout 5h python3 <<EOF' \
+    'timeout 5m python3 <<EOF' 'timeout 5s python3 <<EOF' 'x=${y#"a } # "} ; python3 <<EOF' \
+    "x=\${y#'a } # '} ; python3 <<EOF" 'x=1 python3 <<EOF' '{ python3 <<EOF' \
+   
+
+# Every kind of character that a heredoc name can start with or hold.
+expect_heredocs name 0 "func_headers_check: ok (" edit_program_name \
+    'python3 <<Name' 'python3 <<name' 'python3 <<_name' 'python3 <<NaME' 'python3 <<n_m' 'python3 <<n09'
 
 if [ "$failed" -ne 0 ]; then
     exit 1

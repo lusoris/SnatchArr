@@ -27,9 +27,9 @@ SHELL_DEF = re.compile(
     r"^(\s*)(?:function\s+)?([A-Za-z_][A-Za-z0-9_:.-]*)\s*\(\)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))|"
     r"^(\s*)function\s+([A-Za-z_][A-Za-z0-9_:.-]*)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))"
 )
-HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s;|&()<>])")
+HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s;|&)<>])")
 ARITHMETIC = re.compile(
-    r"\$\(\(.*?\)\)|\$\[(?:[^\[\]'\"`]|\[[^\[\]'\"`]*\])*\]|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1"
+    r"\$\[(?:[^\[\]'\"`]|\[[^\[\]'\"`]*\])*\]|\(\(.*?\)\)|\blet\s+(['\"]).*?\1"
 )
 # A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
@@ -44,8 +44,10 @@ READER_TOKEN = re.compile(
 )
 REST_BREAK = re.compile(r"[;)]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
 SUBSTITUTION = re.compile(r"\$\([^()]*\)")
+# A comment starts at a `#` that begins a word, outside quoted text and `${...}`.
 TRAILING_COMMENT = re.compile(
-    r"(\"(?:[^\"\\`]|\\.)*\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.)|(?:^|\s)#.*"
+    r"(\"(?:[^\"\\`]|\\.|`[^`]*`)*\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\{[^{}\"'`\\]*\})"
+    r"|(?<=[\s;|&()])#.*"
 )
 NONZERO_FD = r"(?<=\s)(?:0*[1-9]\d*|\{[A-Za-z_][A-Za-z0-9_]*\})"
 OTHER_INPUT = rf"{NONZERO_FD}(?:<<-?|<>|<&|<)"
