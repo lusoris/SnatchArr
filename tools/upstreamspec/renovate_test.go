@@ -43,11 +43,14 @@ const (
 //
 //nolint:tagliatelle // renovate.json is camelCase
 type renovateConfig struct {
-	Extends             []string        `json:"extends"`
-	EnabledManagers     []string        `json:"enabledManagers"`
-	CustomManagers      []customManager `json:"customManagers"`
-	PackageRules        []packageRule   `json:"packageRules"`
-	PostUpdateOptions   []string        `json:"postUpdateOptions"`
+	Extends           []string        `json:"extends"`
+	EnabledManagers   []string        `json:"enabledManagers"`
+	CustomManagers    []customManager `json:"customManagers"`
+	PackageRules      []packageRule   `json:"packageRules"`
+	PostUpdateOptions []string        `json:"postUpdateOptions"`
+	AllowedVersions   ruleText        `json:"allowedVersions"`
+	// Force is what Renovate puts over every package rule.
+	Force               json.RawMessage `json:"force"`
 	LockFileMaintenance *struct {
 		Enabled bool `json:"enabled"`
 	} `json:"lockFileMaintenance"`
@@ -80,6 +83,9 @@ type packageRule struct {
 
 	// unread names the matchers of the rule that lastSettings does not judge.
 	unread []string
+	// indirect says that the rule has "force", which Renovate also puts over every later rule, or
+	// "extends", so the settings above are not all it decides.
+	indirect bool
 }
 
 // UnmarshalJSON reads the settings above and lists every other matcher the rule has, so a matcher
@@ -98,6 +104,7 @@ func (r *packageRule) UnmarshalJSON(data []byte) error {
 		if (strings.HasPrefix(key, "match") || strings.HasPrefix(key, "exclude")) && !slices.Contains(read, key) {
 			r.unread = append(r.unread, key)
 		}
+		r.indirect = r.indirect || key == "force" || key == "extends"
 	}
 	return nil
 }
@@ -335,7 +342,7 @@ func cnpgRuleProblems(config renovateConfig, upgradeTag string) []string {
 	guard := `/^` + regexp.QuoteMeta(major) + `\./`
 	var loose []string
 	for _, file := range []string{cnpgDeploymentDoc, cnpgUpgradeScript} {
-		if !(dependency{file, cnpgImage, cnpgImage}).heldOn(config.PackageRules, upgradeTag, guard) {
+		if !(dependency{file, cnpgImage, cnpgImage}).heldOn(config, upgradeTag, guard) {
 			loose = append(loose, file)
 		}
 	}
@@ -725,6 +732,7 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 	const staleTag = "0.0-stale-system-trixie"
 	unguarded := fmt.Sprintf("do not keep the CloudNativePG image of %s and %s on major %s",
 		cnpgDeploymentDoc, cnpgUpgradeScript, upgradeMajor)
+	forced := decoded(t, []byte(`{"force": {"allowedVersions": "/./"}}`)).Force
 	cases := []struct {
 		name, deployment, want string
 		change                 func(*renovateConfig)
@@ -741,6 +749,7 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 		{name: "the rule has a matcher this test does not read", change: changeRules(cnpgDeploymentDoc, func(rule *packageRule) { rule.unread = []string{"matchDatasources"} }), want: unguarded},
 		{name: "the rule does not name the upgrade test", change: changeRules(cnpgDeploymentDoc, func(rule *packageRule) { rule.MatchFileNames = []string{cnpgDeploymentDoc} }), want: fmt.Sprintf("image of %s on major %s", cnpgUpgradeScript, upgradeMajor)},
 		{name: "a later rule allows every major", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/./"}`), want: unguarded},
+		{name: "the configuration forces settings over every rule", change: func(config *renovateConfig) { config.Force = forced }, want: unguarded},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -760,6 +769,7 @@ func pinnedVersions(storetest, upgrade string) (map[string]string, []string) {
 	versions := map[string]string{}
 	for _, pin := range []struct{ name, pattern, text string }{
 		{"Major", `\tMajor = (\d+)$`, storetest},
+		{"Image", `\tImage = "postgres:(\d+-[^@"]+)@`, storetest},
 		{"PreviousMajor", `\tPreviousMajor = (\d+)$`, storetest},
 		{"PreviousMajorImage", `\tPreviousMajorImage = "postgres:(\d+-[^@"]+)@`, storetest},
 		{"NEW_IMAGE", `NEW_IMAGE=` + regexp.QuoteMeta(cnpgImage) + `:(\d+\.[^@]+)@`, upgrade},
@@ -775,7 +785,8 @@ func pinnedVersions(storetest, upgrade string) (map[string]string, []string) {
 }
 
 // previousMajorProblems reports an upgrade test that does not start one major below the current one,
-// or a previous-major pin that the package rules do not keep on that major.
+// a previous-major pin that the package rules do not keep on that major, or a current storetest image
+// that they keep off its own major.
 func previousMajorProblems(config renovateConfig, storetest, upgrade string) []string {
 	versions, problems := pinnedVersions(storetest, upgrade)
 	if len(problems) > 0 {
@@ -788,7 +799,7 @@ func previousMajorProblems(config renovateConfig, storetest, upgrade string) []s
 	previous := strconv.Itoa(current - 1)
 	for name, version := range versions {
 		want := previous
-		if name == "Major" || name == "NEW_IMAGE" {
+		if name == "Major" || name == "Image" || name == "NEW_IMAGE" {
 			want = versions["Major"]
 		}
 		if major := version[:len(version)-len(strings.TrimLeft(version, "0123456789"))]; major != want {
@@ -799,11 +810,13 @@ func previousMajorProblems(config renovateConfig, storetest, upgrade string) []s
 		return problems
 	}
 	image := dependency{storetestPins, "postgres", "postgres"}
-	if !image.heldOn(config.PackageRules, versions["PreviousMajorImage"], `/^`+previous+`-/`) {
+	if !image.heldOn(config, versions["PreviousMajorImage"], `/^`+previous+`-/`) {
 		problems = append(problems, "the package rules do not keep PreviousMajorImage on major "+previous)
+	} else if !image.freeAt(config, versions["Image"]) {
+		problems = append(problems, "the package rules may keep Image off major "+versions["Major"])
 	}
 	operand := dependency{cnpgUpgradeScript, cnpgImage, cnpgImage}
-	if !operand.heldOn(config.PackageRules, versions["OLD_IMAGE"], `/^`+previous+`\./`) {
+	if !operand.heldOn(config, versions["OLD_IMAGE"], `/^`+previous+`\./`) {
 		problems = append(problems, "the package rules do not keep OLD_IMAGE on major "+previous)
 	}
 	return problems
@@ -820,14 +833,18 @@ func changeRules(file string, change func(*packageRule)) func(*renovateConfig) {
 	}
 }
 
-// laterRule returns a case's change: it adds the rule that text describes after all others.
-func laterRule(t *testing.T, text string) func(*renovateConfig) {
+// laterRule returns a case's change: it adds the rules that texts describe after all others.
+func laterRule(t *testing.T, texts ...string) func(*renovateConfig) {
 	t.Helper()
-	var rule packageRule
-	if err := json.Unmarshal([]byte(text), &rule); err != nil {
-		t.Fatalf("planted rule: %v", err)
+	rules := make([]packageRule, 0, len(texts))
+	for _, text := range texts {
+		var rule packageRule
+		if err := json.Unmarshal([]byte(text), &rule); err != nil {
+			t.Fatalf("planted rule: %v", err)
+		}
+		rules = append(rules, rule)
 	}
-	return func(config *renovateConfig) { config.PackageRules = append(config.PackageRules, rule) }
+	return func(config *renovateConfig) { config.PackageRules = append(config.PackageRules, rules...) }
 }
 
 // checkProblems fails t unless problems matches want: empty expects no problem,
@@ -842,10 +859,17 @@ func checkProblems(t *testing.T, problems []string, want string) {
 	}
 }
 
-// TestPreviousMajorPinsStayBehind checks that the upgrade tests start one Postgres major below the
-// current one and that Renovate cannot move those pins to another major.
-func TestPreviousMajorPinsStayBehind(t *testing.T) {
-	t.Parallel()
+// previousMajorCase is one planted change to renovate.json, or to the chart upgrade test when old is
+// set, and the problem it must give; an empty want expects none.
+type previousMajorCase struct {
+	name, old, replacement string
+	change                 func(*renovateConfig)
+	want                   string
+}
+
+// runPreviousMajorCases gives previousMajorProblems the committed files with the change of each case.
+func runPreviousMajorCases(t *testing.T, cases []previousMajorCase) {
+	t.Helper()
 	raw, _, _ := committed(t)
 	texts := map[string]string{}
 	for _, path := range []string{storetestPins, cnpgUpgradeScript} {
@@ -854,34 +878,6 @@ func TestPreviousMajorPinsStayBehind(t *testing.T) {
 			t.Fatalf("read %s: %v", path, err)
 		}
 		texts[path] = string(text)
-	}
-	otherMajor := func(rule *packageRule) { rule.AllowedVersions.text = `/^0/` }
-	otherManager := func(rule *packageRule) { rule.MatchManagers = []string{"gomod"} }
-	otherPackage := func(rule *packageRule) { rule.MatchPackageNames = []string{"nothing"} }
-	unreadMatcher := func(rule *packageRule) { rule.unread = []string{"matchDatasources"} }
-	cases := []struct {
-		name, old, replacement string
-		change                 func(*renovateConfig)
-		want                   string
-	}{
-		{name: "the committed files"},
-		{name: "the storetest rule allows another major", change: changeRules(storetestPins, otherMajor), want: "PreviousMajorImage on major"},
-		{name: "the storetest rule applies to another manager", change: changeRules(storetestPins, otherManager), want: "PreviousMajorImage on major"},
-		{name: "the chart rule applies to another manager", change: changeRules(cnpgUpgradeScript, otherManager), want: "OLD_IMAGE on major"},
-		{name: "the chart rule allows another major", change: changeRules(cnpgUpgradeScript, otherMajor), want: "OLD_IMAGE on major"},
-		{name: "the storetest rule applies to another package", change: changeRules(storetestPins, otherPackage), want: "PreviousMajorImage on major"},
-		{name: "the chart rule applies to another package", change: changeRules(cnpgUpgradeScript, otherPackage), want: "OLD_IMAGE on major"},
-		{name: "the storetest rule has an unread matcher", change: changeRules(storetestPins, unreadMatcher), want: "PreviousMajorImage on major"},
-		{name: "the chart rule has an unread matcher", change: changeRules(cnpgUpgradeScript, unreadMatcher), want: "OLD_IMAGE on major"},
-		{name: "a later rule allows every storetest major", change: laterRule(t, `{"matchDepNames": ["postgres"], "allowedVersions": "/./"}`), want: "PreviousMajorImage on major"},
-		{name: "a later rule takes the chart guard back", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": null}`), want: "OLD_IMAGE on major"},
-		{name: "a later rule with an unread matcher may allow every chart major", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/./"}`), want: "OLD_IMAGE on major"},
-		{name: "a later rule with a version range may allow every storetest major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": ">=18", "allowedVersions": "/./"}`), want: "PreviousMajorImage on major"},
-		{name: "a later rule for another image", change: laterRule(t, `{"matchDepNames": ["redis"], "allowedVersions": "/./"}`)},
-		{name: "a later rule for another value", change: laterRule(t, `{"matchCurrentValue": "/^17/", "allowedVersions": "/./"}`)},
-		{name: "a later rule that sets no version", change: laterRule(t, `{"matchDepNames": ["postgres"], "automerge": false}`)},
-		{name: "the old chart image is on another major", old: "\nOLD_IMAGE=" + cnpgImage + ":", replacement: "\nOLD_IMAGE=" + cnpgImage + ":9", want: "OLD_IMAGE"},
-		{name: "the new chart image is on another major", old: "\nNEW_IMAGE=" + cnpgImage + ":", replacement: "\nNEW_IMAGE=" + cnpgImage + ":9", want: "NEW_IMAGE"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -896,6 +892,65 @@ func TestPreviousMajorPinsStayBehind(t *testing.T) {
 			checkProblems(t, previousMajorProblems(*config, texts[storetestPins], upgrade), tc.want)
 		})
 	}
+}
+
+// TestPreviousMajorPinsStayBehind checks that the upgrade tests start one Postgres major below the
+// current one and that Renovate cannot move those pins to another major.
+func TestPreviousMajorPinsStayBehind(t *testing.T) {
+	t.Parallel()
+	otherMajor := func(rule *packageRule) { rule.AllowedVersions.text = `/^0/` }
+	otherManager := func(rule *packageRule) { rule.MatchManagers = []string{"gomod"} }
+	otherPackage := func(rule *packageRule) { rule.MatchPackageNames = []string{"nothing"} }
+	unreadMatcher := func(rule *packageRule) { rule.unread = []string{"matchDatasources"} }
+	takes := func(pattern string) func(*packageRule) {
+		return func(rule *packageRule) { rule.MatchCurrentValue = pattern }
+	}
+	everyValue := func(rule *packageRule) { rule.MatchCurrentValue, rule.unread = "", nil }
+	runPreviousMajorCases(t, []previousMajorCase{
+		{name: "the committed files"},
+		{name: "the storetest rule allows another major", change: changeRules(storetestPins, otherMajor), want: "PreviousMajorImage on major"},
+		{name: "the storetest rule applies to another manager", change: changeRules(storetestPins, otherManager), want: "PreviousMajorImage on major"},
+		{name: "the chart rule applies to another manager", change: changeRules(cnpgUpgradeScript, otherManager), want: "OLD_IMAGE on major"},
+		{name: "the chart rule allows another major", change: changeRules(cnpgUpgradeScript, otherMajor), want: "OLD_IMAGE on major"},
+		{name: "the storetest rule applies to another package", change: changeRules(storetestPins, otherPackage), want: "PreviousMajorImage on major"},
+		{name: "the chart rule applies to another package", change: changeRules(cnpgUpgradeScript, otherPackage), want: "OLD_IMAGE on major"},
+		{name: "the storetest rule has an unread matcher", change: changeRules(storetestPins, unreadMatcher), want: "PreviousMajorImage on major"},
+		{name: "the chart rule has an unread matcher", change: changeRules(cnpgUpgradeScript, unreadMatcher), want: "OLD_IMAGE on major"},
+		{name: "the storetest rule takes every value", change: changeRules(storetestPins, everyValue), want: "Image off major"},
+		{name: "the storetest rule takes any value by pattern", change: changeRules(storetestPins, takes(`/./`)), want: "Image off major"},
+		{name: "the storetest rule takes both majors", change: changeRules(storetestPins, takes(`/^\d+-/`)), want: "Image off major"},
+		{name: "the old chart image is on another major", old: "\nOLD_IMAGE=" + cnpgImage + ":", replacement: "\nOLD_IMAGE=" + cnpgImage + ":9", want: "OLD_IMAGE"},
+		{name: "the new chart image is on another major", old: "\nNEW_IMAGE=" + cnpgImage + ":", replacement: "\nNEW_IMAGE=" + cnpgImage + ":9", want: "NEW_IMAGE"},
+	})
+}
+
+// TestPreviousMajorPinsUnderLaterRules checks that a package rule after the guards or a top-level
+// version filter counts: one that releases a pin or holds the current image back is reported, and
+// one for something else is not.
+func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
+	t.Parallel()
+	topAllowed := decoded(t, []byte(`{"allowedVersions": "<19"}`)).AllowedVersions
+	runPreviousMajorCases(t, []previousMajorCase{
+		{name: "a top-level filter holds the current image back", change: func(config *renovateConfig) { config.AllowedVersions = topAllowed }, want: "Image off major"},
+		{name: "a later rule allows every storetest major", change: laterRule(t, `{"matchDepNames": ["postgres"], "allowedVersions": "/./"}`), want: "PreviousMajorImage on major"},
+		{name: "a later rule takes the chart guard back", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": null}`), want: "OLD_IMAGE on major"},
+		{name: "a later rule with an unread matcher may allow every chart major", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/./"}`), want: "OLD_IMAGE on major"},
+		{name: "a later rule with a version range may allow every storetest major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": ">=18", "allowedVersions": "/./"}`), want: "PreviousMajorImage on major"},
+		{name: "a later rule for another image", change: laterRule(t, `{"matchDepNames": ["redis"], "allowedVersions": "/./"}`)},
+		{name: "a later rule for another value", change: laterRule(t, `{"matchCurrentValue": "/^17/", "allowedVersions": "/./"}`)},
+		{name: "a later rule that sets no version", change: laterRule(t, `{"matchDepNames": ["postgres"], "automerge": false}`)},
+		{name: "a later rule with an unread matcher may hold the current image back", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["postgres"], "allowedVersions": "/^18-/"}`), want: "Image off major"},
+		{name: "a later rule allows the current image a version range only", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "<19"}`), want: "Image off major"},
+		{name: "a later rule keeps the current image on its major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "/^19-/"}`)},
+		{name: "a later rule forces every chart major", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "force": {"allowedVersions": "/./"}}`), want: "OLD_IMAGE on major"},
+		{name: "a later rule takes its chart settings from a preset", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "extends": ["local>lusoris/SnatchArr"]}`), want: "OLD_IMAGE on major"},
+		{name: "a later rule names the chart major and forces another", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/^18\\./", "force": {"allowedVersions": "/./"}}`), want: "OLD_IMAGE on major"},
+		{name: "a last rule settles what an unread matcher left open", change: laterRule(t,
+			`{"matchUpdateTypes": ["major"], "matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/./"}`,
+			`{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/^18\\./"}`,
+		)},
+		{name: "a later rule forces a setting of another image", change: laterRule(t, `{"matchDepNames": ["redis"], "force": {"allowedVersions": "/./"}}`)},
+	})
 }
 
 // TestDockerManagersWithoutDigestTurnPinningOff checks that version-only Docker managers opt out
@@ -1067,18 +1122,18 @@ func (d dependency) takenBy(rule packageRule) (bool, error) {
 	return unread == nil, unread
 }
 
-// currentValueMatches reports whether a Renovate matchCurrentValue setting takes value. Renovate
-// evaluates non-regex strings as version ranges rather than literal names, so only "/pattern/" is
-// read here and every other form returns an error.
-func currentValueMatches(setting, value string) (bool, error) {
+// patternMatches reports whether a Renovate matchCurrentValue or allowedVersions setting takes value.
+// Renovate evaluates non-regex strings as version ranges rather than literal names, so only
+// "/pattern/" is read here and every other form returns an error.
+func patternMatches(setting, value string) (bool, error) {
 	pattern, isPattern := strings.CutPrefix(setting, "/")
 	pattern, closed := strings.CutSuffix(pattern, "/")
 	if !isPattern || !closed || pattern == "" {
-		return false, fmt.Errorf("matchCurrentValue %q has a form this test does not read", setting)
+		return false, fmt.Errorf("version setting %q has a form this test does not read", setting)
 	}
 	compiled, err := regexp.Compile(pattern)
 	if err != nil {
-		return false, fmt.Errorf("matchCurrentValue %q: %w", setting, err)
+		return false, fmt.Errorf("version setting %q: %w", setting, err)
 	}
 	return compiled.MatchString(value), nil
 }
@@ -1095,7 +1150,7 @@ func (d dependency) takenAt(rule packageRule, value string) (bool, error) {
 			unread = cmp.Or(unread, fmt.Errorf("a rule for %s has a matcher this test does not read: %q", d.name, matcher))
 			continue
 		}
-		matched, err := currentValueMatches(rule.MatchCurrentValue, value)
+		matched, err := patternMatches(rule.MatchCurrentValue, value)
 		if err == nil && !matched {
 			return false, nil
 		}
@@ -1104,24 +1159,50 @@ func (d dependency) takenAt(rule packageRule, value string) (bool, error) {
 	return unread == nil, unread
 }
 
-// heldOn reports whether Renovate offers d, now at value, only the versions guard allows: the last
-// rule that applies to d and sets allowedVersions sets it to guard. Later rules win in Renovate, and
-// null takes an earlier value back. A rule that may apply or not never holds d and may release it.
-func (d dependency) heldOn(rules []packageRule, value, guard string) bool {
-	held := false
-	for _, rule := range rules {
-		if !rule.AllowedVersions.set {
+// versionsAt returns the allowedVersions filter Renovate ends with for d, now at value: a top-level
+// filter starts it, the last rule that applies to d and sets it wins, and null clears it. It is not
+// settled when a rule that may apply or not says something else, when one that may apply is indirect,
+// or when the configuration forces settings over all rules.
+func (d dependency) versionsAt(config renovateConfig, value string) (filter string, settled bool) {
+	if len(config.Force) != 0 {
+		return "", false
+	}
+	filter, settled = config.AllowedVersions.text, true
+	for _, rule := range config.PackageRules {
+		if !rule.AllowedVersions.set && !rule.indirect {
 			continue
 		}
 		taken, err := d.takenAt(rule, value)
-		guards := rule.AllowedVersions.text == guard
-		if err != nil {
-			held = held && guards
-		} else if taken {
-			held = guards
+		if err == nil && !taken {
+			continue
 		}
+		if rule.indirect {
+			return "", false
+		}
+		if err != nil {
+			settled = settled && rule.AllowedVersions.text == filter
+			continue
+		}
+		filter, settled = rule.AllowedVersions.text, true
 	}
-	return held
+	return filter, settled
+}
+
+// heldOn reports whether Renovate offers d, now at value, only the versions guard allows.
+func (d dependency) heldOn(config renovateConfig, value, guard string) bool {
+	filter, settled := d.versionsAt(config, value)
+	return settled && filter == guard
+}
+
+// freeAt reports whether Renovate can offer d, now at value, versions like the one it has: no filter
+// is left, or one that takes value itself. A filter in a form this test does not read is not free.
+func (d dependency) freeAt(config renovateConfig, value string) bool {
+	filter, settled := d.versionsAt(config, value)
+	if !settled || filter == "" {
+		return settled
+	}
+	matched, err := patternMatches(filter, value)
+	return err == nil && matched
 }
 
 // updateSettings is what the package rules decide for one dependency.
