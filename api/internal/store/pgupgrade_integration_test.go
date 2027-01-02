@@ -8,9 +8,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/testcontainers/testcontainers-go"
 	tcexec "github.com/testcontainers/testcontainers-go/exec"
@@ -29,6 +32,8 @@ const (
 	// sourceDSN reaches the old server from inside the new one over the test network.
 	sourceDSN = "postgres://test:test@pg-source:5432/snatcharr?sslmode=disable"
 	targetDSN = "postgres://test:test@localhost:5432/snatcharr?sslmode=disable"
+	// fingerprintPath hashes every table; see the header of the file.
+	fingerprintPath = "../../../tools/e2e/fingerprint.sql"
 	// Bounds (HISS-02): container boot including the image pull, and dump plus restore.
 	upgradeBootTimeout      = 3 * time.Minute
 	upgradeOpTimeout        = time.Minute
@@ -117,8 +122,30 @@ func dumpRestore(t *testing.T, target *tcpostgres.PostgresContainer) {
 	}
 }
 
-// An installed release on Postgres 17, with a full dataset, moves to Postgres 18 by dump and
-// restore; the migrations then bring it to the latest schema and every row reads back.
+// tableHashes returns one line per table with its row count and a hash over its rows. The query is
+// the one the compose and CloudNativePG upgrade tests use.
+func tableHashes(t *testing.T, s *store.Store) []string {
+	t.Helper()
+	query, err := os.ReadFile(fingerprintPath)
+	if err != nil {
+		t.Fatalf("read the fingerprint query: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), upgradeOpTimeout)
+	defer cancel()
+	rows, err := s.Pool().Query(ctx, string(query))
+	if err != nil {
+		t.Fatalf("fingerprint: %v", err)
+	}
+	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatalf("collect the fingerprint: %v", err)
+	}
+	return lines
+}
+
+// An installed release on Postgres 18, with a full dataset, moves to Postgres 19 by dump and
+// restore with every table unchanged; the migrations then bring it to the latest schema and the
+// API's queries read the dataset back.
 func TestPostgresMajorUpgradeByDumpRestore(t *testing.T) {
 	t.Parallel()
 	if testing.Short() {
@@ -138,6 +165,7 @@ func TestPostgresMajorUpgradeByDumpRestore(t *testing.T) {
 		t.Fatalf("migrate the source to %d: %v", previousRelease, err)
 	}
 	applyFixture(t, source, fixturePath)
+	before := tableHashes(t, source)
 
 	targetC := runPostgres(t, nw, storetest.Image, "pg-target")
 	dumpRestore(t, targetC)
@@ -145,6 +173,9 @@ func TestPostgresMajorUpgradeByDumpRestore(t *testing.T) {
 	tm := storetest.Migrator(t, target)
 	if v := version(t, tm); v != previousRelease {
 		t.Fatalf("restored version = %d, want %d", v, previousRelease)
+	}
+	if after := tableHashes(t, target); len(before) == 0 || !slices.Equal(after, before) {
+		t.Fatalf("tables after the restore = %q, want %q", after, before)
 	}
 	if err := tm.Up(); err != nil {
 		t.Fatalf("Up() on the restored database: %v", err)

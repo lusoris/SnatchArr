@@ -37,15 +37,15 @@ import (
 )
 
 const (
-	// Image is the Postgres golusoris testutil/pg pins, of major Major.
-	Image = "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
+	// Image is the Postgres the tests run on, of major Major.
+	Image = "postgres:19-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8"
 	// Major is the server major version of Image.
-	Major = 18
+	Major = 19
 	// PreviousMajorImage is the major before it, which installed databases may still run;
-	// the upgrade test moves a database from it to Image (renovate.json holds it on 17).
-	PreviousMajorImage = "postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325"
+	// the upgrade test moves a database from it to Image (renovate.json holds it on 18).
+	PreviousMajorImage = "postgres:18-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5"
 	// PreviousMajor is the server major version of PreviousMajorImage.
-	PreviousMajor = 17
+	PreviousMajor = 18
 	templateName  = "snatcharr_template"
 	// DBTimeout bounds one database call a test makes, so a stuck query fails the test
 	// instead of hanging until the go test timeout.

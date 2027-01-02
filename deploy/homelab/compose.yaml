@@ -10,9 +10,8 @@
 # Images are pinned by version and digest; Renovate moves the pins. Secrets come from .env next
 # to this file, and compose refuses to start while one of them is unset.
 #
-# Health: Postgres reports its health here. The API and worker images from 0.1.9 have no
-# shell and no probe command, so they get their health checks with the first release that
-# ships `healthcheck` in both binaries.
+# Health: Postgres reports its health here. The API and worker images have no shell; their
+# binaries answer a `healthcheck` subcommand, which this file does not call yet.
 
 name: snatcharr
 
@@ -23,7 +22,7 @@ x-hardening: &hardening
 
 services:
   postgres:
-    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    image: postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8
     restart: unless-stopped
     environment:
       POSTGRES_USER: snatcharr

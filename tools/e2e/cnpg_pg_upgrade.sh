@@ -13,7 +13,7 @@
 #   c. the API starts on the upgraded database, the setup stays complete and the admin logs
 #      in with the password set before the upgrade.
 # Planted case, run first on the same install: a chart upgrade that leaves imageName unchanged
-# must be refused as "Postgres 17 ... want 18".
+# must be refused as "Postgres 18 ... want 19".
 #
 # Needs a cluster with the CloudNativePG operator (CI: the kind cluster of the deploy job; on a
 # workstation only inside a VM), helm, kubectl, curl, jq and openssl. UPGRADE_API_IMAGE,
@@ -22,10 +22,10 @@ set -euo pipefail
 
 # Operand images of the same OS distribution, by version and digest; Renovate moves them and
 # holds the old one on its major (renovate.json).
-OLD_IMAGE=ghcr.io/cloudnative-pg/postgresql:17.12-system-trixie@sha256:9e0eba9a84f73119694d0d43c8a379c045aa4052f01f5a6886dc6513725818f5
-NEW_IMAGE=ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:0da7b865df2a9fdc1f62db9c919c9ba3598aa817e76f45d4eff7b5f457e6bb61
-old_major=17
-new_major=18
+OLD_IMAGE=ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie@sha256:0da7b865df2a9fdc1f62db9c919c9ba3598aa817e76f45d4eff7b5f457e6bb61
+NEW_IMAGE=ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie@sha256:9bcb0686d78d4e9cd31e704c30356364d705233284e88c30f219460edf2257bf
+old_major=18
+new_major=19
 
 label=cnpg-pg-upgrade
 prefix=UPGRADE
