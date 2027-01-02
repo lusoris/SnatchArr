@@ -45,8 +45,9 @@ READER_TOKEN = re.compile(
 REST_BREAK = re.compile(r"[;)]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
 SUBSTITUTION = re.compile(r"\$\([^()]*\)")
 # A comment starts at a `#` that begins a word, outside quoted text and `${...}`.
+# The repeats of a group that holds a repeat are possessive (`*+`) here and below: a long line is read only once.
 TRAILING_COMMENT = re.compile(
-    r"(\"(?:[^\"\\`]|\\.|`[^`]*`)*\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\{[^{}\"'`\\]*\})"
+    r"(\"(?:[^\"\\`]|\\.|`[^`]*`)*+\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\{[^{}\"'`\\]*\})"
     r"|(?<=[\s;|&()])#.*"
 )
 NONZERO_FD = r"(?<=\s)(?:0*[1-9]\d*|\{[A-Za-z_][A-Za-z0-9_]*\})"
@@ -58,13 +59,13 @@ REDIRECTION = (
 PROGRAM_READER = re.compile(
     r"\s*(?:(?:[!{]|if|elif|while|until|then|do|else|time|exec|command|env|sudo|nohup)\s+"
     r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"\n\\`]*\"|(?<!\$)'[^'\n]*'|[\w./:$+-]*)\s+"
-    r"|(?:timeout|run_bounded)\s+[\d.]+[smhd]?\s+)*"
+    r"|(?:timeout|run_bounded)\s+[\d.]+[smhd]?\s+)*+"
     r"(?:(?:\"\$(?:python|\{python\})\"|\$(?:python|\{python\})|(?:[\w./-]*/)?python[\d.]*)"
     r"(?:\s+-[bBdEiIOPqsSuvx]+)*"
     r"|(?:\"\$(?:perl|ruby|\{(?:perl|ruby)\})\"|\$(?:perl|ruby|\{(?:perl|ruby)\})|(?:[\w./-]*/)?(?:perl|ruby))"
     r"|(?:\"\$(?:node|\{node\})\"|\$(?:node|\{node\})|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
     rf"(?:{REDIRECTION})*"
-    rf"(?:\s+-(?:(?=\s)(?:(?!\s0+>)[^\"'`()<\\]|{OTHER_INPUT}|\"[^\"\n\\`()]*\"|(?<!\$)'[^'\n()]*')*)?)?\s*"
+    rf"(?:\s+-(?:(?=\s)(?:{OTHER_INPUT}|(?!\s0+>)[^\"'`()<\\]|\"[^\"\n\\`()]*\"|(?<!\$)'[^'\n()]*')*+)?)?\s*"
 )
 # The end of a command before `<<` when the heredoc names standard input or another descriptor.
 STDIN_DESCRIPTOR = re.compile(r"(?:^|(?<=[\s<>]))0+$")

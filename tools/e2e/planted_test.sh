@@ -8,6 +8,8 @@
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=tools/ci/test_lib.sh
+. "$here/../ci/test_lib.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 failed=0
@@ -593,7 +595,7 @@ expect_hangchild "a hung grandchild ignoring TERM ends under uutils-like timeout
 expect_hangchild "a hung grandchild ignoring TERM ends under host timeout" 0
 # Each ps call takes a second, so the checks before the group signal outlast the grace of 1 second.
 mkdir "$work/slow-bin"
-real_ps=$(command -v ps)
+real_ps=$(abs_command ps)
 printf '%s\n' '#!/usr/bin/env bash' 'sleep 1' "exec '$real_ps' \"\$@\"" >"$work/slow-bin/ps"
 chmod +x "$work/slow-bin/ps"
 expect_hangchild "a hung grandchild ignoring TERM ends though ps is slow" 1 \
