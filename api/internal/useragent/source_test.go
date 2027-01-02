@@ -21,7 +21,6 @@ import (
 	"github.com/golusoris/golusoris/core/clock"
 
 	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
-	"github.com/lusoris/SnatchArr/api/internal/domain"
 )
 
 type reader struct {
@@ -31,14 +30,15 @@ type reader struct {
 	err   error
 }
 
-func (r *reader) Get(ctx context.Context) (domain.Settings, error) {
+// UserAgent returns the configured value unless its read context has ended.
+func (r *reader) UserAgent(ctx context.Context) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.calls++
 	if err := ctx.Err(); err != nil {
-		return domain.Settings{}, err
+		return "", err
 	}
-	return domain.Settings{UserAgent: r.value}, r.err
+	return r.value, r.err
 }
 
 func (r *reader) set(value string, err error) {
@@ -63,7 +63,8 @@ type blockingReader struct {
 	later       string
 }
 
-func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
+// UserAgent blocks its first read until released or canceled.
+func (r *blockingReader) UserAgent(ctx context.Context) (string, error) {
 	n := r.calls.Add(1)
 	if n == 1 {
 		r.entered <- struct{}{}
@@ -71,11 +72,11 @@ func (r *blockingReader) Get(ctx context.Context) (domain.Settings, error) {
 		case <-r.release:
 		case <-ctx.Done():
 			r.ctxCanceled.Store(true)
-			return domain.Settings{}, ctx.Err()
+			return "", ctx.Err()
 		}
-		return domain.Settings{UserAgent: r.first}, nil
+		return r.first, nil
 	}
-	return domain.Settings{UserAgent: r.later}, nil
+	return r.later, nil
 }
 
 // pauseCtx parks the first Err call. golusoris v0.22.3 DoCancelable calls ctx.Err before it
@@ -197,6 +198,7 @@ func TestDefault(t *testing.T) {
 	}
 }
 
+// TestEffective checks stored overrides before they become outbound identities.
 func TestEffective(t *testing.T) {
 	t.Parallel()
 	info := buildinfo.Info{Version: "2.3.4"}
@@ -205,6 +207,14 @@ func TestEffective(t *testing.T) {
 		{"empty", "", Default(info)},
 		{"whitespace", "  ", Default(info)},
 		{"boundary", strings.Repeat("a", 200), strings.Repeat("a", 200)},
+		{"negative NUL", "bad\x00value", Default(info)},
+		{"negative CR", "bad\rvalue", Default(info)},
+		{"negative LF", "bad\nvalue", Default(info)},
+		{"negative trailing LF", "bad\n", Default(info)},
+		{"negative DEL", "bad\x7fvalue", Default(info)},
+		{"positive HTAB", "good\tvalue", "good\tvalue"},
+		{"positive obs-text", "good\x80\xff", "good\x80\xff"},
+		{"negative stored value over limit", strings.Repeat("a", 201), Default(info)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -241,6 +251,32 @@ func TestSourceCache(t *testing.T) {
 		if got := s.Current(t.Context()); got != tc.want || r.count() != tc.calls {
 			t.Errorf("Current = %q, reads=%d; want %q, %d", got, r.count(), tc.want, tc.calls)
 		}
+	}
+}
+
+// TestSourceReplicaCacheExpiresAfterSettingsChange records the bounded peer delay.
+func TestSourceReplicaCacheExpiresAfterSettingsChange(t *testing.T) {
+	t.Parallel()
+	clk := clock.NewFake()
+	r := &reader{value: "before"}
+	info := buildinfo.Info{Version: "2"}
+	writer := New(r, info, clk, slog.New(slog.DiscardHandler))
+	peer := New(r, info, clk, slog.New(slog.DiscardHandler))
+	if got := peer.Current(t.Context()); got != "before" {
+		t.Fatalf("peer initial = %q, want before", got)
+	}
+	r.set("after", nil)
+	writer.Invalidate()
+	if got := writer.Current(t.Context()); got != "after" {
+		t.Fatalf("writer after invalidation = %q, want after", got)
+	}
+	clk.Advance(cacheTTL - time.Nanosecond)
+	if got := peer.Current(t.Context()); got != "before" {
+		t.Errorf("peer before expiry = %q, want before", got)
+	}
+	clk.Advance(time.Nanosecond)
+	if got := peer.Current(t.Context()); got != "after" {
+		t.Errorf("peer at expiry = %q, want after", got)
 	}
 }
 

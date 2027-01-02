@@ -92,6 +92,83 @@ func TestGetCreatesTheDefaults(t *testing.T) {
 	}
 }
 
+// TestUserAgentReturnsEmptyWithoutCreatingSettings checks the missing-row behavior.
+func TestUserAgentReturnsEmptyWithoutCreatingSettings(t *testing.T) {
+	t.Parallel()
+	st := storetest.New(t)
+	svc := settings.New(st, clock.NewFake())
+	ctx, cancel := context.WithTimeout(t.Context(), storetest.DBTimeout)
+	defer cancel()
+	if _, err := st.Pool().Exec(ctx, "DELETE FROM settings"); err != nil {
+		t.Fatalf("delete settings row: %v", err)
+	}
+	got, err := svc.UserAgent(ctx)
+	if err != nil || got != "" {
+		t.Fatalf("UserAgent() = %q, %v; want empty value", got, err)
+	}
+	var count int
+	if err := st.Pool().QueryRow(ctx, "SELECT count(*) FROM settings").Scan(&count); err != nil {
+		t.Fatalf("count settings rows: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("settings row count = %d, want 0", count)
+	}
+}
+
+// TestUserAgentReturnsSavedOverride checks that the read returns the stored value.
+func TestUserAgentReturnsSavedOverride(t *testing.T) {
+	t.Parallel()
+	svc := newService(t)
+	ctx, cancel := context.WithTimeout(t.Context(), storetest.DBTimeout)
+	defer cancel()
+	updated, err := svc.Update(ctx, domain.Settings{
+		HistoryRetentionDays: 30, UserAgent: "agent/saved", GlobalHourlyCap: 50,
+		SearchPriorityPreset: domain.MediaFirstPreset(), DownloadPriorityPreset: domain.MediaFirstPreset(),
+	})
+	if err != nil {
+		t.Fatalf("Update(): %v", err)
+	}
+	got, err := svc.UserAgent(ctx)
+	if err != nil || got != updated.UserAgent {
+		t.Fatalf("UserAgent() = %q, %v; want %q", got, err, updated.UserAgent)
+	}
+}
+
+// TestUserAgentReturnsWhileSettingsRowIsLocked checks that the plain read does not wait on a row lock.
+func TestUserAgentReturnsWhileSettingsRowIsLocked(t *testing.T) {
+	t.Parallel()
+	st := storetest.New(t)
+	svc := settings.New(st, clock.NewFake())
+	setupCtx, stopSetup := context.WithTimeout(t.Context(), storetest.DBTimeout)
+	defer stopSetup()
+	if _, err := svc.Get(setupCtx); err != nil {
+		t.Fatalf("Get() settings row: %v", err)
+	}
+	tx, err := st.Pool().Begin(setupCtx)
+	if err != nil {
+		t.Fatalf("begin row-lock transaction: %v", err)
+	}
+	t.Cleanup(func() {
+		rollbackCtx, cancel := context.WithTimeout(context.Background(), storetest.DBTimeout)
+		defer cancel()
+		if rollbackErr := tx.Rollback(rollbackCtx); rollbackErr != nil {
+			t.Errorf("rollback row-lock transaction: %v", rollbackErr)
+		}
+	})
+	var locked bool
+	err = tx.QueryRow(setupCtx, "SELECT singleton FROM settings WHERE singleton FOR UPDATE").Scan(&locked)
+	if err != nil || !locked {
+		t.Fatalf("lock settings row: locked=%t, err=%v", locked, err)
+	}
+	readCtx, cancelRead := context.WithTimeout(t.Context(), storetest.DBTimeout)
+	defer cancelRead()
+	got, err := svc.UserAgent(readCtx)
+	if err != nil || got != "" {
+		t.Fatalf("UserAgent() with row lock = %q, %v; want empty value before deadline", got, err)
+	}
+}
+
+// TestUpdate checks settings persistence and validation at the service boundary.
 func TestUpdate(t *testing.T) {
 	t.Parallel()
 	preset := domain.MediaFirstPreset()
@@ -108,10 +185,10 @@ func TestUpdate(t *testing.T) {
 			nil,
 		},
 		{
-			"positive trailing newline user agent is trimmed",
+			"negative trailing newline user agent is refused",
 			domain.Settings{HistoryRetentionDays: 30, UserAgent: "Foo/1\n", GlobalHourlyCap: 100, SearchPriorityPreset: preset, DownloadPriorityPreset: preset},
-			domain.Settings{HistoryRetentionDays: 30, UserAgent: "Foo/1", GlobalHourlyCap: 100, SearchPriorityPreset: preset, DownloadPriorityPreset: preset},
-			nil,
+			defaults,
+			domain.ErrInvalid,
 		},
 		{
 			"boundary lowest values",
@@ -158,6 +235,12 @@ func TestUpdate(t *testing.T) {
 		{"negative retention of zero days", domain.Settings{HistoryRetentionDays: 0, UserAgent: "a", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"positive empty user agent", domain.Settings{HistoryRetentionDays: 90, UserAgent: "   ", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, nil},
 		{"negative user agent over two lines", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\nb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent NUL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x00b", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent DEL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x7fb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"negative user agent CTL", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\x01b", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
+		{"positive user agent HTAB", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\tb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\tb", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, nil},
+		{"positive user agent obs-text", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\u0080\u00ff", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, domain.Settings{HistoryRetentionDays: 30, UserAgent: "a\u0080\u00ff", SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, nil},
+		{"boundary user agent 201 bytes", domain.Settings{HistoryRetentionDays: 30, UserAgent: strings.Repeat("a", 201), SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"negative global cap above the limit", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a", GlobalHourlyCap: domain.GlobalHourlyCapLimit + 1, SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrInvalid},
 		{"negative missing priority preset", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a"}, defaults, domain.ErrInvalid},
 		{"negative unknown llm write tool", domain.Settings{HistoryRetentionDays: 30, UserAgent: "a", LLMWriteTools: []string{"unknown_tool"}, SearchPriorityPreset: preset, DownloadPriorityPreset: preset}, defaults, domain.ErrBadRequest},

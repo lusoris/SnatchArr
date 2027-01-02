@@ -55,7 +55,24 @@ func (s *Service) Get(ctx context.Context) (domain.Settings, error) {
 	return out, nil
 }
 
+// UserAgent reads the stored User-Agent without creating or locking the settings row.
+func (s *Service) UserAgent(ctx context.Context) (string, error) {
+	row, err := s.st.Q().GetSettings(ctx)
+	if err != nil {
+		mapped := store.MapError(err)
+		if errors.Is(mapped, domain.ErrNotFound) {
+			return "", nil
+		}
+		return "", fmt.Errorf("settings: get user agent: %w", mapped)
+	}
+	return row.UserAgent, nil
+}
+
+// buildUpdateParams validates the editable values before they reach the settings row.
 func buildUpdateParams(in domain.Settings, now time.Time) (sqlcgen.UpdateSettingsParams, error) {
+	if !useragent.ValidFieldValue(in.UserAgent) {
+		return sqlcgen.UpdateSettingsParams{}, fmt.Errorf("%w: user_agent contains an invalid HTTP field-value byte", domain.ErrInvalid)
+	}
 	if in.BrandMark == "" {
 		in.BrandMark = domain.DefaultBrandMark
 	}

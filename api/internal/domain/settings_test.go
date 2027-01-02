@@ -187,10 +187,12 @@ func TestSettingsUserAgent(t *testing.T) {
 	}{
 		{"empty", "", false},
 		{"boundary", strings.Repeat("a", 200), false},
-		{"boundary after trim", " " + strings.Repeat("a", 200) + "\n", false},
+		{"boundary after trim", " " + strings.Repeat("a", 200) + " ", false},
 		{"too long", strings.Repeat("a", 201), true},
+		{"boundary UTF-8 bytes", strings.Repeat("é", 100), false},
+		{"over UTF-8 byte limit", strings.Repeat("é", 100) + "a", true},
 		{"newline", "a\nb", true},
-		{"trailing newline", "Foo/1\n", false},
+		{"trailing newline", "Foo/1\n", true},
 		{"tab", "Foo/1\tbar", false},
 		{"non-ascii", "Foo/1 café", false},
 		{"vertical tab", "Foo/1\vbar", true},
@@ -204,6 +206,31 @@ func TestSettingsUserAgent(t *testing.T) {
 			s := domain.Settings{HistoryRetentionDays: 90, UserAgent: tc.value, SearchPriorityPreset: domain.MediaFirstPreset(), DownloadPriorityPreset: domain.MediaFirstPreset()}
 			if err := s.Validate(); (err != nil) != tc.invalid {
 				t.Errorf("Validate = %v, invalid=%v", err, tc.invalid)
+			}
+		})
+	}
+}
+
+// TestValidHeaderValue covers the one user_agent byte rule on raw, untrimmed input.
+func TestValidHeaderValue(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, value string
+		valid       bool
+	}{
+		{"positive empty", "", true},
+		{"positive tab and obs-text", "a\tb\u0080\u00ff", true},
+		{"negative trailing LF", "a\n", false},
+		{"negative trailing CR", "a\r", false},
+		{"negative NUL", "a\x00b", false},
+		{"boundary US", "a\x1fb", false},
+		{"boundary SP", "a b", true},
+		{"boundary DEL", "a\x7fb", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := domain.ValidHeaderValue(tc.value); got != tc.valid {
+				t.Errorf("ValidHeaderValue(%q) = %v, want %v", tc.value, got, tc.valid)
 			}
 		})
 	}

@@ -289,7 +289,7 @@ the grace period are never evaluated.
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `history_retention_days` | 90 | 1 to 3650; how long events and finished runs are kept. The elected replica deletes older ones once an hour |
-| `user_agent` | `SnatchArr/1.0 (...)` | Sent to every *arr and download client |
+| `user_agent` | `SnatchArr/<version> (+https://github.com/lusoris/SnatchArr)` | Sent by the worker with the requests of a leased run; requests the API sends itself (connection probes, download clients, Prowlarr, TVDB, Jellyfin) do not use it yet; an empty setting uses the running build version, or `dev` when no version is set |
 | `global_hourly_cap` | 0 | Stamina shared by every instance (0 = off) |
 
 The same hourly pass also forgets afterglow entries 90 days after they expired, spent
@@ -297,6 +297,8 @@ stamina buckets after two hours, expired login sessions and workers that have no
 for `history_retention_days`. It deletes at most 100,000 rows
 per table per pass and logs one `retention: purge pass` line with the counts. A larger
 backlog shrinks over the following hours.
+
+The User-Agent override accepts up to 200 bytes after trimming surrounding whitespace. The API schema also refuses a submitted value of more than 200 characters, counted before trimming. HTTP field values permit HTAB, spaces, visible ASCII and obs-text bytes (RFC 9110 section 5.5). The server checks the submitted value before trimming and refuses other control bytes and DEL with HTTP 422, so a trailing newline is refused too. Each replica caches the effective value for up to 30 seconds after its settings read completes; a read in flight during an update can therefore keep the previous value for up to 35 seconds (5 s read bound + 30 s). After a failed settings read, the replica uses the built-in value for up to 30 seconds and then reads again. A worker keeps the value it received with a run until that run ends. A successful update invalidates the writer's cache immediately. The lease path reads settings only when the replica's cache is cold or expired, and does so before it assigns a run. SnatchArr does not broadcast settings changes between replicas.
 
 ## Configarr
 

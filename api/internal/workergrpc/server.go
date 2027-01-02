@@ -21,6 +21,7 @@ import (
 
 	"github.com/golusoris/golusoris/core/clock"
 
+	"github.com/lusoris/SnatchArr/api/internal/buildinfo"
 	"github.com/lusoris/SnatchArr/api/internal/dlclients"
 	"github.com/lusoris/SnatchArr/api/internal/domain"
 	"github.com/lusoris/SnatchArr/api/internal/events"
@@ -33,6 +34,7 @@ import (
 	"github.com/lusoris/SnatchArr/api/internal/settings"
 	"github.com/lusoris/SnatchArr/api/internal/snatch"
 	"github.com/lusoris/SnatchArr/api/internal/store/sqlcgen"
+	"github.com/lusoris/SnatchArr/api/internal/useragent"
 )
 
 // Bounds (HISS-02).
@@ -45,7 +47,6 @@ const (
 	maxEventsPerStream = 10_000
 	maxSearchedPerRun  = 5_000
 	maxBudgetItems     = 512
-	userAgent          = "SnatchArr/1.0 (https://github.com/lusoris/SnatchArr)"
 	// stoppingMessage goes out with Unavailable once the control plane shuts down.
 	stoppingMessage = "control plane is shutting down"
 )
@@ -55,32 +56,38 @@ type Pacer interface {
 	PaceFactor(ctx context.Context, instanceID uuid.UUID) (float64, error)
 }
 
-// Options are the optional collaborators.
+// Options are the dependencies supplied by the application graph.
 type Options struct {
 	fx.In
 	Pacer Pacer `optional:"true"`
 	// Logs takes the records workers send with ReportLogs; without it they are discarded.
 	Logs *logring.Ring `optional:"true"`
+	// UserAgent resolves the identity sent to workers for their outbound requests.
+	UserAgent useragent.Provider `optional:"true"`
+	// Info provides the build version used by the User-Agent fallback.
+	Info buildinfo.Info
 }
 
 // Server implements snatcharrv1.WorkerServiceServer.
 type Server struct {
 	snatcharrv1.UnimplementedWorkerServiceServer
-	runs      *snatch.Runs
-	workers   *snatch.Workers
-	budget    *snatch.Budget
-	memory    *snatch.Memory
-	rec       *snatch.Recorder
-	planner   *snatch.Planner
-	instances *instances.Service
-	policies  *policies.Service
-	settings  *settings.Service
-	seerr     *seerr.Service
-	pacer     Pacer
-	logs      *logring.Ring
-	clk       clock.Clock
-	logger    *slog.Logger
-	m         *metrics.Metrics
+	runs              *snatch.Runs
+	workers           *snatch.Workers
+	budget            *snatch.Budget
+	memory            *snatch.Memory
+	rec               *snatch.Recorder
+	planner           *snatch.Planner
+	instances         *instances.Service
+	policies          *policies.Service
+	settings          *settings.Service
+	seerr             *seerr.Service
+	pacer             Pacer
+	logs              *logring.Ring
+	userAgentProvider useragent.Provider
+	info              buildinfo.Info
+	clk               clock.Clock
+	logger            *slog.Logger
+	m                 *metrics.Metrics
 	// line orders the LeaseRun calls that wait for a run.
 	line leaseLine
 	// stopping is closed by Shutdown.
@@ -96,9 +103,17 @@ func New(runs *snatch.Runs, workers *snatch.Workers, budget *snatch.Budget, memo
 	m.WorkerEventTypes(events.EventTypes()...)
 	return &Server{
 		runs: runs, workers: workers, budget: budget, memory: memory, rec: rec, planner: planner, instances: inst, policies: pol,
-		settings: cfg, seerr: requests, pacer: opts.Pacer, logs: opts.Logs, clk: clk, logger: logger, m: m,
+		settings: cfg, seerr: requests, pacer: opts.Pacer, logs: opts.Logs, userAgentProvider: opts.UserAgent, info: opts.Info,
+		clk: clk, logger: logger, m: m,
 		stopping: make(chan struct{}),
 	}
+}
+
+func (s *Server) userAgent(ctx context.Context) string {
+	if s.userAgentProvider != nil {
+		return s.userAgentProvider.Current(ctx)
+	}
+	return useragent.Default(s.info)
 }
 
 // Shutdown ends every waiting LeaseRun with Unavailable and has later ones answer the same,
@@ -179,11 +194,11 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 			return nil, status.Error(codes.Unavailable, stoppingMessage)
 		}
 		if turn == nil || s.line.isHead(turn) {
-			if resp, done, err := s.tryLease(ctx, req.GetWorkerId(), turn); done {
+			if resp, done, err := s.tryLease(ctx, req.GetWorkerId(), turn, deadline); done {
 				return resp, err
 			}
 		}
-		if !s.clk.Now().Before(deadline) {
+		if s.expired(deadline) {
 			break
 		}
 		if err := s.await(ctx, turn, deadline); err != nil {
@@ -193,9 +208,21 @@ func (s *Server) LeaseRun(ctx context.Context, req *snatcharrv1.LeaseRunRequest)
 	return &snatcharrv1.LeaseRunResponse{}, nil
 }
 
+// expired reports whether a call's wait is over.
+func (s *Server) expired(deadline time.Time) bool { return !s.clk.Now().Before(deadline) }
+
 // tryLease asks for the oldest queued run. done reports that the call has its answer; then
 // the call has left the line, so that the next one asks while this one builds its response.
-func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
+// A call that waits (turn is set) claims nothing once its deadline has passed.
+func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn, deadline time.Time) (resp *snatcharrv1.LeaseRunResponse, done bool, err error) {
+	// Read identity before the claim so a slow settings read never holds an assigned run.
+	ua, err := s.lookupUserAgent(ctx, turn != nil, deadline)
+	if err != nil {
+		return nil, true, err
+	}
+	if turn != nil && s.expired(deadline) {
+		return &snatcharrv1.LeaseRunResponse{}, true, nil
+	}
 	run, err := s.runs.Lease(ctx, workerID)
 	if errors.Is(err, snatch.ErrNoRun) {
 		return nil, false, nil
@@ -205,8 +232,43 @@ func (s *Server) tryLease(ctx context.Context, workerID string, turn *leaseTurn)
 		return nil, true, toStatus(err)
 	}
 	s.recordLeased(run)
-	resp, err = s.leaseResponse(ctx, run)
+	resp, err = s.leaseResponse(ctx, run, ua)
 	return resp, true, err
+}
+
+// lookupUserAgent reads the identity for a lease. It returns at the stop of the control plane, at the
+// end of the caller's context and, for a call that waits, at the deadline; the caller checks the deadline.
+// The caller that started a settings read cannot leave it (package useragent), so the read runs in its
+// own goroutine, which ends with that read, at most 5 s later.
+func (s *Server) lookupUserAgent(ctx context.Context, waits bool, deadline time.Time) (string, error) {
+	if s.userAgentProvider == nil {
+		return s.userAgent(ctx), nil
+	}
+	var timeUp <-chan time.Time // stays nil for a call that does not wait: it has one attempt
+	if waits {
+		timer := s.clk.NewTimer(deadline.Sub(s.clk.Now()))
+		defer timer.Stop()
+		timeUp = timer.Chan()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	found := make(chan string, 1)
+	go func() { found <- s.userAgent(ctx) }()
+	ua := ""
+	select {
+	case ua = <-found:
+	case <-timeUp:
+	case <-s.stopping:
+	case <-ctx.Done():
+	}
+	// The stop or the end of the call can coincide with the answer; neither may claim a run.
+	if s.isStopping() {
+		return "", status.Error(codes.Unavailable, stoppingMessage)
+	}
+	if ctx.Err() != nil {
+		return "", status.FromContextError(ctx.Err()).Err()
+	}
+	return ua, nil
 }
 
 func (s *Server) recordLeased(run domain.Run) {
@@ -219,7 +281,7 @@ func (s *Server) recordLeased(run domain.Run) {
 	}
 }
 
-func (s *Server) leaseResponse(ctx context.Context, run domain.Run) (*snatcharrv1.LeaseRunResponse, error) {
+func (s *Server) leaseResponse(ctx context.Context, run domain.Run, ua string) (*snatcharrv1.LeaseRunResponse, error) {
 	inst, err := s.instances.Get(ctx, run.InstanceID)
 	if err != nil {
 		return nil, toStatus(err)
@@ -247,7 +309,7 @@ func (s *Server) leaseResponse(ctx context.Context, run domain.Run) (*snatcharrv
 		ApiKey:           creds.APIKey,
 		Policy:           pol,
 		LeaseExpiresUnix: expires,
-		UserAgent:        userAgent,
+		UserAgent:        ua,
 		FocusEntityId:    deref64(run.FocusEntityID),
 		FocusGroupId:     deref64(run.FocusGroupID),
 		DryRun:           run.DryRun,
