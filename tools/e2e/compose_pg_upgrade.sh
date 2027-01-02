@@ -90,7 +90,9 @@ go_back() {
     local aside="data-pg$old_major"
     dc down
     in_volume "test -d $aside && rm -rf $new_major &&
-        for entry in $aside/*; do mv \"\$entry\" . || exit 1; done && rmdir $aside" ||
+        for entry in $aside/*; do
+            [ ! -e \"\$entry\" ] || mv \"\$entry\" . || exit 1
+        done && rmdir $aside" ||
         fail "moving the old data directory back failed"
     files=("${old_files[@]}")
 }
@@ -122,6 +124,9 @@ login || fail "login on $new_major before going back failed"
 echo "ok   API and worker ran on Postgres $new_major before the way back"
 
 # 3. The documented way back, then the upgrade once more, read back through the API as well.
+go_back
+# A move that stopped at its first entry leaves the saved directory empty; the way back takes that too.
+in_volume "mkdir data-pg$old_major" || fail "creating an empty saved directory failed"
 go_back
 dc up -d --wait --wait-timeout 240 postgres || fail "postgres $old_major did not turn healthy after going back"
 same_rows "$old_major"

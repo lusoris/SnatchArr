@@ -325,7 +325,8 @@ func cnpgManagerProblems(config renovateConfig, deployment string) []string {
 }
 
 // cnpgRuleProblems verifies that the documented current-major image has the same major guard as
-// the NEW_IMAGE operand, preventing a docs-only major update. The major comes from upgradeTag, so a
+// the NEW_IMAGE operand, preventing a docs-only major update. The rule must apply to the custom
+// manager that reads the image. The major comes from upgradeTag, so a
 // move to the next Postgres major needs no edit here.
 func cnpgRuleProblems(config renovateConfig, upgradeTag string) []string {
 	major, _, found := strings.Cut(upgradeTag, ".")
@@ -334,7 +335,8 @@ func cnpgRuleProblems(config renovateConfig, upgradeTag string) []string {
 	}
 	guard := `/^` + regexp.QuoteMeta(major) + `\./`
 	for _, rule := range config.PackageRules {
-		if slices.Contains(rule.MatchFileNames, cnpgDeploymentDoc) &&
+		taken, err := takesCustomManagers(rule)
+		if err == nil && taken && slices.Contains(rule.MatchFileNames, cnpgDeploymentDoc) &&
 			slices.Contains(rule.MatchDepNames, cnpgImage) &&
 			rule.MatchCurrentValue == guard && rule.AllowedVersions == guard {
 			return nil
@@ -694,6 +696,16 @@ func TestRenovateKeepsEveryPinCurrent(t *testing.T) {
 	}
 }
 
+// removeDeploymentManager drops cnpgDeploymentDoc from every custom manager's file patterns.
+func removeDeploymentManager(config *renovateConfig) {
+	for index := range config.CustomManagers {
+		config.CustomManagers[index].ManagerFilePatterns = slices.DeleteFunc(
+			config.CustomManagers[index].ManagerFilePatterns,
+			func(path string) bool { return path == cnpgDeploymentDoc },
+		)
+	}
+}
+
 // TestDeploymentCNPGImageStaysWithUpgradeOperand checks that the deploy example follows the
 // current-major operand and that Renovate will update both under the same major constraint.
 func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
@@ -710,6 +722,7 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 	documentTag, upgradeTag := matchingCNPGTags(t, deployment, upgrade)
 	upgradeMajor, _, _ := strings.Cut(upgradeTag, ".")
 	const staleTag = "0.0-stale-system-trixie"
+	unguarded := "no package rule keeps the documented CloudNativePG image on major " + upgradeMajor
 	cases := []struct {
 		name       string
 		deployment string
@@ -726,27 +739,20 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 		{
 			name:       "no manager reads the deployment example",
 			deployment: string(deployment),
-			change: func(config *renovateConfig) {
-				for index := range config.CustomManagers {
-					config.CustomManagers[index].ManagerFilePatterns = slices.DeleteFunc(
-						config.CustomManagers[index].ManagerFilePatterns,
-						func(path string) bool { return path == cnpgDeploymentDoc },
-					)
-				}
-			},
-			want: "0 custom manager(s) read docs/deployment.md; want 1",
+			change:     removeDeploymentManager,
+			want:       "0 custom manager(s) read docs/deployment.md; want 1",
 		},
 		{
 			name:       "the rule guards another major",
 			deployment: string(deployment),
-			change: func(config *renovateConfig) {
-				for index := range config.PackageRules {
-					if slices.Contains(config.PackageRules[index].MatchFileNames, cnpgDeploymentDoc) {
-						config.PackageRules[index].MatchCurrentValue = `/^0\./`
-					}
-				}
-			},
-			want: "no package rule keeps the documented CloudNativePG image on major " + upgradeMajor,
+			change:     changeRules(cnpgDeploymentDoc, func(rule *packageRule) { rule.MatchCurrentValue = `/^0\./` }),
+			want:       unguarded,
+		},
+		{
+			name:       "the rule applies to another manager",
+			deployment: string(deployment),
+			change:     changeRules(cnpgDeploymentDoc, func(rule *packageRule) { rule.MatchManagers = []string{"gomod"} }),
+			want:       unguarded,
 		},
 	}
 	for _, tc := range cases {
@@ -756,13 +762,7 @@ func TestDeploymentCNPGImageStaysWithUpgradeOperand(t *testing.T) {
 			if tc.change != nil {
 				tc.change(config)
 			}
-			problems := cnpgDeploymentProblems(*config, tc.deployment, string(upgrade))
-			if tc.want == "" && len(problems) > 0 {
-				t.Fatalf("cnpgDeploymentProblems() = %q; want no problems", problems)
-			}
-			if tc.want != "" && (len(problems) != 1 || !strings.Contains(problems[0], tc.want)) {
-				t.Fatalf("cnpgDeploymentProblems() = %q; want %q", problems, tc.want)
-			}
+			checkProblems(t, cnpgDeploymentProblems(*config, tc.deployment, string(upgrade)), tc.want)
 		})
 	}
 }
@@ -805,12 +805,38 @@ func previousMajorProblems(config renovateConfig, pins, upgrade string) []string
 	return problems
 }
 
-// majorGuarded tells whether a package rule holds the dependency in the file on the guarded versions.
+// majorGuarded tells whether a package rule that applies to the custom managers holds the dependency
+// in the file on the guarded versions.
 func majorGuarded(config renovateConfig, file, dependency, guard string) bool {
 	return slices.ContainsFunc(config.PackageRules, func(rule packageRule) bool {
-		return slices.Contains(rule.MatchFileNames, file) && slices.Contains(rule.MatchDepNames, dependency) &&
+		taken, err := takesCustomManagers(rule)
+		return err == nil && taken &&
+			slices.Contains(rule.MatchFileNames, file) && slices.Contains(rule.MatchDepNames, dependency) &&
 			rule.MatchCurrentValue == guard && rule.AllowedVersions == guard
 	})
+}
+
+// changeRules returns a case's change: it applies change to every package rule that names file.
+func changeRules(file string, change func(*packageRule)) func(*renovateConfig) {
+	return func(config *renovateConfig) {
+		for index := range config.PackageRules {
+			if slices.Contains(config.PackageRules[index].MatchFileNames, file) {
+				change(&config.PackageRules[index])
+			}
+		}
+	}
+}
+
+// checkProblems fails t unless problems matches want: empty expects no problem,
+// and non-empty expects one problem containing want.
+func checkProblems(t *testing.T, problems []string, want string) {
+	t.Helper()
+	if want == "" && len(problems) > 0 {
+		t.Fatalf("problems = %q; want no problems", problems)
+	}
+	if want != "" && (len(problems) != 1 || !strings.Contains(problems[0], want)) {
+		t.Fatalf("problems = %q; want one with %q", problems, want)
+	}
 }
 
 // TestPreviousMajorPinsStayBehind checks that the upgrade tests start one Postgres major below the
@@ -826,23 +852,18 @@ func TestPreviousMajorPinsStayBehind(t *testing.T) {
 		}
 		texts[path] = string(text)
 	}
-	unguard := func(file string) func(*renovateConfig) {
-		return func(config *renovateConfig) {
-			for index := range config.PackageRules {
-				if slices.Contains(config.PackageRules[index].MatchFileNames, file) {
-					config.PackageRules[index].AllowedVersions = `/^0/`
-				}
-			}
-		}
-	}
+	otherMajor := func(rule *packageRule) { rule.AllowedVersions = `/^0/` }
+	otherManager := func(rule *packageRule) { rule.MatchManagers = []string{"gomod"} }
 	cases := []struct {
 		name, old, replacement string
 		change                 func(*renovateConfig)
 		want                   string
 	}{
 		{name: "the committed files"},
-		{name: "the storetest rule allows another major", change: unguard(storetestPins), want: "PreviousMajorImage on major"},
-		{name: "the chart rule allows another major", change: unguard(cnpgUpgradeScript), want: "OLD_IMAGE on major"},
+		{name: "the storetest rule allows another major", change: changeRules(storetestPins, otherMajor), want: "PreviousMajorImage on major"},
+		{name: "the storetest rule applies to another manager", change: changeRules(storetestPins, otherManager), want: "PreviousMajorImage on major"},
+		{name: "the chart rule applies to another manager", change: changeRules(cnpgUpgradeScript, otherManager), want: "OLD_IMAGE on major"},
+		{name: "the chart rule allows another major", change: changeRules(cnpgUpgradeScript, otherMajor), want: "OLD_IMAGE on major"},
 		{name: "the old chart image is on another major", old: "\nOLD_IMAGE=" + cnpgImage + ":", replacement: "\nOLD_IMAGE=" + cnpgImage + ":9", want: "OLD_IMAGE"},
 		{name: "the new chart image is on another major", old: "\nNEW_IMAGE=" + cnpgImage + ":", replacement: "\nNEW_IMAGE=" + cnpgImage + ":9", want: "NEW_IMAGE"},
 	}
@@ -856,13 +877,7 @@ func TestPreviousMajorPinsStayBehind(t *testing.T) {
 			if tc.old != "" {
 				upgrade = planted(t, upgrade, tc.old, tc.replacement)
 			}
-			problems := previousMajorProblems(*config, texts[storetestPins], upgrade)
-			if tc.want == "" && len(problems) > 0 {
-				t.Fatalf("previousMajorProblems() = %q; want no problems", problems)
-			}
-			if tc.want != "" && (len(problems) != 1 || !strings.Contains(problems[0], tc.want)) {
-				t.Fatalf("previousMajorProblems() = %q; want one with %q", problems, tc.want)
-			}
+			checkProblems(t, previousMajorProblems(*config, texts[storetestPins], upgrade), tc.want)
 		})
 	}
 }

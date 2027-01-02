@@ -151,7 +151,9 @@ With the new `compose.yaml` still in place, run:
 docker compose down &&
   docker compose run --rm --no-deps --entrypoint sh postgres -c 'cd /var/lib/postgresql &&
     test -d data-pg18 && rm -rf 19 &&
-    for entry in data-pg18/*; do mv "$entry" . || exit 1; done && rmdir data-pg18'
+    for entry in data-pg18/*; do
+      [ ! -e "$entry" ] || mv "$entry" . || exit 1
+    done && rmdir data-pg18'
 ```
 
 Then put the old `compose.yaml` back and start it with `docker compose up -d --wait`.
@@ -160,8 +162,9 @@ Then put the old `compose.yaml` back and start it with `docker compose up -d --w
 (the image `api/internal/store/storetest` pins as `PreviousMajorImage`). It compares every
 table of the database before and after, checks that setup stays complete and that the admin
 logs in with the old password. It then lets the API and worker run on the new
-major, goes back to the old one as described above, compares every table again and repeats
-the upgrade. No test runs the steps from Postgres 17 or earlier.
+major, goes back to the old one as described above, also with a saved directory that is still
+empty, compares every table again and repeats the upgrade. No test runs the steps from
+Postgres 17 or earlier.
 It also runs twice with a step skipped, once without the move
 in step 2 and once without the restore in step 3, and must refuse both. CI runs it on every
 pull request.
