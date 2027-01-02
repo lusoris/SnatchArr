@@ -7,14 +7,20 @@
 #   tools/ci/status_test.sh
 #
 # Exit status: 0 every case behaved as recorded, 1 otherwise.
-# Needs awk, cmp, dirname, mktemp, rm, sh and the programs used by status.sh.
+# Needs awk, cmp, cp, dirname, grep, mkdir, mktemp, rm, sh and the programs used by status.sh.
 set -eu
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=tools/ci/test_lib.sh disable=SC1091
 . "$HERE/test_lib.sh"
-WORKFLOW="$HERE/../../.github/workflows/ci.yml"
+ROOT="$(cd "$HERE/../.." && pwd)"
+WORKFLOW="$ROOT/.github/workflows/ci.yml"
 STATUS_SH="${STATUS_SH:-$HERE/status.sh}"
+# Some cases change the directory, so a relative override is made absolute here.
+case "$STATUS_SH" in
+  /*) ;;
+  *) STATUS_SH="$PWD/$STATUS_SH" ;;
+esac
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -41,14 +47,14 @@ refuses() {
     exit 1
   fi
   got=0
-  out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+  out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
   check_case "$1" 1 "$got" "$2" "$out" "refused without"
   refused=$((refused + 1))
   echo "ok   $1"
 }
 
 clean_rc=0
-clean_out="$(sh "$STATUS_SH" "$WORKFLOW" 2>&1)" || clean_rc=$?
+clean_out="$(sh "$STATUS_SH" --root "$ROOT" "$WORKFLOW" 2>&1)" || clean_rc=$?
 check_case "the CI workflow matches the rule table" 0 "$clean_rc" "matches the rule table" "$clean_out"
 accepted=$((accepted + 1))
 echo "ok   the CI workflow matches the rule table"
@@ -64,7 +70,7 @@ awk '
   END { print ""; print "  # Other jobs"; printf "%s", other }
 ' "$WORKFLOW" > "$WORK/ci.yml"
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "status before another job without a pin comment" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   status before another job without a pin comment"
@@ -75,7 +81,7 @@ if cmp -s "$WORK/ci.yml" "$WORK/comment.yml"; then
   exit 1
 fi
 got=0
-out="$(sh "$STATUS_SH" "$WORK/comment.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/comment.yml" 2>&1)" || got=$?
 check_case "column 0 comment between jobs" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   column 0 comment between jobs"
@@ -87,7 +93,7 @@ if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
   exit 1
 fi
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "matrix after a distinct name" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   matrix after a distinct name"
@@ -161,7 +167,7 @@ on: # events
   pull_request:
     types: [opened, synchronize] # events' awk "$REPLACE_HEADER" "$WORKFLOW" > "$WORK/ci.yml"
 got=0
-out="$(sh "$STATUS_SH" "$WORK/ci.yml" 2>&1)" || got=$?
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
 check_case "header with comments and lists" 0 "$got" "matches the rule table" "$out"
 accepted=$((accepted + 1))
 echo "ok   header with comments and lists"
@@ -189,10 +195,10 @@ refuses_header "quoted jobs key" 1 '"jobs":'
 refuses_header "jobs key with a blank before the colon" 1 'jobs :'
 refuses_header "jobs key with a value" 1 'jobs: {}'
 refuses_header "document marker before jobs" 1 '---'
-refuses_header "double quote before jobs" 2 'env:
+refuses_header "double quote before jobs" 2 'permissions:
   X: "start'
 refuses_header "single quote before jobs" 1 "name: 'start"
-refuses_header "open flow mapping before jobs" 1 'env: {A: b,'
+refuses_header "open flow mapping before jobs" 1 'permissions: {A: b,'
 refuses_header "open flow list before jobs" 2 'on:
   push: [a,'
 refuses_header "quoted list entry before jobs" 2 'on:
@@ -200,7 +206,7 @@ refuses_header "quoted list entry before jobs" 2 'on:
 refuses_header "quoted value in a list mapping" 3 'on:
   schedule:
     - cron: "start'
-refuses_header "literal block before jobs" 2 'env:
+refuses_header "literal block before jobs" 2 'permissions:
   X: |'
 refuses_header "folded block before jobs" 1 'name: >-'
 refuses_header "anchor before jobs" 1 'name: &label CI'
@@ -213,6 +219,21 @@ refuses_header "plain value folded across a blank" 3 'name: CI
 refuses_header "folded plain list entry" 3 'on:
   - push
     - more'
+
+# Check the env and defaults error (case name, header, its first line).
+refuses_whole_workflow() {
+  HEADER="$2" refuses "$1" \
+    "line 1: set env and defaults in a job, not for the whole workflow: $3" "$REPLACE_HEADER"
+}
+refuses_whole_workflow "BASH_ENV for every job" 'env:
+  BASH_ENV: tools/ci/x.sh' "env:"
+refuses_whole_workflow "empty env for every job" 'env: {}' "env: {}"
+refuses_whole_workflow "shell for every job" 'defaults:
+  run:
+    shell: bash' "defaults:"
+refuses_header "quoted env key" 1 '"env":
+  BASH_ENV: x'
+refuses_header "env key with a blank before the colon" 1 'env : {}'
 
 UNREADABLE="jobs: unreadable line:"
 refuses "escaped continue-on-error" "$UNREADABLE     \"continue\\u002don-error\": true" \
@@ -421,5 +442,448 @@ refuses "allowed-skips not a folded block" "$JOB" \
   '{ sub(/^          allowed-skips: >-$/, "          allowed-skips: |"); print }'
 refuses "unexpected input passed to action" "$JOB" \
   '{ print } /^          jobs: \$\{\{ toJSON\(needs\) \}\}$/ { print "          extra-input: x" }'
+
+STEP="job trivy: continue-on-error hides a failed step from the job"
+STEP_LINE="job trivy: unreadable step line:"
+export PLANT
+# Put PLANT behind the first step of the trivy job, or behind the last one.
+# shellcheck disable=SC2016 # an awk program: $0 is the awk record.
+FIRST_STEP='{ print } /^  trivy:$/ { trivy = 1 }
+  trivy && /^      - \*stop-draft$/ { print ENVIRON["PLANT"]; trivy = 0 }'
+# shellcheck disable=SC2016 # an awk program: $0 is the awk record.
+LAST_STEP='/^  trivy:$/ { trivy = 1; print; next }
+  trivy && /^(  [A-Za-z0-9_-]+:|  #.*)$/ { print ENVIRON["PLANT"]; trivy = 0 }
+  { print }'
+
+PLANT='      - run: exit 1
+        continue-on-error: true' refuses "step with continue-on-error" "$STEP" "$FIRST_STEP"
+PLANT='      - continue-on-error: true
+        run: exit 1' refuses "continue-on-error as the first step key" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error: true' refuses "last step with continue-on-error" "$STEP" "$LAST_STEP"
+# shellcheck disable=SC2016 # a workflow expression
+PLANT='      - run: exit 1
+        continue-on-error: ${{ always() }}' refuses "continue-on-error from an expression" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error:
+          true' refuses "continue-on-error with its value on the next line" "$STEP" "$FIRST_STEP"
+PLANT='      - run: |
+          echo text
+        continue-on-error: true' refuses "continue-on-error behind a run block" "$STEP" "$FIRST_STEP"
+PLANT='      - &hidden
+        run: exit 1
+        continue-on-error: true' refuses "anchored step with continue-on-error" "$STEP" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        "continue-on-error": true' refuses "quoted step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - "continue-on-error": true
+        run: exit 1' refuses "quoted first step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        "continue\u002don-error": true' refuses "escaped step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        ? continue-on-error
+        : true' refuses "explicit step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        !!str continue-on-error: true' refuses "tagged step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        &k continue-on-error: true' refuses "anchored step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        continue-on-error : true' refuses "step key with a blank before the colon" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        <<: {continue-on-error: true}' refuses "merged step key" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - {run: exit 1, continue-on-error: true}' \
+  refuses "step as a flow mapping" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      -   run: exit 1
+          continue-on-error: true' refuses "step keys at column 10" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - &hidden
+          run: exit 1
+          continue-on-error: true' refuses "keys at column 10 behind an anchor" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      -
+        run: exit 1
+        continue-on-error: true' refuses "dash alone on its line" "$STEP_LINE" "$FIRST_STEP"
+PLANT='        - run: exit 1
+          continue-on-error: true' refuses "step list at column 8" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 0
+        run: exit 1' refuses "step key twice" "$STEP_LINE" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: &hidden {run: exit 1, continue-on-error: true}
+      - *hidden' refuses "alias of a mapping that is no step" "$STEP_LINE" "$FIRST_STEP"
+ANCHOR_LINE="job trivy: the name of a step anchor may not stand again:"
+PLANT='      - &hidden
+        run: exit 0
+      - run: exit 0
+        env: &hidden {run: exit 1, continue-on-error: true}
+      - *hidden' refuses "step anchor given to a mapping" "$ANCHOR_LINE         env: &hidden {run" "$FIRST_STEP"
+refuses "step anchor given to the env of a job" "$ANCHOR_LINE     env: &stop-draft" \
+  '{ print } /^  trivy:$/ { print "    env: &stop-draft"; print "      A: b" }'
+refuses "step anchor given to an entry of runs-on" "$ANCHOR_LINE       - &stop-draft" \
+  '{ print } /^  trivy:$/ { print "    runs-on:"; print "      - &stop-draft"; print "        ubuntu-26.04" }'
+refuses "steps as a flow list" "$STEP_LINE     steps: [{run: exit 1, continue-on-error: true}]" \
+  '/^  trivy:$/ { trivy = 1 } /^  [^ ]/ && !/^  trivy:$/ { trivy = 0 }
+   trivy && /^    steps:$/ { print "    steps: [{run: exit 1, continue-on-error: true}]"; next }
+   trivy && /^      / { next } { print }'
+
+# Some parsers let a quoted or bracketed value go on in any column. Its next line then passes
+# for a job or a job key, and the step key after it for text outside the steps.
+VALUE_LINE="jobs: quoted or bracketed value not read to its end:"
+PLANT='      - run: exit 1
+        name: "a
+    env: b"
+        continue-on-error: true' refuses "open double quote in a step" "$VALUE_LINE         name: \"a" "$FIRST_STEP"
+PLANT="      - run: exit 1
+        name: 'it''s a
+    env: b'
+        continue-on-error: true" refuses "open single quote in a step" "$VALUE_LINE         name: 'it''s a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b,
+    env: c}
+        continue-on-error: true' refuses "open bracket in a step" "$VALUE_LINE         env: {A: b," "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "}", B: [c],
+    env: d}
+        continue-on-error: true' refuses "open bracket behind closed values" "$VALUE_LINE         env: {A: \"}\"" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: [b]
+    env: c}
+        continue-on-error: true' refuses "open bracket behind an inner one" "$VALUE_LINE         env: {A: [b]" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b #}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment" "$VALUE_LINE         env: {A: b #}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: b,#}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind a comma" "$VALUE_LINE         env: {A: b,#}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: [#]
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind the opening bracket" "$VALUE_LINE         env: [#]" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "x",#}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a comment behind a quoted text" "$VALUE_LINE         env: {A: \"x\",#}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: [!<]> b}
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a tag" "$VALUE_LINE         env: {A: [!<]> b}" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: [a"[", b]
+    env: c]
+        continue-on-error: true' refuses "bracket opened inside a plain text with quotes" "$VALUE_LINE         env: [a\"[\", b]" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: "} #"
+    env: c}
+        continue-on-error: true' refuses "bracket closed only in a quoted text" "$VALUE_LINE         env: {A: \"} #\"" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - !!str "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind dash and tag" "$VALUE_LINE           - !!str \"a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          "k": &x "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a quoted key and an anchor" "$VALUE_LINE           \"k\": &x \"a" "$FIRST_STEP"
+PLANT='      - name: |
+          text
+        env: "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a text block" "$VALUE_LINE         env: \"a" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - |
+            text
+          - "a
+    env: b"
+        continue-on-error: true' refuses "open quote behind a text block in a list" "$VALUE_LINE           - \"a" "$FIRST_STEP"
+
+# The column of a "?", a ":" or a "|" on its own does not tell how far its block reaches.
+UNREAD_LINE="jobs: unreadable value line:"
+PLANT='      - run: exit 1
+        env:
+          ?
+            |-
+              A
+          : "open
+    env: b"
+        continue-on-error: true' refuses "question mark on its own line" "$UNREAD_LINE           ?" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          ? A
+          : B: "open
+    env: b"
+        continue-on-error: true' refuses "key behind a question mark" "$UNREAD_LINE           ? A" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          : B: "open
+    env: b"
+        continue-on-error: true' refuses "mapping behind a colon" "$UNREAD_LINE           : B: \"open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          -
+            |-
+              A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "text block below a bare dash" "$UNREAD_LINE             |-" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          -
+            &x >-
+              A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "text block with an anchor below a bare dash" "$UNREAD_LINE             &x >-" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - ? A
+          - "open
+    env: b"
+        continue-on-error: true' refuses "question mark behind a dash" "$UNREAD_LINE           - ? A" "$FIRST_STEP"
+
+# A comment behind an anchor, a tag or a plain value opens no block, so the quote below it counts.
+PLANT='      - run: exit 1
+        env:
+          !!str # y: |
+                    "open
+    env: b"
+        continue-on-error: true' refuses "open quote behind a tag and a comment" "$VALUE_LINE                     \"open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env:
+          &x # y: |
+                    "open
+    env: b"
+        continue-on-error: true' refuses "open quote behind an anchor and a comment" "$VALUE_LINE                     \"open" "$FIRST_STEP"
+PLANT="      - run: exit 1
+        env:
+          !!str # y: |
+                    'open
+    env: b'
+        continue-on-error: true" refuses "open single quote behind a tag and a comment" "$VALUE_LINE                     'open" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          - a # y: |' refuses "text block in the comment of a plain value" "$UNREAD_LINE           - a # y: |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          k: |x' refuses "text block with unknown marks" "$UNREAD_LINE           k: |x" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          k: !<a> |' refuses "text block behind an unknown tag" "$UNREAD_LINE           k: !<a> |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        with:
+          [a]: |' refuses "text block behind a bracketed key" "$UNREAD_LINE           [a]: |" "$FIRST_STEP"
+PLANT='      - run: exit 1
+        env: {A: g++}' refuses "sign outside the plain characters" "$VALUE_LINE         env: {A: g++}" "$FIRST_STEP"
+
+# From "jobs:" on, the name of the key is refused in each line but a comment.
+WORD_LINE="jobs: continue-on-error may stand only on a comment line:"
+PLANT='      - uses: docker://alpine
+        with:
+          continue-on-error: true' refuses "continue-on-error as an input" "$WORD_LINE           continue-on-error: true" "$FIRST_STEP"
+PLANT='      - run: |
+          continue-on-error: true' refuses "continue-on-error in a script" "$WORD_LINE           continue-on-error: true" "$FIRST_STEP"
+PLANT='      - run: |
+          "continue\x2don-error": true' refuses "escape code in a script" \
+  "jobs: an escape code can spell a key:           \"continue\\x2don-error\": true" "$FIRST_STEP"
+PLANT='      - run: exit 0 # continue-on-error' refuses "continue-on-error behind a command" \
+  "$WORD_LINE       - run: exit 0 # continue-on-error" "$FIRST_STEP"
+
+# The download of the suite report once needed the key. By pattern it does not.
+refuses "e2e suite report with continue-on-error" \
+  "job release-e2e-map: continue-on-error hides a failed step from the job" \
+  '{ print } /^      - name: Download the e2e suite report$/ { print "        continue-on-error: true" }'
+
+# The path of a local action must be read to its end, or its file goes unread.
+PLANT='      - uses: "./.github/actions/setup-go"' refuses "quoted local action" \
+  "unreadable step line:       - uses: \"./.github/actions/setup-go\"" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/../setup-go' refuses "local action outside its directory" \
+  "unreadable step line:       - uses: ./.github/actions/../setup-go" "$FIRST_STEP"
+PLANT='      - uses:
+          ./.github/actions/setup-go' refuses "local action below its key" \
+  "unreadable step line:       - uses:" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/setup
+          go' refuses "local action that goes on" "unreadable step line:           go" "$FIRST_STEP"
+PLANT='      - uses: ./.github/actions/nonexistent' refuses "local action that is missing" \
+  ".github/actions/nonexistent/action.yml: cannot read the local action" "$FIRST_STEP"
+
+# The name in a comment, and text that looks like a value in a script, are no step key.
+PLANT='      - name: Words only
+        # continue-on-error: true
+        uses: docker://alpine
+        with:
+          list:
+            - |
+              text: "open
+            - # text: |
+              plain
+          more: >- # text
+            ? {open
+      - run: |
+          echo "a
+
+          b: [
+          last"
+      - &build
+        name: Named step
+        run: make first &&build
+        env: &build-env {A: b}
+      - *stop-draft' awk "$FIRST_STEP" "$WORKFLOW" > "$WORK/ci.yml"
+if cmp -s "$WORKFLOW" "$WORK/ci.yml"; then
+  echo "FAIL continue-on-error as text: the planted edit changed nothing" >&2
+  exit 1
+fi
+got=0
+out="$(sh "$STATUS_SH" --root "$ROOT" "$WORK/ci.yml" 2>&1)" || got=$?
+check_case "continue-on-error as text" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   continue-on-error as text"
+
+CALLED=.github/workflows/commit-policy.yml
+mkdir -p "$WORK/tree/.github/workflows" "$WORK/tree/tools/ci"
+cp "$WORKFLOW" "$ROOT/$CALLED" "$WORK/tree/.github/workflows/"
+cp -R "$ROOT/.github/actions" "$WORK/tree/.github/actions"
+cp "$STATUS_SH" "$WORK/tree/tools/ci/status.sh"
+
+# Without --root the called files are those beside the script, whatever the current directory is.
+got=0
+out="$(cd / && sh "$WORK/tree/tools/ci/status.sh" "$WORK/tree/.github/workflows/ci.yml" 2>&1)" || got=$?
+check_case "run from another directory" 0 "$got" "matches the rule table" "$out"
+accepted=$((accepted + 1))
+echo "ok   run from another directory"
+
+# refuses_file FILE NAME NEEDLE AWK_PROGRAM: ci.yml is unchanged, FILE of the tree is edited.
+refuses_file() {
+  awk "$4" "$ROOT/$1" > "$WORK/tree/$1"
+  if cmp -s "$ROOT/$1" "$WORK/tree/$1"; then
+    echo "FAIL $2: the planted edit changed nothing" >&2
+    exit 1
+  fi
+  got=0
+  out="$(sh "$STATUS_SH" --root "$WORK/tree" "$WORKFLOW" 2>&1)" || got=$?
+  cp "$ROOT/$1" "$WORK/tree/$1"
+  check_case "$2" 1 "$got" "$1: $3" "$out" "refused without"
+  refused=$((refused + 1))
+  echo "ok   $2"
+}
+# refuses_called NAME NEEDLE AWK_PROGRAM: the workflow that ci.yml calls is edited.
+refuses_called() { refuses_file "$CALLED" "$@"; }
+refuses_called "called workflow: step with continue-on-error" \
+  "job commits: continue-on-error hides a failed step from the job" \
+  '{ print } /^      - name: Check the policy against its cases$/ { print "        continue-on-error: true" }'
+# The rule table does not list the jobs of a called workflow, so only the value rule stops this.
+refuses_called "called workflow: open quote that hides a job line" \
+  "jobs: quoted or bracketed value not read to its end:         shell: \"a" \
+  '{ print } /^      - name: Check the policy against its cases$/ {
+     print "        shell: \"a"; print "  more:"; print "    env: b\""; print "        continue-on-error: true" }'
+refuses_called "called workflow: job with continue-on-error" \
+  "job commits: continue-on-error hides its failure from the status job" \
+  '{ print } /^  commits:$/ { print "    continue-on-error: true" }'
+refuses_called "called workflow: BASH_ENV for every job" \
+  "line 1: set env and defaults in a job, not for the whole workflow: env:" \
+  'NR == 1 { print "env:"; print "  BASH_ENV: x" } { print }'
+refuses_called "called workflow: another local call" \
+  "a called workflow must not call another local workflow: .github/workflows/other.yml" \
+  '{ print } END { print "  other:"; print "    uses: ./.github/workflows/other.yml" }'
+refuses_called "called workflow: second jobs line" "line " '{ print } END { print "jobs:" }'
+# Each line of a message names its file, here the last one.
+refuses_called "called workflow: two errors" \
+  "jobs: continue-on-error may stand only on a comment line:       - run: exit 0 # continue-on-error" \
+  '{ print } END { print "        continue-on-error: true"; print "      - run: exit 0 # continue-on-error" }'
+if printf '%s\n' "$out" | grep -qv "^$CALLED: "; then
+  printf 'FAIL called workflow: two errors: a line does not name its file\n%s\n' "$out" >&2
+  exit 1
+fi
+
+# setup-go is used by ci.yml and by setup-licences, build-e2e-images by ci.yml alone.
+ACTION=.github/actions/setup-go/action.yml
+ACTION_WORD="continue-on-error may stand only on a comment line: "
+SPELLED="a key may be spelled here: "
+USES_LINE="unreadable uses line: "
+refuses_file "$ACTION" "local action: step with continue-on-error" \
+  "$ACTION_WORD      continue-on-error: true" '{ print } END { print "      continue-on-error: true" }'
+refuses_file "$ACTION" "local action: escaped key" "$SPELLED      \"continue\\x2don-error\": true" \
+  '{ print } END { print "      \"continue\\x2don-error\": true" }'
+refuses_file "$ACTION" "local action: key behind a question mark" "$SPELLED      ? \"continue-on" \
+  '{ print } END { print "      ? \"continue-on"; print "        -error\""; print "      : true" }'
+refuses_file "$ACTION" "local action: key across two lines" "$SPELLED    - {\"continue-on-\\" \
+  '{ print } END { print "    - {\"continue-on-\\"; print "      error\": true}" }'
+refuses_file "$ACTION" "local action: carriage return" "line 1: $ASCII" 'NR == 1 { printf "# x\r" } { print }'
+refuses_file "$ACTION" "local action: quoted action" "$USES_LINE    - uses: \"./.github/actions/x\"" \
+  '{ print } END { print "    - uses: \"./.github/actions/x\"" }'
+refuses_file "$ACTION" "local action: quoted uses key" "$USES_LINE    - \"uses\": ./x" \
+  '{ print } END { print "    - \"uses\": ./x" }'
+refuses_file "$ACTION" "local action: bracketed step" "$USES_LINE    - {uses: ./x}" \
+  '{ print } END { print "    - {uses: ./x}" }'
+refuses_file "$ACTION" "local action: action that goes on" "the value of uses goes on:         more" \
+  '{ print } END { print "    - uses: ./x"; print "        more" }'
+# In text that goes on in the next line, a line that starts with # is no comment.
+OPEN="quoted or bracketed value not read to its end: "
+refuses_file "$ACTION" "local action: key behind a quoted text that goes on" \
+  "$OPEN    - {shell: bash, run: \"exit 1" \
+  '{ print } END { print "    - {shell: bash, run: \"exit 1"; print "      #\", continue-on-error: true}" }'
+refuses_file "$ACTION" "local action: key behind a single-quoted text that goes on" \
+  "$OPEN    - {shell: bash, run: '" \
+  '{ print } END { print "    - {shell: bash, run: \047exit 1"; print "      # x\047, continue-on-error: true}" }'
+refuses_file "$ACTION" "local action: action behind a quoted text that goes on" \
+  "$OPEN    - {name: \"a" \
+  '{ print } END { print "    - {name: \"a"; print "      #\", uses: ./planted}" }'
+refuses_file "$ACTION" "local action: quoted text before its steps that goes on" \
+  "${OPEN}description: \"a" \
+  '/^description:/ { print "description: \"a"; print "  #\""; next } { print }'
+# A document marker, a directive or a tag is no plain text, so no value opens behind one.
+for start in '---' '--- !!map' '--- &x' '...' '%x'; do
+  START="$start" refuses_file "$ACTION" "local action: text that goes on behind $start" "unreadable value line: $start {\"a" \
+    'END { print ENVIRON["START"] " {\"a"; print "#\", runs: {steps: [{uses: ./x, continue-on-error: true}]}}" }'
+done
+# Each line of a message names its file, here the last one.
+refuses_file "$ACTION" "local action: two errors" "$USES_LINE    - {uses: ./x}" \
+  '{ print } END { print "      continue-on-error: true"; print "    - {uses: ./x}" }'
+if printf '%s\n' "$out" | grep -qv "^$ACTION: "; then
+  printf 'FAIL local action: two errors: a line does not name its file\n%s\n' "$out" >&2
+  exit 1
+fi
+
+# An action that only another local action uses is read too.
+cp "$WORK/tree/$ACTION" "$WORK/setup-go.yml"
+printf '    - uses: ./planted/1 # nested\n' >> "$WORK/tree/$ACTION"
+# planted_rc NAME WANT_RC NEEDLE: check ci.yml against the tree with the planted actions.
+planted_rc() {
+  got=0
+  out="$(sh "$STATUS_SH" --root "$WORK/tree" "$WORKFLOW" 2>&1)" || got=$?
+  check_case "$1" "$2" "$got" "$3" "$out"
+  if [ "$2" -eq 0 ]; then accepted=$((accepted + 1)); else refused=$((refused + 1)); fi
+  echo "ok   $1"
+}
+# plant_chain LAST END: planted/1 uses planted/2 and so on up to LAST, whose step is END.
+plant_chain() {
+  link=1
+  while [ "$link" -le "$1" ]; do
+    mkdir -p "$WORK/tree/planted/$link"
+    step="uses: ./planted/$((link + 1))"
+    [ "$link" -lt "$1" ] || step="$2"
+    printf 'runs:\n  using: composite\n  steps:\n    - %s\n' "$step" > "$WORK/tree/planted/$link/action.yml"
+    link=$((link + 1))
+  done
+}
+plant_chain 2 'continue-on-error: true'
+planted_rc "local action: nested step with continue-on-error" 1 "planted/2/action.yml: $ACTION_WORD"
+plant_chain 2 'uses: ./planted/1'
+planted_rc "local action: two that use each other" 0 "matches the rule table"
+plant_chain 9 'run: exit 0'
+planted_rc "local action: ten levels" 0 "matches the rule table"
+plant_chain 10 'run: exit 0'
+planted_rc "local action: eleven levels" 1 "local actions call each other more than 10 levels deep"
+cp "$WORK/setup-go.yml" "$WORK/tree/$ACTION"
+# An action that only the called workflow uses is read too.
+plant_chain 1 'continue-on-error: true'
+awk '{ print } /^    steps:$/ { print "      - uses: ./planted/1" }' "$ROOT/$CALLED" > "$WORK/tree/$CALLED"
+planted_rc "called workflow: its local action with continue-on-error" 1 "planted/1/action.yml: $ACTION_WORD"
+cp "$ROOT/$CALLED" "$WORK/tree/$CALLED"
+refuses "called workflow that is missing" \
+  ".github/workflows/nonexistent.yml: cannot read the called workflow" \
+  '{ sub(/commit-policy\.yml$/, "nonexistent.yml"); print }'
+refuses "called workflow that goes on" "job commits: uses must be one line" \
+  '{ print } /^    uses: \.\/\.github\/workflows\/commit-policy\.yml$/ { print "      x.yml" }'
+refuses "quoted called workflow" "jobs: unreadable called workflow:" \
+  '{ sub(/uses: \.\/\.github\/workflows\/commit-policy\.yml$/, "uses: \"./.github/workflows/commit-policy.yml\""); print }'
 
 echo "status rule: $accepted accepted, $refused refused"

@@ -5,9 +5,12 @@
 # Check the complete "CI success" job against the rule table below.
 # Check its dependencies, their conditions and their first steps separately.
 #
-#   tools/ci/status.sh WORKFLOW
+#   tools/ci/status.sh [--root DIR] WORKFLOW
 #
-# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, cat, cut, grep and sort.
+# Called workflows and local actions are read below DIR, by default the repository of this
+# script, so the result does not depend on the current directory.
+#
+# Exit status: 0 passed, 1 refused, 2 usage. Needs awk, cat, cut, dirname, grep and sort.
 set -eu
 
 # One job per line with what selects it: "always", "commits" (the condition of job commits),
@@ -46,6 +49,13 @@ release-e2e-map release'
 
 DRAFT_STEP='Stop on a draft pull request'
 
+# A uses: value that is read to its end in its own line: a path in this repository without a
+# ".." part, or another action. A comment may follow.
+READABLE_USES='^([.](/[A-Za-z0-9_.-]*[A-Za-z0-9_-])+|[A-Za-z0-9][^ ]*)( +#.*)?$'
+
+# Most levels of local actions that call each other, as on GitHub.
+ACTION_LEVELS=10
+
 # Keep only the first line number. Only grep exit 1 means no match.
 check_ascii() {
   bad_line="$({
@@ -58,7 +68,8 @@ check_ascii() {
   esac
 }
 
-# Keep jobs at the root and outside any header value.
+# Keep jobs at the root and outside any header value. env and defaults reach every job, the
+# status job too: a file named by BASH_ENV runs before each of its steps.
 check_header() {
   LC_ALL=C awk '
     function flow_list(value,    items, count, i) {
@@ -77,7 +88,7 @@ check_header() {
       if (indent > previous && !can_indent) return 0
       previous = indent
       if (indent == 0) {
-        if (!sub(/^(name|run-name|on|permissions|concurrency|env|defaults):/, "", line)) return 0
+        if (!sub(/^(name|run-name|on|permissions|concurrency):/, "", line)) return 0
       } else if (!sub(/^ +[A-Za-z_][A-Za-z0-9_-]*:/, "", line) &&
                  !sub(/^ +- /, " ", line)) return 0
       can_indent = (line == "")
@@ -86,6 +97,10 @@ check_header() {
     }
     /^jobs:$/ { exit }
     /^ *(#|$)/ { next }
+    /^(env|defaults):/ {
+      print "line " NR ": set env and defaults in a job, not for the whole workflow: " $0
+      exit 1
+    }
     !readable($0) {
       print "line " NR ": unreadable line before jobs: " $0
       exit 1
@@ -126,7 +141,7 @@ check_job_keys() {
   awk '
     function refuse(message) { print message; refused = 1 }
     function unreadable(line) { refuse("jobs: unreadable line: " line) }
-    # Report when "name" or "if" lacks a single-line value.
+    # Report when "name", "if" or "uses" lacks a single-line value.
     function one_line() { refuse("job " job ": " key " must be one line") }
     # Reject jobs with no keys, then clear the job and key.
     function end_job() {
@@ -147,7 +162,7 @@ check_job_keys() {
     }
     /^     / {
       if (key == "") unreadable($0)
-      else if (key == "name" || key == "if") one_line()
+      else if (key == "name" || key == "if" || key == "uses") one_line()
       next
     }
     /^    continue-on-error *:/ {
@@ -172,6 +187,269 @@ check_job_keys() {
   ' "$1" >&2
 }
 
+# check_values START FILE: from the line START on, or in the whole file if START is empty,
+# refuse a quoted or bracketed value unless this rule reads it to its end in its own line.
+# Outside quotes only plain characters may stand between brackets, since parsers differ on
+# where # opens a comment. Some parsers accept its next line in any column, so it could pass
+# for a job or a job key here and take the lines after it out of the step rules. The text of a
+# | or > block is skipped. A block must open behind its key or dash, or its base column is
+# unknown. A key or value behind a "?" or ":" of its own is refused for the same reason. Before
+# a block only dashes, plain anchors and tags and one plain or quoted key may stand, so a
+# comment opens no block. Any other text may open only with a character that is listed here as
+# the start of plain text. So nothing stands behind a document marker, where a value could open.
+check_values() {
+  START="$1" awk '
+    function quoted(text) {
+      if (match(text, /^"([^"\\]|\\.)*"/)) return RLENGTH
+      return match(text, /^\047([^\047]|\047\047)*\047/) ? RLENGTH : 0
+    }
+    # Length of the bracketed value that opens text, or 0 if it is not read to its end here.
+    # A quoted text opens only behind "[", "{", "," or ": "; elsewhere a quote may be plain text.
+    function bracketed(text,    i, char, size, depth, before) {
+      for (i = 1; i <= length(text); i += size) {
+        char = substr(text, i, 1); size = 1
+        if (char ~ /["\047]/) {
+          size = quoted(substr(text, i))
+          if (!size || before !~ /([[{,]|: ) *$/) return 0
+        } else if (char !~ /[][{} A-Za-z0-9_.,:\/-]/) return 0
+        if (char ~ /[[{]/) depth++
+        if (char ~ /[]}]/ && --depth == 0) return i
+        before = before char
+      }
+      return 0
+    }
+    function skip(count) { rest = substr(rest, count + 1); at += count } # Drop count characters.
+    # Read past dashes, anchors, tags and one key; base is the column a block must exceed.
+    function ends_here(    size, keys, opened) {
+      for (keys = 0; keys <= 1; keys++) {
+        while (match(rest, /^(-|[&!][A-Za-z0-9_!-]*) +/)) {
+          if (rest ~ /^-/) { base = at; opened = 1 }
+          skip(RLENGTH)
+        }
+        if (rest ~ /^#/) return 1
+        block = (keys || opened) && rest ~ /^[|>][+-]?( +#.*| *)$/; if (block) return 1
+        if (rest !~ /^(["\047[{A-Za-z0-9_$*\/(]|[.]([\/A-Za-z0-9]|$)|--?[A-Za-z0-9]|[&!][A-Za-z0-9_!-]*$|---( +#.*)?$|$)/) { unread = 1; return 0 }
+        if (rest ~ /^["\047[{]/) {
+          size = rest ~ /^["\047]/ ? quoted(rest) : bracketed(rest); if (!size) return 0
+          if (substr(rest, size + 1) ~ /^ *(#|$)/) return 1
+          if (keys || substr(rest, size + 1) !~ /^ *:( |$)/) return 0
+          if (rest ~ /^[[{]/) { unread = 1; return 0 }
+          base = at; skip(size)
+        } else {
+          if (keys || !match(rest, /:( |$)/)) return 1
+          if (rest !~ /^[A-Za-z0-9_.\/-]+ *:( |$)/) { unread = 1; return 0 }
+          base = at; skip(RSTART - 1)
+        }
+        match(rest, /^ *: */); skip(RLENGTH)
+      }
+      return 1
+    }
+    BEGIN { where = ENVIRON["START"]; reading = (where == ""); if (!reading) where = where " " }
+    !reading || /^ *$/ { reading = reading || $0 == ENVIRON["START"]; next }
+    { match($0, /^ */); at = RLENGTH; rest = substr($0, at + 1) }
+    block && at > base { next }
+    { block = unread = 0 }
+    /^ *#/ { next }
+    !ends_here() {
+      print where (unread ? "unreadable value line: " : "quoted or bracketed value not read to its end: ") $0
+      refused = 1
+    }
+    END { if (refused) exit 1 }
+  ' "$2" >&2
+}
+
+# check_steps FILE: read each step key and refuse continue-on-error, which hides a failed step
+# from its job. A step key stands at column 8 or behind "      - ". Deeper lines belong to the
+# key above them.
+# A second rule does not depend on columns: from "jobs:" on, the name of the key may stand only
+# on a comment line. An escape code that can spell it may stand only there too.
+check_steps() {
+  READABLE_USES="$READABLE_USES" awk '
+    # end_step: clear what is known about the step that ends here.
+    function end_step() { key = ""; split("", seen) }
+    function refuse(message) { print message; refused = 1 }
+    # unreadable: refuse the current line, whose shape the check does not know.
+    function unreadable() { refuse("job " job ": unreadable step line: " $0) }
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || /^ *(#|$)/ { next }
+    /\\[xuU][0-9A-Fa-f]/ { refuse("jobs: an escape code can spell a key: " $0) }
+    index($0, "continue-on-error") { words[NR] = $0 }
+    /^  [A-Za-z0-9_-]+:$/ { end_step(); job = substr($0, 3, length($0) - 3); in_steps = 0; next }
+    # After an anchor on a step, only another step may set its name again, or an alias could name
+    # something else. The text of a script counts too. &&name and a longer name are no such anchor.
+    !(in_steps && /^      - &[A-Za-z0-9_-]+$/) {
+      for (label in anchors) if ($0 ~ ("(^|[^&])&" label "([^A-Za-z0-9_-]|$)"))
+        refuse("job " job ": the name of a step anchor may not stand again: " $0)
+    }
+    /^    [^ ]/ {
+      end_step(); in_steps = ($0 == "    steps:")
+      if (/^    steps/ && !in_steps) unreadable()
+      next
+    }
+    !in_steps { next }
+    /^      - / { end_step(); in_step = 1 }
+    /^         / { if (key == "" || key == "uses") unreadable(); next }
+    /^      - &[A-Za-z0-9_-]+$/ { anchors[substr($0, 10)] = 1; next }
+    /^      - \*[A-Za-z0-9_-]+$/ {
+      if (!(substr($0, 10) in anchors)) unreadable()
+      in_step = 0
+      next
+    }
+    !in_step || !/^      (- |  )[a-z][a-z-]*:( |$)/ { unreadable(); next }
+    {
+      line = substr($0, 9); key = substr(line, 1, index(line, ":") - 1)
+      if (key in seen) unreadable()
+      seen[key] = 1
+      if (key == "uses" && substr(line, 7) !~ ENVIRON["READABLE_USES"]) unreadable()
+      if (key == "continue-on-error") {
+        refuse("job " job ": continue-on-error hides a failed step from the job")
+        delete words[NR]
+      }
+    }
+    END {
+      for (line in words) refuse("jobs: continue-on-error may stand only on a comment line: " words[line])
+      if (refused) exit 1
+    }
+  ' "$1" >&2
+}
+
+# called_workflows FILE: the local workflow files that jobs of FILE call.
+called_workflows() {
+  awk '
+    /^jobs:$/ { in_jobs = 1; next }
+    !in_jobs || !/^    uses:/ { next }
+    /^    uses: \.\/\.github\/workflows\/[A-Za-z0-9_.-]+$/ { print substr($0, 13); next }
+    /^    uses: [A-Za-z0-9][^ ]*( +#.*)?$/ { next }
+    { print "jobs: unreadable called workflow: " $0 | "cat >&2"; refused = 1 }
+    END { if (refused) exit 1 }
+  ' "$1"
+}
+
+# prefixed NAME: standard input with NAME in front of each line.
+prefixed() {
+  NAME="$1" awk '{ print ENVIRON["NAME"] ": " $0 }'
+}
+
+# check_called_file FILE: a called workflow keeps the layout, header, job and step rules. A
+# further local call is refused, because only one level is read.
+check_called_file() {
+  if [ ! -r "$1" ]; then
+    echo "cannot read the called workflow" >&2
+    return 1
+  fi
+  check_ascii "$1" || return 1
+  check_jobs_block "$1" || return 1
+  check_header "$1" || return 1
+  check_job_keys "$1" || return 1
+  check_values jobs: "$1" || return 1
+  check_steps "$1" || return 1
+  deeper="$(called_workflows "$1")" || return 1
+  [ -z "$deeper" ] && return 0
+  echo "a called workflow must not call another local workflow: $deeper" >&2
+  return 1
+}
+
+# check_called FILE: check each local workflow that a job of FILE calls.
+check_called() {
+  called="$(called_workflows "$1")" || return 1
+  [ -n "$called" ] || return 0
+  called_rc=0
+  while read -r called_file; do
+    if ! called_errors="$(check_called_file "$ROOT/$called_file" 2>&1)"; then
+      printf '%s\n' "$called_errors" | prefixed "$called_file" >&2
+      called_rc=1
+    fi
+  done <<EOF
+$called
+EOF
+  return "$called_rc"
+}
+
+# local_actions FILE START: the actions of this repository that FILE uses. START matches the text
+# before such a path.
+local_actions() {
+  START="$2" awk '
+    match($0, ENVIRON["START"]) && substr($0, RLENGTH + 1) ~ /^[.]\// {
+      path = substr($0, RLENGTH + 1); sub(/ .*/, "", path); print path
+    }
+  ' "$1"
+}
+
+# check_action_file FILE: a local action must not hide a failed step either. Its layout is free,
+# so this rule does not depend on columns: continue-on-error may stand only on a comment line,
+# and the word uses only there or as the key of a readable value. A key that may be spelled
+# another way is refused. A value that goes on in the next line is refused too, because a line
+# that starts with # is text and not a comment there.
+check_action_file() {
+  if [ ! -r "$1" ]; then
+    echo "cannot read the local action" >&2
+    return 1
+  fi
+  check_ascii "$1" || return 1
+  READABLE_USES="$READABLE_USES" awk '
+    # refuse: print MESSAGE with the current line.
+    function refuse(message) { print message ": " $0; refused = 1 }
+    /^ *(#|$)/ { next }
+    { match($0, /^ *(- )?/) }
+    column && RLENGTH > column { refuse("the value of uses goes on") }
+    { column = 0 }
+    index($0, "continue-on-error") { refuse("continue-on-error may stand only on a comment line") }
+    /\\[xuU][0-9A-Fa-f]/ || /[^ ]\\$/ || /^ *(- +)*[?]( |$)/ { refuse("a key may be spelled here") }
+    !/(^|[^A-Za-z0-9_-])uses([^A-Za-z0-9_-]|$)/ { next }
+    substr($0, RLENGTH + 1, 6) == "uses: " && substr($0, RLENGTH + 7) ~ ENVIRON["READABLE_USES"] {
+      column = RLENGTH
+      next
+    }
+    { refuse("unreadable uses line") }
+    END { if (refused) exit 1 }
+  ' "$1" >&2 || return 1
+  check_values "" "$1"
+}
+
+# workflow_actions FILE: the local actions in the steps of FILE and of the workflows it calls.
+workflow_actions() {
+  local_actions "$1" '^      (- |  )uses: '
+  called_workflows "$1" 2>/dev/null | while read -r called_file; do
+    [ ! -r "$ROOT/$called_file" ] || local_actions "$ROOT/$called_file" '^      (- |  )uses: '
+  done
+}
+
+# check_actions FILE: check each local action that FILE reaches, also through other local actions.
+check_actions() {
+  todo="$(workflow_actions "$1" | sort -u)"
+  checked=""
+  actions_rc=0
+  level=0
+  while [ -n "$todo" ]; do
+    level=$((level + 1))
+    if [ "$level" -gt "$ACTION_LEVELS" ]; then
+      echo "local actions call each other more than $ACTION_LEVELS levels deep" >&2
+      return 1
+    fi
+    found=""
+    while read -r action; do
+      action_file="${action#./}/action.yml"
+      if ! action_errors="$(check_action_file "$ROOT/$action_file" 2>&1)"; then
+        printf '%s\n' "$action_errors" | prefixed "$action_file" >&2
+        actions_rc=1
+        continue
+      fi
+      found="$found
+$(local_actions "$ROOT/$action_file" '^ *(- )?uses: ')"
+    done <<EOF
+$todo
+EOF
+    checked="$checked
+$todo"
+    # Read each action once, so actions that call each other end the loop too.
+    todo="$(printf '%s\n' "$found" | CHECKED="$checked" awk '
+      BEGIN { count = split(ENVIRON["CHECKED"], paths, "\n"); for (i = 1; i <= count; i++) seen[paths[i]] = 1 }
+      $0 != "" && !seen[$0]++
+    ')"
+  done
+  return "$actions_rc"
+}
+
 # status_needs FILE: the jobs the status job needs, one per line.
 status_needs() {
   awk '
@@ -186,12 +464,12 @@ status_needs() {
 
 # first_steps FILE: "<job>|<name of its first step>" per job of the workflow.
 first_steps() {
-  awk '
+  ROOT="$ROOT" awk '
     /^jobs:$/ { in_jobs = 1; next }
     !in_jobs || /^#/ { next }
     /^  [A-Za-z0-9_-]+:$/ { job = substr($0, 3, length($0) - 3); in_steps = 0; seen = 0; next }
     job != "" && !seen && /^    uses: \.\// {
-      file = substr($0, 13)
+      file = ENVIRON["ROOT"] "/" substr($0, 13)
       while ((getline line < file) > 0) {
         if (line ~ /^      - /) {
           step = line; sub(/^      - (name: )?/, "", step)
@@ -379,6 +657,10 @@ check_workflow() {
   release_expr="$(job_condition "$jobs" release-e2e-map)"
   wf_rc=0
   check_job_keys "$file" || wf_rc=1
+  check_values jobs: "$file" || wf_rc=1
+  check_steps "$file" || wf_rc=1
+  check_called "$file" || wf_rc=1
+  check_actions "$file" || wf_rc=1
   if [ -z "$commits_expr" ]; then
     echo "job commits: has no if condition" >&2
     wf_rc=1
@@ -399,9 +681,15 @@ check_workflow() {
   return "$wf_rc"
 }
 
+ROOT="$(dirname "$0")/../.."
+if [ "$#" -eq 3 ] && [ "$1" = --root ]; then
+  ROOT="$2"
+  shift 2
+fi
+
 case "$#:${1:-}" in
   1:-* | 1:)
-    echo "usage: ${0##*/} WORKFLOW" >&2
+    echo "usage: ${0##*/} [--root DIR] WORKFLOW" >&2
     exit 2
     ;;
   1:*)
@@ -412,7 +700,7 @@ case "$#:${1:-}" in
     check_workflow "$1"
     ;;
   *)
-    echo "usage: ${0##*/} WORKFLOW" >&2
+    echo "usage: ${0##*/} [--root DIR] WORKFLOW" >&2
     exit 2
     ;;
 esac
