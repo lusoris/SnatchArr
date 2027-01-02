@@ -1090,6 +1090,42 @@ func dropMakefileManager(config *renovateConfig) {
 	}
 }
 
+// moveMakefileManager gives the Makefile to a new custom manager that reads no Postgres image.
+func moveMakefileManager(config *renovateConfig) {
+	dropMakefileManager(config)
+	config.CustomManagers = append(config.CustomManagers, customManager{
+		CustomType: "regex", ManagerFilePatterns: []string{"Makefile"},
+		MatchStrings: []string{`redis:(?<currentValue>[0-9]+)`}, DepNameTemplate: "redis", DatasourceTemplate: "docker",
+	})
+}
+
+// versionPostgresManager makes every custom manager compare versions by a pattern of its own.
+func versionPostgresManager(config *renovateConfig) {
+	for index := range config.CustomManagers {
+		config.CustomManagers[index].VersioningTemplate = `regex:^(?<major>18)-alpine$`
+	}
+}
+
+// redirectPostgresManager makes every custom manager look its images up as GitHub tags.
+func redirectPostgresManager(config *renovateConfig) {
+	for index := range config.CustomManagers {
+		config.CustomManagers[index].DatasourceTemplate = "github-tags"
+	}
+}
+
+// certainLookup returns a case's change: it makes change and takes the unread matchers off the rules
+// that set the mirror lookup, so the lookup applies to every mirror image for sure.
+func certainLookup(change func(*renovateConfig)) func(*renovateConfig) {
+	return func(config *renovateConfig) {
+		change(config)
+		for index, rule := range config.PackageRules {
+			if rule.OverridePackageName != nil && *rule.OverridePackageName == mirrorLookup {
+				config.PackageRules[index].unread = nil
+			}
+		}
+	}
+}
+
 // freezePostgresManager restricts the Postgres custom manager's pattern to major 18 tags.
 func freezePostgresManager(config *renovateConfig) {
 	for index, manager := range config.CustomManagers {
@@ -1234,10 +1270,15 @@ func TestCurrentPostgresPinsMove(t *testing.T) {
 		{name: "a rule holds the mirror images back", change: laterRule(t, `{"matchDepNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
 		{name: "a rule holds the images back by the package they look up", change: laterRule(t, `{"matchPackageNames": ["library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
 		{name: "a rule before the mirror lookup holds the image back after a later rule clears the mirror name", change: aroundRules(t, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": null}`), want: onlyIn(workflows + " Makefile " + scripts)},
+		{name: "a rule before the mirror lookup is taken back by the package it looks up", change: certainLookup(aroundRules(t, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`, `{"matchPackageNames": ["library/postgres"], "allowedVersions": null}`))},
+		{name: "a rule after the mirror lookup holds the image back by the mirror name", change: laterRule(t, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
 		{name: "a rule redirects the package lookup", change: laterRule(t, `{"matchManagers": ["docker-compose"], "overridePackageName": "library/redis"}`), want: onlyIn(compose)},
 		{name: "a rule holds the test scripts back", change: laterRule(t, `{"matchFileNames": ["Makefile", "tools/e2e/postgres.sh"], "allowedVersions": "/^18-/"}`), want: onlyIn("Makefile " + scripts)},
 		{name: "a rule turns the current image off", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "enabled": false}`), want: onlyIn("api/internal/store/storetest/storetest.go")},
 		{name: "a rule turns major updates of the workflow images off", change: laterRule(t, `{"matchManagers": ["github-actions"], "major": {"enabled": false}}`), want: onlyIn(workflows)},
+		{name: "a later filter does not turn the images on again", change: laterRule(t, `{"matchManagers": ["docker-compose"], "enabled": false}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
+		{name: "a later filter does not take a forced one back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "force": {"allowedVersions": "/^18/"}}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
+		{name: "a later filter does not take a redirected lookup back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "overridePackageName": "library/redis"}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
 		{name: "a rule turns another manager off", change: laterRule(t, `{"matchManagers": ["gomod"], "enabled": false}`)},
 		{name: "a rule groups the images", change: laterRule(t, `{"matchDepNames": ["postgres"], "groupName": "databases"}`)},
 		{name: "the configuration ignores the image", change: top(`{"ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps"},
@@ -1248,6 +1289,9 @@ func TestCurrentPostgresPinsMove(t *testing.T) {
 		{name: "the workflow manager is not enabled", change: without("github-actions"), want: "reads the Postgres image in .github/workflows/ci.yml"},
 		{name: "the custom managers are not enabled", change: without(customRegex), want: "reads the Postgres image in Makefile"},
 		{name: "no custom manager names the Makefile", change: dropMakefileManager, want: "reads the Postgres image in Makefile"},
+		{name: "another custom manager names the Makefile", change: moveMakefileManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager compares versions in another way", change: versionPostgresManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager looks the image up elsewhere", change: redirectPostgresManager, want: "reads the Postgres image in Makefile"},
 		{name: "the custom manager pattern holds the current image back", change: freezePostgresManager, want: "reads the Postgres image in Makefile"},
 	})
 }
@@ -1263,6 +1307,7 @@ func TestPostgresPinsFindsEveryImage(t *testing.T) {
 		".github/workflows/notes.md":  "postgres:19-alpine" + digest,
 		"Makefile":                    "IMG = postgres:18" + digest + "\nIMG = postgres:19.1-alpine" + digest,
 		"api/other.go":                "postgres:19-alpine" + digest,
+		"api/__pycache__/pins.pyc":    "postgres:18-alpine" + digest,
 		"api/tmp/cover-test.log":      "postgres:18-alpine" + digest,
 		"api/unpinned.go":             "postgres:19-alpine postgres://user@host mypostgres:19" + digest,
 		"deploy/new/compose.prod.yml": "image: postgres:19.0" + digest,
@@ -1532,13 +1577,13 @@ type filterState struct {
 	pkg     string
 	filter  string
 	settled bool
+	// open says that an open rule may apply. No later rule settles that again.
+	open bool
 }
 
 // applyVersionRule updates state with the allowedVersions or open setting of a matching rule.
 func applyVersionRule(state filterState, rule packageRule, uncertain bool) filterState {
-	if rule.open {
-		return filterState{pkg: state.pkg, settled: false}
-	}
+	state.open = state.open || rule.open
 	if !rule.AllowedVersions.set {
 		return state
 	}
@@ -1577,7 +1622,7 @@ func (d dependency) stepFilter(state filterState, rule packageRule, value string
 		return []filterState{state}
 	}
 	next := applyVersionRule(state, rule, err != nil)
-	if !overrides || rule.open {
+	if !overrides {
 		return []filterState{next}
 	}
 	return withMirrorLookup(d.name, next, err != nil)
@@ -1610,7 +1655,7 @@ func (d dependency) versionsAt(config renovateConfig, value string) (filter stri
 	}
 	filter = states[0].filter
 	for _, state := range states {
-		if !state.settled || state.filter != filter {
+		if state.open || !state.settled || state.filter != filter {
 			return "", false
 		}
 	}
