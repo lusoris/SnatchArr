@@ -47,7 +47,7 @@ services:
 
   prowlarr:
     <<: *linuxserver
-    image: ghcr.io/hotio/prowlarr:release@sha256:765ab0a24e7d8751758f31b53ee1930017a744b31fca4fc28ef1888ae569df3f
+    image: ghcr.io/hotio/prowlarr:release@sha256:fdfabed53fe20c227a2be59a27d0f82ed6470ca80162c9c942f675336a91109c
     environment:
       <<: *env
       PROWLARR__AUTH__APIKEY: ${PROWLARR_API_KEY:-}
@@ -69,7 +69,7 @@ services:
 
   seerr:
     <<: *linuxserver
-    image: ghcr.io/hotio/seerr:release@sha256:33d0148d1ea3c2b2b64798c759f244d30ac5c168fcf05fcdd52cf6c76232e7a3
+    image: ghcr.io/hotio/seerr:release@sha256:fd45a6b06ef5fc68846c0920e6d837a7ba956280d4b785ae6957a99c44bd291c
     volumes: ["${INTEGRATIONS_CONFIG_DIR:-/tmp}/seerr:/config"]
     ports: ["127.0.0.1:${SEERR_PORT:-18308}:5055"]
 
