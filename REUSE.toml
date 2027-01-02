@@ -203,3 +203,9 @@ path = ["web/static/logos/jellyfin.svg"]
 precedence = "override"
 SPDX-FileCopyrightText = "Jellyfin Contributors"
 SPDX-License-Identifier = "CC-BY-SA-4.0"
+
+[[annotations]]
+path = ["docs/assets/fluid/**", "web/static/brand/fluid/**"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 lusoris"
+SPDX-License-Identifier = "LicenseRef-SnatchArr-Brand"
