@@ -887,15 +887,12 @@ def _ssh_transport_disabled(url):
 
 
 def _push_transport_disabled(root, cfg):
+    """Return True when the environment leaves the remote of cfg no way to authenticate a push."""
     try:
         url = _remote_url(root, cfg["remote"])
     except CheckpointError:
         return False
-    if (
-        url.startswith("git@")
-        or url.startswith("ssh://")
-        or urlsplit(url).scheme == "ssh"
-    ):
+    if url.startswith(("git@", "ssh://")) or urlsplit(url).scheme == "ssh":
         return _ssh_transport_disabled(url)
     if urlsplit(url).scheme != "https" or os.environ.get("GIT_TERMINAL_PROMPT") != "0":
         return False
