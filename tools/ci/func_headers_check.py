@@ -28,23 +28,35 @@ SHELL_DEF = re.compile(
     r"^(\s*)function\s+([A-Za-z_][A-Za-z0-9_:.-]*)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))"
 )
 HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
-ARITHMETIC = re.compile(r"\$\(\(.*?\)\)|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1")
+ARITHMETIC = re.compile(
+    r"\$\(\(.*?\)\)|\$\[(?:[^\[\]'\"`]|\[[^\[\]'\"`]*\])*\]|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1"
+)
 # A compound command that can be a function body. A keyword ends at a blank, a parenthesis or a redirection.
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
 # The command that reads a heredoc as the program of another language: the interpreter is the command word, after shell
-# keywords, assignments and known wrappers only, and takes the program from standard input.
-COMMAND_BREAK = re.compile(r"[;(]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
+# keywords, assignments and known wrappers only, and takes the program from standard input. The command is matched to
+# its end: after the interpreter and its flags only redirections may follow, or `-` and the arguments of the program.
+READER_BREAK = re.compile(r"[;(]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
+REST_BREAK = re.compile(r"[;)]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
 SUBSTITUTION = re.compile(r"\$\([^()]*\)")
+TRAILING_COMMENT = re.compile(r"(\"[^\"`]*\"|'[^']*')|\s#.*")
+NONZERO_FD = r"(?<=\s)(?:0*[1-9]\d*|\{\w+\})"
+REDIRECTION = (
+    rf"\s*(?:&>>?|(?:{NONZERO_FD})?(?:>>|>\||>&|>)|{NONZERO_FD}(?:<<-?|<>|<&|<))"
+    r"\s*(?:\"[^\"`()]*\"|'[^'()]*'|[\w./:$+{}~-])+"
+)
 PROGRAM_READER = re.compile(
     r"\s*(?:(?:[!{]|if|elif|while|until|then|do|else|time|exec|command|env|sudo|nohup)\s+"
     r"|[A-Za-z_]\w*=(?:\"[^\"`]*\"|'[^']*'|[\w./:$+-]*)\s+"
     r"|(?:timeout|run_bounded)\s+[\d.]+[smhd]?\s+)*"
-    r"(?:(?:\"?\$\{?python\}?\"?|(?:[\w./-]*/)?python[\d.]*)(?:\s+-[bBdEiIOPqsSuvx]+)*"
-    r"|(?:\"?\$\{?(?:perl|ruby)\}?\"?|(?:[\w./-]*/)?(?:perl|ruby))"
-    r"|(?:\"?\$\{?node\}?\"?|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
-    r"(?:\s+-(?=\s|$)|\s*(?=\d?[<>]|$))"
+    r"(?:(?:\"\$(?:python|\{python\})\"|\$(?:python|\{python\})|(?:[\w./-]*/)?python[\d.]*)"
+    r"(?:\s+-[bBdEiIOPqsSuvx]+)*"
+    r"|(?:\"\$(?:perl|ruby|\{(?:perl|ruby)\})\"|\$(?:perl|ruby|\{(?:perl|ruby)\})|(?:[\w./-]*/)?(?:perl|ruby))"
+    r"|(?:\"\$(?:node|\{node\})\"|\$(?:node|\{node\})|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
+    rf"(?:{REDIRECTION})*(?:\s+-(?:\s(?:[^\"'`()]|\"[^\"`()]*\"|'[^'()]*')*)?)?\s*"
 )
-# The end of a command before `<<` when the heredoc goes to another descriptor than standard input.
+# The end of a command before `<<` when the heredoc names standard input or another descriptor.
+STDIN_DESCRIPTOR = re.compile(r"(?:^|(?<=[\s<>]))0+$")
 OTHER_DESCRIPTOR = re.compile(r"(?:^|[\s<>])(?:0*[1-9]\d*|\{\w+\})$")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
@@ -234,12 +246,18 @@ def heredoc_programs(command: str) -> list[bool]:
     Known limits: a Python file written by cat and a program behind an argument with a parenthesis count as shell
     text; a comment above the line settles a finding.
     """
-    line = SUBSTITUTION.sub("_", ARITHMETIC.sub("", command))
-    readers = [COMMAND_BREAK.split(line[:start.start()])[-1] for start in HEREDOC_START.finditer(line)]
-    return [
-        ")" not in reader and not OTHER_DESCRIPTOR.search(reader) and bool(PROGRAM_READER.match(reader))
-        for reader in readers
-    ]
+    line = ARITHMETIC.sub("", command)
+    while SUBSTITUTION.search(line):
+        line = SUBSTITUTION.sub("_", line)
+    programs = []
+    for start in HEREDOC_START.finditer(line):
+        reader = STDIN_DESCRIPTOR.sub("", READER_BREAK.split(line[:start.start()])[-1])
+        uncommented = TRAILING_COMMENT.sub(lambda m: m.group(1) or "", line[start.end():])
+        rest = REST_BREAK.split(uncommented)[0]
+        programs.append(
+            not OTHER_DESCRIPTOR.search(reader) and bool(PROGRAM_READER.fullmatch(f"{reader} {rest}"))
+        )
+    return programs
 
 
 def other_program_lines(lines: list[str]) -> set[int]:

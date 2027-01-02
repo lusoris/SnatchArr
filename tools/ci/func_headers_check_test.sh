@@ -554,6 +554,27 @@ edit_89() {
     printf '%s\n' '' 'python3 - 3<<A <<B' '# inner is documented.' 'inner()' '{' '    :' '}' 'A' 'main()' 'if ready:' '    pass' 'B' >>lib.sh
 }
 
+# edit_90: a heredoc start in a comment does not hide the end of the function around it.
+edit_90() {
+    printf '%s\n' '' 'undoc_note()' '{' '    # like cat <<n' '    echo old' '}' 'n' >>lib.sh
+    git add lib.sh && git commit -q -m note-body
+    sed_edit 's/echo old/echo new/' lib.sh
+}
+
+# edit_91: a shift in the old bracket arithmetic does not hide the end of the function around it.
+edit_91() {
+    printf '%s\n' '' 'undoc_bracket()' '{' '    echo $[1<<n]' '    echo old' '}' 'n' >>lib.sh
+    git add lib.sh && git commit -q -m bracket-body
+    sed_edit 's/echo old/echo new/' lib.sh
+}
+
+# edit_92: a subscript inside bracket arithmetic does not stop before a shift.
+edit_92() {
+    printf '%s\n' '' 'undoc_subscript()' '{' '    echo $[a[0]<<n]' '    echo old' '}' 'n' >>lib.sh
+    git add lib.sh && git commit -q -m subscript-body
+    sed_edit 's/echo old/echo new/' lib.sh
+}
+
 # edit_program: $heredoc_command opens a heredoc whose text is a Python call before a conditional statement.
 edit_program() {
     printf '%s\n' '' "$heredoc_command" 'main()' 'if ready:' '    pass' 'EOF' >>lib.sh
@@ -663,6 +684,9 @@ expect "body-only edit after a shift by a variable refused" 1 "shell function un
 expect "program of an interpreter on continued lines is not a function" 0 "func_headers_check: ok (" edit_87
 expect "heredoc on another descriptor refused" 1 "shell function inner has no header comment" edit_88
 expect "stdin program beside another descriptor is not a function" 0 "func_headers_check: ok (" edit_89
+expect "body-only edit after a heredoc start in a comment refused" 1 "shell function undoc_note has no header comment" edit_90
+expect "body-only edit after a shift in brackets refused" 1 "shell function undoc_bracket has no header comment" edit_91
+expect "body-only edit after a subscript and shift in brackets refused" 1 "shell function undoc_subscript has no header comment" edit_92
 
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs shell 1 "shell function inner has no header comment" edit_heredoc \
@@ -678,14 +702,27 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
     'tee -a "$work/ps" <<EOF' 'cat >"$(dirname "$0")/run.sh" <<EOF' 'cat >"$work/stub-bin/ps" <<EOF' \
     "cat >'pre push' <<EOF" 'cat >"$hook" <<EOF' 'cat <<EOF >helper.bash' 'cat <<EOF >>helper' \
     'cat <<EOF >&2' 'cat 2>/dev/null <<EOF' 'cat >notes.txt <<EOF' 'cat >"$work/x y.json" <<EOF' \
-    'cat >"$work/a.py" <<EOF' 'awk -f- x <<EOF >out' 'psql "$dsn" <<EOF'
+    'cat >"$work/a.py" <<EOF' 'awk -f- x <<EOF >out' 'psql "$dsn" <<EOF' \
+    'python3 2>&1 gen.py <<EOF >run' 'python3 >run gen.py <<EOF' 'python3 >"run 1" gen.py <<EOF' 'python3 -u 2>log gen.py <<EOF' \
+    'python3 2>/dev/null -c x <<EOF' 'python3 >run -mfoo <<EOF' 'python3 <in gen.py <<EOF' 'perl >run -pe "s/a/b/" <<EOF' 'node >run gen.js <<EOF' \
+    'python3 <<EOF gen.py' 'python3 <<EOF >run gen.py' 'python3 <<EOF -c x' 'perl <<EOF -pe "s/a/b/" >run' 'python3 3<&0 <<EOF gen.py' \
+    '(python3 gen.py) <<EOF' 'python3 -- gen.py <<EOF' 'python3 >run "gen.py" <<EOF' 'python3 <<EOF "a;b"' 'perl3>run <<EOF' \
+    'cat >$(dirname $(realpath "$0"))/python3 <<EOF' 'python3 <<EOF >$(dirname $(realpath "$0"))/log gen.py' \
+    'cat >+(dir)/python3 <<EOF' 'python3 <<EOF >+(out) gen.py' '(cat >x.sh; python3 - x) <<EOF' 'python3 $(echo gen.py) <<EOF' \
+    'grep "; $python" <<EOF' 'grep "; python3 - x" <<EOF' 'python3 0 <<EOF' 'python3 v0<<EOF' 'python3 2&>out <<EOF' \
+    'python3 <<EOF <gen.py' 'python3 <<EOF 3<&0 <gen.py' 'python3 <<EOF >"$work/a #b" gen.py' "python3 '\$[' gen.py ']' <<EOF"
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
     'python3 - &>out <<EOF' 'python3 - 0<<EOF' 'python3 - v3<<EOF' '/usr/bin/python3.14 - <<EOF' '"$python" -I - "$1" <<EOF' 'if ! python3 - <<EOF' 'x=$(python3 - <<EOF' \
     'out="$(run_bounded 30 env PATH="$work/bin:$PATH" python3 -I - "$1" 2>&1 <<EOF' 'timeout 5 python3 - "$(pwd)" <<EOF' \
     'perl <<EOF' 'ruby - <<EOF' 'node --input-type=module - <<EOF' 'python3 - <<EOF | bash' \
-    'python3 >|out <<EOF' 'python3 - "$work/x.sh" <<EOF'
+    'python3 >|out <<EOF' 'python3 - "$work/x.sh" <<EOF' \
+    'python3 <<EOF >out' 'python3 <<EOF >"$work/x y" 2>&1' 'python3 >out - <<EOF' 'python3 <<EOF - "$0"' 'python3 - <<EOF "$1" >out' \
+    'python3 <<EOF || exit 1' 'python3 <<EOF # note' 'perl 2>/dev/null <<EOF' 'python3 3<&0 <<EOF' 'python3 <<EOF; echo x' \
+    '(python3 <<EOF >out)' 'python3 <<EOF 3<<EOF' 'python3 &>out <<EOF' \
+    'python3 0<<EOF' 'python3 >out 0<<EOF' 'python3 >"$(dirname $(realpath "$0"))/out" <<EOF' \
+    'python3 <<EOF >"$work/a #b"' 'python3 - <<EOF "arg #1" # note'
 
 if [ "$failed" -ne 0 ]; then
     exit 1
