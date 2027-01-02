@@ -710,7 +710,9 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
     'cat >$(dirname $(realpath "$0"))/python3 <<EOF' 'python3 <<EOF >$(dirname $(realpath "$0"))/log gen.py' \
     'cat >+(dir)/python3 <<EOF' 'python3 <<EOF >+(out) gen.py' '(cat >x.sh; python3 - x) <<EOF' 'python3 $(echo gen.py) <<EOF' \
     'grep "; $python" <<EOF' 'grep "; python3 - x" <<EOF' 'python3 0 <<EOF' 'python3 v0<<EOF' 'python3 2&>out <<EOF' \
-    'python3 <<EOF <gen.py' 'python3 <<EOF 3<&0 <gen.py' 'python3 <<EOF >"$work/a #b" gen.py' "python3 '\$[' gen.py ']' <<EOF"
+    'python3 <<EOF <gen.py' 'python3 <<EOF 3<&0 <gen.py' 'python3 <<EOF >"$work/a #b" gen.py' "python3 '\$[' gen.py ']' <<EOF" \
+    'python3 <<EOF 0</dev/null' 'python3 00<in <<EOF' 'perl0<<EOF' \
+    "python3 >'\$[' gen.py ']' <<EOF" 'python3 - | bash <<EOF' 'python3 - && bash <<EOF' 'python3 - & bash <<EOF' 'python3 <<EOF >out#1 gen.py'
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
@@ -722,7 +724,9 @@ expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF || exit 1' 'python3 <<EOF # note' 'perl 2>/dev/null <<EOF' 'python3 3<&0 <<EOF' 'python3 <<EOF; echo x' \
     '(python3 <<EOF >out)' 'python3 <<EOF 3<<EOF' 'python3 &>out <<EOF' \
     'python3 0<<EOF' 'python3 >out 0<<EOF' 'python3 >"$(dirname $(realpath "$0"))/out" <<EOF' \
-    'python3 <<EOF >"$work/a #b"' 'python3 - <<EOF "arg #1" # note'
+    'python3 <<EOF >"$work/a #b"' 'python3 - <<EOF "arg #1" # note' \
+    "python3 <<EOF >'a #b'" 'python3 <<EOF && true' 'python3 <<EOF &' 'python3 <<EOF >|out' \
+    'python3 02>/dev/null <<EOF' 'python3 {fd}>out <<EOF' '0<<EOF python3'
 
 if [ "$failed" -ne 0 ]; then
     exit 1
