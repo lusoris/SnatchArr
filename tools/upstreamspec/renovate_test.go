@@ -57,8 +57,11 @@ type renovateConfig struct {
 	LockFileMaintenance *struct {
 		Enabled bool `json:"enabled"`
 	} `json:"lockFileMaintenance"`
+	// VulnerabilityAlerts is what Renovate puts over the package rules of a security update.
+	VulnerabilityAlerts map[string]json.RawMessage `json:"vulnerabilityAlerts"`
 
-	// unread names the top-level settings that are not in readSettings.
+	// unread names the top-level settings that are not in readSettings, and the settings of
+	// vulnerabilityAlerts that alertSettingOpen refuses.
 	unread []string
 }
 
@@ -106,7 +109,22 @@ func (c *renovateConfig) UnmarshalJSON(data []byte) error {
 	}
 	var err error
 	c.unread, err = unreadKeys(data, readSettings)
+	for key, value := range c.VulnerabilityAlerts {
+		if alertSettingOpen(key, value) {
+			c.unread = append(c.unread, "vulnerabilityAlerts."+key)
+		}
+	}
+	slices.Sort(c.unread)
 	return err
+}
+
+// alertSettingOpen reports whether setting key of vulnerabilityAlerts with raw JSON value may hold a
+// security update back: only a group, a schedule and no release age are known not to.
+func alertSettingOpen(key string, value json.RawMessage) bool {
+	if key == "minimumReleaseAge" {
+		return string(value) != releaseAgeValues[key]
+	}
+	return key != "groupName" && key != "schedule"
 }
 
 //nolint:tagliatelle // renovate.json is camelCase
@@ -1351,7 +1369,7 @@ func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
 		{name: "a later rule that sets no version", change: laterRule(t, `{"matchDepNames": ["postgres"], "automerge": false}`)},
 		{name: "a later rule with an unread matcher may hold the current image back", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["postgres"], "allowedVersions": "/^18-/"}`), want: "images not on major"},
 		{name: "a later rule allows the current image a version range only", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "<19"}`), want: "images not on major"},
-		{name: "a later rule keeps the current image on its major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "/^19-/"}`)},
+		{name: "a later rule keeps the current image on its major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "/^19-/"}`), want: "images not on major"},
 		{name: "a later rule forces every chart major", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "force": {"allowedVersions": "/./"}}`), want: "OLD_IMAGE on major"},
 		{name: "a later rule takes its chart settings from a preset", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "extends": ["local>lusoris/SnatchArr"]}`), want: "OLD_IMAGE on major"},
 		{name: "a later rule names the chart major and forces another", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/^18\\./", "force": {"allowedVersions": "/./"}}`), want: "OLD_IMAGE on major"},
@@ -1371,6 +1389,40 @@ func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
 	})
 }
 
+// currentPinSettingCases returns the planted top-level, preset and manager defects for current
+// Postgres pins.
+func currentPinSettingCases(t *testing.T) []previousMajorCase {
+	t.Helper()
+	top := func(text string) func(*renovateConfig) {
+		unread := decoded(t, []byte(text)).unread
+		return func(config *renovateConfig) { config.unread = unread }
+	}
+	without := func(manager string) func(*renovateConfig) {
+		return func(config *renovateConfig) {
+			config.EnabledManagers = slices.DeleteFunc(config.EnabledManagers, func(name string) bool { return name == manager })
+		}
+	}
+	return []previousMajorCase{
+		{name: "the configuration ignores the image", change: top(`{"ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps"},
+		{name: "the configuration ignores a directory", change: top(`{"ignorePaths": ["deploy/**"]}`), want: "does not read: ignorePaths"},
+		{name: "the configuration has several unread settings", change: top(`{"ignorePaths": ["deploy/**"], "ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps ignorePaths"},
+		{name: "security updates are off", change: top(`{"vulnerabilityAlerts": {"enabled": false}}`), want: "does not read: vulnerabilityAlerts.enabled"},
+		{name: "security updates have a version filter", change: top(`{"vulnerabilityAlerts": {"allowedVersions": "/^19/"}}`), want: "does not read: vulnerabilityAlerts.allowedVersions"},
+		{name: "security updates wait", change: top(`{"vulnerabilityAlerts": {"minimumReleaseAge": "100 days"}}`), want: "does not read: vulnerabilityAlerts.minimumReleaseAge"},
+		{name: "security updates are grouped and do not wait", change: top(`{"vulnerabilityAlerts": {"groupName": null, "schedule": ["at any time"], "minimumReleaseAge": null}}`)},
+		{name: "several settings are unread", change: top(`{"vulnerabilityAlerts": {"enabled": false}, "vulnerabilityFixStrategy": "highest"}`), want: "does not read: vulnerabilityAlerts.enabled vulnerabilityFixStrategy"},
+		{name: "the configuration extends an unread preset", change: func(c *renovateConfig) { c.Extends = append(c.Extends, "docker:disableMajor") }, want: "preset this test does not read: docker:disableMajor"},
+		{name: "the Compose manager is not enabled", change: without("docker-compose"), want: "reads the Postgres image in deploy/compose/docker-compose.yml"},
+		{name: "the workflow manager is not enabled", change: without("github-actions"), want: "reads the Postgres image in .github/workflows/ci.yml"},
+		{name: "the custom managers are not enabled", change: without(customRegex), want: "reads the Postgres image in Makefile"},
+		{name: "no custom manager names the Makefile", change: dropMakefileManager, want: "reads the Postgres image in Makefile"},
+		{name: "another custom manager names the Makefile", change: moveMakefileManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager compares versions in another way", change: versionPostgresManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager looks the image up elsewhere", change: redirectPostgresManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager pattern holds the current image back", change: freezePostgresManager, want: "reads the Postgres image in Makefile"},
+	}
+}
+
 // TestCurrentPostgresPinsMove checks that every current Postgres image counts under its own manager,
 // file and name, and that a setting which may stop its updates is reported, whatever the setting is.
 func TestCurrentPostgresPinsMove(t *testing.T) {
@@ -1381,16 +1433,7 @@ func TestCurrentPostgresPinsMove(t *testing.T) {
 		scripts   = "tools/e2e/postgres.sh"
 	)
 	onlyIn := func(files string) string { return "may keep off it: " + files }
-	top := func(text string) func(*renovateConfig) {
-		unread := decoded(t, []byte(text)).unread
-		return func(config *renovateConfig) { config.unread = unread }
-	}
-	without := func(manager string) func(*renovateConfig) {
-		return func(config *renovateConfig) {
-			config.EnabledManagers = slices.DeleteFunc(config.EnabledManagers, func(name string) bool { return name == manager })
-		}
-	}
-	runPreviousMajorCases(t, []previousMajorCase{
+	runPreviousMajorCases(t, slices.Concat([]previousMajorCase{
 		{name: "a rule holds the Compose images back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "matchDepNames": ["postgres"], "allowedVersions": "/^18/"}`), want: onlyIn(compose)},
 		{name: "a rule holds the workflow images back", change: laterRule(t, `{"matchManagers": ["github-actions"], "matchDepNames": ["postgres", "mirror.gcr.io/library/postgres"], "allowedVersions": "<19"}`), want: onlyIn(workflows)},
 		{name: "a rule holds the mirror images back", change: laterRule(t, `{"matchDepNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
@@ -1402,27 +1445,22 @@ func TestCurrentPostgresPinsMove(t *testing.T) {
 		{name: "a rule holds the test scripts back", change: laterRule(t, `{"matchFileNames": ["Makefile", "tools/e2e/postgres.sh"], "allowedVersions": "/^18-/"}`), want: onlyIn("Makefile " + scripts)},
 		{name: "a rule turns the current image off", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "enabled": false}`), want: onlyIn("api/internal/store/storetest/storetest.go")},
 		{name: "a rule turns major updates of the workflow images off", change: laterRule(t, `{"matchManagers": ["github-actions"], "major": {"enabled": false}}`), want: onlyIn(workflows)},
-		{name: "a later filter does not turn the images on again", change: laterRule(t, `{"matchManagers": ["docker-compose"], "enabled": false}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
-		{name: "a later filter does not take a forced one back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "force": {"allowedVersions": "/^18/"}}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
-		{name: "a later filter does not take a redirected lookup back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "overridePackageName": "library/redis"}`, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19/"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the Compose images on their minor version", change: laterRule(t, `{"matchManagers": ["docker-compose"], "matchDepNames": ["postgres"], "allowedVersions": "/^19\\.0-/"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the Compose images on their present tag", change: laterRule(t, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19\\.0-alpine$/"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the images of two files on their minor version", change: laterRule(t, `{"matchFileNames": ["deploy/compose/docker-compose.yml", "deploy/homelab/compose.yaml"], "allowedVersions": "/^19\\.0-/"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the images at a version on their minor version", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19\\./", "allowedVersions": "/^19\\.0-/"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the Compose images on their major", change: laterRule(t, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19\\./"}`), want: onlyIn(compose)},
+		{name: "a rule keeps the workflow images on their major", change: laterRule(t, `{"matchManagers": ["github-actions"], "matchDepNames": ["postgres", "mirror.gcr.io/library/postgres"], "allowedVersions": "/^19-/"}`), want: onlyIn(workflows)},
+		{name: "a later rule takes the filter of the Compose images back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "allowedVersions": "/^19\\.0-/"}`, `{"matchManagers": ["docker-compose"], "allowedVersions": null}`)},
+		{name: "a later filter does not turn the images on again", change: laterRule(t, `{"matchManagers": ["docker-compose"], "enabled": false}`, `{"matchManagers": ["docker-compose"], "allowedVersions": null}`), want: onlyIn(compose)},
+		{name: "a later filter does not take a forced one back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "force": {"allowedVersions": "/^18/"}}`, `{"matchManagers": ["docker-compose"], "allowedVersions": null}`), want: onlyIn(compose)},
+		{name: "a later filter does not take a redirected lookup back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "overridePackageName": "library/redis"}`, `{"matchManagers": ["docker-compose"], "allowedVersions": null}`), want: onlyIn(compose)},
 		{name: "a rule keeps new Compose images waiting", change: laterRule(t, `{"matchManagers": ["docker-compose"], "minimumReleaseAge": "100000 days"}`), want: onlyIn(compose)},
 		{name: "a rule keeps undated Compose images waiting", change: laterRule(t, `{"matchManagers": ["docker-compose"], "minimumReleaseAgeBehaviour": "timestamp-required"}`), want: onlyIn(compose)},
 		{name: "a rule takes the release age off", change: laterRule(t, `{"matchManagers": ["docker-compose"], "minimumReleaseAge": null, "minimumReleaseAgeBehaviour": "timestamp-optional"}`)},
 		{name: "a rule turns another manager off", change: laterRule(t, `{"matchManagers": ["gomod"], "enabled": false}`)},
 		{name: "a rule groups the images", change: laterRule(t, `{"matchDepNames": ["postgres"], "groupName": "databases"}`)},
-		{name: "the configuration ignores the image", change: top(`{"ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps"},
-		{name: "the configuration ignores a directory", change: top(`{"ignorePaths": ["deploy/**"]}`), want: "does not read: ignorePaths"},
-		{name: "the configuration has several unread settings", change: top(`{"ignorePaths": ["deploy/**"], "ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps ignorePaths"},
-		{name: "the configuration extends an unread preset", change: func(c *renovateConfig) { c.Extends = append(c.Extends, "docker:disableMajor") }, want: "preset this test does not read: docker:disableMajor"},
-		{name: "the Compose manager is not enabled", change: without("docker-compose"), want: "reads the Postgres image in deploy/compose/docker-compose.yml"},
-		{name: "the workflow manager is not enabled", change: without("github-actions"), want: "reads the Postgres image in .github/workflows/ci.yml"},
-		{name: "the custom managers are not enabled", change: without(customRegex), want: "reads the Postgres image in Makefile"},
-		{name: "no custom manager names the Makefile", change: dropMakefileManager, want: "reads the Postgres image in Makefile"},
-		{name: "another custom manager names the Makefile", change: moveMakefileManager, want: "reads the Postgres image in Makefile"},
-		{name: "the custom manager compares versions in another way", change: versionPostgresManager, want: "reads the Postgres image in Makefile"},
-		{name: "the custom manager looks the image up elsewhere", change: redirectPostgresManager, want: "reads the Postgres image in Makefile"},
-		{name: "the custom manager pattern holds the current image back", change: freezePostgresManager, want: "reads the Postgres image in Makefile"},
-	})
+	}, currentPinSettingCases(t)))
 }
 
 // TestManagersKeepReadingPostgresPins checks that a custom manager which no longer captures a pinned
@@ -1754,7 +1792,7 @@ func (d dependency) takenBy(rule packageRule) (bool, error) {
 	return unread == nil, unread
 }
 
-// patternMatches reports whether a Renovate matchCurrentValue or allowedVersions setting takes value.
+// patternMatches reports whether a Renovate matchCurrentValue setting takes value.
 // Renovate evaluates non-regex strings as version ranges rather than literal names, so only
 // "/pattern/" is read here and every other form returns an error.
 func patternMatches(setting, value string) (bool, error) {
@@ -1887,15 +1925,11 @@ func (d dependency) heldOn(config renovateConfig, value, guard string) bool {
 	return settled && filter == guard
 }
 
-// freeAt reports whether Renovate can offer d, now at value, versions like the one it has: no filter
-// is left, or one that takes value itself. A filter in a form this test does not read is not free.
+// freeAt reports whether Renovate can offer d, now at value, every newer version: no filter is left.
+// A filter that takes value itself may still refuse the next minor or major, so none is free.
 func (d dependency) freeAt(config renovateConfig, value string) bool {
 	filter, settled := d.versionsAt(config, value)
-	if !settled || filter == "" {
-		return settled
-	}
-	matched, err := patternMatches(filter, value)
-	return err == nil && matched
+	return settled && filter == ""
 }
 
 // updateSettings is what the package rules decide for one dependency.
