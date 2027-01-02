@@ -8,7 +8,7 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 # gosec and govulncheck at the tools/go/go.mod pins: gosec@latest resolves an x/tools that
 # cannot load Go 1.27.2 packages.
 make gosec-install govulncheck-install
-go install github.com/air-verse/air@v1.68.0
+go install github.com/air-verse/air@v1.69.0
 # No buf install: make proto-verify and make proto-gen run buf at the tools/go/go.mod pin via go tool.
 go install github.com/evilmartians/lefthook/v2@v2.3.3
 # sqlc at the tools/go/go.mod pin, the version go generate runs (#178).
