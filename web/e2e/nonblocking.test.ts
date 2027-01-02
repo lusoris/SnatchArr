@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: EUPL-1.2
 
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { mockAboutApi, mockInstancePolicyApi, mockSettingsApi, mockSignedInApi } from './mocks.js';
 
 const testInstanceId = '00000000-0000-0000-0000-000000000001';

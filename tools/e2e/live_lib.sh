@@ -53,3 +53,26 @@ free_port() {
     done
     echo "$port"
 }
+
+# distinct_ports NAME=PORT...: fails for invalid ports or when two names share a port, and names both.
+distinct_ports() {
+    local pair port port_number earlier_port index
+    local -a port_numbers=() port_names=()
+    for pair in "$@"; do
+        port=${pair#*=}
+        [[ "$port" =~ ^[0-9]+$ ]] || fail "invalid port in $pair (expected 1..65535)"
+        while [[ "$port" == 0* && ${#port} -gt 1 ]]; do port=${port#0}; done
+        [[ "$port" =~ ^[0-9]{1,5}$ ]] || fail "invalid port in $pair (expected 1..65535)"
+        port_number=$((10#$port))
+        [ "$port_number" -ge 1 ] && [ "$port_number" -le 65535 ] ||
+            fail "invalid port in $pair (expected 1..65535)"
+        index=0
+        for earlier_port in ${port_numbers[@]+"${port_numbers[@]}"}; do
+            [ "$earlier_port" -ne "$port_number" ] ||
+                fail "port $port_number is chosen for both ${port_names[$index]} and ${pair%%=*}"
+            index=$((index + 1))
+        done
+        port_numbers+=("$port_number")
+        port_names+=("${pair%%=*}")
+    done
+}

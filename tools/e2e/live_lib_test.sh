@@ -4,7 +4,8 @@
 #
 # Unit tests for tools/e2e/live_lib.sh: fail() caller prefix formatting and exit code,
 # answers() against reachable and closed endpoints with bounded timeout, free_port()
-# allocation and exhaustion bounds, qbit_password() retrieval, and add_image() parsing.
+# allocation and exhaustion bounds, qbit_password() retrieval, add_image() parsing, and
+# distinct_ports() against shared and invalid ports.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -203,5 +204,40 @@ for ref in "ghcr.io/lusoris/snatcharr" "localhost:5000/snatcharr" "snatcharr@sha
     ' 2>&1) && status=0 || status=$?
     expect "add_image() refuses $ref" 1 "^image-neg: api image $ref is not repository:tag\$" "$status" "$out"
 done
+
+# 6. distinct_ports() positive, shared-port negative, and empty boundary
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1002" 2>&1) || status=$?
+expect "distinct_ports() accepts different ports" 0 '^$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "a=100" "b=1000" 2>&1) || status=$?
+expect "distinct_ports() accepts a port that is a prefix of another" 0 '^$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1000" 2>&1) || status=$?
+expect "distinct_ports() refuses a shared port and names both" 1 '^test-runner: port 1000 is chosen for both a and c$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "a=1000" "b=1001" "c=1001" 2>&1) || status=$?
+expect "distinct_ports() refuses a port shared by the second and third names" 1 '^test-runner: port 1001 is chosen for both b and c$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "api=18080" "jellyfin_api=018080" 2>&1) || status=$?
+expect "distinct_ports() refuses a leading-zero collision" 1 '^test-runner: port 18080 is chosen for both api and jellyfin_api$' "$status" "$out"
+
+status=0
+out=$(distinct_ports "api=65535" 2>&1) || status=$?
+expect "distinct_ports() accepts port 65535" 0 '^$' "$status" "$out"
+
+for invalid_port in 65536 0 '' 'not-a-port'; do
+    status=0
+    out=$(distinct_ports "api=$invalid_port" 2>&1) || status=$?
+    expect "distinct_ports() refuses port '$invalid_port'" 1 '^test-runner: invalid port in api=.* \(expected 1\.\.65535\)$' "$status" "$out"
+done
+
+status=0
+out=$(distinct_ports 2>&1) || status=$?
+expect "distinct_ports() accepts an empty list" 0 '^$' "$status" "$out"
 
 exit "$failed"
