@@ -27,7 +27,7 @@ SHELL_DEF = re.compile(
     r"^(\s*)(?:function\s+)?([A-Za-z_][A-Za-z0-9_:.-]*)\s*\(\)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))|"
     r"^(\s*)function\s+([A-Za-z_][A-Za-z0-9_:.-]*)\s*(?:(\{.*\})(?:\s*$|\s+#.*)|\{?(?:\s*$|\s+#.*))"
 )
-HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+HEREDOC_START = re.compile(r"(?<!<)<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2(?=$|[\s;|&()<>])")
 ARITHMETIC = re.compile(
     r"\$\(\(.*?\)\)|\$\[(?:[^\[\]'\"`]|\[[^\[\]'\"`]*\])*\]|(?<![A-Za-z0-9_$])\(\(.*?\)\)|\blet\s+(['\"]).*?\1"
 )
@@ -35,29 +35,40 @@ ARITHMETIC = re.compile(
 SHELL_BODY = re.compile(r"[{(]|(?:if|for|while|until|case|select|\[\[)(?=[\s(<>]|$)")
 # The command that reads a heredoc as the program of another language: the interpreter is the command word, after shell
 # keywords, assignments and known wrappers only, and takes the program from standard input. The command is matched to
-# its end: after the interpreter and its flags only redirections may follow, or `-` and the arguments of the program.
-READER_BREAK = re.compile(r"[;(]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
+# its end: after the interpreter and its flags only redirections may follow, or `-` and the arguments of the program. A
+# redirection of standard input beside the heredoc leaves open which one is read, so no such command matches.
+READER_TOKEN = re.compile(
+    r"\"(?:[^\"\\`$]|\\.|`[^`]*`|\$(?!\())*(?:\"|$|(\$\())"
+    r"|\$'(?:[^'\\]|\\.)*(?:'|$)|'[^']*(?:'|$)|\\."
+    r"|([;(]|(?<!>)\||&&|(?<![<>&])&(?![>&]))"
+)
 REST_BREAK = re.compile(r"[;)]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
 SUBSTITUTION = re.compile(r"\$\([^()]*\)")
-TRAILING_COMMENT = re.compile(r"(\"[^\"`]*\"|'[^']*')|\s#.*")
-NONZERO_FD = r"(?<=\s)(?:0*[1-9]\d*|\{\w+\})"
+TRAILING_COMMENT = re.compile(
+    r"(\"(?:[^\"\\`]|\\.)*\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.)|(?:^|\s)#.*"
+)
+NONZERO_FD = r"(?<=\s)(?:0*[1-9]\d*|\{[A-Za-z_][A-Za-z0-9_]*\})"
+OTHER_INPUT = rf"{NONZERO_FD}(?:<<-?|<>|<&|<)"
 REDIRECTION = (
-    rf"\s*(?:&>>?|(?:{NONZERO_FD})?(?:>>|>\||>&|>)|{NONZERO_FD}(?:<<-?|<>|<&|<))"
-    r"\s*(?:\"[^\"`()]*\"|'[^'()]*'|[\w./:$+{}~-])+"
+    rf"\s*(?:&>>?|(?:{NONZERO_FD})?(?:>>|>\||>&|>)|{OTHER_INPUT})"
+    r"\s*(?:\"[^\"\n\\`()]*\"|(?<!\$)'[^'\n()]*'|[\w./:$+{}~-])+"
 )
 PROGRAM_READER = re.compile(
     r"\s*(?:(?:[!{]|if|elif|while|until|then|do|else|time|exec|command|env|sudo|nohup)\s+"
-    r"|[A-Za-z_]\w*=(?:\"[^\"`]*\"|'[^']*'|[\w./:$+-]*)\s+"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"\n\\`]*\"|(?<!\$)'[^'\n]*'|[\w./:$+-]*)\s+"
     r"|(?:timeout|run_bounded)\s+[\d.]+[smhd]?\s+)*"
     r"(?:(?:\"\$(?:python|\{python\})\"|\$(?:python|\{python\})|(?:[\w./-]*/)?python[\d.]*)"
     r"(?:\s+-[bBdEiIOPqsSuvx]+)*"
     r"|(?:\"\$(?:perl|ruby|\{(?:perl|ruby)\})\"|\$(?:perl|ruby|\{(?:perl|ruby)\})|(?:[\w./-]*/)?(?:perl|ruby))"
     r"|(?:\"\$(?:node|\{node\})\"|\$(?:node|\{node\})|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
-    rf"(?:{REDIRECTION})*(?:\s+-(?:\s(?:[^\"'`()]|\"[^\"`()]*\"|'[^'()]*')*)?)?\s*"
+    rf"(?:{REDIRECTION})*"
+    rf"(?:\s+-(?:(?=\s)(?:(?!\s0+>)[^\"'`()<\\]|{OTHER_INPUT}|\"[^\"\n\\`()]*\"|(?<!\$)'[^'\n()]*')*)?)?\s*"
 )
 # The end of a command before `<<` when the heredoc names standard input or another descriptor.
 STDIN_DESCRIPTOR = re.compile(r"(?:^|(?<=[\s<>]))0+$")
-OTHER_DESCRIPTOR = re.compile(r"(?:^|[\s<>])(?:0*[1-9]\d*|\{\w+\})$")
+OTHER_DESCRIPTOR = re.compile(
+    r"(?:^|[\s<>])(?:0*[1-9]\d*|\{[A-Za-z_][A-Za-z0-9_]*(?:\[(?:[^\[\]'\"\\]|\\.|'[^']*'|\"[^\"\\]*\")*\])?\})$"
+)
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
 ESCAPE_MAP = {
@@ -149,7 +160,7 @@ def heredoc_bodies(lines: list[str], idx: int) -> list[range]:
     for start in HEREDOC_START.finditer(line):
         body = range(0)
         for j in range(end + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
-            if (lines[j].lstrip("\t") if start.group(1) else lines[j]) == start.group(2):
+            if (lines[j].lstrip("\t") if start.group(1) else lines[j]) == start.group(3):
                 body = range(end + 1, j)
                 end = j
                 break
@@ -239,6 +250,15 @@ def joined_command(lines: list[str], idx: int) -> str:
     return " ".join(parts)
 
 
+def reader_tail(prefix: str) -> str:
+    """Return the command segment after the last unquoted command separator or opening parenthesis."""
+    cut = 0
+    for match in READER_TOKEN.finditer(prefix):
+        if match.group(1) or match.group(2):
+            cut = match.end()
+    return prefix[cut:]
+
+
 def heredoc_programs(command: str) -> list[bool]:
     """Report for each heredoc of the command line whether an interpreter that is no shell reads it as its program.
 
@@ -246,16 +266,20 @@ def heredoc_programs(command: str) -> list[bool]:
     Known limits: a Python file written by cat and a program behind an argument with a parenthesis count as shell
     text; a comment above the line settles a finding.
     """
-    line = ARITHMETIC.sub("", command)
+    line = ARITHMETIC.sub(":", command)
     while SUBSTITUTION.search(line):
-        line = SUBSTITUTION.sub("_", line)
+        line = SUBSTITUTION.sub(":", line)
+    code = TRAILING_COMMENT.sub(lambda m: m.group(1) or "", line)
     programs = []
     for start in HEREDOC_START.finditer(line):
-        reader = STDIN_DESCRIPTOR.sub("", READER_BREAK.split(line[:start.start()])[-1])
+        if start.end() > len(code):
+            programs.append(False)
+            continue
+        reader = STDIN_DESCRIPTOR.sub("", reader_tail(line[:start.start()]))
         uncommented = TRAILING_COMMENT.sub(lambda m: m.group(1) or "", line[start.end():])
         rest = REST_BREAK.split(uncommented)[0]
         programs.append(
-            not OTHER_DESCRIPTOR.search(reader) and bool(PROGRAM_READER.fullmatch(f"{reader} {rest}"))
+            not OTHER_DESCRIPTOR.search(reader) and bool(PROGRAM_READER.fullmatch(f"{reader}\n{rest}"))
         )
     return programs
 
