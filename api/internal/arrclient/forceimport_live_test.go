@@ -37,7 +37,8 @@ type liveImport struct {
 }
 
 // TestLiveForceImport drives the production write path of rule id_matched (ADR-0013)
-// against real Sonarr and Radarr: queue read, sweep in act mode, ManualImport, read-back.
+// against real Sonarr and Radarr through queue.Service.SweepAll: queue read, sweep in act
+// mode, ManualImport with the arguments the service chose, read-back.
 // It runs in `make arr-forceimport-live`, which starts the apps and fails when this test
 // skipped.
 func TestLiveForceImport(t *testing.T) {
@@ -70,7 +71,22 @@ func TestLiveForceImport(t *testing.T) {
 	}
 }
 
-// checkLiveImport reads the queue, sweeps in act mode, sends the import and reads the queue back.
+// importSettings returns the queue settings of the case: rule id_matched in act mode with
+// one strike. The skip plant moves into the settings: skip_import puts the rule in observe
+// mode, so the service never sends the import.
+func importSettings(c liveImport) queue.Settings {
+	mode := queue.ModeAct
+	if c.SkipImport {
+		mode = queue.ModeObserve
+	}
+	s := queue.DefaultSettings()
+	s.Enabled, s.Grace = true, 0
+	s.Rules[queue.RuleIDMatched] = queue.RuleSettings{Mode: mode, Threshold: 1, Blocklist: nil}
+	return s
+}
+
+// checkLiveImport reads the queue, sweeps once through queue.Service.SweepAll in act mode,
+// checks the import the service sent and reads the queue back.
 func checkLiveImport(t *testing.T, p *arrclient.GoenvoyProber, c liveImport) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
@@ -80,30 +96,46 @@ func checkLiveImport(t *testing.T, p *arrclient.GoenvoyProber, c liveImport) {
 	if len(items) == 0 {
 		t.Fatalf("download %s is not in the queue", c.DownloadID)
 	}
-	for i := range items {
-		if c.ExtraLine != "" {
-			items[i].StatusLines = append(items[i].StatusLines, c.ExtraLine)
-		}
+	arr := &recArr{ArrClient: p, extraLine: c.ExtraLine, extraFor: c.DownloadID}
+	ls := newLiveSweep(t, arr, c.Kind, c.URL, importSettings(c))
+	if err := ls.svc.SweepAll(ctx); err != nil {
+		t.Fatalf("download %s: sweep: %v", c.DownloadID, err)
 	}
-	s := queue.DefaultSettings()
-	s.Enabled, s.Grace, s.ForceImport = true, 0, queue.SupportsForceImport(c.Kind)
-	s.Rules[queue.RuleIDMatched] = queue.RuleSettings{Mode: queue.ModeAct, Threshold: 1, Blocklist: nil}
-	ds := queue.Sweep(s, items, nil, liveClock().Now())
-	if len(ds) == 0 || !ds[0].Import {
-		t.Fatalf("download %s is not id-matched: decisions %+v, status lines %q", c.DownloadID, ds, items[0].StatusLines)
-	}
-	if !c.SkipImport {
-		// The queue's own downloadId, as the service sends it: the *arr matches it
-		// case-sensitively and lists the hash in upper case.
-		n, err := p.ForceImport(ctx, c.Kind, c.URL, c.APIKey, ds[0].DownloadID, queue.ImportModeClean)
-		if err != nil {
-			t.Fatalf("force import %s: %v", ds[0].DownloadID, err)
-		}
-		if n != c.Files {
-			t.Errorf("force import sent %d files, want %d", n, c.Files)
-		}
-	}
+	checkImportSent(t, ls, c, items[0])
 	waitImported(ctx, t, p, c)
+}
+
+// checkImportSent requires what the sweep must have sent: exactly one import by rule
+// id_matched, in clean mode, of the downloadId as the queue gave it (the *arr matches it
+// case-sensitively and lists the hash in upper case), with c.Files files accepted. In the
+// skip plant the rule observes: no import, one would-import.
+func checkImportSent(t *testing.T, ls liveSweep, c liveImport, it queue.Item) {
+	t.Helper()
+	sent := ls.arr.importsSent()
+	if c.SkipImport {
+		if len(sent) != 0 || ls.metrics.imported("would_import") != 1 {
+			t.Fatalf("download %s: observe mode sent %d imports and %d would-imports, want 0 and 1",
+				c.DownloadID, len(sent), ls.metrics.imported("would_import"))
+		}
+		return
+	}
+	if len(sent) == 0 {
+		t.Fatalf("download %s is not id-matched: the sweep sent no import, status lines %q, extra line %q",
+			c.DownloadID, it.StatusLines, c.ExtraLine)
+	}
+	got := sent[0]
+	if got.err != nil {
+		t.Fatalf("force import %s: %v", got.downloadID, got.err)
+	}
+	if len(sent) != 1 || got.downloadID != it.DownloadID || got.mode != queue.ImportModeClean {
+		t.Fatalf("download %s: want one %s import of %q, got %+v", c.DownloadID, queue.ImportModeClean, it.DownloadID, sent)
+	}
+	if !ls.events.importedBy(queue.RuleIDMatched) {
+		t.Fatalf("download %s: no import event by rule %s", c.DownloadID, queue.RuleIDMatched)
+	}
+	if got.files != c.Files {
+		t.Errorf("force import sent %d files, want %d", got.files, c.Files)
+	}
 }
 
 // waitImported reads the queue back until the download has left it: the command runs

@@ -3,9 +3,11 @@
 """Set up the real Sonarr and Radarr of tools/e2e/forceimport_live.sh and grab one release each.
 
     python3 -I arr_setup.py WORK PLANT
+    python3 -I arr_setup.py WORK --check-keys
 
 The API keys come from the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR),
-never from a file. WORK holds the download client password (client.pass) and the .torrent files
+never from a file. Both forms end by checking that no regular file below WORK (dl left out:
+media and the app libraries) holds either key; the second form runs only that check. WORK holds the download client password (client.pass) and the .torrent files
 under WORK/dl/torrents. SNATCHARR_FORCEIMPORT_CLIENT (qbittorrent by default, or transmission)
 picks the client. Each app gets a root folder, that client as download client and one library
 entry (Breaking Bad, tvdb 81189; The Matrix, tmdb 603). The
@@ -26,6 +28,7 @@ completes.
 
 import json
 import os
+import stat
 import sys
 import time
 import urllib.error
@@ -40,6 +43,8 @@ RADARR_TITLE = "Ganz Anderer Film 1999 1080p WEB-DL x264-SNATCH"
 SONARR_STALLED_TITLE = "Breaking Bad S01E03 1080p WEB-DL x264-SNATCH"
 RADARR_STALLED_TITLE = "Fight Club 1999 1080p WEB-DL x264-SNATCH"
 EXTRA_LINE = "Not an upgrade for existing episode file(s)"
+KEY_SCAN_MAX_FILES = 200
+KEY_SCAN_BLOCK = 65536
 
 
 class SetupError(Exception):
@@ -73,7 +78,7 @@ def wait_ready(base, key):
         try:
             with urllib.request.urlopen(req, timeout=5):
                 return
-        except (urllib.error.URLError, OSError):
+        except urllib.error.URLError, OSError:
             time.sleep(1)
     raise SetupError(f"forceimport-live: {base} did not serve its API within 90 s")
 
@@ -344,9 +349,91 @@ def stalled_cases(state, plant):
     ]
 
 
+# Replace longer keys first so overlapping values cannot leave a suffix.
+def redact(text, keys):
+    """Hide non-empty API key values in diagnostic text."""
+    for key in sorted((key for key in keys if key), key=len, reverse=True):
+        text = text.replace(key, "<key>")
+    return text
+
+
+def walk_error(err, keys):
+    """Raise SetupError for a folder below WORK that cannot be listed."""
+    raise SetupError(
+        f"forceimport-live: cannot list {redact(str(err.filename), keys)}: {err.strerror}"
+    )
+
+
+def key_files(work, keys):
+    """Return the regular files below work, dl left out; raise SetupError past KEY_SCAN_MAX_FILES."""
+    found = []
+    for top, dirs, files in os.walk(work, onerror=lambda err: walk_error(err, keys)):
+        if top == work:
+            dirs[:] = [d for d in dirs if d != "dl"]
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(top, name)
+            try:
+                mode = os.lstat(path).st_mode
+            except OSError as err:
+                raise SetupError(
+                    f"forceimport-live: cannot stat {redact(path, keys)}: {err.strerror}"
+                ) from None
+            if not stat.S_ISREG(mode):
+                continue
+            found.append(path)
+            if len(found) > KEY_SCAN_MAX_FILES:
+                raise SetupError(
+                    f"forceimport-live: more than {KEY_SCAN_MAX_FILES} files below {redact(work, keys)}"
+                )
+    return found
+
+
+def file_holds(path, needles, keys):
+    """Report whether the file holds one of needles; blocks overlap by the longest needle minus one."""
+    overlap = max(len(n) for n in needles) - 1
+    tail = b""
+    try:
+        with open(path, "rb") as f:
+            for _ in range(os.fstat(f.fileno()).st_size // KEY_SCAN_BLOCK + 2):
+                block = f.read(KEY_SCAN_BLOCK)
+                if not block:
+                    return False
+                window = tail + block
+                if any(n in window for n in needles):
+                    return True
+                tail = window[-overlap:] if overlap else b""
+    except OSError as err:
+        raise SetupError(
+            f"forceimport-live: cannot read {redact(path, keys)}: {err.strerror}"
+        ) from None
+    raise SetupError(f"forceimport-live: {redact(path, keys)} grew while it was read")
+
+
+def check_keys(work, keys):
+    """Raise SetupError naming the first file below work that holds an API key, never the key."""
+    values = tuple(keys.values())
+    needles = [key.encode() for key in values]
+    for path in key_files(work, values):
+        if file_holds(path, needles, values):
+            raise SetupError(
+                f"forceimport-live: {redact(os.path.relpath(path, work), values)} holds an *arr API key"
+            )
+
+
 def main():
-    """Set up both apps, push the releases and write live.json and stalled.json into work."""
+    """Set up both apps, push the releases and write live.json and stalled.json into work.
+
+    With --check-keys in place of PLANT, run only the API key check of work.
+    """
+    if len(sys.argv) != 3:
+        raise SetupError(
+            "usage: arr_setup.py WORK PLANT | arr_setup.py WORK --check-keys"
+        )
     work, plant = sys.argv[1], sys.argv[2]
+    if plant == "--check-keys":
+        check_keys(work, read_keys())
+        return
     state = read_state(work)
     keys = state["keys"]
     wait_ready(SONARR, keys["sonarr"])
@@ -357,6 +444,7 @@ def main():
     wait_queues(state, plant)
     write_json(os.path.join(work, "live.json"), live_cases(state, plant))
     write_json(os.path.join(work, "stalled.json"), stalled_cases(state, plant))
+    check_keys(work, keys)
 
 
 if __name__ == "__main__":

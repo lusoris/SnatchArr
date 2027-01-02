@@ -6,8 +6,9 @@
 # (tools/e2e/forceimport/compose.yaml), never on a live stack. Each app grabs one release by
 # ID under a title it cannot parse, so the queue item blocks with the ID-match note; the
 # Sonarr torrent also holds an unmapped file. TestLiveForceImport
-# (api/internal/arrclient/forceimport_live_test.go) then reads the queue, sweeps in act mode,
-# sends the ManualImport through the production client and reads the queue back. The run
+# (api/internal/arrclient/forceimport_live_test.go) then reads the queue and sweeps once in act
+# mode through queue.Service.SweepAll, which sends the ManualImport through the production
+# client; the test checks the import the service sent and reads the queue back. The run
 # must pass and must not skip, and each library must hold exactly the one imported file.
 #
 # The second stage covers stalled handling and removal; rule failed is not driven here. Each
@@ -19,7 +20,8 @@
 #
 # The *arr API keys are read from the apps' config.xml into shell variables and pass only
 # through the environment (SNATCHARR_LIVE_KEY_SONARR, SNATCHARR_LIVE_KEY_RADARR); no file
-# the harness writes holds one.
+# the harness writes holds one. arr_setup.py checks this when it has written its files, and
+# `arr_setup.py WORK --check-keys` checks it again at the end of the run (dl left out).
 #
 # SNATCHARR_FORCEIMPORT_CLIENT picks the download client of both apps for the run:
 # qbittorrent (default) or transmission. One run starts one client; Transmission gets the
@@ -226,6 +228,7 @@ case "$out" in
 *) printf '%s\n' "$out" >&2; fail "TestLiveStalledRemoval did not run" ;;
 esac
 python3 -I "$root/tools/e2e/forceimport/verify_removal.py" "$work"
+python3 -I "$root/tools/e2e/forceimport/arr_setup.py" "$work" --check-keys
 echo "ok   Sonarr and Radarr removed the stalled torrent from $client through the production client, blocklisted"
 library tv
 library movies

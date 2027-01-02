@@ -8,6 +8,8 @@ import (
 	"context"
 	"maps"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -131,16 +133,36 @@ func (o oneInstance) EnabledInstance(context.Context, uuid.UUID) (queue.Instance
 	return o.inst, nil
 }
 
-// nopEvents drops every event.
-type nopEvents struct{}
+// recEvents keeps the events the service publishes.
+type recEvents struct {
+	mu     sync.Mutex
+	frames []events.Frame
+}
 
-// Publish drops the frame.
-func (nopEvents) Publish(context.Context, events.Frame) {}
+// Publish keeps the frame.
+func (r *recEvents) Publish(_ context.Context, f events.Frame) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.frames = append(r.frames, f)
+}
 
-// recMetrics is a queue.MetricsRecorder that counts removals by rule and result.
+// importedBy reports whether the service published an import event whose detail names rule.
+func (r *recEvents) importedBy(rule queue.Rule) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, f := range r.frames {
+		if f.Type == "queue_item_imported" && strings.HasSuffix(f.Detail, " by rule "+string(rule)) {
+			return true
+		}
+	}
+	return false
+}
+
+// recMetrics is a queue.MetricsRecorder that counts removals by rule and result, and imports by result.
 type recMetrics struct {
 	mu       sync.Mutex
 	removals map[string]int
+	imports  map[string]int
 }
 
 var _ queue.MetricsRecorder = (*recMetrics)(nil)
@@ -168,8 +190,22 @@ func (*recMetrics) QueueStruck(string, string, string) {}
 // QueueSkipped ignores the metric.
 func (*recMetrics) QueueSkipped(string, string) {}
 
-// QueueImport ignores the metric.
-func (*recMetrics) QueueImport(string, string) {}
+// QueueImport counts one import outcome by result.
+func (r *recMetrics) QueueImport(_, result string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.imports == nil {
+		r.imports = map[string]int{}
+	}
+	r.imports[result]++
+}
+
+// imported returns how many import outcomes finished with result.
+func (r *recMetrics) imported(result string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.imports[result]
+}
 
 // QueueOutputCheckInit ignores the metric.
 func (*recMetrics) QueueOutputCheckInit(string, []string) {}
@@ -180,14 +216,41 @@ func (*recMetrics) QueueOutputCheck(string, string) {}
 // QueueOutputNotVisibleAt ignores the metric.
 func (*recMetrics) QueueOutputNotVisibleAt(string, time.Time) {}
 
-// recArr wraps the production client and records the flags of the removal the service
-// sends, so the test can check what handleRemoval forwarded.
+// sentImport is one force import the service sent and what the *arr answered.
+type sentImport struct {
+	downloadID string
+	mode       queue.ImportMode
+	files      int
+	err        error
+}
+
+// recArr wraps the production client and records the removals and imports the service
+// sends, so the test can check what handleRemoval and handleImport forwarded. extraLine,
+// when set, is added to the status lines of every queue item of download extraFor: the
+// planted case of a second status line, applied where the service reads the queue.
 type recArr struct {
 	queue.ArrClient
+	extraLine string
+	extraFor  string
 	mu        sync.Mutex
 	removals  int
 	blocklist bool
 	research  bool
+	imports   []sentImport
+}
+
+// Queue reads the real queue and adds the planted status line.
+func (a *recArr) Queue(ctx context.Context, kind domain.AppKind, baseURL, apiKey string, maxPages, pageSize int) ([]queue.Item, error) {
+	items, err := a.ArrClient.Queue(ctx, kind, baseURL, apiKey, maxPages, pageSize)
+	if a.extraLine == "" {
+		return items, err
+	}
+	for i := range items {
+		if strings.EqualFold(items[i].DownloadID, a.extraFor) {
+			items[i].StatusLines = append(items[i].StatusLines, a.extraLine)
+		}
+	}
+	return items, err
 }
 
 // RemoveQueueItem records the flags and forwards the removal to the real *arr.
@@ -199,9 +262,25 @@ func (a *recArr) RemoveQueueItem(ctx context.Context, kind domain.AppKind, baseU
 	return a.ArrClient.RemoveQueueItem(ctx, kind, baseURL, apiKey, id, blocklist, research)
 }
 
+// ForceImport forwards the import to the real *arr and records it with the answer.
+func (a *recArr) ForceImport(ctx context.Context, kind domain.AppKind, baseURL, apiKey, downloadID string, mode queue.ImportMode) (int, error) {
+	n, err := a.ArrClient.ForceImport(ctx, kind, baseURL, apiKey, downloadID, mode)
+	a.mu.Lock()
+	a.imports = append(a.imports, sentImport{downloadID: downloadID, mode: mode, files: n, err: err})
+	a.mu.Unlock()
+	return n, err
+}
+
 // sent returns the removal count and the flags of the last removal.
 func (a *recArr) sent() (n int, blocklist, research bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.removals, a.blocklist, a.research
+}
+
+// importsSent returns a copy of the imports the service sent.
+func (a *recArr) importsSent() []sentImport {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.imports)
 }
