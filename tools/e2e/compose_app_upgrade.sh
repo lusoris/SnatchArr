@@ -27,7 +27,7 @@
 #   reset-password    replace the admin password hash ("login with password")
 #   touch-dlclient    change a download client column the API omits ("data read-back differs")
 #   revert-fixable-blocklist revert migrated queue-policy blocklist to false ("api read-back differs")
-#   queue-policy-extra-change change a queue-policy field migration 55 does not touch ("unallowed change in table queue_policies")
+#   queue-policy-extra-change change a queue-policy field no migration touches ("unallowed change in table queue_policies")
 # Needs docker compose, curl, jq and openssl.
 #
 # compose_app_upgrade.sh --selftest-modules runs the native /system/modules read-back and psql_at
@@ -454,11 +454,13 @@ check_readback_item() {
 # only when the entry applies to this upgrade.
 migration_effects=(
     '55|queue_policies|queue-policy.json|["rules","import_fixable","blocklist"]|false|true|migration 000055 turns the hidden-toggle false on'
+    '64|queue_policies|queue-policy.json|["rules","not_an_upgrade","blocklist"]|false|true|migration 000064 turns the stored old default false on'
     '62|settings|settings.json|["user_agent"]|"SnatchArr/1.0 (https://github.com/lusoris/SnatchArr)"|""|migration 000062 clears the stored old default User-Agent'
 )
 
 declare -A migration_effect_sql=(
     [55]="rules=CASE WHEN rules->'import_fixable'->'blocklist' = 'false'::jsonb THEN jsonb_set(rules, '{import_fixable,blocklist}', 'true'::jsonb) ELSE rules END"
+    [64]="rules=CASE WHEN rules->'not_an_upgrade'->'blocklist' = 'false'::jsonb THEN jsonb_set(rules, '{not_an_upgrade,blocklist}', 'true'::jsonb) ELSE rules END"
     [62]="user_agent=CASE WHEN user_agent = 'SnatchArr/1.0 (https://github.com/lusoris/SnatchArr)' THEN '' ELSE user_agent END"
 )
 
@@ -470,10 +472,12 @@ migration_effect_applies() {
 }
 
 # save_migration_expectations computes expected fingerprints for tables rewritten by migrations.
+# Several effects on one table nest, so its single fingerprint holds all of them.
 save_migration_expectations() {
     : >"$work/expected-effects.txt"
     [ -n "${old_schema_version:-}" ] || old_schema_version=$(psql_at 'SELECT version FROM schema_migrations')
-    local entry version tbl file path from to reason
+    local entry version tbl file path from to reason exp
+    local -A sources=()
     for entry in "${migration_effects[@]}"; do
         IFS='|' read -r version tbl file path from to reason <<<"$entry"
         : "$file" "$path" "$from" "$to" "$reason"
@@ -495,10 +499,13 @@ save_migration_expectations() {
                 out+=("$c")
             fi
         done
-        local list exp
+        local list
         list=$(IFS=,; echo "${out[*]}")
+        sources[$tbl]="(SELECT $list FROM ${sources[$tbl]:-public.$tbl} s)"
+    done
+    for tbl in "${!sources[@]}"; do
         exp=$(psql_at "SELECT count(*) || ' ' || md5(coalesce(string_agg(t::text, '|' ORDER BY t::text), ''))
-            FROM (SELECT $list FROM public.$tbl) t" </dev/null) ||
+            FROM ${sources[$tbl]} t" </dev/null) ||
             fail "failed to compute expected migration effects for $tbl"
         printf '%s %s\n' "$tbl" "$exp" >>"$work/expected-effects.txt"
     done

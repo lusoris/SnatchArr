@@ -890,18 +890,18 @@ func notAnUpgradePositiveCases() []stateTestCase {
 	unmonitored.Monitored = false
 	return []stateTestCase{
 		{
-			name:     "positive/file_scores_higher_no_blocklist",
+			name:     "positive/file_scores_higher_blocklists",
 			settings: act1,
 			item:     notAnUpgradeItem(new(int32(150))),
 			prev:     map[string]queue.Strike{"dl-42": prevFor(queue.RuleNotAnUpgrade, fixedNow.Add(-10*time.Minute), 0)},
-			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: false, count: 1},
+			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: true, count: 1},
 		},
 		{
 			name:     "positive/wins_over_unmonitored",
 			settings: act1,
 			item:     unmonitored,
 			prev:     map[string]queue.Strike{"dl-42": prevFor(queue.RuleNotAnUpgrade, fixedNow.Add(-10*time.Minute), 0)},
-			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: false, count: 1},
+			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: true, count: 1},
 		},
 	}
 }
@@ -927,7 +927,7 @@ func notAnUpgradeBoundaryCases() []stateTestCase {
 			settings: act1,
 			item:     equal,
 			prev:     map[string]queue.Strike{"dl-42": prevFor(queue.RuleNotAnUpgrade, fixedNow.Add(-10*time.Minute), 0)},
-			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: false, count: 1},
+			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: true, count: 1},
 		},
 		{
 			name:     "boundary/one_point_above_is_upgrade",
@@ -941,14 +941,14 @@ func notAnUpgradeBoundaryCases() []stateTestCase {
 			settings: act2,
 			item:     equal,
 			prev:     map[string]queue.Strike{"dl-42": prevFor(queue.RuleNotAnUpgrade, fixedNow.Add(-10*time.Minute), 0)},
-			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: false, blocklist: false, count: 1},
+			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: false, blocklist: true, count: 1},
 		},
 		{
 			name:     "boundary/threshold_reached_removes",
 			settings: act2,
 			item:     equal,
 			prev:     map[string]queue.Strike{"dl-42": prevFor(queue.RuleNotAnUpgrade, fixedNow.Add(-10*time.Minute), 1)},
-			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: false, count: 2},
+			want:     wantDecision{rule: queue.RuleNotAnUpgrade, strike: true, remove: true, blocklist: true, count: 2},
 		},
 	}
 }

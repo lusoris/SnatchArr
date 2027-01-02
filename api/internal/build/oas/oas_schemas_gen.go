@@ -8986,8 +8986,8 @@ type QueueRuleSettings struct {
 	Mode      QueueRuleMode `json:"mode"`
 	Threshold int           `json:"threshold"`
 	// Blocklist the release when the rule removes the item. Left out on write, the rule keeps its
-	// default (every rule except not_an_upgrade, duplicate and unwanted_unmonitored blocklists); reads
-	// always return the effective value.
+	// default (every rule except duplicate and unwanted_unmonitored blocklists); reads always return the
+	// effective value.
 	Blocklist OptBool `json:"blocklist"`
 }
 

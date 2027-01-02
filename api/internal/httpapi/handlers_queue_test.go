@@ -59,8 +59,8 @@ func TestGetQueuePolicy(t *testing.T) {
 		}
 		for _, opt := range optionalRules {
 			rs, ok := opt.field(&got.Rules).Get()
-			if !ok || rs.Mode != oas.QueueRuleModeObserve || rs.Threshold != 1 || rs.Blocklist.Or(true) {
-				t.Errorf("GetQueuePolicy() %s = %+v (set %v), want observe, 1, no blocklist", opt.rule, rs, ok)
+			if !ok || rs.Mode != oas.QueueRuleModeObserve || rs.Threshold != 1 || rs.Blocklist.Or(!opt.blocklist) != opt.blocklist {
+				t.Errorf("GetQueuePolicy() %s = %+v (set %v), want observe, 1, blocklist %v", opt.rule, rs, ok, opt.blocklist)
 			}
 		}
 	})
@@ -364,14 +364,15 @@ func TestQueueRuleBlocklistMapping(t *testing.T) {
 	}
 }
 
-// optionalRules are the rules older clients may leave out of a write.
+// optionalRules are the rules older clients may leave out of a write, with their blocklist default.
 var optionalRules = []struct {
-	rule  queue.Rule
-	field func(*oas.QueueRules) *oas.OptQueueRuleSettings
+	rule      queue.Rule
+	blocklist bool
+	field     func(*oas.QueueRules) *oas.OptQueueRuleSettings
 }{
-	{queue.RuleNotAnUpgrade, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.NotAnUpgrade }},
-	{queue.RuleDuplicate, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.Duplicate }},
-	{queue.RuleIDMatched, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.IDMatched }},
+	{queue.RuleNotAnUpgrade, true, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.NotAnUpgrade }},
+	{queue.RuleDuplicate, false, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.Duplicate }},
+	{queue.RuleIDMatched, false, func(r *oas.QueueRules) *oas.OptQueueRuleSettings { return &r.IDMatched }},
 }
 
 func TestQueueMaxImportsMapping(t *testing.T) {
@@ -436,33 +437,42 @@ func TestQueueOptionalRuleMapping(t *testing.T) {
 		{
 			name: "positive stored settings survive the write",
 			set:  &oas.QueueRuleSettings{Mode: oas.QueueRuleModeAct, Threshold: 3},
-			want: queue.RuleSettings{Mode: queue.ModeAct, Threshold: 3, Blocklist: new(false)},
+			want: queue.RuleSettings{Mode: queue.ModeAct, Threshold: 3},
 		},
 		{
 			name: "negative left out of the write takes the default",
-			want: queue.RuleSettings{Mode: queue.ModeObserve, Threshold: 1, Blocklist: new(false)},
+			want: queue.RuleSettings{Mode: queue.ModeObserve, Threshold: 1},
 		},
 		{
 			name: "boundary threshold one with blocklist on",
 			set:  &oas.QueueRuleSettings{Mode: oas.QueueRuleModeObserve, Threshold: 1, Blocklist: oas.NewOptBool(true)},
 			want: queue.RuleSettings{Mode: queue.ModeObserve, Threshold: 1, Blocklist: new(true)},
 		},
+		{
+			name: "boundary threshold one with blocklist off",
+			set:  &oas.QueueRuleSettings{Mode: oas.QueueRuleModeObserve, Threshold: 1, Blocklist: oas.NewOptBool(false)},
+			want: queue.RuleSettings{Mode: queue.ModeObserve, Threshold: 1, Blocklist: new(false)},
+		},
 	}
 	for _, opt := range optionalRules {
 		for _, tt := range tests {
 			t.Run(string(opt.rule)+" "+tt.name, func(t *testing.T) {
 				t.Parallel()
+				wantBlocklist := opt.blocklist // unset resolves to the rule default
+				if tt.want.Blocklist != nil {
+					wantBlocklist = *tt.want.Blocklist
+				}
 				req := validQueuePolicyOAS()
 				if tt.set != nil {
 					opt.field(&req.Rules).SetTo(*tt.set)
 				}
 				s := queuePolicyFromOAS(req)
 				got := queue.ResolveRule(s, opt.rule)
-				if got.Mode != tt.want.Mode || got.Threshold != tt.want.Threshold || *got.Blocklist != *tt.want.Blocklist {
-					t.Fatalf("ResolveRule(%s) = %+v blocklist %v, want %+v blocklist %v", opt.rule, got, *got.Blocklist, tt.want, *tt.want.Blocklist)
+				if got.Mode != tt.want.Mode || got.Threshold != tt.want.Threshold || *got.Blocklist != wantBlocklist {
+					t.Fatalf("ResolveRule(%s) = %+v blocklist %v, want %+v blocklist %v", opt.rule, got, *got.Blocklist, tt.want, wantBlocklist)
 				}
 				back, ok := opt.field(&queuePolicyToOAS(s).Rules).Get()
-				if !ok || back.Threshold != tt.want.Threshold || back.Blocklist.Or(!*tt.want.Blocklist) != *tt.want.Blocklist {
+				if !ok || back.Threshold != tt.want.Threshold || back.Blocklist.Or(!wantBlocklist) != wantBlocklist {
 					t.Fatalf("queuePolicyToOAS() %s = %+v (set %v), want threshold %d", opt.rule, back, ok, tt.want.Threshold)
 				}
 			})

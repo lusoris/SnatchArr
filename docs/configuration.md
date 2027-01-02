@@ -252,22 +252,29 @@ lists the downloads that hold a strike now; downloads the last sweep found clean
 The rules and their order are described in [ADR-0012](adr/0012-queue-management-replaces-cleanuparr-link.md).
 
 Every rule starts in `observe` mode: a strike is recorded and shown, and the queue is left
-alone. A rule in `act` mode removes the download once its strike count reaches the threshold;
-every rule except `unwanted_unmonitored` also blocklists the release so the *arr searches again.
+alone. A rule in `act` mode acts once its strike count reaches the threshold. Most rules remove
+the download, and the Blocklist column says whether the release is blocklisted too, so the *arr
+does not grab it again. `id_matched` force-imports the download instead and never removes it. [Queue management](queue-management.md) describes each rule in full.
 Whisparr v2 and v3 queues are swept and force-imported like the others: a v2 candidate needs
 a mapped series and episodes, a v3 candidate a mapped movie.
 
 ### Rules
 
-| Rule | Matches when | Default threshold |
-| --- | --- | --- |
-| `stalled` | Downloading, and the remaining size did not shrink since the last sweep (applies to torrents only) | 6 |
-| `metadata_stuck` | A torrent still waiting for its magnet metadata; threshold in minutes since the item was added (30..1440) | 180 |
-| `slow` | Downloading slower than `min_bytes_per_second` since the last sweep | 6 |
-| `failed` | Queue status or tracked state is failed | 2 |
-| `import_blocked` | The *arr cannot import the finished download | 6 |
-| `unwanted_score` | Custom format score below `min_custom_format_score` | 1 |
-| `unwanted_unmonitored` | The episode, movie, album or book is no longer monitored | 1 |
+| Rule | Matches when | Default threshold | Blocklist by default |
+| --- | --- | --- | --- |
+| `stalled` | Downloading, and the remaining size did not shrink since the last sweep (applies to torrents only) | 6 | yes |
+| `metadata_stuck` | A torrent still waiting for its magnet metadata; threshold in minutes since the item was added (30..1440) | 180 | yes |
+| `slow` | Downloading slower than `min_bytes_per_second` since the last sweep | 6 | yes |
+| `failed` | Queue status or tracked state is failed | 2 | yes |
+| `id_matched` | The *arr matched the finished download by grab history only; SnatchArr force-imports it | 1 | never removes |
+| `import_fixable` | The *arr refuses the import for a reason a force import clears; removed when still blocked after 24 hours | 1 | yes |
+| `import_broken` | The finished download is incomplete or unusable | 2 | yes |
+| `import_not_wanted` | The *arr refuses the import because the library file is as good or better | 1 | yes |
+| `import_blocked` | The *arr cannot import the finished download for a reason no other rule knows | 6 | yes |
+| `unwanted_score` | Custom format score below `min_custom_format_score` | 1 | yes |
+| `not_an_upgrade` | Custom format score not above the score of the file on disk (Sonarr, Radarr) | 1 | yes |
+| `duplicate` | Another download for the same episode, movie, album or book ranks better: higher score, then higher quality rank, then the older grab, then the lower queue id | 1 | no |
+| `unwanted_unmonitored` | The episode, movie, album or book is no longer monitored | 1 | no |
 
 Queued, paused and delayed downloads, downloads being imported, and downloads younger than
 the grace period are never evaluated.
