@@ -56,7 +56,8 @@ returns once the API and worker containers run, which can be a few seconds befor
 `make e2e-compose-smoke` starts this bundle with images built from the checkout, adds both
 health checks, and checks that every service turns healthy, that `/setup` serves the UI and
 that `/api/v1/auth/setup/status` reports a fresh install. CI runs it on
-every pull request that changes code, images or deployment files.
+every pull request that changes the API, the worker, the web UI, their protocol or the
+deployment files.
 
 ## Upgrade
 
@@ -82,7 +83,8 @@ move forward, and a downgrade needs the backup taken before the upgrade.
 `make e2e-compose-app-upgrade` tests this path: seeds an install on the previous release,
 restarts on candidate images, and verifies that schema migrations advance, settings and data
 read back unchanged, the admin logs in and stored credentials decrypt. CI runs it on every
-pull request that changes code, images or deployment files.
+pull request that changes the API, the worker, the web UI, their protocol or the deployment
+files.
 
 A new Postgres major does not start on a data volume of the previous major. Move the database
 across as below.
@@ -168,7 +170,8 @@ empty, compares every table again and repeats the upgrade. No test runs the step
 Postgres 17 or earlier.
 It also runs twice with a step skipped, once without the move
 in step 2 and once without the restore in step 3, and must refuse both. CI runs it on every
-pull request that changes code, images or deployment files.
+pull request that changes the API, the worker, the web UI, their protocol or the deployment
+files.
 
 ## Backup and restore
 

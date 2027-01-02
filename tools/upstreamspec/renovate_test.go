@@ -5,10 +5,12 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"regexp"
@@ -17,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"gopkg.in/yaml.v3"
 )
@@ -54,6 +57,52 @@ type renovateConfig struct {
 	LockFileMaintenance *struct {
 		Enabled bool `json:"enabled"`
 	} `json:"lockFileMaintenance"`
+
+	// unread names the top-level settings that are not in readSettings.
+	unread []string
+}
+
+// readSettings lists the top-level settings of renovate.json that the checks of the Postgres pins
+// judge, or that cannot stop an update. Any other one, ignoreDeps or enabled among them, leaves
+// open what Renovate offers.
+var readSettings = []string{
+	"$schema", "allowedVersions", "customManagers", "enabledManagers", "extends", "force", "lockFileMaintenance",
+	"packageRules", "platformCommit", "postUpdateOptions", "schedule", "timezone", "vulnerabilityAlerts",
+}
+
+// readPresets lists the top-level presets of renovate.json whose rules cannot hold a Postgres image back.
+var readPresets = []string{
+	"github>plurano/horistes", ":semanticCommits", "helpers:pinGitHubActionDigests", "docker:pinDigests",
+}
+
+// readRuleSettings is the same list for the settings of a package rule. Its matchers are not here:
+// packageRule.unread has those.
+var readRuleSettings = []string{
+	"allowedVersions", "automerge", "description", "groupName", "minimumReleaseAge", "minimumReleaseAgeBehaviour",
+	"overridePackageName", "pinDigests", "semanticCommitType",
+}
+
+// mirrorLookup is the overridePackageName template that strips the Docker Hub mirror host.
+const mirrorLookup = "{{{replace '^mirror\\.gcr\\.io/' '' depName}}}"
+
+// UnmarshalJSON reads the settings above and lists every other one the configuration has.
+func (c *renovateConfig) UnmarshalJSON(data []byte) error {
+	type settings renovateConfig
+	if err := json.Unmarshal(data, (*settings)(c)); err != nil {
+		return fmt.Errorf("renovate configuration: %w", err)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return fmt.Errorf("renovate configuration keys: %w", err)
+	}
+	c.unread = nil
+	for key := range keys {
+		if !slices.Contains(readSettings, key) {
+			c.unread = append(c.unread, key)
+		}
+	}
+	slices.Sort(c.unread)
+	return nil
 }
 
 //nolint:tagliatelle // renovate.json is camelCase
@@ -70,26 +119,28 @@ type customManager struct {
 
 //nolint:tagliatelle // renovate.json is camelCase
 type packageRule struct {
-	GroupName          ruleText `json:"groupName"`
-	MatchManagers      []string `json:"matchManagers"`
-	MatchFileNames     []string `json:"matchFileNames"`
-	MatchDepNames      []string `json:"matchDepNames"`
-	MatchPackageNames  []string `json:"matchPackageNames"`
-	MatchCurrentValue  string   `json:"matchCurrentValue"`
-	AllowedVersions    ruleText `json:"allowedVersions"`
-	Automerge          *bool    `json:"automerge"`
-	PinDigests         *bool    `json:"pinDigests"`
-	SemanticCommitType ruleText `json:"semanticCommitType"`
+	GroupName           ruleText `json:"groupName"`
+	MatchManagers       []string `json:"matchManagers"`
+	MatchFileNames      []string `json:"matchFileNames"`
+	MatchDepNames       []string `json:"matchDepNames"`
+	MatchPackageNames   []string `json:"matchPackageNames"`
+	MatchCurrentValue   string   `json:"matchCurrentValue"`
+	AllowedVersions     ruleText `json:"allowedVersions"`
+	Automerge           *bool    `json:"automerge"`
+	OverridePackageName *string  `json:"overridePackageName"`
+	PinDigests          *bool    `json:"pinDigests"`
+	SemanticCommitType  ruleText `json:"semanticCommitType"`
 
 	// unread names the matchers of the rule that lastSettings does not judge.
 	unread []string
-	// indirect says that the rule has "force", which Renovate also puts over every later rule, or
-	// "extends", so the settings above are not all it decides.
-	indirect bool
+	// open says that the rule has a setting that is not in readRuleSettings, or an overridePackageName
+	// other than mirrorLookup, so the settings above are not all it decides: "enabled" may stop the
+	// update, "extends" brings settings from elsewhere, and "force" also stays over every later rule.
+	open bool
 }
 
-// UnmarshalJSON reads the settings above and lists every other matcher the rule has, so a matcher
-// Renovate adds later is refused too.
+// UnmarshalJSON reads the settings above, marks any other setting open, and lists every other
+// matcher the rule has, so a setting or matcher Renovate adds later is refused too.
 func (r *packageRule) UnmarshalJSON(data []byte) error {
 	type settings packageRule
 	if err := json.Unmarshal(data, (*settings)(r)); err != nil {
@@ -99,13 +150,17 @@ func (r *packageRule) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &keys); err != nil {
 		return fmt.Errorf("package rule keys: %w", err)
 	}
+	r.unread = nil
+	r.open = r.OverridePackageName != nil && *r.OverridePackageName != mirrorLookup
 	read := []string{"matchManagers", "matchFileNames", "matchDepNames", "matchPackageNames"}
 	for key := range keys {
-		if (strings.HasPrefix(key, "match") || strings.HasPrefix(key, "exclude")) && !slices.Contains(read, key) {
+		if !strings.HasPrefix(key, "match") && !strings.HasPrefix(key, "exclude") {
+			r.open = r.open || !slices.Contains(readRuleSettings, key)
+		} else if !slices.Contains(read, key) {
 			r.unread = append(r.unread, key)
 		}
-		r.indirect = r.indirect || key == "force" || key == "extends"
 	}
+	slices.Sort(r.unread)
 	return nil
 }
 
@@ -174,7 +229,7 @@ func (c renovateConfig) mergedByHand() bool {
 		if rule.Automerge == nil {
 			continue
 		}
-		takes, err := takesCustomManagers(rule)
+		takes, err := takesManager(rule, customRegex)
 		if err != nil {
 			return false
 		}
@@ -342,7 +397,7 @@ func cnpgRuleProblems(config renovateConfig, upgradeTag string) []string {
 	guard := `/^` + regexp.QuoteMeta(major) + `\./`
 	var loose []string
 	for _, file := range []string{cnpgDeploymentDoc, cnpgUpgradeScript} {
-		if !(dependency{file, cnpgImage, cnpgImage}).heldOn(config, upgradeTag, guard) {
+		if !(dependency{customRegex, file, cnpgImage, cnpgImage}).heldOn(config, upgradeTag, guard) {
 			loose = append(loose, file)
 		}
 	}
@@ -784,19 +839,165 @@ func pinnedVersions(storetest, upgrade string) (map[string]string, []string) {
 	return versions, nil
 }
 
-// previousMajorProblems reports an upgrade test that does not start one major below the current one,
-// a previous-major pin that the package rules do not keep on that major, or a current storetest image
-// that they keep off its own major.
-func previousMajorProblems(config renovateConfig, storetest, upgrade string) []string {
-	versions, problems := pinnedVersions(storetest, upgrade)
-	if len(problems) > 0 {
-		return problems
+// postgresPin is one Postgres image of the repository, pinned by version and digest.
+type postgresPin struct {
+	dependency
+
+	version string
+}
+
+// postgresImage captures the name and the version of a Postgres image pinned by digest.
+var postgresImage = regexp.MustCompile(`\b([a-zA-Z0-9][\w./-]*\bpostgres|postgres):(\d[\w.-]*)@sha256:[a-f0-9]{64}`)
+
+// composeFile is the file pattern of Renovate's docker-compose manager.
+var composeFile = regexp.MustCompile(`(?:^|/)(?:docker-)?compose[^/]*\.ya?ml$`)
+
+// ignoredPinDirs lists gitignored build and cache directories skipped when scanning for Postgres pins.
+var ignoredPinDirs = []string{"api/bin", "api/internal/webui/dist", "api/tmp", "tools/ci/codacy_opengrep/node_modules"}
+
+// managerFor returns the manager that reads the Postgres image in file: the workflow manager, the
+// Compose manager or a custom manager that names the file. It is empty when there is none.
+func managerFor(config renovateConfig, file string) string {
+	if strings.HasPrefix(file, ".github/workflows/") && (strings.HasSuffix(file, ".yml") || strings.HasSuffix(file, ".yaml")) {
+		return "github-actions"
 	}
-	current, err := strconv.Atoi(versions["Major"])
+	if composeFile.MatchString(file) {
+		return "docker-compose"
+	}
+	for _, manager := range config.CustomManagers {
+		if slices.Contains(manager.ManagerFilePatterns, file) {
+			return customRegex
+		}
+	}
+	return ""
+}
+
+// pinsInFile extracts every digest-pinned Postgres image from text, adding the stripped lookup name for mirror images.
+func pinsInFile(config renovateConfig, file string, text []byte) []postgresPin {
+	if !bytes.Contains(text, []byte("postgres:")) {
+		return nil // saves the expression, which is slow on the large files of the repository
+	}
+	var pins []postgresPin
+	for _, match := range postgresImage.FindAllSubmatch(text, -1) {
+		name, version := string(match[1]), string(match[2])
+		manager := managerFor(config, file)
+		pins = append(pins, postgresPin{dependency{manager, file, name, name}, version})
+		if lookup, mirrored := strings.CutPrefix(name, "mirror.gcr.io/"); mirrored {
+			pins = append(pins, postgresPin{dependency{manager, file, name, lookup}, version})
+		}
+	}
+	return pins
+}
+
+// collectFilePins returns the Postgres pins of one walked entry, or fs.SkipDir for ignored output trees.
+func collectFilePins(config renovateConfig, root fs.FS, file string, entry fs.DirEntry) ([]postgresPin, error) {
+	if entry.IsDir() {
+		if entry.Name() == "__pycache__" || slices.Contains(ignoredPinDirs, file) {
+			return nil, fs.SkipDir
+		}
+		return nil, nil
+	}
+	if !entry.Type().IsRegular() {
+		return nil, nil
+	}
+	text, err := fs.ReadFile(root, file)
 	if err != nil {
-		return []string{fmt.Sprintf("Major: %v", err)}
+		return nil, fmt.Errorf("read: %w", err)
 	}
-	previous := strconv.Itoa(current - 1)
+	return pinsInFile(config, file, text), nil
+}
+
+// postgresPins returns every Postgres image pinned by digest in the Makefile and in the directories
+// that run one. An image from the Docker Hub mirror counts once by the name in the file and once by
+// the name a package rule gives it for the lookup, since a later rule may match either.
+func postgresPins(config renovateConfig, root fs.FS) ([]postgresPin, error) {
+	var pins []postgresPin
+	for _, start := range []string{".github", "Makefile", "api", "deploy", "tools"} {
+		err := fs.WalkDir(root, start, func(file string, entry fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			found, fileErr := collectFilePins(config, root, file, entry)
+			pins = append(pins, found...)
+			return fileErr
+		})
+		if err != nil {
+			return nil, fmt.Errorf("find the Postgres images in %s: %w", start, err)
+		}
+	}
+	return pins, nil
+}
+
+// currentPinProblems reports a pin, the previous-major one aside, that is on another major than
+// major or that the package rules may keep off it. One problem names all files at fault.
+func currentPinProblems(config renovateConfig, pins []postgresPin, major, previousImage string) []string {
+	var faulty []string
+	for _, pin := range pins {
+		if pin.file == storetestPins && pin.version == previousImage {
+			continue
+		}
+		onMajor := regexp.MustCompile(`^` + major + `\b`).MatchString(pin.version)
+		if !onMajor || !pin.freeAt(config, pin.version) {
+			faulty = append(faulty, pin.file)
+		}
+	}
+	if len(faulty) == 0 {
+		return nil
+	}
+	return []string{"images not on major " + major + ", or that the package rules may keep off it: " +
+		strings.Join(slices.Compact(faulty), " ")}
+}
+
+// readsPostgresPin reports whether a Docker regex manager for pin.file captures pin as written.
+func readsPostgresPin(managers []customManager, pin postgresPin) bool {
+	const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	sample := pin.name + ":" + pin.version + "@" + digest
+	want := reading{"docker", pin.name, pin.version, digest}
+	for _, manager := range managers {
+		if manager.CustomType != "regex" || !slices.Contains(manager.ManagerFilePatterns, pin.file) {
+			continue
+		}
+		if manager.VersioningTemplate != "" && manager.VersioningTemplate != "docker" {
+			continue
+		}
+		read := map[string]reading{}
+		if matches, err := manager.readInto(read, sample); err == nil && matches == 1 && read[pin.name] == want {
+			return true
+		}
+	}
+	return false
+}
+
+// pinReadByEnabledManager reports whether pin's manager is enabled and captures pin.
+func pinReadByEnabledManager(config renovateConfig, pin postgresPin) bool {
+	if pin.manager == "" || !slices.Contains(config.EnabledManagers, pin.manager) {
+		return false
+	}
+	return pin.manager != customRegex || pin.name != pin.packageName || readsPostgresPin(config.CustomManagers, pin)
+}
+
+// openProblems reports what may stop the updates of pins whatever the package rules say: a top-level
+// setting that is not in readSettings, an unread preset, or a pin with no enabled manager reading it.
+func openProblems(config renovateConfig, pins []postgresPin) []string {
+	if len(config.unread) > 0 {
+		return []string{"renovate.json has settings this test does not read: " + strings.Join(config.unread, " ")}
+	}
+	for _, preset := range config.Extends {
+		if !slices.Contains(readPresets, preset) {
+			return []string{"renovate.json extends a preset this test does not read: " + preset}
+		}
+	}
+	for _, pin := range pins {
+		if !pinReadByEnabledManager(config, pin) {
+			return []string{"no enabled manager reads the Postgres image in " + pin.file}
+		}
+	}
+	return nil
+}
+
+// versionMajorProblems reports any upgrade-test pin whose major differs from the expected current or previous major.
+func versionMajorProblems(versions map[string]string, previous string) []string {
+	var problems []string
 	for name, version := range versions {
 		want := previous
 		if name == "Major" || name == "Image" || name == "NEW_IMAGE" {
@@ -806,16 +1007,35 @@ func previousMajorProblems(config renovateConfig, storetest, upgrade string) []s
 			problems = append(problems, fmt.Sprintf("%s is on major %s; want %s", name, major, want))
 		}
 	}
+	return problems
+}
+
+// previousMajorProblems reports an upgrade test that does not start one major below the current one,
+// a previous-major pin that the package rules do not keep on that major, or, when they do, any other
+// Postgres pin that is not on the current major or that they may keep off it.
+func previousMajorProblems(config renovateConfig, storetest, upgrade string, pins []postgresPin) []string {
+	if problems := openProblems(config, pins); len(problems) > 0 {
+		return problems
+	}
+	versions, problems := pinnedVersions(storetest, upgrade)
 	if len(problems) > 0 {
 		return problems
 	}
-	image := dependency{storetestPins, "postgres", "postgres"}
+	current, err := strconv.Atoi(versions["Major"])
+	if err != nil {
+		return []string{fmt.Sprintf("Major: %v", err)}
+	}
+	previous := strconv.Itoa(current - 1)
+	if problems = versionMajorProblems(versions, previous); len(problems) > 0 {
+		return problems
+	}
+	image := dependency{customRegex, storetestPins, "postgres", "postgres"}
 	if !image.heldOn(config, versions["PreviousMajorImage"], `/^`+previous+`-/`) {
 		problems = append(problems, "the package rules do not keep PreviousMajorImage on major "+previous)
-	} else if !image.freeAt(config, versions["Image"]) {
-		problems = append(problems, "the package rules may keep Image off major "+versions["Major"])
+	} else {
+		problems = currentPinProblems(config, pins, versions["Major"], versions["PreviousMajorImage"])
 	}
-	operand := dependency{cnpgUpgradeScript, cnpgImage, cnpgImage}
+	operand := dependency{customRegex, cnpgUpgradeScript, cnpgImage, cnpgImage}
 	if !operand.heldOn(config, versions["OLD_IMAGE"], `/^`+previous+`\./`) {
 		problems = append(problems, "the package rules do not keep OLD_IMAGE on major "+previous)
 	}
@@ -845,6 +1065,38 @@ func laterRule(t *testing.T, texts ...string) func(*renovateConfig) {
 		rules = append(rules, rule)
 	}
 	return func(config *renovateConfig) { config.PackageRules = append(config.PackageRules, rules...) }
+}
+
+// aroundRules returns a case's change: it places before ahead of all package rules and after behind them.
+func aroundRules(t *testing.T, before, after string) func(*renovateConfig) {
+	t.Helper()
+	var first, last packageRule
+	if err := json.Unmarshal([]byte(before), &first); err != nil {
+		t.Fatalf("planted before rule: %v", err)
+	}
+	if err := json.Unmarshal([]byte(after), &last); err != nil {
+		t.Fatalf("planted after rule: %v", err)
+	}
+	return func(config *renovateConfig) {
+		config.PackageRules = slices.Concat([]packageRule{first}, config.PackageRules, []packageRule{last})
+	}
+}
+
+// dropMakefileManager removes Makefile from every custom manager's file patterns.
+func dropMakefileManager(config *renovateConfig) {
+	for index, manager := range config.CustomManagers {
+		config.CustomManagers[index].ManagerFilePatterns = slices.DeleteFunc(manager.ManagerFilePatterns,
+			func(file string) bool { return file == "Makefile" })
+	}
+}
+
+// freezePostgresManager restricts the Postgres custom manager's pattern to major 18 tags.
+func freezePostgresManager(config *renovateConfig) {
+	for index, manager := range config.CustomManagers {
+		for matchIndex, pattern := range manager.MatchStrings {
+			config.CustomManagers[index].MatchStrings[matchIndex] = strings.ReplaceAll(pattern, "[0-9]+-alpine", "18-alpine")
+		}
+	}
 }
 
 // checkProblems fails t unless problems matches want: empty expects no problem,
@@ -889,7 +1141,11 @@ func runPreviousMajorCases(t *testing.T, cases []previousMajorCase) {
 			if tc.old != "" {
 				upgrade = planted(t, upgrade, tc.old, tc.replacement)
 			}
-			checkProblems(t, previousMajorProblems(*config, texts[storetestPins], upgrade), tc.want)
+			pins, err := postgresPins(*config, os.DirFS("../.."))
+			if err != nil {
+				t.Fatalf("postgresPins: %v", err)
+			}
+			checkProblems(t, previousMajorProblems(*config, texts[storetestPins], upgrade, pins), tc.want)
 		})
 	}
 }
@@ -916,9 +1172,9 @@ func TestPreviousMajorPinsStayBehind(t *testing.T) {
 		{name: "the chart rule applies to another package", change: changeRules(cnpgUpgradeScript, otherPackage), want: "OLD_IMAGE on major"},
 		{name: "the storetest rule has an unread matcher", change: changeRules(storetestPins, unreadMatcher), want: "PreviousMajorImage on major"},
 		{name: "the chart rule has an unread matcher", change: changeRules(cnpgUpgradeScript, unreadMatcher), want: "OLD_IMAGE on major"},
-		{name: "the storetest rule takes every value", change: changeRules(storetestPins, everyValue), want: "Image off major"},
-		{name: "the storetest rule takes any value by pattern", change: changeRules(storetestPins, takes(`/./`)), want: "Image off major"},
-		{name: "the storetest rule takes both majors", change: changeRules(storetestPins, takes(`/^\d+-/`)), want: "Image off major"},
+		{name: "the storetest rule takes every value", change: changeRules(storetestPins, everyValue), want: "images not on major"},
+		{name: "the storetest rule takes any value by pattern", change: changeRules(storetestPins, takes(`/./`)), want: "images not on major"},
+		{name: "the storetest rule takes both majors", change: changeRules(storetestPins, takes(`/^\d+-/`)), want: "images not on major"},
 		{name: "the old chart image is on another major", old: "\nOLD_IMAGE=" + cnpgImage + ":", replacement: "\nOLD_IMAGE=" + cnpgImage + ":9", want: "OLD_IMAGE"},
 		{name: "the new chart image is on another major", old: "\nNEW_IMAGE=" + cnpgImage + ":", replacement: "\nNEW_IMAGE=" + cnpgImage + ":9", want: "NEW_IMAGE"},
 	})
@@ -931,7 +1187,7 @@ func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
 	t.Parallel()
 	topAllowed := decoded(t, []byte(`{"allowedVersions": "<19"}`)).AllowedVersions
 	runPreviousMajorCases(t, []previousMajorCase{
-		{name: "a top-level filter holds the current image back", change: func(config *renovateConfig) { config.AllowedVersions = topAllowed }, want: "Image off major"},
+		{name: "a top-level filter holds the current image back", change: func(config *renovateConfig) { config.AllowedVersions = topAllowed }, want: "images not on major"},
 		{name: "a later rule allows every storetest major", change: laterRule(t, `{"matchDepNames": ["postgres"], "allowedVersions": "/./"}`), want: "PreviousMajorImage on major"},
 		{name: "a later rule takes the chart guard back", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "allowedVersions": null}`), want: "OLD_IMAGE on major"},
 		{name: "a later rule with an unread matcher may allow every chart major", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["`+cnpgImage+`"], "allowedVersions": "/./"}`), want: "OLD_IMAGE on major"},
@@ -939,8 +1195,8 @@ func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
 		{name: "a later rule for another image", change: laterRule(t, `{"matchDepNames": ["redis"], "allowedVersions": "/./"}`)},
 		{name: "a later rule for another value", change: laterRule(t, `{"matchCurrentValue": "/^17/", "allowedVersions": "/./"}`)},
 		{name: "a later rule that sets no version", change: laterRule(t, `{"matchDepNames": ["postgres"], "automerge": false}`)},
-		{name: "a later rule with an unread matcher may hold the current image back", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["postgres"], "allowedVersions": "/^18-/"}`), want: "Image off major"},
-		{name: "a later rule allows the current image a version range only", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "<19"}`), want: "Image off major"},
+		{name: "a later rule with an unread matcher may hold the current image back", change: laterRule(t, `{"matchUpdateTypes": ["major"], "matchDepNames": ["postgres"], "allowedVersions": "/^18-/"}`), want: "images not on major"},
+		{name: "a later rule allows the current image a version range only", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "<19"}`), want: "images not on major"},
 		{name: "a later rule keeps the current image on its major", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "allowedVersions": "/^19-/"}`)},
 		{name: "a later rule forces every chart major", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "force": {"allowedVersions": "/./"}}`), want: "OLD_IMAGE on major"},
 		{name: "a later rule takes its chart settings from a preset", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "extends": ["local>lusoris/SnatchArr"]}`), want: "OLD_IMAGE on major"},
@@ -951,6 +1207,118 @@ func TestPreviousMajorPinsUnderLaterRules(t *testing.T) {
 		)},
 		{name: "a later rule forces a setting of another image", change: laterRule(t, `{"matchDepNames": ["redis"], "force": {"allowedVersions": "/./"}}`)},
 	})
+}
+
+// TestCurrentPostgresPinsMove checks that every current Postgres image counts under its own manager,
+// file and name, and that a setting which may stop its updates is reported, whatever the setting is.
+func TestCurrentPostgresPinsMove(t *testing.T) {
+	t.Parallel()
+	const (
+		workflows = ".github/workflows/ci.yml .github/workflows/image-smoke.yml"
+		compose   = "deploy/compose/docker-compose.yml deploy/homelab/compose.yaml"
+		scripts   = "tools/e2e/postgres.sh"
+	)
+	onlyIn := func(files string) string { return "may keep off it: " + files }
+	top := func(text string) func(*renovateConfig) {
+		unread := decoded(t, []byte(text)).unread
+		return func(config *renovateConfig) { config.unread = unread }
+	}
+	without := func(manager string) func(*renovateConfig) {
+		return func(config *renovateConfig) {
+			config.EnabledManagers = slices.DeleteFunc(config.EnabledManagers, func(name string) bool { return name == manager })
+		}
+	}
+	runPreviousMajorCases(t, []previousMajorCase{
+		{name: "a rule holds the Compose images back", change: laterRule(t, `{"matchManagers": ["docker-compose"], "matchDepNames": ["postgres"], "allowedVersions": "/^18/"}`), want: onlyIn(compose)},
+		{name: "a rule holds the workflow images back", change: laterRule(t, `{"matchManagers": ["github-actions"], "matchDepNames": ["postgres", "mirror.gcr.io/library/postgres"], "allowedVersions": "<19"}`), want: onlyIn(workflows)},
+		{name: "a rule holds the mirror images back", change: laterRule(t, `{"matchDepNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
+		{name: "a rule holds the images back by the package they look up", change: laterRule(t, `{"matchPackageNames": ["library/postgres"], "allowedVersions": "/^18-/"}`), want: onlyIn(workflows + " Makefile " + scripts)},
+		{name: "a rule before the mirror lookup holds the image back after a later rule clears the mirror name", change: aroundRules(t, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": "/^18-/"}`, `{"matchPackageNames": ["mirror.gcr.io/library/postgres"], "allowedVersions": null}`), want: onlyIn(workflows + " Makefile " + scripts)},
+		{name: "a rule redirects the package lookup", change: laterRule(t, `{"matchManagers": ["docker-compose"], "overridePackageName": "library/redis"}`), want: onlyIn(compose)},
+		{name: "a rule holds the test scripts back", change: laterRule(t, `{"matchFileNames": ["Makefile", "tools/e2e/postgres.sh"], "allowedVersions": "/^18-/"}`), want: onlyIn("Makefile " + scripts)},
+		{name: "a rule turns the current image off", change: laterRule(t, `{"matchDepNames": ["postgres"], "matchCurrentValue": "/^19-/", "enabled": false}`), want: onlyIn("api/internal/store/storetest/storetest.go")},
+		{name: "a rule turns major updates of the workflow images off", change: laterRule(t, `{"matchManagers": ["github-actions"], "major": {"enabled": false}}`), want: onlyIn(workflows)},
+		{name: "a rule turns another manager off", change: laterRule(t, `{"matchManagers": ["gomod"], "enabled": false}`)},
+		{name: "a rule groups the images", change: laterRule(t, `{"matchDepNames": ["postgres"], "groupName": "databases"}`)},
+		{name: "the configuration ignores the image", change: top(`{"ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps"},
+		{name: "the configuration ignores a directory", change: top(`{"ignorePaths": ["deploy/**"]}`), want: "does not read: ignorePaths"},
+		{name: "the configuration has several unread settings", change: top(`{"ignorePaths": ["deploy/**"], "ignoreDeps": ["postgres"]}`), want: "does not read: ignoreDeps ignorePaths"},
+		{name: "the configuration extends an unread preset", change: func(c *renovateConfig) { c.Extends = append(c.Extends, "docker:disableMajor") }, want: "preset this test does not read: docker:disableMajor"},
+		{name: "the Compose manager is not enabled", change: without("docker-compose"), want: "reads the Postgres image in deploy/compose/docker-compose.yml"},
+		{name: "the workflow manager is not enabled", change: without("github-actions"), want: "reads the Postgres image in .github/workflows/ci.yml"},
+		{name: "the custom managers are not enabled", change: without(customRegex), want: "reads the Postgres image in Makefile"},
+		{name: "no custom manager names the Makefile", change: dropMakefileManager, want: "reads the Postgres image in Makefile"},
+		{name: "the custom manager pattern holds the current image back", change: freezePostgresManager, want: "reads the Postgres image in Makefile"},
+	})
+}
+
+// TestPostgresPinsFindsEveryImage checks the search for Postgres images on planted files: which
+// manager reads each one, the second name of a mirror image, and what does not count.
+func TestPostgresPinsFindsEveryImage(t *testing.T) {
+	t.Parallel()
+	raw, _, _ := committed(t)
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	files := map[string]string{
+		".github/workflows/new.yml":   "image: mirror.gcr.io/library/postgres:19-alpine" + digest,
+		".github/workflows/notes.md":  "postgres:19-alpine" + digest,
+		"Makefile":                    "IMG = postgres:18" + digest + "\nIMG = postgres:19.1-alpine" + digest,
+		"api/other.go":                "postgres:19-alpine" + digest,
+		"api/tmp/cover-test.log":      "postgres:18-alpine" + digest,
+		"api/unpinned.go":             "postgres:19-alpine postgres://user@host mypostgres:19" + digest,
+		"deploy/new/compose.prod.yml": "image: postgres:19.0" + digest,
+		"deploy/new/values.yaml":      "image: postgres:19.0" + digest,
+		"tools/default.sh":            "${E2E_POSTGRES:-postgres:19-alpine" + digest + "}",
+		"tools/none.sh":               "redis:8" + digest,
+		"docs/record.md":              "postgres:17" + digest,
+	}
+	root := fstest.MapFS{}
+	for name, text := range files {
+		root[name] = &fstest.MapFile{Data: []byte(text)}
+	}
+	got, err := postgresPins(*decoded(t, raw), root)
+	if err != nil {
+		t.Fatalf("postgresPins: %v", err)
+	}
+	const mirror, workflow = "mirror.gcr.io/library/postgres", ".github/workflows/new.yml"
+	want := []postgresPin{
+		{dependency{"github-actions", workflow, mirror, mirror}, "19-alpine"},
+		{dependency{"github-actions", workflow, mirror, "library/postgres"}, "19-alpine"},
+		{dependency{"", ".github/workflows/notes.md", "postgres", "postgres"}, "19-alpine"},
+		{dependency{customRegex, "Makefile", "postgres", "postgres"}, "18"},
+		{dependency{customRegex, "Makefile", "postgres", "postgres"}, "19.1-alpine"},
+		{dependency{"", "api/other.go", "postgres", "postgres"}, "19-alpine"},
+		{dependency{"docker-compose", "deploy/new/compose.prod.yml", "postgres", "postgres"}, "19.0"},
+		{dependency{"", "deploy/new/values.yaml", "postgres", "postgres"}, "19.0"},
+		{dependency{"", "tools/default.sh", "postgres", "postgres"}, "19-alpine"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("postgresPins = %q; want %q", got, want)
+	}
+	delete(root, "Makefile")
+	if _, err := postgresPins(*decoded(t, raw), root); err == nil {
+		t.Fatal("postgresPins without a Makefile = no error; want one")
+	}
+}
+
+// TestCurrentPostgresPinsShareOneMajor checks that a pin on another major is reported, and that only
+// the storetest file may pin the previous one.
+func TestCurrentPostgresPinsShareOneMajor(t *testing.T) {
+	t.Parallel()
+	raw, _, _ := committed(t)
+	for _, tc := range []struct{ name, file, version, want string }{
+		{name: "the current major", file: "Makefile", version: "19-alpine"},
+		{name: "the current major alone", file: "Makefile", version: "19"},
+		{name: "the previous image of the storetest", file: storetestPins, version: "18-alpine"},
+		{name: "another previous image of the storetest", file: storetestPins, version: "18.1-alpine", want: "keep off it: " + storetestPins},
+		{name: "the previous image elsewhere", file: "Makefile", version: "18-alpine", want: "keep off it: Makefile"},
+		{name: "a major that starts with the same digits", file: "Makefile", version: "190-alpine", want: "keep off it: Makefile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pins := []postgresPin{{dependency{customRegex, tc.file, "redis", "redis"}, tc.version}}
+			checkProblems(t, currentPinProblems(*decoded(t, raw), pins, "19", "18-alpine"), tc.want)
+		})
+	}
 }
 
 // TestDockerManagersWithoutDigestTurnPinningOff checks that version-only Docker managers opt out
@@ -1089,23 +1457,23 @@ func selectorMatches(selector []string, name string) (bool, error) {
 	return matched, nil
 }
 
-// takesCustomManagers reports whether rule applies to them, whatever form names them. It
-// refuses "regex", the name these managers had before Renovate called them custom.regex.
-func takesCustomManagers(rule packageRule) (bool, error) {
+// takesManager reports whether rule applies to manager, whatever form names it. It refuses "regex",
+// the name the custom managers had before Renovate called them custom.regex.
+func takesManager(rule packageRule, manager string) (bool, error) {
 	if slices.Contains(rule.MatchManagers, "regex") {
 		return false, errors.New(`matchManagers names "regex"; want custom.regex`)
 	}
-	return selectorMatches(rule.MatchManagers, customRegex)
+	return selectorMatches(rule.MatchManagers, manager)
 }
 
-// dependency is one update a custom manager proposes: the file it reads, the name it captures there
-// and the package it looks up, which differs from the name when the manager has a template for it.
-type dependency struct{ file, name, packageName string }
+// dependency is one update a manager proposes: the file it reads, the name it captures there and the
+// package it looks up, which differs from the name when a template or a package rule says so.
+type dependency struct{ manager, file, name, packageName string }
 
 // takenBy reports whether rule applies to d, matchers in rule.unread aside. Every selector must
 // match, so one that is read and does not match settles it, whatever form the others have.
 func (d dependency) takenBy(rule packageRule) (bool, error) {
-	taken, unread := takesCustomManagers(rule)
+	taken, unread := takesManager(rule, d.manager)
 	if unread == nil && !taken {
 		return false, nil
 	}
@@ -1159,33 +1527,94 @@ func (d dependency) takenAt(rule packageRule, value string) (bool, error) {
 	return unread == nil, unread
 }
 
+// filterState is one packageName and allowedVersions outcome reachable along config.PackageRules.
+type filterState struct {
+	pkg     string
+	filter  string
+	settled bool
+}
+
+// applyVersionRule updates state with the allowedVersions or open setting of a matching rule.
+func applyVersionRule(state filterState, rule packageRule, uncertain bool) filterState {
+	if rule.open {
+		return filterState{pkg: state.pkg, settled: false}
+	}
+	if !rule.AllowedVersions.set {
+		return state
+	}
+	if uncertain {
+		state.settled = state.settled && rule.AllowedVersions.text == state.filter
+		return state
+	}
+	state.filter, state.settled = rule.AllowedVersions.text, true
+	return state
+}
+
+// withMirrorLookup transitions state to the stripped Docker Hub package name, keeping state too when uncertain.
+func withMirrorLookup(name string, state filterState, uncertain bool) []filterState {
+	lookup, mirrored := strings.CutPrefix(name, "mirror.gcr.io/")
+	if !mirrored || state.pkg == lookup {
+		return []filterState{state}
+	}
+	moved := state
+	moved.pkg = lookup
+	if uncertain {
+		return []filterState{state, moved}
+	}
+	return []filterState{moved}
+}
+
+// stepFilter advances state across rule for d at value.
+func (d dependency) stepFilter(state filterState, rule packageRule, value string) []filterState {
+	overrides := rule.OverridePackageName != nil
+	if !rule.AllowedVersions.set && !rule.open && !overrides {
+		return []filterState{state}
+	}
+	at := d
+	at.packageName = state.pkg
+	taken, err := at.takenAt(rule, value)
+	if err == nil && !taken {
+		return []filterState{state}
+	}
+	next := applyVersionRule(state, rule, err != nil)
+	if !overrides || rule.open {
+		return []filterState{next}
+	}
+	return withMirrorLookup(d.name, next, err != nil)
+}
+
+// stepFilters advances every reachable filterState across rule without duplicates.
+func (d dependency) stepFilters(states []filterState, rule packageRule, value string) []filterState {
+	var next []filterState
+	for _, state := range states {
+		for _, candidate := range d.stepFilter(state, rule, value) {
+			if !slices.Contains(next, candidate) {
+				next = append(next, candidate)
+			}
+		}
+	}
+	return next
+}
+
 // versionsAt returns the allowedVersions filter Renovate ends with for d, now at value: a top-level
 // filter starts it, the last rule that applies to d and sets it wins, and null clears it. It is not
-// settled when a rule that may apply or not says something else, when one that may apply is indirect,
-// or when the configuration forces settings over all rules.
+// settled when a rule that may apply or not says something else, when one that may apply is open, or
+// when the configuration forces settings over all rules.
 func (d dependency) versionsAt(config renovateConfig, value string) (filter string, settled bool) {
 	if len(config.Force) != 0 {
 		return "", false
 	}
-	filter, settled = config.AllowedVersions.text, true
+	states := []filterState{{pkg: d.packageName, filter: config.AllowedVersions.text, settled: true}}
 	for _, rule := range config.PackageRules {
-		if !rule.AllowedVersions.set && !rule.indirect {
-			continue
-		}
-		taken, err := d.takenAt(rule, value)
-		if err == nil && !taken {
-			continue
-		}
-		if rule.indirect {
+		states = d.stepFilters(states, rule, value)
+	}
+	filter = states[0].filter
+	for _, state := range states {
+		if !state.settled || state.filter != filter {
 			return "", false
 		}
-		if err != nil {
-			settled = settled && rule.AllowedVersions.text == filter
-			continue
-		}
-		filter, settled = rule.AllowedVersions.text, true
 	}
-	return filter, settled
+	return filter, true
 }
 
 // heldOn reports whether Renovate offers d, now at value, only the versions guard allows.
@@ -1286,8 +1715,8 @@ func sharedSetProblems(config renovateConfig, workspace string) []string {
 func sharedGroupProblems(config renovateConfig, workspaceFile string) []string {
 	var problems []string
 	for _, d := range []dependency{
-		{"web/e2e/visual-image.env", "mcr.microsoft.com/playwright", "mcr.microsoft.com/playwright"},
-		{workspaceFile, sharedSet, sharedSet},
+		{customRegex, "web/e2e/visual-image.env", "mcr.microsoft.com/playwright", "mcr.microsoft.com/playwright"},
+		{customRegex, workspaceFile, sharedSet, sharedSet},
 	} {
 		last, err := lastSettings(config, d)
 		if err != nil {
@@ -1598,7 +2027,7 @@ func TestEnginePinsMoveTogether(t *testing.T) {
 // engineGroupProblem says why an update of the engine pin in file would leave the "Praetor engine"
 // group; empty when it stays.
 func engineGroupProblem(cfg renovateConfig, file string) string {
-	last, err := lastSettings(cfg, dependency{file, engineDependency, engineRepository})
+	last, err := lastSettings(cfg, dependency{customRegex, file, engineDependency, engineRepository})
 	if err != nil {
 		return fmt.Sprintf("%s: %v", file, err)
 	}
