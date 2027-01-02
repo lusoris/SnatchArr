@@ -296,20 +296,20 @@ importers:
         specifier: catalog:sveltesentio
         version: 1.96.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))
       '@sveltesentio/api':
-        specifier: 0.6.2
-        version: 0.6.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(openapi-typescript@7.13.0(typescript@6.0.3))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
+        specifier: 0.6.3
+        version: 0.6.3(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(openapi-typescript@7.13.0(typescript@6.0.3))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
       '@sveltesentio/core':
-        specifier: 0.7.0
-        version: 0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
+        specifier: 0.7.1
+        version: 0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
       '@sveltesentio/query':
-        specifier: 0.6.0
-        version: 0.6.0(@bufbuild/protobuf@2.17.0)(@connectrpc/connect@2.4.2(@bufbuild/protobuf@2.17.0))(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(@tanstack/svelte-query@6.4.13(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
+        specifier: 0.6.1
+        version: 0.6.1(@bufbuild/protobuf@2.17.0)(@connectrpc/connect@2.4.2(@bufbuild/protobuf@2.17.0))(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(@tanstack/svelte-query@6.4.13(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
       '@sveltesentio/realtime':
-        specifier: 0.8.2
-        version: 0.8.2(ce7f5be65d629a409affd4714d03d168)
+        specifier: 0.8.3
+        version: 0.8.3(bb7ce56150ad977a257bc024999245c6)
       '@sveltesentio/ui':
-        specifier: 0.10.1
-        version: 0.10.1(@lucide/svelte@1.96.0(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte-sonner@1.2.3(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(tailwindcss@4.3.5)(typescript@6.0.3)
+        specifier: 0.10.2
+        version: 0.10.2(@lucide/svelte@1.96.0(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte-sonner@1.2.3(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(tailwindcss@4.3.5)(typescript@6.0.3)
       '@tanstack/svelte-query':
         specifier: catalog:sveltesentio
         version: 6.4.13(svelte@5.63.0(@typescript-eslint/types@8.77.0))
@@ -351,8 +351,8 @@ importers:
         specifier: catalog:sveltesentio
         version: 7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
       '@sveltesentio/testing':
-        specifier: 0.4.4
-        version: 0.4.4(@sveltesentio/core@0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7))(typescript@6.0.3)(vitest@5.1.2)
+        specifier: 0.4.5
+        version: 0.4.5(@sveltesentio/core@0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7))(typescript@6.0.3)(vitest@5.1.2)
       '@tailwindcss/vite':
         specifier: ^4.3.0
         version: 4.3.5(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
@@ -1132,8 +1132,8 @@ packages:
       svelte: ^5.46.4
       vite: ^8.0.0-beta.7 || ^8.0.0
 
-  '@sveltesentio/api@0.6.2':
-    resolution: {integrity: sha512-YCep3swShr8aGawe4rP0RRclHLV7nkFgdqNUhPGnu8U8X8PXSZg2hN9lep/0vps5cyibaoiVpPw+yXMrv5w8ww==}
+  '@sveltesentio/api@0.6.3':
+    resolution: {integrity: sha512-i0i34QsjPWUcvJelLU+zxiNL/8SEybcMkV3609f9sE8daVMop4/9P6f7bl80E7Ha4Hvi56ocCuwptRSWcMNQ2w==}
     engines: {node: '>=24'}
     peerDependencies:
       openapi-fetch: '>=0.17.0'
@@ -1162,8 +1162,27 @@ packages:
       openapi-fetch:
         optional: true
 
-  '@sveltesentio/query@0.6.0':
-    resolution: {integrity: sha512-H+sEw2B38ZmieSyhZx6mmZLI5JmTukV8FCi6XuMxYU9L2iA+gBSJ6kmbYwRGp/jfFrilnmIHKiPBKa6+UVTIhQ==}
+  '@sveltesentio/core@0.7.1':
+    resolution: {integrity: sha512-kl0l1g6ZJzmkWmYMsbdCDzHhvmR0HcZAeTOayi+O1q64BHDTRfwFdGhUpQSC+FdIBAINLGU+rIjdRzTrvQU1xw==}
+    engines: {node: '>=24'}
+    peerDependencies:
+      '@sveltejs/kit': ^3.0.0
+      eslint: '>=9.10.0'
+      esm-env: '>=1.0.0'
+      openapi-fetch: '>=0.17.0'
+      svelte: '>=5.56.4'
+      typescript: '>=5.5 <7'
+      uuid: '>=13.0.0'
+      vite: '>=8.0.16'
+      zod: '>=4.0.0'
+    peerDependenciesMeta:
+      eslint:
+        optional: true
+      openapi-fetch:
+        optional: true
+
+  '@sveltesentio/query@0.6.1':
+    resolution: {integrity: sha512-XaU0e8081A6XRs/Fuddw/O75q0z4gUf2GQzgaNWyG8gQBlKHkp34D9GUGtZU3gLSoxjWkieuy5J1i2D2LwVIHQ==}
     engines: {node: '>=24'}
     peerDependencies:
       '@bufbuild/protobuf': '>=2.0.0'
@@ -1178,15 +1197,15 @@ packages:
       '@connectrpc/connect':
         optional: true
 
-  '@sveltesentio/realtime@0.8.2':
-    resolution: {integrity: sha512-oAgeo2fZQZWCMpxFwPKoPGuCmPopOvADTNrAUwzZH3jn9uuy5ilr7r6Ghy49iRBrJW0f1RavjbD/oSrOIprE7g==}
+  '@sveltesentio/realtime@0.8.3':
+    resolution: {integrity: sha512-CRFk4PMq7Sn4pMr2hRoYL7CF9ouPbwkfBnDYPSJq/K5Z+QH9SAz4oTHB/iU/0ZcDYDXvdbR0UzwmUVtwttliXQ==}
     engines: {node: '>=24'}
     peerDependencies:
       '@bufbuild/protobuf': '>=2.0.0'
       '@connectrpc/connect': '>=2.0.0'
       '@connectrpc/connect-web': '>=2.0.0'
       '@sveltejs/kit': ^3.0.0
-      '@sveltesentio/core': 0.7.0
+      '@sveltesentio/core': 0.7.1
       svelte: '>=5.56.4'
       typescript: '>=5.5 <7'
     peerDependenciesMeta:
@@ -1199,19 +1218,19 @@ packages:
       '@sveltesentio/core':
         optional: true
 
-  '@sveltesentio/testing@0.4.4':
-    resolution: {integrity: sha512-58OrL0w+OxH3v+Xy+p9NJ15ZPQOi7iHg60FA95Hz8sQMZrhbj952Q1oGeGr+FHDjGF7mMGQPgkjfe63gtkhgbQ==}
+  '@sveltesentio/testing@0.4.5':
+    resolution: {integrity: sha512-nnGY3C1kcYFcah6JdfMRbN/Fjm+6jo6L4W1zDA7opI/EfiJD1f/S2+Xp3c9Em+WSpsUoP1obDhldJkoWY62k0Q==}
     engines: {node: '>=24'}
     peerDependencies:
-      '@sveltesentio/core': 0.7.0
+      '@sveltesentio/core': 0.7.1
       typescript: '>=5.5 <7'
       vitest: '>=4.0.0'
     peerDependenciesMeta:
       vitest:
         optional: true
 
-  '@sveltesentio/ui@0.10.1':
-    resolution: {integrity: sha512-rb9OwVcq65r8j/Ovmx6LemjR3bAlnl++x3NjQRupG4JXj7wIqANpSC1F2TeOWJNnCOOC6L82a9wxvMNCc1nVHQ==}
+  '@sveltesentio/ui@0.10.2':
+    resolution: {integrity: sha512-sjjlpb90vYwATnjntAen2/ZSB19LsrcGUX5TmJuCZa/93acn3s37ciaopaz5QN1ZtJYhlNiJoT3pB6ZN6nUpMQ==}
     engines: {node: '>=24'}
     peerDependencies:
       '@iconify/svelte': '>=5.0.0'
@@ -3192,7 +3211,7 @@ snapshots:
       vite: 8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)
       vitefu: 1.1.4(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
 
-  '@sveltesentio/api@0.6.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(openapi-typescript@7.13.0(typescript@6.0.3))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)':
+  '@sveltesentio/api@0.6.3(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(openapi-typescript@7.13.0(typescript@6.0.3))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)':
     dependencies:
       '@sveltesentio/core': 0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
       openapi-fetch: 0.17.0
@@ -3221,7 +3240,20 @@ snapshots:
       eslint: 10.17.0(jiti@2.7.0)(supports-color@10.2.2)
       openapi-fetch: 0.17.0
 
-  '@sveltesentio/query@0.6.0(@bufbuild/protobuf@2.17.0)(@connectrpc/connect@2.4.2(@bufbuild/protobuf@2.17.0))(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(@tanstack/svelte-query@6.4.13(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)':
+  '@sveltesentio/core@0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)':
+    dependencies:
+      '@sveltejs/kit': 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
+      esm-env: 1.2.2
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
+      typescript: 6.0.3
+      uuid: 14.0.3
+      vite: 8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)
+      zod: 4.6.7
+    optionalDependencies:
+      eslint: 10.17.0(jiti@2.7.0)(supports-color@10.2.2)
+      openapi-fetch: 0.17.0
+
+  '@sveltesentio/query@0.6.1(@bufbuild/protobuf@2.17.0)(@connectrpc/connect@2.4.2(@bufbuild/protobuf@2.17.0))(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(@tanstack/svelte-query@6.4.13(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)':
     dependencies:
       '@sveltejs/kit': 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
       '@sveltesentio/core': 0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
@@ -3239,7 +3271,7 @@ snapshots:
       - vite
       - zod
 
-  '@sveltesentio/realtime@0.8.2(ce7f5be65d629a409affd4714d03d168)':
+  '@sveltesentio/realtime@0.8.3(bb7ce56150ad977a257bc024999245c6)':
     dependencies:
       '@sveltejs/kit': 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
       svelte: 5.63.0(@typescript-eslint/types@8.77.0)
@@ -3247,16 +3279,16 @@ snapshots:
     optionalDependencies:
       '@bufbuild/protobuf': 2.17.0
       '@connectrpc/connect': 2.4.2(@bufbuild/protobuf@2.17.0)
-      '@sveltesentio/core': 0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
+      '@sveltesentio/core': 0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
 
-  '@sveltesentio/testing@0.4.4(@sveltesentio/core@0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7))(typescript@6.0.3)(vitest@5.1.2)':
+  '@sveltesentio/testing@0.4.5(@sveltesentio/core@0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7))(typescript@6.0.3)(vitest@5.1.2)':
     dependencies:
-      '@sveltesentio/core': 0.7.0(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
+      '@sveltesentio/core': 0.7.1(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16)))(eslint@10.17.0(jiti@2.7.0)(supports-color@10.2.2))(esm-env@1.2.2)(openapi-fetch@0.17.0)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(uuid@14.0.3)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))(zod@4.6.7)
       typescript: 6.0.3
     optionalDependencies:
       vitest: 5.1.2(@types/node@26.6.12)(@vitest/coverage-v8@5.1.2)(jsdom@31.3.0)(vite@8.4.6(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.16))
 
-  '@sveltesentio/ui@0.10.1(@lucide/svelte@1.96.0(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte-sonner@1.2.3(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(tailwindcss@4.3.5)(typescript@6.0.3)':
+  '@sveltesentio/ui@0.10.2(@lucide/svelte@1.96.0(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte-sonner@1.2.3(svelte@5.63.0(@typescript-eslint/types@8.77.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(tailwindcss@4.3.5)(typescript@6.0.3)':
     dependencies:
       dompurify: 3.5.2
       esm-env: 1.2.2
