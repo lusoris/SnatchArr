@@ -62,12 +62,13 @@ verify-all: governance-verify hooks-verify workflows-verify semgrep-scan secret-
 	@echo "All SnatchArr verification gates passed."
 
 # ── api/ (Go, golusoris) ──────────────────────────────────────────────────────
-# How many api test packages run at once. About 24 of them boot a Postgres container each;
+# Package limit for both race and coverage runs. About 24 of them boot a Postgres container each;
 # at the default -p (one per core, 32 here) they all stop together, Docker kills 16 of them
 # after the 10 s stop timeout, and the store upgrade test, whose two containers start in
 # that window, took 89 s of the 120 s package budget. At -p 16 under the same host load
 # (2026-10-31): 2 forced stops, upgrade test 24 s, whole run 77 s instead of 104 s.
-API_TEST_PARALLEL ?= 16
+# At most 16: a valid GOMAXPROCS, else the CPU count of nproc or getconf. Keep the measured numbers above.
+API_TEST_PARALLEL ?= $(shell GOMAXPROCS='$(subst ','\'',$(value GOMAXPROCS))' sh tools/cover/test_parallel.sh)
 
 api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + generated-code drift + spectral + tools-verify
 	# go.mod and go.sum hold exactly what the code needs: prints the missing changes and fails.
@@ -189,7 +190,7 @@ api-cover: ## Coverage gate on hand-written packages (generated code excluded)
 	sh tools/cover/gotest_test.sh
 	cd api
 	mkdir -p tmp
-	sh ../tools/cover/gotest.sh tmp/cover-test.log -- go test -count=1 -covermode=atomic -coverprofile=tmp/cover.out ./...
+	sh ../tools/cover/gotest.sh tmp/cover-test.log -- go test -p=$(API_TEST_PARALLEL) -count=1 -covermode=atomic -coverprofile=tmp/cover.out ./...
 	grep -vE 'internal/(build|gen)/|internal/store/sqlcgen/' tmp/cover.out > tmp/cover.filtered.out
 	pct=$$(go tool cover -func=tmp/cover.filtered.out | awk '/^total:/ {gsub("%","",$$3); print $$3}')
 	echo "coverage (non-generated): $${pct}% (min $(API_COVER_MIN)%)"
