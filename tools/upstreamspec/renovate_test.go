@@ -610,6 +610,7 @@ func digestPinCases(t *testing.T) []digestPinCase {
 		{name: "the pinDigests rule is removed", change: removeDeploymentDigestRule, path: cnpgDeploymentDoc, want: 1},
 		{name: "the pinDigests rule enables pinning", change: enableDeploymentDigestPinning, path: cnpgDeploymentDoc, want: 1},
 		{name: "a later rule enables pinning", change: appendDeploymentDigestPinning, path: cnpgDeploymentDoc, want: 1},
+		{name: "a later rule with an unread matcher enables pinning", change: laterRule(t, `{"matchDepNames": ["`+cnpgImage+`"], "matchDatasources": ["docker"], "pinDigests": true}`), path: cnpgDeploymentDoc, want: 1},
 		{name: "the pinDigests rule targets another dependency", change: redirectDeploymentDigestRule, path: cnpgDeploymentDoc, want: 1},
 		{name: "the pinDigests rule has an empty dependency list", change: emptyDeps, path: cnpgDeploymentDoc, want: 1},
 		{name: "a Docker manager captures currentDigest", change: addDigestCapturingManager, path: "digest-fixture"},
@@ -1453,6 +1454,7 @@ func TestManagersKeepReadingPostgresPins(t *testing.T) {
 		{name: "the present chart versions only", change: operand("(?:OLD|NEW)", `\d+\.\d-[^@\s]+`), want: unread + cnpgUpgradeScript},
 		{name: "a file-start anchor without multiline on the chart images", change: operand("^(?:OLD|NEW)", `[^@\s]+`), want: unread + cnpgUpgradeScript},
 		{name: "trailing text after the old chart digest", old: "\nNEW_IMAGE=", replacement: " # trailing\nNEW_IMAGE=", want: "no pin found for OLD_IMAGE"},
+		{name: "trailing text after the new chart digest", old: "\nold_major=", replacement: " # trailing\nold_major=", want: "no pin found for NEW_IMAGE"},
 		{name: "a newline after the digest leaves quoted pins behind", change: changeManagers(storetestPins, func(manager *customManager) {
 			manager.MatchStrings = []string{`(?<depName>(?:mirror\.gcr\.io/library/)?postgres):(?<currentValue>[0-9]+-alpine)@(?<currentDigest>sha256:[a-f0-9]{64})\n`}
 		}), want: unread + storetestPins},
@@ -1465,13 +1467,51 @@ func TestManagersKeepReadingPostgresPins(t *testing.T) {
 		{name: "a value template overrides the captured version", change: changeManagers("Makefile", func(manager *customManager) {
 			manager.CurrentValueTemplate = "18-alpine"
 		}), want: unread + "Makefile"},
+		{name: "a package template overrides the captured package", change: changeManagers("Makefile", func(manager *customManager) {
+			manager.PackageNameTemplate = "redis"
+			manager.MatchStrings = []string{`(?<depName>(?<packageName>(?:mirror\.gcr\.io/library/)?postgres)):(?<currentValue>[^@\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})`}
+		}), want: unread + "Makefile"},
 	})
-	frozenAt99 := customManager{
-		CustomType: "regex", ManagerFilePatterns: []string{"Makefile"}, DatasourceTemplate: "docker",
-		MatchStrings: []string{`(?<depName>postgres):(?<currentValue>99-alpine)@(?<currentDigest>sha256:[a-f0-9]{64})`},
+}
+
+// TestKeepsReadingAtVersion99 checks a pin whose last version number already is the number that
+// movedVersion tries first: a manager frozen there is refused, one that reads every version is not.
+func TestKeepsReadingAtVersion99(t *testing.T) {
+	t.Parallel()
+	pin := postgresPin{dependency: dependency{customRegex, "Makefile", "postgres", "postgres"}, version: "99-alpine"}
+	for value, want := range map[string]bool{`99-alpine`: false, `[^@\s]+`: true} {
+		manager := customManager{
+			CustomType: "regex", ManagerFilePatterns: []string{"Makefile"}, DatasourceTemplate: "docker",
+			MatchStrings: []string{`(?<depName>postgres):(?<currentValue>` + value + `)@(?<currentDigest>sha256:[a-f0-9]{64})`},
+		}
+		if got := manager.keepsReading(pin); got != want {
+			t.Errorf("keepsReading() with currentValue %s = %t; want %t", value, got, want)
+		}
 	}
-	if frozenAt99.keepsReading(postgresPin{dependency: dependency{customRegex, "Makefile", "postgres", "postgres"}, version: "99-alpine"}) {
-		t.Fatal("keepsReading accepted a manager frozen at version 99")
+}
+
+// TestCNPGTagsReadWholeLines checks that cnpgTags takes both tags from lines that hold the image
+// and nothing else, and refuses a line with text before or after it.
+func TestCNPGTagsReadWholeLines(t *testing.T) {
+	t.Parallel()
+	document := "  --set postgres.cnpg.imageName=" + cnpgImage + ":19.1-a"
+	upgrade := "NEW_IMAGE=" + cnpgImage + ":19.2-b@sha256:" + strings.Repeat("0", 64)
+	const missing = "the deployment example or NEW_IMAGE is missing"
+	for _, tc := range []struct{ name, document, upgrade, want string }{
+		{"both lines alone", document, upgrade, ""},
+		{"text after the documented image", document + " # text", upgrade, missing},
+		{"text before the documented image", "#" + document, upgrade, missing},
+		{"text after the digest", document, upgrade + " # text", missing},
+		{"text before NEW_IMAGE", document, "#" + upgrade, missing},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			documentTag, upgradeTag, problems := cnpgTags("first\n"+tc.document+"\nlast\n", "first\n"+tc.upgrade+"\nlast\n")
+			checkProblems(t, problems, tc.want)
+			if tc.want == "" && (documentTag != "19.1-a" || upgradeTag != "19.2-b") {
+				t.Errorf("cnpgTags() = %q, %q; want 19.1-a, 19.2-b", documentTag, upgradeTag)
+			}
+		})
 	}
 }
 
