@@ -91,7 +91,7 @@ go_back() {
     dc down
     in_volume "test -d $aside && rm -rf $new_major &&
         for entry in $aside/*; do
-            [ ! -e \"\$entry\" ] || mv \"\$entry\" . || exit 1
+            { [ ! -e \"\$entry\" ] && [ ! -L \"\$entry\" ]; } || mv \"\$entry\" . || exit 1
         done && rmdir $aside" ||
         fail "moving the old data directory back failed"
     files=("${old_files[@]}")
