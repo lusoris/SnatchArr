@@ -67,7 +67,7 @@ verify-all: governance-verify hooks-verify workflows-verify semgrep-scan secret-
 # that window, took 89 s of the 120 s package budget. At -p 16 under the same host load
 # (2026-10-31): 2 forced stops, upgrade test 24 s, whole run 77 s instead of 104 s.
 # At most 16: a valid GOMAXPROCS, else the CPU count of nproc or getconf. Keep the measured numbers above.
-API_TEST_PARALLEL ?= $(shell sh tools/cover/test_parallel.sh)
+API_TEST_PARALLEL ?= $(shell GOMAXPROCS='$(subst ','\'',$(value GOMAXPROCS))' sh tools/cover/test_parallel.sh)
 
 api-verify: ## golangci-lint + go fix + gosec + govulncheck + go test -race + generated-code drift + spectral + tools-verify
 	# go.mod and go.sum hold exactly what the code needs: prints the missing changes and fails.

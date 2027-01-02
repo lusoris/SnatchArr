@@ -204,4 +204,30 @@ if ! grep -Fq -- 'gotest.sh tmp/cover-test.log -- go test -p=4 ' "$tmp/default-r
 else
   echo 'ok   api-cover-default: 4'
 fi
+
+# A limit given as a make argument counts too. GNU Make before 4.4 keeps such a value from $(shell);
+# `unexport` gives every version that behavior.
+printf '%s\n' 'unexport GOMAXPROCS' 'include Makefile' > "$tmp/unexport.mk"
+
+# check_argument WANT NAME VALUE [ENV...]: expand api-cover under unexport.mk with GOMAXPROCS=VALUE
+# as a make argument and the stubbed nproc on PATH, and check the -p=WANT flag.
+check_argument() {
+  want="$1"
+  name="$2"
+  arg_value="$3"
+  shift 3
+  got=0
+  (unset x GOMAXPROCS API_TEST_PARALLEL; env MAKEFLAGS='' GNUMAKEFLAGS='' PATH="$tmp/bin:$PATH" "$@" make -C "$HERE/../.." -f "$tmp/unexport.mk" --no-print-directory -n api-cover "GOMAXPROCS=$arg_value") > "$tmp/$name.recipe" || got=$?
+  if [ "$got" -ne 0 ] || ! grep -Fq -- "gotest.sh tmp/cover-test.log -- go test -p=$want " "$tmp/$name.recipe"; then
+    echo "FAIL $name: exit $got, missing package limit $want" >&2
+    failed=1
+  else
+    echo "ok   $name: $want"
+  fi
+}
+check_argument 3 api-cover-argument 3
+check_argument 3 api-cover-argument-override 3 GOMAXPROCS=8
+check_argument 4 api-cover-argument-empty '' GOMAXPROCS=8
+check_argument 4 api-cover-argument-quote "3'"
+check_argument 4 api-cover-argument-dollar "\$x3"
 exit "$failed"
