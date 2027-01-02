@@ -17,7 +17,7 @@ make sqlc-install
 go install github.com/ogen-go/ogen/cmd/ogen
 # The engine pin of CI (PRAETOR_REF in .github/workflows/ci.yml); move both together:
 # tools/ci/engine_pin_check.py (make workflows-verify, CI job workflows) refuses a difference.
-go install github.com/cordanaLLM/praetor/cmd/standardsctl@4e6c6d9cbf9cc8e634f2c9e4751706496278cd52
+go install github.com/cordanaLLM/praetor/cmd/standardsctl@27e8761f6ee8119f20b3d70d51cb77bc9965eabf
 ln -sf "$(go env GOPATH)/bin/standardsctl" "$(go env GOPATH)/bin/praetorctl"
 
 # Rust toolchain: the release, components and targets pinned in rust-toolchain.toml
