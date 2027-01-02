@@ -532,6 +532,28 @@ edit_85() {
     printf '%s\n' '' 'python3 - <<A; ssh host <<B' 'pass' 'A' 'inner()' '{' '    :' '}' 'B' >>lib.sh
 }
 
+# edit_86: a shift by a variable in a function does not hide its closing brace, though a line is only that variable.
+edit_86() {
+    printf '%s\n' '' 'undoc_mask() {' '    ((mask = 1 << bits))' '    echo old_mask' '}' 'bits' >>lib.sh
+    git add lib.sh && git commit -q -m mask
+    sed_edit 's/old_mask/new_mask/' lib.sh
+}
+
+# edit_87: an interpreter on the line before a continued heredoc start reads a program.
+edit_87() {
+    printf '%s\n' '' "python3 $backslash" '    - <<EOF' 'main()' 'if ready:' '    pass' 'EOF' >>lib.sh
+}
+
+# edit_88: a heredoc on another descriptor than standard input is shell text beside the program of an interpreter.
+edit_88() {
+    printf '%s\n' '' 'python3 - 3<<A <<B' 'inner()' '{' '    :' '}' 'A' 'main()' 'if ready:' 'B' >>lib.sh
+}
+
+# edit_89: a documented function on another descriptor leaves the stdin heredoc classified as a program.
+edit_89() {
+    printf '%s\n' '' 'python3 - 3<<A <<B' '# inner is documented.' 'inner()' '{' '    :' '}' 'A' 'main()' 'if ready:' '    pass' 'B' >>lib.sh
+}
+
 # edit_program: $heredoc_command opens a heredoc whose text is a Python call before a conditional statement.
 edit_program() {
     printf '%s\n' '' "$heredoc_command" 'main()' 'if ready:' '    pass' 'EOF' >>lib.sh
@@ -637,6 +659,10 @@ expect "documented function after named-descriptor redirect passes" 0 "func_head
 expect "heredoc command on continued lines refused" 1 "shell function inner has no header comment" edit_83
 expect "body-only edit before a brace closed by a parenthesis refused" 1 "shell function undoc_paren has no header comment" edit_84
 expect "second heredoc read by another command refused" 1 "shell function inner has no header comment" edit_85
+expect "body-only edit after a shift by a variable refused" 1 "shell function undoc_mask has no header comment" edit_86
+expect "program of an interpreter on continued lines is not a function" 0 "func_headers_check: ok (" edit_87
+expect "heredoc on another descriptor refused" 1 "shell function inner has no header comment" edit_88
+expect "stdin program beside another descriptor is not a function" 0 "func_headers_check: ok (" edit_89
 
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs shell 1 "shell function inner has no header comment" edit_heredoc \
@@ -646,7 +672,7 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
     'docker exec -i c sh <<EOF' 'docker run --rm -i python <<EOF' 'chroot /mnt <<EOF' '. /dev/stdin <<EOF' 'source /dev/stdin <<EOF' \
     'cat <<EOF' 'cat <<EOF | bash' 'cat >&2 <<EOF' 'tee x.sh <<EOF' 'cat >"$work/x y.sh" <<EOF' 'cat > ~/.bashrc <<EOF' \
     'install -m755 /dev/stdin "$d/run" <<EOF' 'echo python3 - <<EOF' 'python3 gen.py | ssh h <<EOF' 'python3 gen.py && bash <<EOF' \
-    'python3 gen.py & bash <<EOF' 'python3 gen.py; bash <<EOF' 'python3 filter.py <<EOF >run' 'perl -pe "s/a/b/" <<EOF >run' \
+    'python3 - 3<<EOF' 'python3 - {fd}<<EOF' 'python3 - <in 03<<EOF' 'python3 gen.py & bash <<EOF' 'python3 gen.py; bash <<EOF' 'python3 filter.py <<EOF >run' 'perl -pe "s/a/b/" <<EOF >run' \
     'python3 -cpass <<EOF' 'python3 -mfoo <<EOF' 'perl -e1 <<EOF' 'ruby -eexit <<EOF' 'node --eval=0 <<EOF' \
     'env bash <<EOF' 'dash <<EOF' 'tcsh <<EOF' 'ssh h bash <<EOF' 'docker exec -i node sh <<EOF' \
     'tee -a "$work/ps" <<EOF' 'cat >"$(dirname "$0")/run.sh" <<EOF' 'cat >"$work/stub-bin/ps" <<EOF' \
@@ -656,7 +682,7 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
-    'python3 - &>out <<EOF' '/usr/bin/python3.14 - <<EOF' '"$python" -I - "$1" <<EOF' 'if ! python3 - <<EOF' 'x=$(python3 - <<EOF' \
+    'python3 - &>out <<EOF' 'python3 - 0<<EOF' 'python3 - v3<<EOF' '/usr/bin/python3.14 - <<EOF' '"$python" -I - "$1" <<EOF' 'if ! python3 - <<EOF' 'x=$(python3 - <<EOF' \
     'out="$(run_bounded 30 env PATH="$work/bin:$PATH" python3 -I - "$1" 2>&1 <<EOF' 'timeout 5 python3 - "$(pwd)" <<EOF' \
     'perl <<EOF' 'ruby - <<EOF' 'node --input-type=module - <<EOF' 'python3 - <<EOF | bash' \
     'python3 >|out <<EOF' 'python3 - "$work/x.sh" <<EOF'

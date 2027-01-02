@@ -6,7 +6,8 @@
 # "plant:message" sets the environment variable VAR to plant; the run must fail and print
 # message, or the check proves nothing. The clean run must pass.
 #
-# Every run ends after PLANTED_SECONDS (default 600) and then fails with the tail of its output.
+# Every run ends after PLANTED_SECONDS (default 600 when unset or empty; decimal 1 to 86400, anything
+# else fails) and then fails with the tail of its output.
 # A script that exits by itself and leaves a child holding the captured output pipe open keeps the
 # run waiting until that child ends. A run that hung once took the whole CI job to its timeout with
 # nothing in the log, since the output of a planted case is captured (main, 2026-10-18).
@@ -31,15 +32,21 @@ in_decimal_range() {
     return 0
 }
 
+# decimal_setting NAME VALUE MAX: print VALUE, decimal from 1 to MAX, without leading zeros, or fail. Arithmetic
+# would read a leading zero as octal, whereas timeout reads it as decimal.
+decimal_setting() {
+    if ! in_decimal_range "$2" 1 "$3"; then
+        echo "planted: $1 must be decimal 1 to $3, got '$2'" >&2
+        return 1
+    fi
+    echo "$((10#$2))"
+}
+
 var=$1
 script=$2
 shift 2
-seconds=${PLANTED_SECONDS:-600}
-grace=${PLANTED_GRACE-60}
-if ! in_decimal_range "$grace" 1 600; then
-    echo "planted: PLANTED_GRACE must be decimal 1 to 600, got '$grace'" >&2
-    exit 1
-fi
+seconds=$(decimal_setting PLANTED_SECONDS "${PLANTED_SECONDS:-600}" 86400)
+grace=$(decimal_setting PLANTED_GRACE "${PLANTED_GRACE-60}" 600)
 [ "$#" -gt 0 ] || { echo "planted: no planted case for $script" >&2; exit 1; }
 bounded_group_file=""
 bounded_keeper_file=""

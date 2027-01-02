@@ -44,6 +44,8 @@ PROGRAM_READER = re.compile(
     r"|(?:\"?\$\{?node\}?\"?|(?:[\w./-]*/)?node)(?:\s+--input-type=module)*)"
     r"(?:\s+-(?=\s|$)|\s*(?=\d?[<>]|$))"
 )
+# The end of a command before `<<` when the heredoc goes to another descriptor than standard input.
+OTHER_DESCRIPTOR = re.compile(r"(?:^|[\s<>])(?:0*[1-9]\d*|\{\w+\})$")
 HUNK = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 C_ESCAPE = re.compile(rb"\\([0-7]{1,3}|[abtnvfr\"\\])")
 ESCAPE_MAP = {
@@ -121,22 +123,31 @@ def shell_header_ok(lines: list[str], def_idx: int) -> bool:
     return i >= 0 and lines[i].lstrip().startswith("#") and not lines[i].startswith("#!")
 
 
-def heredoc_end(lines: list[str], idx: int) -> int:
-    """Return the index of the line that ends the last heredoc opened on line idx, or idx when none is ended.
+def heredoc_bodies(lines: list[str], idx: int) -> list[range]:
+    """Return the line indexes of the text of each heredoc opened on line idx, empty for one that is not ended.
 
     Arithmetic shifts and starts in a comment line open no heredoc.
     Known limit: a start in quoted text or in a trailing comment is taken as real when a later line is only its word.
     """
-    end = idx
+    bodies: list[range] = []
     if lines[idx].lstrip().startswith("#"):
-        return end
+        return bodies
+    end = idx
     line = ARITHMETIC.sub("", lines[idx])
     for start in HEREDOC_START.finditer(line):
+        body = range(0)
         for j in range(end + 1, min(len(lines), idx + 1 + MAX_FILE_LINES)):
             if (lines[j].lstrip("\t") if start.group(1) else lines[j]) == start.group(2):
+                body = range(end + 1, j)
                 end = j
                 break
-    return end
+        bodies.append(body)
+    return bodies
+
+
+def heredoc_end(lines: list[str], idx: int) -> int:
+    """Return the index of the line that ends the last heredoc opened on line idx, or idx when none is ended."""
+    return max([idx, *(body.stop for body in heredoc_bodies(lines, idx))])
 
 
 def shell_function_end(lines: list[str], idx: int, indent: str) -> int:
@@ -216,15 +227,19 @@ def joined_command(lines: list[str], idx: int) -> str:
     return " ".join(parts)
 
 
-def heredoc_is_other_program(command: str) -> bool:
-    """Report whether every heredoc the command line opens is read as a program by an interpreter that is no shell.
+def heredoc_programs(command: str) -> list[bool]:
+    """Report for each heredoc of the command line whether an interpreter that is no shell reads it as its program.
 
     Anything unclear is not: text that is stored, printed or sent elsewhere may be a shell script.
-    Known limit: a Python file written by cat counts as shell text; a comment above the line settles a finding.
+    Known limits: a Python file written by cat and a program behind an argument with a parenthesis count as shell
+    text; a comment above the line settles a finding.
     """
     line = SUBSTITUTION.sub("_", ARITHMETIC.sub("", command))
     readers = [COMMAND_BREAK.split(line[:start.start()])[-1] for start in HEREDOC_START.finditer(line)]
-    return bool(readers) and all(")" not in reader and PROGRAM_READER.match(reader) for reader in readers)
+    return [
+        ")" not in reader and not OTHER_DESCRIPTOR.search(reader) and bool(PROGRAM_READER.match(reader))
+        for reader in readers
+    ]
 
 
 def other_program_lines(lines: list[str]) -> set[int]:
@@ -232,10 +247,11 @@ def other_program_lines(lines: list[str]) -> set[int]:
     inside: set[int] = set()
     idx = 0
     while idx < len(lines):
-        end = heredoc_end(lines, idx)
-        if end > idx and heredoc_is_other_program(joined_command(lines, idx)):
-            inside.update(range(idx + 1, end))
-        idx = end + 1
+        bodies = heredoc_bodies(lines, idx)
+        programs = heredoc_programs(joined_command(lines, idx)) if bodies else []
+        if len(programs) == len(bodies):
+            inside.update(*(body for body, program in zip(bodies, programs, strict=True) if program))
+        idx = heredoc_end(lines, idx) + 1
     return inside
 
 

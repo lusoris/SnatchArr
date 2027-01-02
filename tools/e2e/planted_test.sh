@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 #
-# Cases for planted.sh: refusal and timeout handling, PLANTED_GRACE validation, TERM-ignoring
+# Cases for planted.sh: refusal and timeout handling, validation of both limits, TERM-ignoring
 # grandchildren under both uutils-like and host timeout, labelled and traceback reasons, and Go
 # test, build, setup, slash-label, and gomod reasons that must survive container-log noise.
 set -euo pipefail
@@ -675,5 +675,23 @@ expect "PLANTED_GRACE 601 is refused" 1 "PLANTED_GRACE must be decimal 1 to 600"
 expect "PLANTED_GRACE abc is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE=abc -- "bad:refused bad"
 expect "empty PLANTED_GRACE is refused" 1 "PLANTED_GRACE must be decimal 1 to 600" PLANTED_GRACE="" -- "bad:refused bad"
 expect "PLANTED_GRACE 600 is accepted" 0 "planted case bad refused: refused bad" PLANTED_GRACE=600 -- "bad:refused bad"
+for seconds in 0 86401 2.5 1m -1; do
+    expect "PLANTED_SECONDS $seconds is refused" 1 "PLANTED_SECONDS must be decimal 1 to 86400, got '$seconds'" \
+        PLANTED_SECONDS="$seconds" -- "bad:refused bad"
+done
+expect "PLANTED_SECONDS 86400 is accepted" 0 "planted case bad refused: refused bad" PLANTED_SECONDS=86400 -- "bad:refused bad"
+expect "limits 08 and 09 are decimal" 0 "planted case bad refused: refused bad" PLANTED_SECONDS=08 PLANTED_GRACE=09 -- "bad:refused bad"
+# This timeout runs nothing and prints the grace, the limit and the wait of the keeper in seconds.
+mkdir "$work/args-bin"
+cat >"$work/args-bin/timeout" <<'STUB'
+#!/usr/bin/env bash
+echo "limits ${1#*=} $2 ${10}"
+exit 1
+STUB
+chmod +x "$work/args-bin/timeout"
+expect "the keeper outlasts a grace with a leading zero" 1 "planted case bad refused: limits 100 2 132" \
+    PLANTED_GRACE=0100 PATH="$work/args-bin:$PATH" -- "bad:limits 100 2 132"
+expect "the keeper outlasts a limit with a leading zero" 1 "planted case bad refused: limits 1 100 131" \
+    PLANTED_SECONDS=0100 PLANTED_GRACE=1 PATH="$work/args-bin:$PATH" -- "bad:limits 1 100 131"
 expect "no planted case is refused" 1 "no planted case" --
 exit "$failed"
