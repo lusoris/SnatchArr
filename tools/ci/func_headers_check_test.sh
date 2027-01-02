@@ -719,7 +719,12 @@ expect_heredocs shell 1 "shell function inner has no header comment" edit_heredo
     'python3 - # <<EOF' 'echo hi # ; python3 <<EOF' 'python3 $((0)) <<EOF' 'python3 - <<EOF 3$((0))<gen.py' \
     'python3 - <<EOF \" <gen.py \"' 'python3 - <<EOF "a\" # " <gen.py' 'python3 - <<EOF \ # <gen.py' \
     "python3 <<EOF >\$'\\'' gen.py # '" "python3 - <<'EOF\" ' <gen.py # '" 'python3 - "cat <<EOF "' \
-    "grep '\"; python3 - \"' \\\" <<EOF" 'grep "; python3 - <<EOF'
+    "grep '\"; python3 - \"' \\\" <<EOF" 'grep "; python3 - <<EOF' \
+    "python3 >\$'\\'' gen.py \\' <<EOF" "python3 - <<EOF \\' <gen.py \\'" 'echo \; python3 <<EOF' \
+    'echo \" # "" ; python3 <<EOF' 'python3 - <<EOF"x"' \
+    "echo \$'\\'' # '; python3 <<EOF" "grep \$'\\'; python3 - <<EOF" "grep '; python3 - <<EOF" \
+    "python3 - <<EOF \$'\\'' <gen.py \\'" "python3 - {a[']']}<<EOF" 'python3 - {a["]"]}<<EOF' \
+    "python3 - 'cat <<EOF '" 'python3 >"a <<EOF "' "python3 >'a <<EOF '" 'X="a <<EOF " python3' "X='a <<EOF ' python3" 'python3 <<EOF &>out gen.py'
 # shellcheck disable=SC2016 # the commands are text of the checked file
 expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     'python3 <<EOF' 'python3 - <<EOF' 'python3 -I - "$0" <<EOF' 'python3 - "$work/x.sh" 2>&1 <<EOF' 'python3 >out 2>&1 <<EOF' \
@@ -735,7 +740,9 @@ expect_heredocs program 0 "func_headers_check: ok (" edit_program \
     "python3 <<EOF >'a #b'" 'python3 <<EOF && true' 'python3 <<EOF &' 'python3 <<EOF >|out' \
     'python3 02>/dev/null <<EOF' 'python3 {fd}>out <<EOF' '0<<EOF python3' \
     'python3 - "a<b" <<EOF' 'python3 - 3<in x <<EOF' 'python3 - <<EOF {fd}<&0 x' 'python3 - x0>y <<EOF' 'python3 - 10>y <<EOF' \
-    'python3 {_0}>out <<EOF' 'python3 - "a;b" <<EOF' 'X=$((1 << 2)) python3 <<EOF' "python3 - \"\$1\"'x' <<EOF"
+    'python3 {_0}>out <<EOF' 'python3 - "a;b" <<EOF' 'X=$((1 << 2)) python3 <<EOF' "python3 - \"\$1\"'x' <<EOF" \
+    'python3 - $[1 << 2] <<EOF' 'echo "a\" # b"; python3 <<EOF' "echo '\"'; python3 <<EOF" \
+    "echo \$'\\' # '; python3 <<EOF" 'echo "`echo '\''"'\''`"; python3 <<EOF'
 
 if [ "$failed" -ne 0 ]; then
     exit 1
