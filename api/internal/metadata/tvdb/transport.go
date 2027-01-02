@@ -15,6 +15,7 @@ import (
 
 	tvdb "github.com/golusoris/goenvoy/metadata/video/tvdb"
 
+	"github.com/lusoris/SnatchArr/api/internal/idleconn"
 	"github.com/lusoris/SnatchArr/api/internal/metrics"
 )
 
@@ -43,6 +44,12 @@ func (t *cacheMetricsTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards idle connection cleanup through the cache metrics observer.
+func (t *cacheMetricsTransport) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *cacheMetricsTransport) Unwrap() http.RoundTripper { return t.next }
 
 func normalizedCacheStatus(status string) string {
 	switch status {
@@ -85,6 +92,12 @@ func (t *originGuard) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards idle connection cleanup through the origin guard.
+func (t *originGuard) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *originGuard) Unwrap() http.RoundTripper { return t.next }
 
 // refusedRedirect reports a redirect status the provider client refuses; 304 Not Modified stays
 // cacheable because conditional revalidation needs it.
@@ -268,6 +281,12 @@ func (t *capTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	resp.Body = &capBody{rc: resp.Body, left: t.max}
 	return resp, nil
 }
+
+// CloseIdleConnections forwards idle connection cleanup to the underlying transport.
+func (t *capTransport) CloseIdleConnections() { idleconn.Close(t.next) }
+
+// Unwrap returns the wrapped transport so idleconn.Close walks the chain without re-entry.
+func (t *capTransport) Unwrap() http.RoundTripper { return t.next }
 
 type capBody struct {
 	rc   io.ReadCloser
