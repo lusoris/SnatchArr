@@ -191,7 +191,7 @@ The brand mark is derived from ["Female vulva.svg"](https://commons.wikimedia.or
 
 ## Standards & Governance
 
-Governance: [praetor](https://github.com/cordanaLLM/praetor) (HISS invariants, canonical `AGENTS.md`).
+Governance: [praetor](https://github.com/tekmora/praetor) (HISS invariants, canonical `AGENTS.md`).
 
 <!-- praetor:readme-governance:start -->
 [![HISS Adopted][praetor-hiss-badge]][praetor-hiss-agents]
