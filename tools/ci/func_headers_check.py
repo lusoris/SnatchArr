@@ -45,7 +45,7 @@ READER_TOKEN = re.compile(
 REST_BREAK = re.compile(r"[;)]|(?<!>)\||&&|(?<![<>&])&(?![>&])")
 SUBSTITUTION = re.compile(r"\$\([^()]*\)")
 # A comment starts at a `#` that begins a word, outside quoted text and `${...}`.
-# The repeats of a group that holds a repeat are possessive (`*+`) here and below: a long line is read only once.
+# A repeat marked `*+` is possessive: it gives back nothing it has read, so a failed match is not retried inside it.
 TRAILING_COMMENT = re.compile(
     r"(\"(?:[^\"\\`]|\\.|`[^`]*`)*+\"|\$'(?:[^'\\]|\\.)*'|'[^']*'|\\.|\$\{[^{}\"'`\\]*\})"
     r"|(?<=[\s;|&()])#.*"
